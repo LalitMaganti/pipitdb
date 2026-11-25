@@ -9,6 +9,7 @@ use crate::env::Env;
 use crate::error::Error;
 use crate::estimate::{Estimate, RowEstimate};
 use crate::expression::Exprs;
+use crate::flush::flushed;
 use crate::group_table::KEYS_MAX;
 use crate::hash_aggregate::hash_aggregate;
 use crate::lower::{LowerError, Lowering};
@@ -16,7 +17,7 @@ use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{DeriveContext, OutputProperties};
 use crate::plan::{ColumnId, DynOp, Op, PlanNode, Scope};
 use crate::scannable::Key;
-use crate::step::DynSource;
+use crate::step::{DynSource, Step};
 use crate::values::Values;
 
 /// An aggregate function, as Perfetto's `AggregateCall::Function`. Each reads
@@ -254,7 +255,20 @@ impl<'c> Op<'c> for AggregateOp {
             nullable_keys |= u64::from(lowering.query_rows().nullable_of(key)) << k;
         }
         let spec = HashAggregateSpec { key_columns, string_keys, nullable_keys, aggregates };
-        lowering.add_breaker(hash_aggregate(spec))
+        let breaker = hash_aggregate(spec);
+        // Once no group so far gets more rows, they can be output and dropped.
+        for &key in self.keys.iter() {
+            let rows = lowering.query_rows();
+            if rows.nullable_of(key) || rows.type_of(key) != DataType::Int64 {
+                continue;
+            }
+            if !rows.is_arranged(&[key], &[]) {
+                continue;
+            }
+            let flushed = flushed(env, breaker, lowering.query_position(key))?;
+            return lowering.add_operator(Step::Operator(flushed));
+        }
+        lowering.add_breaker(breaker)
     }
 }
 

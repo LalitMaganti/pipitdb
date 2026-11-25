@@ -211,7 +211,7 @@ pub fn served<'a, B: Breaker + 'a>(
 /// # Safety
 ///
 /// `breaker` must be a `B`, and `state` its state, finalized.
-unsafe fn serve<B: Breaker>(
+pub(crate) unsafe fn serve<B: Breaker>(
     breaker: NonNull<()>,
     context: &mut Context,
     state: NonNull<u8>,
@@ -252,7 +252,7 @@ struct Served {
 }
 
 /// A breaker's `serve`, given it and its state.
-type Serve =
+pub(crate) type Serve =
     unsafe fn(NonNull<()>, &mut Context, NonNull<u8>, &mut RowBatch) -> Result<bool, Error>;
 
 impl Source for Served {
