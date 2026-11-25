@@ -505,6 +505,32 @@ impl<'a> Scannable for ParquetTable<'a> {
         Some(Summary { rows, bounds })
     }
 
+    /// Before each row group whose values are all above, by the statistics,
+    /// those of the row groups before it. Only if the row groups are in
+    /// order of their least values, so none after has lower ones.
+    fn splits(&self, env: &Env, column: u32) -> Result<Option<SmallVec<i64>>, AllocError> {
+        let c = column as usize;
+        let mut splits = SmallVec::new(env, ROW_GROUPS_MAX)?;
+        let (mut least, mut greatest) = (i64::MIN, None);
+        for file in self.files.iter() {
+            for group in 0..file.footer.row_groups() {
+                let chunk = file.footer.chunk(group, c);
+                let Some(bounds) = bounds::of_chunk(*at!(file.footer.columns(), c), chunk) else {
+                    return Ok(None);
+                };
+                if bounds.min < least {
+                    return Ok(None);
+                }
+                if let Some(before) = greatest.filter(|&before| before < bounds.min) {
+                    splits.push(before)?;
+                }
+                least = bounds.min;
+                greatest = Some(greatest.map_or(bounds.max, |before: i64| before.max(bounds.max)));
+            }
+        }
+        Ok((!splits.is_empty()).then_some(splits))
+    }
+
     /// Skips the row groups whose footer statistics rule out a condition,
     /// and, as it reaches them, those that sort after the cutoff.
     fn scan_within<'s>(
@@ -779,6 +805,21 @@ mod tests {
         assert_eq!(summary(Some(0)), Some((10000, Some((0, 4999)))));
         // `name` is a string, with no bounds.
         assert_eq!(summary(Some(2)), None);
+    }
+
+    #[test]
+    fn splits_between_row_groups_whose_values_dont_overlap() {
+        let env = Env::current();
+        let splits = |files: &[&dyn ByteSource], column| {
+            let table = ParquetTable::open(env, &Uncompressed, files).unwrap();
+            table.splits(env, column).unwrap().map(|splits| splits.to_vec())
+        };
+        // Each file's row groups have `id`s 0 to 2047, 2048 to 4095 and 4096
+        // to 4999, so a second file's overlap the first's.
+        assert_eq!(splits(&[&SMALL], 0), Some(std::vec![2047, 4095]));
+        assert_eq!(splits(&[&SMALL, &SMALL], 0), None);
+        // Strings have no bounds.
+        assert_eq!(splits(&[&SMALL], 2), None);
     }
 
     #[test]

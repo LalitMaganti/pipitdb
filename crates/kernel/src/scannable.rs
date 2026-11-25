@@ -105,6 +105,14 @@ pub trait Scannable {
         None
     }
 
+    /// Values of `column`, of `Int64`s, its rows are split at, ascending:
+    /// before some batch of a scan, every row that isn't null is at most
+    /// each, and from that batch on, every one is greater. By default, none.
+    fn splits(&self, env: &Env, column: u32) -> Result<Option<SmallVec<i64>>, AllocError> {
+        let _ = (env, column);
+        Ok(None)
+    }
+
     /// The forms `column` can be written in. By default, flat only.
     fn forms(&self, column: u32) -> Forms {
         let _ = column;
@@ -180,6 +188,9 @@ type ScannableScanWithin<'a> = unsafe fn(
     Option<Cutoff>,
 ) -> Result<Option<DynSource<'a>>, AllocError>;
 
+type ScannableSplits =
+    unsafe fn(NonNull<()>, &Env, u32) -> Result<Option<SmallVec<i64>>, AllocError>;
+
 /// The orders a scannable's rows are in, lent for as long as it lives.
 type ScannableSortedBy = unsafe fn(NonNull<()>) -> *const [&'static [(u32, bool)]];
 
@@ -201,6 +212,7 @@ struct ScannableFunctions<'a> {
     scan_within: ScannableScanWithin<'a>,
     forms: unsafe fn(NonNull<()>, u32) -> Forms,
     summary: unsafe fn(NonNull<()>, Option<u32>) -> Option<Summary>,
+    splits: ScannableSplits,
     sorted_by: ScannableSortedBy,
     /// A `Scan`'s, whose state is the scannable's.
     scan: StepFunctions<SourceNext>,
@@ -234,6 +246,8 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
         forms: |scannable, column| unsafe { value_of::<T>(scannable).forms(column) },
         // SAFETY: as above.
         summary: |scannable, column| unsafe { value_of::<T>(scannable).summary(column) },
+        // SAFETY: as above.
+        splits: |scannable, env, column| unsafe { value_of::<T>(scannable).splits(env, column) },
         sorted_by: |scannable| {
             // SAFETY: as above. The orders live as long as the scannable,
             // which is all `DynScannable::sorted_by` lends them for.
@@ -325,6 +339,12 @@ impl<'a> DynScannable<'a> {
     pub fn summary(&self, column: Option<u32>) -> Option<Summary> {
         // SAFETY: as above.
         unsafe { (self.functions.summary)(self.scannable.as_ptr(), column) }
+    }
+
+    /// The values `column` is split at, as `Scannable::splits`.
+    pub fn splits(&self, env: &Env, column: u32) -> Result<Option<SmallVec<i64>>, AllocError> {
+        // SAFETY: as above.
+        unsafe { (self.functions.splits)(self.scannable.as_ptr(), env, column) }
     }
 
     pub fn forms(&self, column: u32) -> Forms {
