@@ -34,6 +34,9 @@ const ROW_GROUPS_MAX: usize = 1 << 24;
 pub struct ParquetTable<'a> {
     files: SmallVec<File<'a>>,
     codecs: &'a dyn Codec,
+    /// The column its rows are sorted by, and whether it descends, if they
+    /// are.
+    sorted: Option<(u32, bool)>,
 }
 
 struct File<'a> {
@@ -292,12 +295,41 @@ impl<'a> ParquetTable<'a> {
         if files.is_empty() {
             return Err(Error::Unsupported);
         }
-        Ok(ParquetTable { files, codecs })
+        let sorted = sorted_by(&files);
+        Ok(ParquetTable { files, codecs, sorted })
     }
 
     fn first(&self) -> &ParquetFile {
         &at!(self.files, 0).footer
     }
+}
+
+/// The column `files`' rows are sorted by, and whether it descends: the one
+/// each row group says it's sorted by first, if it's the same in all, has no
+/// nulls, and each row group's values come after those before, by their
+/// statistics.
+fn sorted_by(files: &[File<'_>]) -> Option<(u32, bool)> {
+    let (column, descending) = at!(files, 0).footer.sorted()?;
+    let mut end = None;
+    for file in files {
+        if file.footer.sorted() != Some((column, descending)) {
+            return None;
+        }
+        let of = *at!(file.footer.columns(), column as usize);
+        for group in 0..file.footer.row_groups() {
+            let chunk = file.footer.chunk(group, column as usize);
+            if of.optional && chunk.nulls != Some(0) {
+                return None;
+            }
+            let Bounds { min, max } = bounds::of_chunk(of, chunk)?;
+            let (first, last) = if descending { (max, min) } else { (min, max) };
+            if end.is_some_and(|end| if descending { first > end } else { first < end }) {
+                return None;
+            }
+            end = Some(last);
+        }
+    }
+    Some((column, descending))
 }
 
 /// Fails unless `file` has the columns `first` has.
@@ -481,6 +513,11 @@ impl<'a> Scannable for ParquetTable<'a> {
                 return Ok(true);
             }
         }
+    }
+
+    /// By the footers, as `sorted_by` says.
+    fn sorted_by(&self, order: usize) -> &[(u32, bool)] {
+        if order == 0 { self.sorted.as_slice() } else { &[] }
     }
 
     /// From the footers: the rows' count, and a column's least and greatest
@@ -779,6 +816,22 @@ mod tests {
         assert_eq!(summary(Some(0)), Some((10000, Some((0, 4999)))));
         // `name` is a string, with no bounds.
         assert_eq!(summary(Some(2)), None);
+    }
+
+    #[test]
+    fn is_sorted_as_its_row_groups_say_if_their_values_follow_on() {
+        const LOW: &[u8] = include_bytes!("../tests/data/sorted_low.parquet");
+        const HIGH: &[u8] = include_bytes!("../tests/data/sorted_high.parquet");
+        let env = Env::current();
+        let sorted = |files: &[&dyn ByteSource]| {
+            let table = ParquetTable::open(env, &Uncompressed, files).unwrap();
+            (table.sorted_by(0).to_vec(), table.sorted_by(1).is_empty())
+        };
+        // Each says it's sorted by `id`, of 0 to 9 and 10 to 19.
+        assert_eq!(sorted(&[&LOW]), (std::vec![(0, false)], true));
+        assert_eq!(sorted(&[&LOW, &HIGH]), (std::vec![(0, false)], true));
+        assert_eq!(sorted(&[&HIGH, &LOW]), (std::vec![], true));
+        assert_eq!(sorted(&[&SMALL]), (std::vec![], true));
     }
 
     #[test]

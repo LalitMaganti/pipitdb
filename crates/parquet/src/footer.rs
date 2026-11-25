@@ -95,6 +95,9 @@ pub struct ParquetFile {
     group_rows: SmallVec<u64>,
     /// Row group by row group, a chunk for each column.
     chunks: SmallVec<Chunk>,
+    /// The column every row group says it's sorted by first, and whether
+    /// it descends, if they all say the same.
+    sorted: Option<(u32, bool)>,
 }
 
 /// The magic bytes at the start and end of every Parquet file.
@@ -141,6 +144,12 @@ impl ParquetFile {
     pub fn chunk(&self, group: usize, column: usize) -> &Chunk {
         at!(self.chunks, group * self.columns.len() + column)
     }
+
+    /// The column each row group's rows are sorted by first, by its
+    /// `sorting_columns`, and whether it descends.
+    pub fn sorted(&self) -> Option<(u32, bool)> {
+        self.sorted
+    }
 }
 
 /// The footer's `FileMetaData`: `None` if it's damaged, and an error if it
@@ -180,9 +189,10 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
         return Some(Err(Error::Unsupported));
     }
     let (_, len) = c.list()?;
-    // `RowGroup`s: their column chunks, and rows.
-    for _ in 0..len {
-        let (mut last, mut rows) = (0, None);
+    // `RowGroup`s: their column chunks, rows, and what they're sorted by.
+    let mut sorted = None;
+    for group in 0..len {
+        let (mut last, mut rows, mut by) = (0, None, None);
         while let Some((id, kind)) = c.field(&mut last)? {
             match id {
                 1 => {
@@ -201,14 +211,42 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
                     }
                 }
                 3 => rows = Some(c.int()?),
+                4 => by = sorted_by(&mut c, &kept)?,
                 _ => c.skip(kind)?,
             }
+        }
+        if group == 0 {
+            sorted = by;
+        } else if by != sorted {
+            sorted = None;
         }
         if group_rows.push(u64::try_from(rows?).ok()?).is_err() {
             return Some(Err(Error::Unsupported));
         }
     }
-    Some(Ok(ParquetFile { names, columns, group_rows, chunks }))
+    Some(Ok(ParquetFile { names, columns, group_rows, chunks, sorted }))
+}
+
+/// The first of a row group's `sorting_columns` at `c`, as a column of
+/// those `kept` says are, and whether it descends: `None` inside if it
+/// isn't one.
+#[expect(clippy::option_option, reason = "damaged, or not a column kept")]
+fn sorted_by(c: &mut Cursor<'_>, kept: &[bool]) -> Option<Option<(u32, bool)>> {
+    let (_, len) = c.list()?;
+    let mut first = None;
+    for i in 0..len {
+        // `SortingColumn`: its column's index, and whether it descends.
+        let mut column = [Value::Missing; 2];
+        c.fields(&[1, 2], &mut column)?;
+        if i == 0 {
+            let leaf = usize::try_from(column[0].int()?).ok()?;
+            let index = kept.iter().take(leaf).filter(|&&kept| kept).count();
+            let index = u32::try_from(index).ok()?;
+            let descending = column[1].int()? == 1;
+            first = kept.get(leaf).is_some_and(|&kept| kept).then_some((index, descending));
+        }
+    }
+    Some(first)
 }
 
 /// Reads the schema at `c` into `names` and `columns`, and whether each of

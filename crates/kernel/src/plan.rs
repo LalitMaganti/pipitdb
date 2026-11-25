@@ -889,7 +889,10 @@ impl<'c> Op<'c> for ScanOp<'c> {
             let read = self.columns.iter().find(|read| read.column == column);
             read.map(|read| SortKey { column: read.binding, descending })
         };
-        for order in self.scannable.sorted_by() {
+        for order in (0..).map(|order| self.scannable.sorted_by(order)) {
+            if order.is_empty() {
+                break;
+            }
             let mut sorted = [SortKey { column: 0, descending: false }; ARRANGEMENT_KEYS_MAX];
             let mut len = 0;
             for (slot, key) in sorted.iter_mut().zip(order.iter().map_while(read)) {

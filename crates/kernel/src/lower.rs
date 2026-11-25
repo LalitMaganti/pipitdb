@@ -377,8 +377,8 @@ mod tests {
             Self: 's;
         type Loader = ();
 
-        fn sorted_by(&self) -> &[&[(u32, bool)]] {
-            self.0
+        fn sorted_by(&self, order: usize) -> &[(u32, bool)] {
+            self.0.get(order).copied().unwrap_or_default()
         }
 
         fn column_count(&self) -> u32 {

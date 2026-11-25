@@ -111,10 +111,11 @@ pub trait Scannable {
         Forms::FLAT
     }
 
-    /// The orders its rows are known to be in, as a scan of it reads them:
-    /// each the columns they're sorted by, in order, each with whether it
-    /// descends. By default, none.
-    fn sorted_by(&self) -> &[&[(u32, bool)]] {
+    /// Order `order` of those its rows are known to be in, as a scan of it
+    /// reads them: the columns they're sorted by, in order, each with
+    /// whether it descends. Past the last, none. By default, there are none.
+    fn sorted_by(&self, order: usize) -> &[(u32, bool)] {
+        let _ = order;
         &[]
     }
 
@@ -180,8 +181,8 @@ type ScannableScanWithin<'a> = unsafe fn(
     Option<Cutoff>,
 ) -> Result<Option<DynSource<'a>>, AllocError>;
 
-/// The orders a scannable's rows are in, lent for as long as it lives.
-type ScannableSortedBy = unsafe fn(NonNull<()>) -> *const [&'static [(u32, bool)]];
+/// An order a scannable's rows are in, lent for as long as it lives.
+type ScannableSortedBy = unsafe fn(NonNull<()>, usize) -> *const [(u32, bool)];
 
 /// A `Scannable` of any type that lives for `'a`, owned in memory from an
 /// `Env`, and its type's functions.
@@ -234,13 +235,10 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
         forms: |scannable, column| unsafe { value_of::<T>(scannable).forms(column) },
         // SAFETY: as above.
         summary: |scannable, column| unsafe { value_of::<T>(scannable).summary(column) },
-        sorted_by: |scannable| {
-            // SAFETY: as above. The orders live as long as the scannable,
-            // which is all `DynScannable::sorted_by` lends them for.
-            let orders: &[&[(u32, bool)]] = unsafe { value_of::<T>(scannable).sorted_by() };
-            #[expect(clippy::unnecessary_cast, reason = "it erases the orders' lifetime")]
-            let orders = core::ptr::from_ref(orders) as *const [&'static [(u32, bool)]];
-            orders
+        sorted_by: |scannable, order| {
+            // SAFETY: as above. The order lives as long as the scannable,
+            // which is all `DynScannable::sorted_by` lends it for.
+            core::ptr::from_ref(unsafe { value_of::<T>(scannable).sorted_by(order) })
         },
         scan: StepFunctions {
             name: Name::new("Scan"),
@@ -332,10 +330,11 @@ impl<'a> DynScannable<'a> {
         unsafe { (self.functions.forms)(self.scannable.as_ptr(), column) }
     }
 
-    /// The orders its rows are known to be in.
-    pub fn sorted_by(&self) -> &[&[(u32, bool)]] {
+    /// Order `order` of those its rows are known to be in, as
+    /// `Scannable::sorted_by`.
+    pub fn sorted_by(&self, order: usize) -> &[(u32, bool)] {
         // SAFETY: as above, and the keys live as long as the scannable.
-        unsafe { &*(self.functions.sorted_by)(self.scannable.as_ptr()) }
+        unsafe { &*(self.functions.sorted_by)(self.scannable.as_ptr(), order) }
     }
 
     /// A source of `columns` of this, in that order, each written in one of
