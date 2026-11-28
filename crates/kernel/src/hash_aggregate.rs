@@ -169,8 +169,9 @@ fn first_values(
 struct Flat<'b, 'r> {
     /// The batch, whose columns that are flat are read as they are.
     batch: &'b RowBatch<'r>,
-    /// A flat copy of each column that isn't, by its position.
-    copies: [Option<ColumnView>; BATCH_COLUMNS_MAX as usize],
+    /// A flat copy of each column that isn't, with its position: often
+    /// none, which allocates nothing.
+    copies: SmallVec<(u32, ColumnView)>,
 }
 
 impl<'b, 'r> Flat<'b, 'r> {
@@ -179,7 +180,8 @@ impl<'b, 'r> Flat<'b, 'r> {
         batch: &'b RowBatch<'r>,
         read: impl Iterator<Item = u32>,
     ) -> Result<Flat<'b, 'r>, Error> {
-        let mut copies = [const { None }; BATCH_COLUMNS_MAX as usize];
+        let mut flat =
+            Flat { batch, copies: SmallVec::new(context.env(), BATCH_COLUMNS_MAX as usize)? };
         for position in read {
             let column = batch.column(position);
             let forms = if column.data_type() == DataType::String {
@@ -187,17 +189,22 @@ impl<'b, 'r> Flat<'b, 'r> {
             } else {
                 Forms::FLAT
             };
-            if !column.is_in(forms) && at!(copies, position as usize).is_none() {
+            if !column.is_in(forms) && flat.copy(position).is_none() {
                 let mut copy = column.clone();
                 copy.make_in(context, forms)?;
-                *at_mut!(copies, position as usize) = Some(copy);
+                flat.copies.push((position, copy))?;
             }
         }
-        Ok(Flat { batch, copies })
+        Ok(flat)
+    }
+
+    /// The flat copy of the column at `position`, if one was made.
+    fn copy(&self, position: u32) -> Option<&ColumnView> {
+        self.copies.iter().find(|(at, _)| *at == position).map(|(_, copy)| copy)
     }
 
     fn column(&self, position: u32) -> &ColumnView {
-        at!(self.copies, position as usize).as_ref().unwrap_or_else(|| self.batch.column(position))
+        self.copy(position).unwrap_or_else(|| self.batch.column(position))
     }
 
     /// The rows kept, by index, or none if all are.
