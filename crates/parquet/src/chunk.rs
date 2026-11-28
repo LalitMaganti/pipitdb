@@ -49,9 +49,6 @@ pub struct ChunkReader<'s> {
     dictionary_page: Option<(Body, usize)>,
     /// The dictionary's values, once a page needs them.
     dictionary: Option<Dictionary>,
-    /// Room to decode a batch's levels or indices, made the first time it's
-    /// needed.
-    scratch: Option<Buffer>,
     /// Bounds of the chunk's values, if known, from their type and
     /// statistics.
     bounds: Option<Bounds>,
@@ -157,7 +154,6 @@ impl<'s> ChunkReader<'s> {
             dictionary,
             body: None,
             stored: None,
-            scratch: None,
         })
     }
 
@@ -170,7 +166,7 @@ impl<'s> ChunkReader<'s> {
         chunk: &Chunk,
     ) -> Result<(), Error> {
         let old = core::mem::replace(self, ChunkReader::new(source, codecs, column, chunk)?);
-        (self.body, self.stored, self.scratch) = (old.body, old.stored, old.scratch);
+        (self.body, self.stored) = (old.body, old.stored);
         Ok(())
     }
 
@@ -232,18 +228,30 @@ impl<'s> ChunkReader<'s> {
     /// isn't read until one of its rows is, so skipping all its rows doesn't
     /// read it at all.
     pub fn skip(&mut self, context: &mut Context, rows: usize) -> Result<(), Error> {
+        let mut slot = context.take_scratch();
+        let skipped = self.skip_with(context, &mut slot, rows);
+        context.give_scratch(slot);
+        skipped
+    }
+
+    fn skip_with(
+        &mut self,
+        context: &mut Context,
+        slot: &mut Option<Buffer>,
+        rows: usize,
+    ) -> Result<(), Error> {
         check!(rows <= self.position.left);
         self.position.left -= rows;
         if !self.position.started {
             self.position.deferred += rows;
             return Ok(());
         }
-        self.body(context)?;
+        self.body(context, slot)?;
         let (Some((_, len)), Some(body)) = (self.page, &self.body) else { pipit_kernel::failed!() };
         let page = at!(body.as_slice::<u8>(), ..len);
         let (column, data_type) = (self.column, self.data_type);
         let position = &mut self.position;
-        position.advance(context, column, data_type, &mut self.scratch, page, rows)
+        position.advance(context, column, data_type, slot, page, rows)
     }
 
     /// The next `rows` rows, as `read` gives them, but with values only for
@@ -257,17 +265,31 @@ impl<'s> ChunkReader<'s> {
         kept: &[u16],
         forms: Forms,
     ) -> Result<ColumnView, Error> {
+        let mut slot = context.take_scratch();
+        let read = self.read_kept_with(context, &mut slot, rows, kept, forms);
+        context.give_scratch(slot);
+        read
+    }
+
+    fn read_kept_with(
+        &mut self,
+        context: &mut Context,
+        slot: &mut Option<Buffer>,
+        rows: usize,
+        kept: &[u16],
+        forms: Forms,
+    ) -> Result<ColumnView, Error> {
         check!(rows <= self.position.left && rows <= BATCH_ROWS_MAX as usize);
         check!(kept.windows(2).all(|pair| pair[0] < pair[1]));
         check!(kept.last().is_none_or(|&row| usize::from(row) < rows));
         if self.data_type == DataType::String {
             return self.read(context, rows, forms);
         }
-        self.body(context)?;
+        self.body(context, slot)?;
         let (Some((_, len)), Some(body)) = (self.page, &self.body) else { pipit_kernel::failed!() };
         let page = at!(body.as_slice::<u8>(), ..len);
         let position = &mut self.position;
-        let decoded = scratch(context, &mut self.scratch)?.as_mut_slice();
+        let decoded = scratch(context, slot)?.as_mut_slice();
         let (validity, valid) =
             position.validity(context, self.column.optional, page, rows, decoded)?;
         let bits = validity.as_ref().map(Buffer::as_slice::<u8>);
@@ -330,12 +352,25 @@ impl<'s> ChunkReader<'s> {
         rows: usize,
         forms: Forms,
     ) -> Result<ColumnView, Error> {
+        let mut slot = context.take_scratch();
+        let read = self.read_with(context, &mut slot, rows, forms);
+        context.give_scratch(slot);
+        read
+    }
+
+    fn read_with(
+        &mut self,
+        context: &mut Context,
+        slot: &mut Option<Buffer>,
+        rows: usize,
+        forms: Forms,
+    ) -> Result<ColumnView, Error> {
         check!(rows <= self.position.left && rows <= BATCH_ROWS_MAX as usize);
-        self.body(context)?;
+        self.body(context, slot)?;
         let (Some((_, len)), Some(body)) = (self.page, &self.body) else { pipit_kernel::failed!() };
         let page = at!(body.as_slice::<u8>(), ..len);
         let position = &mut self.position;
-        let decoded = scratch(context, &mut self.scratch)?.as_mut_slice();
+        let decoded = scratch(context, slot)?.as_mut_slice();
         let (validity, valid) =
             position.validity(context, self.column.optional, page, rows, decoded)?;
         let data_type = self.data_type;
@@ -435,7 +470,7 @@ impl<'s> ChunkReader<'s> {
     /// Reads the body of the page being read, if it isn't already, and finds
     /// its levels and values, if they haven't been; and the dictionary, if
     /// its values are indices into it.
-    fn body(&mut self, context: &mut Context) -> Result<(), Error> {
+    fn body(&mut self, context: &mut Context, slot: &mut Option<Buffer>) -> Result<(), Error> {
         if self.position.indexed && self.dictionary.is_none() {
             self.dictionary(context)?;
         }
@@ -470,7 +505,7 @@ impl<'s> ChunkReader<'s> {
             let deferred = core::mem::take(&mut position.deferred);
             if deferred > 0 {
                 let (column, data_type) = (self.column, self.data_type);
-                position.advance(context, column, data_type, &mut self.scratch, bytes, deferred)?;
+                position.advance(context, column, data_type, slot, bytes, deferred)?;
             }
         }
         Ok(())

@@ -29,6 +29,9 @@ pub struct Context<'a> {
     env: &'a Env,
     /// Made when first reserved: most runs need none.
     selections: Option<SmallVec<Selection>>,
+    /// Bytes a step works in while it makes a batch's column, which it takes
+    /// and gives back: steps never run at once, so they share it.
+    scratch: Option<Buffer>,
     /// Made when first used: most runs intern no strings.
     string_pool: Option<StringPool>,
     /// The strings the statement's conditions compare with, if it has any.
@@ -52,6 +55,7 @@ impl<'a> Context<'a> {
         Context {
             env,
             selections: None,
+            scratch: None,
             string_pool: None,
             literals: statement.and_then(Statement::literals),
             functions: statement.map_or(&[], Statement::functions),
@@ -140,6 +144,17 @@ impl<'a> Context<'a> {
     /// strings' bytes.
     pub fn bytes_buffer(&mut self, size_bytes: usize) -> Result<Buffer, AllocError> {
         buffer(self.env, MemoryKind::Base, size_bytes)
+    }
+
+    /// The scratch bytes, if a step made them, for it to work in until it
+    /// gives them back.
+    pub fn take_scratch(&mut self) -> Option<Buffer> {
+        self.scratch.take()
+    }
+
+    /// Gives back what `take_scratch` took, for the next step to use.
+    pub fn give_scratch(&mut self, scratch: Option<Buffer>) {
+        self.scratch = scratch;
     }
 
     /// Makes sure there are at least `count` scratch selections. Steps call
