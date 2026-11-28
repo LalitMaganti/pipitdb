@@ -11,6 +11,7 @@ use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{DeriveContext, OutputProperties};
 use crate::plan::{Op, PlanNode};
 use crate::row_batch::RowBatch;
+use crate::selection::Kept;
 use crate::step::{DynOperator, Operator, Progress, Step};
 
 pub struct LimitOp {
@@ -97,9 +98,22 @@ impl Operator for Limit {
         counted.skipped += skip;
         let keep = (size - skip).min(self.count - counted.kept);
         counted.kept += keep;
-        output.copy_from(input);
-        if keep != size {
-            output.selection_mut().keep_range(skip as u32, keep as u32);
+        if keep != size && matches!(input.selection().kept(), Kept::Prefix) {
+            // The rows kept are a run of the batch's, so its columns are cut
+            // to them: a lazy one then loads only those.
+            #[expect(clippy::cast_possible_truncation, reason = "at most a batch's")]
+            let (skip, keep) = (skip as u32, keep as u32);
+            output.reset(keep);
+            for c in 0..input.column_count() {
+                let Ok(()) = output.push_column(input.column(c).slice(skip, keep)) else {
+                    failed!()
+                };
+            }
+        } else {
+            output.copy_from(input);
+            if keep != size {
+                output.selection_mut().keep_range(skip as u32, keep as u32);
+            }
         }
         Ok(if counted.kept == self.count { Progress::Done } else { Progress::NeedInput })
     }
