@@ -4,7 +4,7 @@
 
 use crate::allocator::AllocError;
 use crate::column::Forms;
-use crate::containers::{SmallVec, SpillVec};
+use crate::containers::{Bitmap, SmallVec, SpillVec};
 use crate::env::Env;
 use crate::estimate::Estimate;
 use crate::expression::Exprs;
@@ -421,16 +421,21 @@ pub fn choose_forms(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocEr
     // which change.
     drop((reads, output));
     // One op loads the columns one node made lazy that are loaded at one
-    // place.
+    // place. Each is marked once loaded, so there are as many passes as
+    // places, not columns.
+    let mut grouped = Bitmap::new(env, lazy.len())?;
     for i in 0..lazy.len() {
-        let (maker, load, ..) = *at!(lazy, i);
-        let same = |&&(m, l, ..): &&(usize, Load, ColumnId, Forms)| (m, l) == (maker, load);
-        if at!(lazy, ..i).iter().any(|entry| same(&entry)) {
+        if grouped.get(i) {
             continue;
         }
+        let (maker, load, ..) = *at!(lazy, i);
+        let same = |&&(m, l, ..): &&(usize, Load, ColumnId, Forms)| (m, l) == (maker, load);
         let mut loaded = SmallVec::fixed(env, at!(lazy, i..).iter().filter(same).count())?;
-        for &(_, _, column, forms) in at!(lazy, i..).iter().filter(same) {
-            loaded.push((column, forms))?;
+        for (j, entry) in (i..).zip(at!(lazy, i..)) {
+            if same(&entry) {
+                grouped.set(j);
+                loaded.push((entry.2, entry.3))?;
+            }
         }
         let op = at!(plan.nodes, maker).op.materialize(env, loaded)?;
         let below = match load {

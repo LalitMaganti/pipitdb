@@ -120,6 +120,9 @@ fn is_permutation(a: &[ColumnId], b: &[ColumnId]) -> bool {
 pub struct OutputProperties {
     /// The columns of a batch, in order.
     columns: SmallVec<Column>,
+    /// Whether `columns` are in order of their ids, as a scan's are, so a
+    /// column is found by halving.
+    sorted: bool,
     /// Every layout known to hold.
     pub arrangements: Arrangements,
     /// Set while a sort can still be undone.
@@ -134,7 +137,8 @@ impl OutputProperties {
     /// No columns, and nothing known.
     pub fn none(env: &Env) -> OutputProperties {
         let Ok(columns) = SmallVec::new(env, SMALL_VEC_MAX) else { failed!() };
-        OutputProperties { columns, arrangements: Arrangements::NONE, open_sort: None, scan: None }
+        let (arrangements, sorted) = (Arrangements::NONE, true);
+        OutputProperties { columns, sorted, arrangements, open_sort: None, scan: None }
     }
 
     /// A copy, its columns in memory from `env`.
@@ -143,6 +147,7 @@ impl OutputProperties {
         columns.extend_from_slice(&self.columns)?;
         Ok(OutputProperties {
             columns,
+            sorted: self.sorted,
             arrangements: self.arrangements,
             open_sort: self.open_sort,
             scan: self.scan,
@@ -151,6 +156,7 @@ impl OutputProperties {
 
     /// Adds `column` at the next position in batches.
     pub fn push_column(&mut self, column: Column) -> Result<(), LowerError> {
+        self.sorted &= self.columns.last().is_none_or(|last| last.id < column.id);
         Ok(self.columns.push(column)?)
     }
 
@@ -179,8 +185,14 @@ impl OutputProperties {
 
     /// The position of `column` in a batch, if it has one.
     pub fn position_of(&self, column: ColumnId) -> Option<u32> {
+        let columns = self.columns();
+        let found = if self.sorted {
+            columns.binary_search_by_key(&column, |c| c.id).ok()
+        } else {
+            columns.iter().position(|c| c.id == column)
+        };
         #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
-        self.columns().iter().position(|c| c.id == column).map(|position| position as u32)
+        found.map(|position| position as u32)
     }
 
     /// The type of `column`, which the batches must have.
