@@ -36,7 +36,7 @@ impl Source for Values {
             let mut values = context.values_buffer(8)?;
             *at_mut!(values.as_mut_slice::<i64>(), 0) = value;
             let column = ColumnView::new(context, DataType::Int64, values, None)?;
-            let Ok(()) = batch.push_column(column) else { failed!() };
+            batch.push_column(context.env(), column)?;
         }
         Ok(true)
     }

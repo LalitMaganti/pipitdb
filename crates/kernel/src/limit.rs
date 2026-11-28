@@ -38,7 +38,7 @@ impl<'c> Op<'c> for LimitOp {
     /// Its input's, less some rows. The sort just before, if any, only needs
     /// to output the rows read here, if a `TopK` can count them.
     fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
-        let mut out = *c.input(0);
+        let mut out = c.input(0).try_clone(c.env())?;
         let read = self.count.checked_add(self.offset).and_then(|read| u32::try_from(read).ok());
         if let (Some(sort), Some(read)) = (out.open_sort, read) {
             c.limit_sort(sort, read);
@@ -88,7 +88,7 @@ impl Operator for Limit {
     #[expect(clippy::cast_possible_truncation, reason = "at most a batch's rows")]
     fn execute(
         &self,
-        _: &mut Context,
+        context: &mut Context,
         counted: &mut Counted,
         input: &RowBatch,
         output: &mut RowBatch,
@@ -105,12 +105,10 @@ impl Operator for Limit {
             let (skip, keep) = (skip as u32, keep as u32);
             output.reset(keep);
             for c in 0..input.column_count() {
-                let Ok(()) = output.push_column(input.column(c).slice(skip, keep)) else {
-                    failed!()
-                };
+                output.push_column(context.env(), input.column(c).slice(skip, keep))?;
             }
         } else {
-            output.copy_from(input);
+            output.copy_from(context.env(), input)?;
             if keep != size {
                 output.selection_mut().keep_range(skip as u32, keep as u32);
             }
@@ -170,7 +168,7 @@ mod tests {
             let column =
                 ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, None)
                     .unwrap();
-            assert!(batch.push_column(column).is_ok());
+            assert!(batch.push_column(env, column).is_ok());
             *i += 1;
             Ok(true)
         }

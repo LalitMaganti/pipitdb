@@ -5,55 +5,137 @@
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 
+use crate::allocator::AllocError;
 use crate::column::ColumnView;
+use crate::containers::Array;
+use crate::env::Env;
 use crate::selection::Selection;
+use core::ops::{Deref, DerefMut};
+use core::ptr::NonNull;
 
 pub const BATCH_ROWS_MAX: u32 = 2048;
-pub const BATCH_COLUMNS_MAX: u32 = 64;
+
+/// How many columns a `PlacedBatch` has room for beside it.
+const COLUMNS_BESIDE: usize = 16;
 
 /// The row count is set separately from the columns, so a batch can have
 /// rows but no columns, e.g. for `COUNT(*)`. Its selection says which of the
 /// rows are kept: whoever reads a batch reads only those. Its columns can
 /// borrow what they view for `'a`, which costs nothing to add or drop; a
-/// clone of one is its own, to keep.
+/// clone of one is its own, to keep. Its columns are in room lent to it, as
+/// a `PlacedBatch` has, or once that's full, in memory from the `Env` it's
+/// given to grow, grown as they're added and kept when it's reset, so it's
+/// as wide as the widest it has held.
 pub struct RowBatch<'a> {
     row_count: u32,
     column_count: u32,
-    // The first `column_count` are initialized.
-    columns: [MaybeUninit<ColumnView>; BATCH_COLUMNS_MAX as usize],
-    // A bit for each column that's a copy of a view it borrows, holding no
-    // reference, so never dropped.
-    borrowed: u64,
+    // Room for `capacity` columns, the first `column_count` initialized,
+    // then a bit for each saying it's a copy of a view it borrows, holding
+    // no reference, so never dropped: lent room, or `owned`. Bits past
+    // `column_count` are clear.
+    columns: NonNull<MaybeUninit<ColumnView>>,
+    capacity: u32,
+    owned: Option<Array<u8>>,
     selection: Selection,
     // What the columns may borrow, and for how long.
     borrows: PhantomData<&'a ColumnView>,
 }
 
+/// A batch made in place, which never moves, with room for its first
+/// columns beside it, so it allocates none for them: a pipeline's batches.
+#[repr(C)]
+pub struct PlacedBatch<'a> {
+    batch: RowBatch<'a>,
+    room: Room,
+}
+
+/// Room for columns, and their bits after them.
+#[repr(C)]
+struct Room {
+    columns: [MaybeUninit<ColumnView>; COLUMNS_BESIDE],
+    bits: [u64; COLUMNS_BESIDE.div_ceil(64)],
+}
+
+impl<'a> PlacedBatch<'a> {
+    /// Makes an empty batch at `placed`, in place.
+    ///
+    /// # Safety
+    ///
+    /// `placed` must be valid for writes of a `PlacedBatch`, is then one,
+    /// and must not move.
+    pub(crate) unsafe fn init(placed: *mut PlacedBatch<'a>) {
+        // SAFETY: upheld by the caller: the room is beside the batch, which
+        // never moves, so outlives it.
+        unsafe {
+            (&raw mut (*placed).room.bits).write([0; _]);
+            let room = NonNull::new_unchecked((&raw mut (*placed).room).cast());
+            #[expect(clippy::cast_possible_truncation, reason = "a constant")]
+            RowBatch::init_in(&raw mut (*placed).batch, room, COLUMNS_BESIDE as u32);
+        }
+    }
+}
+
+impl<'a> Deref for PlacedBatch<'a> {
+    type Target = RowBatch<'a>;
+
+    fn deref(&self) -> &RowBatch<'a> {
+        &self.batch
+    }
+}
+
+impl DerefMut for PlacedBatch<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.batch
+    }
+}
+
+/// How many words of bits `capacity` columns have.
+fn words_for(capacity: u32) -> usize {
+    capacity.div_ceil(64) as usize
+}
+
+/// How many bytes `capacity` columns take, with their bits.
+fn bytes_for(capacity: u32) -> Result<usize, AllocError> {
+    let columns = (capacity as usize).checked_mul(size_of::<ColumnView>()).ok_or(AllocError)?;
+    columns.checked_add(words_for(capacity) * 8).ok_or(AllocError)
+}
+
 impl<'a> RowBatch<'a> {
+    /// An empty batch, which allocates room for its columns once it has
+    /// any.
     pub fn new() -> RowBatch<'a> {
         RowBatch {
             row_count: 0,
             column_count: 0,
+            columns: NonNull::dangling(),
+            capacity: 0,
+            owned: None,
             selection: Selection::all(0),
-            columns: [const { MaybeUninit::uninit() }; _],
-            borrowed: 0,
             borrows: PhantomData,
         }
     }
 
-    /// Makes an empty batch at `batch`, in place: only the counts are written,
-    /// so a big batch isn't built and then copied there.
+    /// Makes an empty batch at `batch`, in place, with room for `capacity`
+    /// columns at `room`: only the counts are written, so a big batch isn't
+    /// built and then copied there.
     ///
     /// # Safety
     ///
     /// `batch` must be valid for writes of a `RowBatch`, and is then one.
-    pub(crate) unsafe fn init(batch: *mut RowBatch<'a>) {
-        // SAFETY: upheld by the caller. The column array needs no writing, as
-        // none are counted.
+    /// `room` must have room for `capacity` columns, and outlive it.
+    unsafe fn init_in(
+        batch: *mut RowBatch<'a>,
+        room: NonNull<MaybeUninit<ColumnView>>,
+        capacity: u32,
+    ) {
+        // SAFETY: upheld by the caller. The columns need no writing, as none
+        // are counted.
         unsafe {
             (&raw mut (*batch).row_count).write(0);
             (&raw mut (*batch).column_count).write(0);
-            (&raw mut (*batch).borrowed).write(0);
+            (&raw mut (*batch).columns).write(room);
+            (&raw mut (*batch).capacity).write(capacity);
+            (&raw mut (*batch).owned).write(None);
             Selection::init(&raw mut (*batch).selection, 0);
         }
     }
@@ -79,58 +161,146 @@ impl<'a> RowBatch<'a> {
 
     /// The columns, to read, and the selection, to narrow, at once.
     pub fn columns_and_selection(&mut self) -> (&[ColumnView], &mut Selection) {
-        let count = self.column_count as usize;
-        let columns = at!(self.columns, ..count);
-        // SAFETY: the first `column_count` columns are initialized.
-        let columns = unsafe { &*(core::ptr::from_ref(columns) as *const [ColumnView]) };
+        let (base, count) = (self.columns.as_ptr(), self.column_count as usize);
+        // SAFETY: the first `column_count` columns are initialized, and
+        // apart from the selection.
+        let columns = unsafe { core::slice::from_raw_parts(base.cast::<ColumnView>(), count) };
         (columns, &mut self.selection)
     }
 
     /// Makes this a copy of `other`, sharing its columns' buffers, as
     /// Perfetto's `CopyFrom` does.
-    pub fn copy_from(&mut self, other: &RowBatch) {
+    pub fn copy_from(&mut self, env: &Env, other: &RowBatch) -> Result<(), AllocError> {
         self.reset(other.row_count());
-        for i in 0..other.column_count() {
-            let Ok(()) = self.push_column(other.column(i).clone()) else { failed!() };
+        self.reserve(env, other.column_count())?;
+        let count = other.column_count() as usize;
+        for (slot, i) in at_mut!(self.slots(), ..count).iter_mut().zip(0..) {
+            slot.write(other.column(i).clone());
         }
+        self.column_count = other.column_count();
         self.selection_mut().clone_from(other.selection());
+        Ok(())
     }
 
-    /// Fails, giving `column` back, if the batch has `BATCH_COLUMNS_MAX`
-    /// columns.
-    pub fn push_column(&mut self, column: ColumnView) -> Result<(), ColumnView> {
+    /// Adds `column`. Fails, dropping it, if the batch can't grow.
+    pub fn push_column(&mut self, env: &Env, column: ColumnView) -> Result<(), AllocError> {
         check!(column.row_count() == self.row_count);
-        if self.column_count == BATCH_COLUMNS_MAX {
-            return Err(column);
+        if self.column_count == self.capacity {
+            self.grow(env, 1)?;
         }
-        at_mut!(self.columns, self.column_count as usize).write(column);
+        // SAFETY: there's room for a column past the `column_count` there.
+        unsafe { (*self.columns.as_ptr().add(self.column_count as usize)).write(column) };
         self.column_count += 1;
         Ok(())
     }
 
     /// Adds a column that borrows each of `columns`, which outlive the
-    /// batch, so nothing is counted to add or drop them. Fails a check if
-    /// they don't fit.
+    /// batch, so nothing is counted to add or drop them. Fails, adding
+    /// none, if the batch can't grow.
     #[inline]
-    pub fn push_borrowed(&mut self, columns: impl IntoIterator<Item = &'a ColumnView>) {
+    pub fn push_borrowed<I>(&mut self, env: &Env, columns: I) -> Result<(), AllocError>
+    where
+        I: IntoIterator<Item = &'a ColumnView>,
+        I::IntoIter: ExactSizeIterator,
+    {
         let mut columns = columns.into_iter();
-        let (start, rows) = (self.column_count as usize, self.row_count);
+        if columns.len() > (self.capacity - self.column_count) as usize {
+            let Ok(added) = u32::try_from(columns.len()) else { return Err(AllocError) };
+            self.grow(env, added)?;
+        }
+        let (start, rows) = (self.column_count, self.row_count);
         let mut count = start;
-        for (slot, column) in at_mut!(self.columns, start..).iter_mut().zip(&mut columns) {
+        for (slot, column) in at_mut!(self.slots(), start as usize..).iter_mut().zip(&mut columns) {
             check!(column.row_count() == rows);
             // SAFETY: a copy of a view that lives for `'a`, longer than the
-            // batch, holding no reference of its own: `borrowed` says so,
-            // so it's never dropped, and the batch only lends it out.
+            // batch, holding no reference of its own: its bit says so, so
+            // it's never dropped, and the batch only lends it out.
             slot.write(unsafe { core::ptr::read(column) });
             count += 1;
         }
         check!(columns.next().is_none());
-        #[expect(clippy::cast_possible_truncation, reason = "at most 64")]
-        let count = count as u32;
-        // The columns added are together, after those there were.
-        let added = u64::MAX.checked_shr(64 - (count - self.column_count)).unwrap_or(0);
-        self.borrowed |= added << self.column_count;
         self.column_count = count;
+        self.borrow(start, count);
+        Ok(())
+    }
+
+    /// Sets the bits of columns `start..end`, as borrowed.
+    #[inline(never)]
+    fn borrow(&mut self, start: u32, end: u32) {
+        let words = self.words_mut();
+        for i in start as usize..end as usize {
+            *at_mut!(words, i / 64) |= 1 << (i % 64);
+        }
+    }
+
+    /// Makes room for `additional` more columns.
+    pub fn reserve(&mut self, env: &Env, additional: u32) -> Result<(), AllocError> {
+        if additional > self.capacity - self.column_count {
+            self.grow(env, additional)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Moves the columns to memory with room for `additional` more, at
+    /// least doubling.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, env: &Env, additional: u32) -> Result<(), AllocError> {
+        let needed = self.column_count.checked_add(additional).ok_or(AllocError)?;
+        #[expect(clippy::cast_possible_truncation, reason = "a constant")]
+        let doubled = self.capacity.saturating_mul(2).max(COLUMNS_BESIDE as u32);
+        let capacity = needed.checked_next_power_of_two().ok_or(AllocError)?.max(doubled);
+        // SAFETY: the columns and bits in use are copied in below, the other
+        // bits cleared, and the other columns read only once written.
+        let memory = unsafe { Array::<u8>::uninit(env, bytes_for(capacity)?)? };
+        let count = self.column_count as usize;
+        let (bytes, more) = (words_for(self.capacity) * 8, words_for(capacity) * 8);
+        let from = self.columns.cast::<u8>().as_ptr();
+        let to = memory.as_non_null().as_ptr();
+        // SAFETY: both have room for `count` columns, then as many bytes of
+        // bits as their capacity has, the new more. They don't overlap.
+        // Columns are moved, not dropped, and old memory of the batch's own
+        // is freed when replaced.
+        unsafe {
+            to.copy_from_nonoverlapping(from, count * size_of::<ColumnView>());
+            let from_bits = from.add(self.capacity as usize * size_of::<ColumnView>());
+            let to_bits = to.add(capacity as usize * size_of::<ColumnView>());
+            to_bits.copy_from_nonoverlapping(from_bits, bytes);
+            to_bits.add(bytes).write_bytes(0, more - bytes);
+        }
+        self.columns = memory.as_non_null().cast();
+        self.owned = Some(memory);
+        self.capacity = capacity;
+        Ok(())
+    }
+
+    /// The room for columns.
+    fn slots(&mut self) -> &mut [MaybeUninit<ColumnView>] {
+        // SAFETY: there's room for `capacity` columns there, and `&mut self`
+        // makes this the only reference to it.
+        unsafe { core::slice::from_raw_parts_mut(self.columns.as_ptr(), self.capacity as usize) }
+    }
+
+    /// A bit for each column, set if it's borrowed.
+    fn words(&self) -> &[u64] {
+        let at = self.capacity as usize * size_of::<ColumnView>();
+        // SAFETY: the words are after the room for columns, which leaves
+        // them aligned.
+        unsafe {
+            let words = self.columns.cast::<u8>().add(at).cast::<u64>();
+            core::slice::from_raw_parts(words.as_ptr(), words_for(self.capacity))
+        }
+    }
+
+    fn words_mut(&mut self) -> &mut [u64] {
+        let at = self.capacity as usize * size_of::<ColumnView>();
+        // SAFETY: as in `words`, and `&mut self` makes this the only
+        // reference to them.
+        unsafe {
+            let words = self.columns.cast::<u8>().add(at).cast::<u64>();
+            core::slice::from_raw_parts_mut(words.as_ptr(), words_for(self.capacity))
+        }
     }
 
     pub fn row_count(&self) -> u32 {
@@ -145,55 +315,66 @@ impl<'a> RowBatch<'a> {
     /// batch.
     pub(crate) fn is_borrowed(&self, index: u32) -> bool {
         check!(index < self.column_count);
-        self.borrowed & 1 << index != 0
+        *at!(self.words(), index as usize / 64) >> (index % 64) & 1 != 0
     }
 
     pub fn column(&self, index: u32) -> &ColumnView {
         check!(index < self.column_count);
         // SAFETY: columns below `column_count` are initialized.
-        unsafe { at!(self.columns, index as usize).assume_init_ref() }
+        unsafe { self.columns.add(index as usize).as_ref().assume_init_ref() }
     }
 
     /// Drops the last column.
     pub fn pop_column(&mut self) {
         check!(self.column_count > 0);
         self.column_count -= 1;
-        let (index, bit) = (self.column_count as usize, 1 << self.column_count);
-        if self.borrowed & bit == 0 {
+        let index = self.column_count;
+        if !self.take_borrowed(index) {
             // SAFETY: the column was initialized, and the count no longer
             // covers it, so it's dropped once.
-            unsafe { at_mut!(self.columns, index).assume_init_drop() };
+            unsafe { at_mut!(self.slots(), index as usize).assume_init_drop() };
         }
-        self.borrowed &= !bit;
     }
 
     /// Replaces column `index` with `column`, of as many rows.
     pub fn set_column(&mut self, index: u32, column: ColumnView) {
         check!(index < self.column_count && column.row_count() == self.row_count);
-        let slot = at_mut!(self.columns, index as usize);
-        let bit = 1 << index;
-        if self.borrowed & bit == 0 {
+        let borrowed = self.take_borrowed(index);
+        let slot = at_mut!(self.slots(), index as usize);
+        if !borrowed {
             // SAFETY: as in `column`, and it's the batch's own, to drop.
             unsafe { slot.assume_init_drop() };
         }
-        self.borrowed &= !bit;
         slot.write(column);
     }
 
+    /// Whether column `index` borrows what it views, and makes it the
+    /// batch's own from now on.
+    fn take_borrowed(&mut self, index: u32) -> bool {
+        let word = at_mut!(self.words_mut(), index as usize / 64);
+        let bit = 1 << (index % 64);
+        let borrowed = *word & bit != 0;
+        *word &= !bit;
+        borrowed
+    }
+
     /// Drops the batch's own columns; borrowed ones are just forgotten.
-    #[inline]
+    #[inline(never)]
     fn drop_columns(&mut self) {
-        let count = self.column_count;
-        let all = u64::MAX.checked_shr(64 - count).unwrap_or(0);
-        let mut owned = all & !self.borrowed;
-        (self.column_count, self.borrowed) = (0, 0);
-        while owned != 0 {
-            let i = owned.trailing_zeros() as usize;
-            owned &= owned - 1;
-            // SAFETY: the first `count` columns are initialized, and this one
-            // is the batch's own; the count is reset first, so it's dropped
-            // once.
-            unsafe { at_mut!(self.columns, i).assume_init_drop() };
+        let count = self.column_count as usize;
+        self.column_count = 0;
+        let base = self.columns.as_ptr();
+        for (start, word) in (0..count).step_by(64).zip(self.words_mut()) {
+            let all = if count - start < 64 { (1 << (count - start)) - 1 } else { u64::MAX };
+            let mut owned = all & !core::mem::take(word);
+            while owned != 0 {
+                let i = start + owned.trailing_zeros() as usize;
+                owned &= owned - 1;
+                // SAFETY: the first `count` columns are initialized, and
+                // this one is the batch's own; the count is reset first, so
+                // it's dropped once.
+                unsafe { (*base.add(i)).assume_init_drop() };
+            }
         }
     }
 }
@@ -229,8 +410,8 @@ mod tests {
 
         let mut batch = RowBatch::new();
         batch.reset(3);
-        assert!(batch.push_column(column.clone()).is_ok());
-        assert!(batch.push_column(column).is_ok());
+        assert!(batch.push_column(env, column.clone()).is_ok());
+        assert!(batch.push_column(env, column).is_ok());
         assert_eq!(batch.column(1).int64s(), [1, 2, 3]);
 
         batch.reset(0);

@@ -187,8 +187,8 @@ enum Prepared {
     /// A constant step's value at every row a batch can have.
     Constant(ColumnView),
     /// An `In` or `Like` step's test, as a predicate of one leaf on its
-    /// operand, as a filter tests it, and the sets and entries selecting
-    /// with it uses.
+    /// operand, as a filter tests it, the sets and entries selecting with it
+    /// uses.
     Test { predicate: Predicate, sets: SmallVec<Option<Set>>, entries: SmallVec<Entries> },
 }
 
@@ -225,7 +225,7 @@ impl Transform for Compute {
             let prepared = at_mut!(state.prepared, start..end);
             let result = run(context, program, prepared, &mut state.registers, batch)?;
             start = end;
-            let Ok(()) = batch.push_column(result) else { failed!() };
+            batch.push_column(context.env(), result)?;
         }
         Ok(())
     }
@@ -549,13 +549,13 @@ fn test(
     let Prepared::Test { predicate, sets, entries } = test else { failed!() };
     let a = register(registers, step.a);
     let rows = a.row_count();
-    let mut operand = RowBatch::new();
-    operand.reset(rows);
-    operand.push_borrowed([a]);
-    predicate.select(context.env(), context.literals(), sets, &mut [], entries, &mut operand)?;
     let mut values = context.values_buffer(rows as usize * 8)?;
     let out = values.as_mut_slice::<i64>();
     out.fill(0);
+    let mut operand = RowBatch::new();
+    operand.reset(rows);
+    operand.push_borrowed(context.env(), [a])?;
+    predicate.select(context.env(), context.literals(), sets, &mut [], entries, &mut operand)?;
     let listed = operand.selection();
     for i in 0..listed.len() {
         *at_mut!(out, listed.kept().row(i) as usize) = 1;
@@ -1586,7 +1586,7 @@ impl<'c> Op<'c> for ComputeOp {
     /// Its input's, with each item's column after them.
     fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
         let input = c.input(0);
-        let mut out = *input;
+        let mut out = input.try_clone(c.env())?;
         let exprs = c.exprs();
         for item in self.items.iter() {
             let nodes = exprs.nodes(item.expr);
@@ -1640,7 +1640,7 @@ mod tests {
         let mut batch = RowBatch::new();
         batch.reset(columns[0].row_count());
         for column in columns {
-            assert!(batch.push_column(column.clone()).is_ok());
+            assert!(batch.push_column(Env::current(), column.clone()).is_ok());
         }
         batch
     }
@@ -1920,7 +1920,7 @@ mod tests {
         let mut batch = batch(&[column(&U)]);
         for _ in 0..2 {
             batch.reset(5);
-            assert!(batch.push_column(column(&U)).is_ok());
+            assert!(batch.push_column(context.env(), column(&U)).is_ok());
             compute.process(&mut context, &mut state, &mut batch).unwrap();
         }
         assert_eq!(batch.column_count(), 3);

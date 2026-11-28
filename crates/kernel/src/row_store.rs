@@ -6,7 +6,7 @@
 use crate::allocator::AllocError;
 use crate::buffer::Buffer;
 use crate::column::{ColumnView, DataType, Form, GatherSource, StringRef};
-use crate::containers::{Array, BitSlice, SmallVec};
+use crate::containers::{Array, BitSlice, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
@@ -97,11 +97,11 @@ impl RowStore {
             width: 0,
             dense: 0,
             places: SmallVec::new(env, 1 << 31)?,
-            packing: SmallVec::new(env, 1 << 6)?,
+            packing: SmallVec::new(env, SMALL_VEC_MAX)?,
             packed: 0,
             nullable: 0,
             dropped: 0,
-            placeholders: SmallVec::new(env, 1 << 6)?,
+            placeholders: SmallVec::new(env, SMALL_VEC_MAX)?,
             scattered: 0,
             copies: SmallVec::new(env, 1 << 24)?,
         })
@@ -213,7 +213,7 @@ impl RowStore {
         let mut batch = RowBatch::new();
         batch.reset(self.packed);
         for packing in self.packing.iter() {
-            let Ok(()) = batch.push_column(packing.take(context)?) else { failed!() };
+            batch.push_column(context.env(), packing.take(context)?)?;
         }
         while self.packing.pop().is_some() {}
         self.packed = 0;
@@ -298,7 +298,7 @@ impl RowStore {
                     None if self.dropped(c as usize).is_some() => given(context, c)?,
                     None => held.view().slice(start, count),
                 };
-                let Ok(()) = out.push_column(column) else { failed!() };
+                out.push_column(context.env(), column)?;
             }
             return Ok(count);
         }
@@ -318,7 +318,7 @@ impl RowStore {
                     gather(context, data_type, source, (places, kept), (nullable, one))?
                 }
             };
-            let Ok(()) = out.push_column(column) else { failed!() };
+            out.push_column(context.env(), column)?;
         }
         Ok(count)
     }
@@ -788,8 +788,8 @@ mod tests {
         let strings = ColumnView::from_strings(context, rows as usize, string).unwrap();
         let mut batch = RowBatch::new();
         batch.reset(rows);
-        batch.push_column(ints).ok().unwrap();
-        batch.push_column(strings).ok().unwrap();
+        batch.push_column(context.env(), ints).ok().unwrap();
+        batch.push_column(context.env(), strings).ok().unwrap();
         batch.selection_mut().retain(keep);
         batch
     }
@@ -820,8 +820,8 @@ mod tests {
             ColumnView::from_strings(context, rows, |row| Some(strings[row].as_bytes())).unwrap();
         let mut batch = RowBatch::new();
         batch.reset(BATCH_ROWS_MAX);
-        batch.push_column(ints).ok().unwrap();
-        batch.push_column(strings).ok().unwrap();
+        batch.push_column(context.env(), ints).ok().unwrap();
+        batch.push_column(context.env(), strings).ok().unwrap();
         batch
     }
 
@@ -951,7 +951,7 @@ mod tests {
                     *out = value * 10 + k;
                 }
                 let view = ColumnView::new(&mut context, DataType::Int64, values, None).unwrap();
-                batch.push_column(view).ok().unwrap();
+                batch.push_column(context.env(), view).ok().unwrap();
             }
             store.append(&mut context, &batch).unwrap();
         }

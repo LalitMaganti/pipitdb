@@ -205,7 +205,7 @@ impl<'c> Op<'c> for AggregateOp {
                 }
             }
         }
-        let mut out = OutputProperties::NONE;
+        let mut out = OutputProperties::none(c.env());
         for &key in self.keys.iter() {
             out.push_column(c.column_of(key))?;
         }

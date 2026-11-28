@@ -807,7 +807,9 @@ mod tests {
         let sets = predicate.new_sets(env, None).unwrap();
         let mut batch = RowBatch::new();
         batch.reset(6);
-        assert!(batch.push_column(column(A)).is_ok() && batch.push_column(column(B)).is_ok());
+        assert!(
+            batch.push_column(env, column(A)).is_ok() && batch.push_column(env, column(B)).is_ok()
+        );
         predicate.select(env, None, &sets, &mut scratch, &mut entries, &mut batch).unwrap();
         match batch.selection().kept() {
             Kept::Prefix => (0..6).collect(),
@@ -1003,7 +1005,7 @@ mod tests {
         let sets = predicate.new_sets(env, Some(literals)).unwrap();
         let mut batch = RowBatch::new();
         batch.reset(column.row_count());
-        assert!(batch.push_column(column.clone()).is_ok());
+        assert!(batch.push_column(env, column.clone()).is_ok());
         let literals = Some(literals);
         predicate.select(env, literals, &sets, &mut scratch, entries, &mut batch).unwrap();
         match batch.selection().kept() {

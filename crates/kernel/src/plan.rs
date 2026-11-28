@@ -29,7 +29,6 @@ use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{ARRANGEMENT_KEYS_MAX, DeriveContext, InputNeeds, OutputProperties};
 use crate::predicate::{Filter, Predicate, tested_forms};
 use crate::query::Named;
-use crate::row_batch::BATCH_COLUMNS_MAX;
 use crate::scannable::{DynScannable, Key, Summary};
 use crate::statement::Statement;
 use crate::step::{DynTransform, Step};
@@ -880,7 +879,7 @@ impl<'c> Op<'c> for ScanOp<'c> {
     /// are in, as far as the columns it sorts by are read: a sort by one
     /// that isn't says nothing of the order by those after it.
     fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
-        let mut out = OutputProperties::NONE;
+        let mut out = OutputProperties::none(c.env());
         for column in self.columns.iter() {
             out.push_column(c.column_of(column.binding))?;
         }
@@ -940,7 +939,7 @@ impl<'c> Op<'c> for MaterializeOp<'c> {
 
     /// Its input's: it loads columns where they are.
     fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
-        Ok(*c.input(0))
+        Ok(c.input(0).try_clone(c.env())?)
     }
 
     fn lower(
@@ -1140,7 +1139,7 @@ impl<'c> Op<'c> for FilterOp {
 
     /// Its input's, less some rows.
     fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
-        let mut out = *c.input(0);
+        let mut out = c.input(0).try_clone(c.env())?;
         out.drop_rows();
         Ok(out)
     }
@@ -1172,9 +1171,6 @@ impl<'c> Op<'c> for FilterOp {
             at,
             &mut computed,
         )?;
-        if at as usize + computed.len() > BATCH_COLUMNS_MAX as usize {
-            return Err(LowerError::TooManyColumns);
-        }
         let mut compute = None;
         if !computed.is_empty() {
             let mut programs = SmallVec::fixed(env, computed.len())?;

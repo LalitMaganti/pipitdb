@@ -284,6 +284,9 @@ impl Drop for ErasedBox {
     }
 }
 
+/// The most values a `SmallVec` can hold: for lists only the budget bounds.
+pub const SMALL_VEC_MAX: usize = 1 << 31;
+
 // `SmallVec`: a growable list of values whose count is bounded by the
 // query, not by its data, in memory from the `Env` it was made with.
 

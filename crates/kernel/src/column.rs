@@ -1241,7 +1241,7 @@ mod tests {
         let (a, b) = (int64s(&[1, 2], &[]), int64s(&[3, 4], &[]));
         let mut batch = crate::row_batch::RowBatch::new();
         batch.reset(2);
-        batch.push_borrowed([&a, &b]);
+        batch.push_borrowed(Env::current(), [&a, &b]).unwrap();
         assert!(a.header.is_unique() && b.header.is_unique());
         // A clone holds a reference, so it can outlive the batch.
         let clone = batch.column(1).clone();

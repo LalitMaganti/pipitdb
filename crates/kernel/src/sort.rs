@@ -89,7 +89,7 @@ mod tests {
         let name = |i: usize| Some(rows[i].2.as_bytes());
         let names = ColumnView::from_strings(&mut context, n, name).unwrap();
         for column in [keys, values, names] {
-            assert!(batch.push_column(column).is_ok());
+            assert!(batch.push_column(context.env(), column).is_ok());
         }
     }
 
@@ -193,7 +193,7 @@ mod tests {
         let mut values = Buffer::allocate(env, 8).unwrap();
         values.as_mut_slice::<f64>()[0] = 1.0;
         let column = ColumnView::new(&mut context, DataType::Float64, values, None).unwrap();
-        assert!(floats.push_column(column).is_ok());
+        assert!(floats.push_column(context.env(), column).is_ok());
         assert!(matches!(held.append(&mut context, &floats, &keys), Err(Error::Unsupported)));
     }
 
