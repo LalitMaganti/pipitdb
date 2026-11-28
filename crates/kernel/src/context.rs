@@ -6,13 +6,14 @@
 use core::ptr::NonNull;
 
 use crate::allocator::AllocError;
-use crate::buffer::Buffer;
+use crate::buffer::{Buffer, HEADER_BYTES};
 use crate::containers::SmallVec;
 use crate::env::{Env, MemoryKind};
 use crate::function::DynFunction;
 use crate::pipeline::{SinkPipeline, Sinks};
 use crate::plan::PLAN_NODES_MAX;
 use crate::selection::Selection;
+use crate::slab_allocator::SMALL_BYTES;
 use crate::statement::Statement;
 use crate::step::OwnedState;
 use crate::string_pool::StringPool;
@@ -203,7 +204,11 @@ impl<'a> Context<'a> {
 }
 
 /// `size_bytes` bytes from `env`, not zeroed.
+#[inline(never)]
 fn buffer(env: &Env, kind: MemoryKind, size_bytes: usize) -> Result<Buffer, AllocError> {
+    // A few values, as of a batch of few rows, fit a small slot: a batch's
+    // would take as much memory for each column as a full one.
+    let kind = if HEADER_BYTES + size_bytes <= SMALL_BYTES { MemoryKind::Small } else { kind };
     // SAFETY: whoever fills it writes every byte that's read.
     unsafe { Buffer::allocate_uninit(env, kind, size_bytes) }
 }
