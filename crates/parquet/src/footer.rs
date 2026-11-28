@@ -4,7 +4,7 @@
 use pipit_kernel::buffer::Buffer;
 use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::column::DataType;
-use pipit_kernel::containers::SmallVec;
+use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::env::Env;
 use pipit_kernel::names::{Name, Names};
 
@@ -100,10 +100,8 @@ pub struct ParquetFile {
 /// The magic bytes at the start and end of every Parquet file.
 const MAGIC: &[u8; 4] = b"PAR1";
 
-/// The most columns, row groups, and column chunks in all, a file can have.
-const COLUMNS_MAX: usize = 1 << 12;
+/// The most row groups a file can have.
 const GROUPS_MAX: usize = 1 << 20;
-const CHUNKS_MAX: usize = 1 << 24;
 
 impl ParquetFile {
     /// Reads `source`'s footer, with memory from `env`.
@@ -147,14 +145,14 @@ impl ParquetFile {
 /// can't be read.
 fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
     let (Ok(mut names), Ok(mut columns), Ok(mut group_rows), Ok(mut chunks)) = (
-        Names::new(env, 1 << 16),
-        SmallVec::new(env, COLUMNS_MAX),
+        Names::new(env, SMALL_VEC_MAX),
+        SmallVec::new(env, SMALL_VEC_MAX),
         SmallVec::new(env, GROUPS_MAX),
-        SmallVec::new(env, CHUNKS_MAX),
+        SmallVec::new(env, SMALL_VEC_MAX),
     ) else {
         return Some(Err(Error::OutOfMemory));
     };
-    let Ok(mut kept) = SmallVec::new(env, COLUMNS_MAX) else {
+    let Ok(mut kept) = SmallVec::new(env, SMALL_VEC_MAX) else {
         return Some(Err(Error::OutOfMemory));
     };
     let mut c = Cursor::new(footer);
