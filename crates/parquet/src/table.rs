@@ -395,7 +395,7 @@ impl<'a> Scannable for ParquetTable<'a> {
     }
 
     fn new_loader(&self, context: &mut Context) -> Result<Loader<'a>, Error> {
-        Ok(Loader { readers: SmallVec::fixed(context.env(), BATCH_COLUMNS_MAX as usize)? })
+        Ok(Loader { readers: SmallVec::new(context.env(), BATCH_COLUMNS_MAX as usize)? })
     }
 
     /// Reads the rows of `lazy` `selection` keeps, keeping a reader for each
