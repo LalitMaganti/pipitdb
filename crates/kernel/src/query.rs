@@ -9,6 +9,7 @@
 //! [`Builder::expr`] takes it, typed.
 
 use crate::column::DataType;
+pub use crate::containers::SMALL_VEC_MAX;
 use crate::containers::{BitSlice, Bitmap, SmallVec};
 use crate::env::Env;
 use crate::error::{Error, TypeError};
@@ -18,8 +19,8 @@ use crate::expression::{
 };
 use crate::function::DynFunction;
 use crate::names::{Name, Names};
+pub use crate::plan::PLAN_NODES_MAX;
 use crate::plan::{CHILDREN_MAX, ColumnId, DynOp, LogicalPlan, PlanNodeId, Scope, has};
-pub use crate::plan::{PLAN_COLUMNS_MAX, PLAN_NODES_MAX};
 
 /// What a front end asks to compute: a query, built but not yet prepared.
 pub struct Query<'e> {

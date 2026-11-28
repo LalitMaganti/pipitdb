@@ -4,14 +4,12 @@
 
 use crate::allocator::AllocError;
 use crate::column::Forms;
-use crate::containers::{Bitmap, SmallVec, SpillVec};
+use crate::containers::{Bitmap, SMALL_VEC_MAX, SmallVec, SpillVec};
 use crate::env::Env;
 use crate::estimate::Estimate;
 use crate::expression::Exprs;
 use crate::join_planner::plan_regions;
-use crate::plan::{
-    Children, ColumnId, Given, LogicalPlan, PLAN_COLUMNS_MAX, PLAN_NODES_MAX, PlanNode, PlanNodeId,
-};
+use crate::plan::{Children, ColumnId, Given, LogicalPlan, PLAN_NODES_MAX, PlanNode, PlanNodeId};
 
 /// Runs every pass over `plan`, with scratch memory from `env`.
 pub fn optimize(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
@@ -402,7 +400,7 @@ pub fn choose_forms(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocEr
         output.need(column.column.0);
     }
     // Each column made lazy: what made it, and where it's loaded.
-    let mut lazy = SmallVec::new(env, PLAN_COLUMNS_MAX)?;
+    let mut lazy = SmallVec::new(env, SMALL_VEC_MAX)?;
     for maker in 0..nodes {
         for column in (0..).take(columns) {
             let (load, above_parent, accepted) =
