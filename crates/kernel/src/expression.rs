@@ -171,6 +171,9 @@ pub struct ExprProgram {
     pub steps: SmallVec<ExprStep>,
     /// Its `In` lists' values, if it has any.
     pub values: Option<Buffer>,
+    /// The forms its result may be in: flat, or that of the one column it
+    /// reads, if one of these.
+    pub forms: Forms,
 }
 
 /// Adds one column to each batch for each program. Programs read only the
@@ -244,16 +247,65 @@ impl Transform for Compute {
             let prepared = at_mut!(state.prepared, start..start + len);
             let (columns, selection) = batch.columns_and_selection();
             let registers = &mut state.registers;
-            run(context, program, prepared, registers, columns, selection, 0..len)?;
-            let Some(Some(result)) = registers.get_mut(len.wrapping_sub(1)).map(Option::take)
-            else {
-                failed!()
-            };
+            let mut result = looked_up(context, program, prepared, registers, columns, selection)?;
+            if result.is_none() {
+                run(context, program, prepared, registers, columns, None, selection, 0..len)?;
+                result = registers.get_mut(len - 1).and_then(Option::take);
+            }
+            let Some(result) = result else { failed!() };
             start += len;
             batch.push_column(context.env(), result)?;
         }
         Ok(())
     }
+}
+
+/// The forms `looked_up` takes a column in, and makes its result in.
+const LOOKED_UP: Forms = Forms::FLAT.union(Forms::DICTIONARY).union(Forms::CONSTANT);
+
+/// `program`'s result for a batch of `columns`, computed once for each entry
+/// of a dictionary with fewer entries than the batch has rows, and looked up
+/// for each row: if `program` reads only that column, and can't fail, as
+/// arithmetic can.
+fn looked_up(
+    context: &mut Context,
+    program: &ExprProgram,
+    prepared: &mut [Prepared],
+    registers: &mut [Option<ColumnView>],
+    columns: &[ColumnView],
+    selection: &Selection,
+) -> Result<Option<ColumnView>, Error> {
+    let mut read = None;
+    for step in program.steps.iter() {
+        match step.op {
+            ExprOp::Column if *read.get_or_insert(step.a) != step.a => return Ok(None),
+            ExprOp::Add | ExprOp::Sub | ExprOp::Mul | ExprOp::Div | ExprOp::Mod => return Ok(None),
+            _ => {}
+        }
+    }
+    let Some(read) = read else { return Ok(None) };
+    let column = at!(columns, read as usize);
+    let entries = column.values().len();
+    if column.is_in(Forms::FLAT) || entries >= selection.rows() {
+        return Ok(None);
+    }
+    let last = program.steps.len() - 1;
+    let only = Some(&column.entries(context)?);
+    run(
+        context,
+        program,
+        prepared,
+        registers,
+        columns,
+        only,
+        &Selection::all(entries),
+        0..last + 1,
+    )?;
+    let Some(Some(mut result)) = registers.get_mut(last).map(Option::take) else { failed!() };
+    result.make_in(context, Forms::FLAT)?;
+    let mut rows = column.with_entries(context, &result)?;
+    rows.make_in(context, program.forms)?;
+    Ok(Some(rows))
 }
 
 /// What a run makes for `step`, one of `program`'s, once: its constant if
@@ -353,14 +405,17 @@ pub(crate) fn constant(
 
 /// Computes `program`'s steps `steps` that `prepared` says it computes,
 /// into `registers`, for a batch of `columns`, of which `selection` keeps
-/// the rows that can fail. Out of line, as filters run it too.
+/// the rows that can fail. `only`, if given, is read in place of every
+/// column. Out of line, as filters run it too.
 #[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "`only` is a batch's column, for one call")]
 pub(crate) fn run(
     context: &mut Context,
     program: &ExprProgram,
     prepared: &mut [Prepared],
     registers: &mut [Option<ColumnView>],
     columns: &[ColumnView],
+    only: Option<&ColumnView>,
     selection: &Selection,
     steps: core::ops::Range<usize>,
 ) -> Result<(), Error> {
@@ -372,7 +427,10 @@ pub(crate) fn run(
         }
         let value = match step.op {
             ExprOp::Column => {
-                let mut column = at!(columns, step.a as usize).clone();
+                let mut column = match only {
+                    Some(only) => only.clone(),
+                    None => at!(columns, step.a as usize).clone(),
+                };
                 check!(column.data_type() == step.data_type);
                 column.make_in(context, Forms::FLAT)?;
                 column
@@ -1584,7 +1642,7 @@ pub fn type_expr(
     // Unlike Perfetto's, no column is only ever NULL, so the last node's step
     // is the last.
     check!(register as usize == steps.len() - 1);
-    Ok(ExprProgram { steps, values })
+    Ok(ExprProgram { steps, values, forms: Forms::FLAT })
 }
 
 /// The program testing `conjuncts`, of `exprs`, all true, with columns at
@@ -1613,7 +1671,7 @@ pub fn type_conjuncts(
         let at = steps.len() as u32 - 1;
         root = at;
     }
-    Ok(ExprProgram { steps, values })
+    Ok(ExprProgram { steps, values, forms: Forms::FLAT })
 }
 
 /// How many conjuncts typing them holds in place.
@@ -1625,6 +1683,8 @@ pub struct ComputeItem {
     pub output: ColumnId,
     /// What computes its values.
     pub expr: Expr,
+    /// The forms the plan allows its column in.
+    pub forms: Forms,
 }
 
 /// Adds columns computed from the rows of its one child: what `SELECT`,
@@ -1652,6 +1712,20 @@ impl<'c> Op<'c> for ComputeOp {
     /// The same as its input's: it keeps every row, in order.
     fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         Some(inputs.first().map_or(Estimate::UNKNOWN, |input| input.after_filters()))
+    }
+
+    /// Dictionaries and constants too: see `looked_up`.
+    fn accepts(&self, _: &Exprs, _: ColumnId) -> Forms {
+        LOOKED_UP
+    }
+
+    /// Those of its input's form, where it looks its result up in one.
+    fn allow(&mut self, column: ColumnId, allowed: Forms) -> Forms {
+        let Some(item) = self.items.iter_mut().find(|item| item.output == column) else {
+            return Forms::FLAT;
+        };
+        item.forms = allowed & LOOKED_UP;
+        item.forms
     }
 
     /// Drops the items whose columns aren't needed, and itself with the
@@ -1708,8 +1782,12 @@ impl<'c> Op<'c> for ComputeOp {
         let mut programs = SmallVec::fixed(env, self.items.len())?;
         for item in self.items.iter() {
             let (nodes, values) = (lowering.exprs().nodes(item.expr), lowering.expr_values());
-            let program = type_expr(env, lowering.query_rows(), nodes, values, false)
+            let mut program = type_expr(env, lowering.query_rows(), nodes, values, false)
                 .map_err(|error| lower_error(error, item.output))?;
+            // Only strings come in dictionaries.
+            let strings = program.steps.last().is_some_and(|s| s.data_type == DataType::String);
+            let forms = if strings { LOOKED_UP } else { Forms::FLAT | Forms::CONSTANT };
+            program.forms = item.forms & forms;
             programs.push(program)?;
         }
         let compute = DynTransform::new(env, Compute { programs })?;
@@ -1771,6 +1849,7 @@ mod tests {
             ExprProgram {
                 steps: SmallVec::fixed_from(Env::current(), self.0.into_iter()).unwrap(),
                 values: None,
+                forms: Forms::FLAT,
             }
         }
     }
@@ -1825,6 +1904,24 @@ mod tests {
         b.push(ExprOp::Add, INT, n, m);
         let m = column(&[None, Some(1), Some(2), Some(3), None]);
         assert_eq!(run(b, batch(&[column(&N), m])), [None, Some(21), None, Some(43), None]);
+    }
+
+    /// `n = 3` over a dictionary `n`, and over a constant: computed for each
+    /// entry, then looked up for each row.
+    #[test]
+    fn dictionary_entries() {
+        let context = &mut Context::new(Env::current(), None);
+        let mut indices = Buffer::allocate(Env::current(), 5 * 4).unwrap();
+        indices.as_mut_slice::<u32>().copy_from_slice(&[0, 1, 1, 2, 0]);
+        let entries = column(&[Some(1), None, Some(3)]);
+        let n = ColumnView::dictionary(context, &entries, indices).unwrap();
+        let three = ColumnView::constant(context, &entries.slice(2, 1), 5).unwrap();
+        for (n, cells) in [(n, [Some(0), None, None, Some(1), Some(0)]), (three, [Some(1); 5])] {
+            let mut b = Builder(StdVec::new());
+            let (n_at, three) = (b.push(ExprOp::Column, INT, 0, 0), b.int(3));
+            b.push(ExprOp::Eq, INT, n_at, three);
+            assert_eq!(run(b, batch(&[n])), cells);
+        }
     }
 
     #[test]

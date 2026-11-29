@@ -138,7 +138,7 @@ impl Transform for Filter {
         let computed = state.eager;
         if computed > 0 {
             let (prepared, registers) = (&mut state.prepared, &mut state.registers);
-            run(context, program, prepared, registers, columns, selection, 0..computed)?;
+            run(context, program, prepared, registers, columns, None, selection, 0..computed)?;
         }
         let mut scratch = context.take_selections();
         let mut narrowing = Narrowing { context, program, state, columns, computed };
@@ -296,7 +296,16 @@ impl Narrowing<'_, '_> {
             if read >= self.computed {
                 let (prepared, registers) = (&mut self.state.prepared, &mut self.state.registers);
                 let steps = self.computed..read + 1;
-                run(self.context, program, prepared, registers, self.columns, selection, steps)?;
+                run(
+                    self.context,
+                    program,
+                    prepared,
+                    registers,
+                    self.columns,
+                    None,
+                    selection,
+                    steps,
+                )?;
                 self.computed = read + 1;
             }
             let Some(register) = at!(self.state.registers, read) else { failed!() };

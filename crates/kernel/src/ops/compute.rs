@@ -1,5 +1,6 @@
 //! Computing columns from each row.
 
+use crate::column::Forms;
 use crate::containers::SmallVec;
 use crate::error::Error;
 use crate::expression::{ComputeItem, ComputeOp, expr_can_be_null};
@@ -49,7 +50,7 @@ impl Compute for Builder<'_> {
         let (columns, nodes) = (&self.plan.columns, self.plan.exprs.nodes(expr));
         let nullable = expr_can_be_null(nodes, &|column| at!(columns, column as usize).nullable);
         let column = self.add_column(data_type, nullable)?;
-        extension.items.push(ComputeItem { output: column.0, expr })?;
+        extension.items.push(ComputeItem { output: column.0, expr, forms: Forms::FLAT })?;
         Ok(column)
     }
 

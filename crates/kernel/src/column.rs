@@ -471,6 +471,29 @@ impl ColumnView {
         ColumnView::with_header(context, header, row_count)
     }
 
+    /// A flat view of a dictionary or constant view's values, a row each.
+    pub(crate) fn entries(&self, context: &mut Context) -> Result<ColumnView, AllocError> {
+        check!(matches!(self.header().kind, Kind::Dictionary | Kind::Constant));
+        let header = Header { kind: Kind::Flat, ..self.shared(None) };
+        let len = header.len;
+        ColumnView::with_header(context, header, len)
+    }
+
+    /// This dictionary or constant view's rows, of `entries`, a flat view of
+    /// a row for each of its values, in place of them.
+    pub(crate) fn with_entries(
+        &self,
+        context: &mut Context,
+        entries: &ColumnView,
+    ) -> Result<ColumnView, AllocError> {
+        let header = self.header();
+        check!(entries.header().kind == Kind::Flat && entries.row_count == header.len);
+        let header = Header { kind: header.kind, ..entries.shared(header.indices.clone()) };
+        let mut view = ColumnView::with_header(context, header, self.row_count)?;
+        view.start = self.start;
+        Ok(view)
+    }
+
     /// `row_count` integers from `first`, one more each row, such as ids:
     /// with no values, so they cost nothing to read, and their bounds known.
     pub fn sequence(

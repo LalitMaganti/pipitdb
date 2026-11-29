@@ -48,3 +48,4 @@ fSearch	FROM hits |> WHERE SearchPhrase != '' |> SELECT SearchPhrase	SELECT Sear
 fCounter	FROM hits |> WHERE CounterID = 59 |> SELECT UserID	SELECT UserID FROM hits WHERE CounterID = 59
 fCounterFew	FROM hits |> WHERE CounterID = 52 |> SELECT UserID	SELECT UserID FROM hits WHERE CounterID = 52
 fGoogle	FROM hits |> WHERE URL LIKE '%google%' |> SELECT URL	SELECT URL FROM hits WHERE URL LIKE '%google%'
+eModel	FROM hits |> EXTEND CASE WHEN MobilePhoneModel = 'iPad' THEN 'tablet' ELSE MobilePhoneModel END AS m |> AGGREGATE count(*) AS c GROUP BY m	SELECT CASE WHEN MobilePhoneModel = 'iPad' THEN 'tablet' ELSE MobilePhoneModel END AS m, COUNT(*) AS c FROM hits GROUP BY m

@@ -98,8 +98,9 @@ fn hits_query(name: &str) -> Option<Ready> {
 
 // ClickBench's filters and aggregations over its first file, a million rows. 0 without the
 // file, which CI fetches. The file is sorted by `CounterID`, so `fCounter`'s
-// 78,186 rows and `fCounterFew`'s 10 are each one run. (gungraun allows no
-// doc comment here.)
+// 78,186 rows and `fCounterFew`'s 10 are each one run. `eModel` computes a
+// string from a column of few, once per dictionary entry, and groups by it.
+// (gungraun allows no doc comment here.)
 #[library_benchmark]
 #[bench::f1(hits_query("f1"))]
 #[bench::f_adv(hits_query("fAdv"))]
@@ -111,6 +112,7 @@ fn hits_query(name: &str) -> Option<Ready> {
 #[bench::f_google(hits_query("fGoogle"))]
 #[bench::f_counter(hits_query("fCounter"))]
 #[bench::f_counter_few(hits_query("fCounterFew"))]
+#[bench::e_model(hits_query("eModel"))]
 #[bench::g_adv(hits_query("gAdv"))]
 #[bench::g_region(hits_query("gRegion"))]
 #[bench::g_window(hits_query("gWindow"))]
