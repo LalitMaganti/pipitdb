@@ -2,9 +2,7 @@
 //!
 //! Each narrows a `Selection` to the rows its condition is true for. It
 //! drops the rest: those it's false for, and for a comparison the null rows,
-//! for which SQL's condition is neither true nor false. Given a second
-//! selection, `dropped`, a filter also writes the rows it drops there, in the
-//! same pass, so an `OR` can test its next condition on only those.
+//! for which SQL's condition is neither true nor false.
 
 #![allow(unsafe_code)]
 
@@ -88,14 +86,12 @@ pub enum Value {
     Float64(f64),
 }
 
-/// Narrows `selection` to the rows where `column <comparison> value`, writing
-/// the rows it drops to `dropped`, if given.
+/// Narrows `selection` to the rows where `column <comparison> value`.
 pub fn compare(
     column: &ColumnView,
     comparison: Comparison,
     value: Value,
     selection: &mut Selection,
-    dropped: Option<&mut Selection>,
 ) {
     check_covers(column, selection);
     let key = match value {
@@ -103,35 +99,26 @@ pub fn compare(
         Value::Float64(value) => float_key(value),
     };
     let Some(range) = Range::of(comparison, key) else {
-        return drop_all(selection, dropped);
+        return drop_all(selection);
     };
     match value {
-        Value::Int64(_) => keep_within(column, range, selection, dropped),
+        Value::Int64(_) => keep_within(column, range, selection),
         Value::Float64(_) => {
             check!(column.data_type() == DataType::Float64);
-            compare_form(column, column.values().float64s(), float_key, range, selection, dropped);
+            compare_form(column, column.values().float64s(), float_key, range, selection);
         }
     }
 }
 
 /// Narrows `selection` to the rows of `column`, an integer column, within
-/// `range`, writing the rows it drops to `dropped`, if given.
-pub(crate) fn keep_within(
-    column: &ColumnView,
-    range: Range,
-    selection: &mut Selection,
-    dropped: Option<&mut Selection>,
-) {
+/// `range`.
+pub(crate) fn keep_within(column: &ColumnView, range: Range, selection: &mut Selection) {
     check!(column.data_type() == DataType::Int64);
     if column.is_in(Forms::SEQUENCE) {
-        return keep_sequence(column, range, selection, dropped);
+        return keep_sequence(column, range, selection);
     }
     let cells = column.values().int64s();
-    if eight::EIGHT_AT_A_TIME
-        && dropped.is_none()
-        && matches!(column.form(), Form::Flat)
-        && selection.is_prefix()
-    {
+    if eight::EIGHT_AT_A_TIME && matches!(column.form(), Form::Flat) && selection.is_prefix() {
         let cells = at!(cells, ..selection.len() as usize);
         let validity = column.validity();
         let valid = validity.map(crate::column::Validity::bits);
@@ -162,7 +149,7 @@ pub(crate) fn keep_within(
         let valid = |at| unsafe { eight_valid(bits, shift, at) };
         return selection.keep_prefix(|at| both(kept(at), valid(at)), one);
     }
-    compare_form(column, cells, |cell| cell, range, selection, dropped);
+    compare_form(column, cells, |cell| cell, range, selection);
 }
 
 /// The most values an `IN` list can have for each row to be compared with
@@ -186,22 +173,21 @@ impl Key for Listed {
 }
 
 /// Narrows `selection` to the rows where `column`, an integer column, is one
-/// of `values` if `want`, or none of them if not, writing the rows it drops
-/// to `dropped`, if given. Null rows are dropped either way. A list of more
-/// than `IN_SCAN_MAX` values is looked up in `set`, which holds them.
+/// of `values` if `want`, or none of them if not. Null rows are dropped
+/// either way. A list of more than `IN_SCAN_MAX` values is looked up in
+/// `set`, which holds them.
 pub fn is_in(
     column: &ColumnView,
     values: &[i64],
     set: Option<&FlatHashMap<Listed, ()>>,
     want: bool,
     selection: &mut Selection,
-    dropped: Option<&mut Selection>,
 ) {
     check!(!values.is_empty());
     check!(column.data_type() == DataType::Int64);
     // A sequence holds one value, not one a row.
     if let Form::Sequence(first) = column.form() {
-        return sequence_in(column, first, values, set, want, selection, dropped);
+        return sequence_in(column, first, values, set, want, selection);
     }
     check_covers(column, selection);
     let cells = column.values().int64s();
@@ -209,17 +195,11 @@ pub fn is_in(
         Form::Flat => {}
         // One value for every row: kept or dropped together.
         Form::Constant if !column.is_null(0) && values.contains(at!(cells, 0)) == want => {
-            return keep_all(selection, dropped);
+            return;
         }
-        Form::Constant => return drop_all(selection, dropped),
+        Form::Constant => return drop_all(selection),
         // Only string conditions take dictionaries: see `FilterOp::accepts`.
         Form::Dictionary(_) | Form::Sequence(_) => failed!(),
-    }
-    // One loop for each case, which keeps rows: those dropped are found from
-    // what's left.
-    let mut dropped = dropped;
-    if let Some(dropped) = dropped.as_deref_mut() {
-        dropped.clone_from(selection);
     }
     // SAFETY: checked above that every row is a row of `column`.
     let at = |row| unsafe { cell(cells, row) };
@@ -228,7 +208,7 @@ pub fn is_in(
         let listed = |cell: i64| {
             set.find_by(murmur_hash::mix(cell.cast_unsigned()), |held| held.value == cell).is_some()
         };
-        retain_valid(column, selection, None, |row| listed(at(row)) == want);
+        retain_valid(column, selection, |row| listed(at(row)) == want);
     } else {
         // Each row is compared with all of a list of fixed length at once:
         // 4 values, or 16, padded with copies of the first.
@@ -238,9 +218,6 @@ pub fn is_in(
             Some(&four) if values.len() <= 4 => scan(column, selection, cells, four, want),
             _ => scan(column, selection, cells, list, want),
         }
-    }
-    if let Some(dropped) = dropped {
-        dropped.subtract(selection);
     }
 }
 
@@ -258,7 +235,7 @@ fn scan<const N: usize>(
         let cell = unsafe { cell(cells, row) };
         crate::listed::listed(&list, cell) == want
     };
-    retain_valid(column, selection, None, listed);
+    retain_valid(column, selection, listed);
 }
 
 /// As `is_in`, for `column`, a sequence from `first`: each listed value is
@@ -272,7 +249,6 @@ fn sequence_in(
     set: Option<&FlatHashMap<Listed, ()>>,
     want: bool,
     selection: &mut Selection,
-    dropped: Option<&mut Selection>,
 ) {
     let rows = column.row_count();
     check!(selection.rows() <= rows);
@@ -303,24 +279,22 @@ fn sequence_in(
         *word ^= flip;
     }
     let kept = |row: usize| *at!(marked, row / 64) >> (row % 64) & 1 != 0;
-    if dropped.is_none() && selection.is_prefix() {
+    if selection.is_prefix() {
         return selection.keep_marked(&marked);
     }
-    retain(selection, dropped, move |row| kept(usize::from(row)));
+    keep(selection, move |row| kept(usize::from(row)));
 }
 
 /// Narrows `selection` to the rows of `column`, a string column that isn't a
 /// dictionary, whose string `listed` is true for if `want`, or false for if
-/// not, writing the rows it drops to `dropped`, if given. Null rows are
-/// dropped either way.
+/// not. Null rows are dropped either way.
 pub fn is_in_strings(
     column: &ColumnView,
     listed: &dyn Fn(&[u8]) -> bool,
     want: bool,
     selection: &mut Selection,
-    dropped: Option<&mut Selection>,
 ) {
-    keep_strings(column, &|cell| listed(cell) == want, selection, dropped);
+    keep_strings(column, &|cell| listed(cell) == want, selection);
 }
 
 /// Sets the bit of each of a dictionary's entries, `values`, that `listed`
@@ -336,19 +310,17 @@ pub fn in_strings_bits(
 }
 
 /// Narrows `selection` to the rows where `column <comparison> string`, a
-/// string column compared byte by byte, writing the rows it drops to
-/// `dropped`, if given.
+/// string column compared byte by byte.
 pub fn compare_string(
     column: &ColumnView,
     comparison: Comparison,
     string: &[u8],
     selection: &mut Selection,
-    dropped: Option<&mut Selection>,
 ) {
     let equality = matches!(comparison, Comparison::Equal | Comparison::NotEqual);
     if !equality || !matches!(column.form(), Form::Flat) {
         let holds = |cell: &[u8]| comparison.holds(cell.cmp(string));
-        return keep_strings(column, &holds, selection, dropped);
+        return keep_strings(column, &holds, selection);
     }
     check_covers(column, selection);
     check!(column.data_type() == DataType::String);
@@ -358,7 +330,7 @@ pub fn compare_string(
     // One test for both `=` and `<>`, so the loop isn't copied.
     let equal = comparison == Comparison::Equal;
     let len = string.len();
-    retain_valid(column, selection, dropped, |row| {
+    retain_valid(column, selection, |row| {
         let at = usize::from(row);
         // SAFETY: every kept row is below `rows()`, which `strings` covers.
         let same = unsafe { strings.len_of_unchecked(at) } == len
@@ -367,33 +339,21 @@ pub fn compare_string(
     });
 }
 
-/// Narrows `selection` to the rows where `column LIKE pattern` is `want`,
-/// writing the rows it drops to `dropped`, if given. Null rows are dropped
-/// either way.
-pub fn like(
-    column: &ColumnView,
-    pattern: &[u8],
-    want: bool,
-    selection: &mut Selection,
-    dropped: Option<&mut Selection>,
-) {
+/// Narrows `selection` to the rows where `column LIKE pattern` is `want`.
+/// Null rows are dropped either way.
+pub fn like(column: &ColumnView, pattern: &[u8], want: bool, selection: &mut Selection) {
     if let Some(needle) = crate::like::contained(pattern) {
         let contains = crate::like::Contains::new(column.values().strings().bytes(), needle);
-        return keep_strings(column, &|cell| contains.within(cell) == want, selection, dropped);
+        return keep_strings(column, &|cell| contains.within(cell) == want, selection);
     }
-    keep_strings(column, &|cell| crate::like::like(cell, pattern) == want, selection, dropped);
+    keep_strings(column, &|cell| crate::like::like(cell, pattern) == want, selection);
 }
 
 /// Narrows `selection` to the rows of `column`, a string column that isn't a
-/// dictionary, whose string `holds` is true for, writing the rows it drops to
-/// `dropped`, if given. One loop for every such test, so it isn't copied.
+/// dictionary, whose string `holds` is true for. One loop for every such
+/// test, so it isn't copied.
 #[inline(never)]
-fn keep_strings(
-    column: &ColumnView,
-    holds: &dyn Fn(&[u8]) -> bool,
-    selection: &mut Selection,
-    dropped: Option<&mut Selection>,
-) {
+fn keep_strings(column: &ColumnView, holds: &dyn Fn(&[u8]) -> bool, selection: &mut Selection) {
     check_covers(column, selection);
     check!(column.data_type() == DataType::String);
     let strings = column.values().strings();
@@ -401,14 +361,14 @@ fn keep_strings(
         Form::Flat => {}
         // One value for every row: kept or dropped together.
         Form::Constant if !column.is_null(0) && holds(strings.get(0)) => {
-            return keep_all(selection, dropped);
+            return;
         }
-        Form::Constant => return drop_all(selection, dropped),
+        Form::Constant => return drop_all(selection),
         // Only string conditions take dictionaries, which they test by entry:
         // see `FilterOp::accepts`. Sequences are integers.
         Form::Dictionary(_) | Form::Sequence(_) => failed!(),
     }
-    retain_valid(column, selection, dropped, |row| holds(strings.get(usize::from(row))));
+    retain_valid(column, selection, |row| holds(strings.get(usize::from(row))));
 }
 
 /// Sets the bit of each of a dictionary's entries, `values`, where
@@ -497,26 +457,21 @@ fn set(bits: &mut [u64], values: Values<'_>, test: impl Fn(u32) -> bool) {
 }
 
 /// Narrows `selection` to the rows of `column`, a dictionary, whose entry's
-/// bit is set in `entries`, writing the rows it drops to `dropped`, if given.
-/// One test for every condition, so the loops it runs aren't copied for each.
-pub fn keep_entries(
-    column: &ColumnView,
-    entries: &Entries,
-    selection: &mut Selection,
-    dropped: Option<&mut Selection>,
-) {
+/// bit is set in `entries`. One test for every condition, so the loops it
+/// runs aren't copied for each.
+pub fn keep_entries(column: &ColumnView, entries: &Entries, selection: &mut Selection) {
     check_covers(column, selection);
     let Form::Dictionary(indices) = column.form() else { failed!() };
     let Some(bits) = &entries.bits else { failed!() };
     // When no entry or every entry matches, rows needn't be read.
     if entries.matched == 0 {
-        return drop_all(selection, dropped);
+        return drop_all(selection);
     }
     if entries.matched == column.values().len() {
-        return keep_all(selection, dropped);
+        return;
     }
     let only = entries.matched == 1;
-    if eight::EIGHT_AT_A_TIME && only && dropped.is_none() && selection.is_prefix() {
+    if eight::EIGHT_AT_A_TIME && only && selection.is_prefix() {
         let indices = at!(indices, ..selection.len() as usize);
         // SAFETY: `keep_prefix` asks for eights below `len()`, which
         // `indices` has an index for each of.
@@ -527,7 +482,7 @@ pub fn keep_entries(
     let rows = at!(indices, ..selection.rows() as usize);
     check!(rows.iter().fold(0, |max, &e| max.max(e)) < column.values().len());
     let bits = BitSlice::of(bits);
-    retain(selection, dropped, |row| {
+    keep(selection, |row| {
         // SAFETY: `check_covers` checked every row is a row of `column`, one
         // index each.
         let e = unsafe { cell(indices, row) };
@@ -549,17 +504,14 @@ fn compare_form<T: Copy>(
     key: impl Fn(T) -> i64 + Copy,
     range: Range,
     selection: &mut Selection,
-    dropped: Option<&mut Selection>,
 ) {
     let values = column.values();
     match column.form() {
-        Form::Flat => compare_cells(column, cells, key, range, selection, dropped),
+        Form::Flat => compare_cells(column, cells, key, range, selection),
         // One value for every row: kept or dropped together.
         Form::Constant => {
-            if !values.is_null(0) && range.contains(key(*at!(cells, 0))) {
-                keep_all(selection, dropped);
-            } else {
-                drop_all(selection, dropped);
+            if values.is_null(0) || !range.contains(key(*at!(cells, 0))) {
+                drop_all(selection);
             }
         }
         // Only string comparisons take dictionaries: see `FilterOp::accepts`.
@@ -569,57 +521,44 @@ fn compare_form<T: Copy>(
 }
 
 /// Narrows `selection` to the rows of `column`, a sequence from `first`,
-/// whose values are in `range`, writing the rows it drops to `dropped`, if given. Each
-/// row's value is its number from `first`, so no value is read, and when
-/// every row is kept and `range` doesn't wrap, those kept are one run of
-/// them, kept at once, as Perfetto keeps a range of ids.
+/// whose values are in `range`. Each row's value is its number from `first`,
+/// so no value is read, and when every row is kept and `range` doesn't wrap,
+/// those kept are one run of them, kept at once, as Perfetto keeps a range of
+/// ids.
 #[inline(never)]
-fn keep_sequence(
-    column: &ColumnView,
-    range: Range,
-    selection: &mut Selection,
-    dropped: Option<&mut Selection>,
-) {
+fn keep_sequence(column: &ColumnView, range: Range, selection: &mut Selection) {
     let Form::Sequence(first) = column.form() else { failed!() };
     let (lo, hi) = (i128::from(range.lo), i128::from(range.lo) + i128::from(range.span));
-    if dropped.is_none() && selection.is_prefix() && hi <= i128::from(i64::MAX) {
+    if selection.is_prefix() && hi <= i128::from(i64::MAX) {
         let rows = i128::from(selection.len());
         let start = (lo - i128::from(first)).clamp(0, rows);
         let end = (hi - i128::from(first) + 1).clamp(start, rows);
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "rows")]
         return selection.keep_range(start as u32, (end - start) as u32);
     }
-    retain(selection, dropped, move |row| range.contains(first.wrapping_add(i64::from(row))));
+    keep(selection, move |row| range.contains(first.wrapping_add(i64::from(row))));
 }
 
-/// Narrows `selection` to the null rows if `nulls`, or else to the others,
-/// writing the rows it drops to `dropped`, if given.
-pub fn is_null(
-    column: &ColumnView,
-    nulls: bool,
-    selection: &mut Selection,
-    dropped: Option<&mut Selection>,
-) {
+/// Narrows `selection` to the null rows if `nulls`, or else to the others.
+pub fn is_null(column: &ColumnView, nulls: bool, selection: &mut Selection) {
     check_covers(column, selection);
     match column.form() {
         Form::Flat => {}
         // One value for every row: kept or dropped together.
-        Form::Constant if column.is_null(0) == nulls => return keep_all(selection, dropped),
-        Form::Constant => return drop_all(selection, dropped),
+        Form::Constant if column.is_null(0) == nulls => return,
+        Form::Constant => return drop_all(selection),
         // A sequence has no nulls.
-        Form::Sequence(_) if nulls => return drop_all(selection, dropped),
-        Form::Sequence(_) => return keep_all(selection, dropped),
+        Form::Sequence(_) if nulls => return drop_all(selection),
+        Form::Sequence(_) => return,
         // Tested by entry: see `filter::null_bits`.
         Form::Dictionary(_) => failed!(),
     }
     match column.validity() {
         // No row is null.
-        None if nulls => drop_all(selection, dropped),
-        None => keep_all(selection, dropped),
+        None if nulls => drop_all(selection),
+        None => {}
         Some(validity) => {
-            let dropped = before(selection, dropped);
             keep_valid(validity, nulls, selection);
-            after(selection, dropped);
         }
     }
 }
@@ -680,28 +619,20 @@ fn compare_cells<T: Copy>(
     key: impl Fn(T) -> i64 + Copy,
     range: Range,
     selection: &mut Selection,
-    dropped: Option<&mut Selection>,
 ) {
     // SAFETY: `compare` checked every row is a row of `column`, whose values
     // `cells` are.
     let at = move |row: u16| key(unsafe { cell(cells, row) });
-    retain_valid(column, selection, dropped, move |row| range.contains(at(row)));
+    retain_valid(column, selection, move |row| range.contains(at(row)));
 }
 
 /// As `retain`, but first drops the null rows of `column`, in one loop
 /// every test shares, so `test` reads only rows that aren't null.
-fn retain_valid(
-    column: &ColumnView,
-    selection: &mut Selection,
-    dropped: Option<&mut Selection>,
-    test: impl FnMut(u16) -> bool,
-) {
-    let dropped = before(selection, dropped);
+fn retain_valid(column: &ColumnView, selection: &mut Selection, test: impl FnMut(u16) -> bool) {
     if let Some(validity) = column.validity() {
         keep_valid(validity, false, selection);
     }
     keep(selection, test);
-    after(selection, dropped);
 }
 
 /// Narrows `selection` to the rows `validity` says are null if `nulls`, or
@@ -715,56 +646,9 @@ fn keep_valid(validity: Validity<'_>, nulls: bool, selection: &mut Selection) {
     });
 }
 
-/// Starts narrowing `selection`, writing the rows it drops to `dropped`, if
-/// given: which holds them all until `after` takes those kept.
-fn before<'d>(
-    selection: &Selection,
-    dropped: Option<&'d mut Selection>,
-) -> Option<&'d mut Selection> {
-    let dropped = dropped?;
-    dropped.clone_from(selection);
-    Some(dropped)
-}
-
-/// Ends narrowing `selection`: `dropped`, from `before`, loses the rows kept.
-fn after(selection: &Selection, dropped: Option<&mut Selection>) {
-    if let Some(dropped) = dropped {
-        dropped.subtract(selection);
-    }
-}
-
-/// Drops every row, writing them to `dropped`, if given.
-fn drop_all(selection: &mut Selection, dropped: Option<&mut Selection>) {
-    if let Some(dropped) = dropped {
-        dropped.clone_from(selection);
-    }
-    selection.retain(never);
-}
-
-/// Keeps every row, so `dropped`, if given, is left with none.
-fn keep_all(selection: &Selection, dropped: Option<&mut Selection>) {
-    if let Some(dropped) = dropped {
-        dropped.clone_from(selection);
-        dropped.retain(never);
-    }
-}
-
-/// One function, so `drop_all` and `keep_all` share a loop.
-fn never(_: u16) -> bool {
-    false
-}
-
-/// Narrows `selection` to the rows `test` is true for, writing the rows it
-/// drops to `dropped`, if given: found from those kept, so each test has
-/// one loop.
-fn retain(
-    selection: &mut Selection,
-    dropped: Option<&mut Selection>,
-    test: impl FnMut(u16) -> bool,
-) {
-    let dropped = before(selection, dropped);
-    keep(selection, test);
-    after(selection, dropped);
+/// Drops every row.
+fn drop_all(selection: &mut Selection) {
+    selection.keep_range(0, 0);
 }
 
 /// Narrows `selection` to the rows `test` is true for. Never inlined, so
@@ -835,7 +719,7 @@ mod tests {
     #[test]
     fn compares() {
         let column = int64s(&[]);
-        let rows = |comparison| kept(|s| compare(&column, comparison, Value::Int64(6), s, None));
+        let rows = |comparison| kept(|s| compare(&column, comparison, Value::Int64(6), s));
         assert_eq!(rows(Comparison::Equal), [6]);
         assert_eq!(rows(Comparison::NotEqual), [0, 1, 2, 3, 4, 5, 7, 8, 9]);
         assert_eq!(rows(Comparison::Less), [0, 1, 2, 3, 4, 5]);
@@ -857,13 +741,13 @@ mod tests {
             Comparison::Greater,
             Comparison::GreaterEqual,
         ] {
-            let rows = |column| kept(|s| compare(column, comparison, Value::Int64(6), s, None));
+            let rows = |column| kept(|s| compare(column, comparison, Value::Int64(6), s));
             assert_eq!(rows(&sequence), rows(&flat));
         }
         // Row 0 of a slice from row 3 of one from 100 is 103.
         let from = ColumnView::sequence(context, 100, 13).unwrap().slice(3, 10);
-        assert_eq!(kept(|s| compare(&from, Comparison::Less, Value::Int64(105), s, None)), [0, 1]);
-        assert!(kept(|s| is_null(&from, true, s, None)).is_empty());
+        assert_eq!(kept(|s| compare(&from, Comparison::Less, Value::Int64(105), s)), [0, 1]);
+        assert!(kept(|s| is_null(&from, true, s)).is_empty());
         let mut flat = from.clone();
         flat.make_in(context, Forms::FLAT).unwrap();
         assert_eq!(flat.int64s(), [103, 104, 105, 106, 107, 108, 109, 110, 111, 112]);
@@ -891,27 +775,15 @@ mod tests {
         for (comparison, holds) in comparisons {
             for value in cells {
                 let mut selection = Selection::all(7);
-                let mut dropped = Selection::all(0);
-                compare(
-                    &column,
-                    comparison,
-                    Value::Int64(value),
-                    &mut selection,
-                    Some(&mut dropped),
-                );
-                let rows = |selection: &Selection| match selection.kept() {
+                compare(&column, comparison, Value::Int64(value), &mut selection);
+                let rows: Vec<u16> = match selection.kept() {
                     Kept::Prefix => (0..7).collect(),
                     Kept::None => Vec::new(),
                     Kept::Select(rows) => rows.to_vec(),
                 };
                 let expected: Vec<u16> =
                     (0..7).filter(|&row| holds(&cells[usize::from(row)], &value)).collect();
-                let others: Vec<u16> = (0..7).filter(|row| !expected.contains(row)).collect();
-                assert_eq!(
-                    (rows(&selection), rows(&dropped)),
-                    (expected, others),
-                    "{comparison:?} {value}"
-                );
+                assert_eq!(rows, expected, "{comparison:?} {value}");
             }
         }
     }
@@ -961,7 +833,7 @@ mod tests {
             for (comparison, holds) in comparisons {
                 for value in ends.into_iter().chain([cells[7], cells[500]]) {
                     let mut selection = Selection::all(rows);
-                    compare(&column, comparison, Value::Int64(value), &mut selection, None);
+                    compare(&column, comparison, Value::Int64(value), &mut selection);
                     let kept: Vec<u16> = match selection.kept() {
                         Kept::Prefix => (0..u16::try_from(selection.len()).unwrap()).collect(),
                         Kept::None => Vec::new(),
@@ -990,7 +862,7 @@ mod tests {
             ColumnView::new(&mut Context::new(env, None), DataType::Float64, values, None).unwrap();
         let rows = |comparison, value| {
             let mut selection = Selection::all(6);
-            compare(&column, comparison, Value::Float64(value), &mut selection, None);
+            compare(&column, comparison, Value::Float64(value), &mut selection);
             match selection.kept() {
                 Kept::Prefix => (0..6).collect(),
                 Kept::None => Vec::new(),
@@ -1010,20 +882,20 @@ mod tests {
     fn never_keeps_nulls() {
         let column = int64s(&[2, 7]);
         assert_eq!(
-            kept(|s| compare(&column, Comparison::NotEqual, Value::Int64(5), s, None)),
+            kept(|s| compare(&column, Comparison::NotEqual, Value::Int64(5), s)),
             [0, 1, 3, 4, 6, 8, 9]
         );
-        assert_eq!(kept(|s| is_null(&column, true, s, None)), [2, 7]);
-        assert_eq!(kept(|s| is_null(&column, false, s, None)).len(), 8);
-        assert_eq!(kept(|s| is_null(&int64s(&[]), true, s, None)), []);
+        assert_eq!(kept(|s| is_null(&column, true, s)), [2, 7]);
+        assert_eq!(kept(|s| is_null(&column, false, s)).len(), 8);
+        assert_eq!(kept(|s| is_null(&int64s(&[]), true, s)), []);
     }
 
     #[test]
     fn narrows_what_is_already_kept() {
         let column = int64s(&[]);
         let rows = kept(|s| {
-            compare(&column, Comparison::Greater, Value::Int64(2), s, None);
-            compare(&column, Comparison::NotEqual, Value::Int64(5), s, None);
+            compare(&column, Comparison::Greater, Value::Int64(2), s);
+            compare(&column, Comparison::NotEqual, Value::Int64(5), s);
         });
         assert_eq!(rows, [3, 4, 6, 7, 8, 9]);
     }
@@ -1040,7 +912,7 @@ mod tests {
                 .unwrap();
         let compare_on = |column: &ColumnView, value| {
             let mut selection = Selection::all(column.row_count());
-            compare(column, Comparison::GreaterEqual, Value::Int64(value), &mut selection, None);
+            compare(column, Comparison::GreaterEqual, Value::Int64(value), &mut selection);
             selection.len()
         };
         let twenties =
@@ -1050,7 +922,7 @@ mod tests {
             ColumnView::constant(&mut Context::new(env, None), &values.slice(1, 1), 4).unwrap();
         assert_eq!(compare_on(&nulls, -100), 0);
         let mut selection = Selection::all(4);
-        is_null(&nulls, true, &mut selection, None);
+        is_null(&nulls, true, &mut selection);
         assert_eq!(selection.len(), 4);
     }
 
@@ -1090,7 +962,7 @@ mod tests {
             Comparison::Greater,
             Comparison::GreaterEqual,
         ] {
-            let rows = kept(|s| compare_string(&column, comparison, b"ab", s, None));
+            let rows = kept(|s| compare_string(&column, comparison, b"ab", s));
             let expected: Vec<u16> = (0..10)
                 .filter(|&row| row != 3)
                 .filter(|&row| comparison.holds(STRINGS[row as usize].cmp(b"ab".as_slice())))
@@ -1098,8 +970,8 @@ mod tests {
             assert_eq!(rows, expected, "{comparison:?}");
         }
         // Bytes, not text: `B` and the empty string are below `a`, `é` above `zz`.
-        assert_eq!(kept(|s| compare_string(&column, Comparison::Less, b"a", s, None)), [0, 4, 8]);
-        assert_eq!(kept(|s| compare_string(&column, Comparison::Greater, b"zz", s, None)), [5]);
+        assert_eq!(kept(|s| compare_string(&column, Comparison::Less, b"a", s)), [0, 4, 8]);
+        assert_eq!(kept(|s| compare_string(&column, Comparison::Greater, b"zz", s)), [5]);
     }
 
     #[test]
@@ -1108,8 +980,8 @@ mod tests {
         let mut context = Context::new(env, None);
         let value = ColumnView::from_strings(&mut context, 1, |_| Some(&b"ab"[..])).unwrap();
         let column = ColumnView::constant(&mut context, &value, 10).unwrap();
-        let equal = kept(|s| compare_string(&column, Comparison::Equal, b"ab", s, None));
+        let equal = kept(|s| compare_string(&column, Comparison::Equal, b"ab", s));
         assert_eq!(equal, (0..10).collect::<Vec<u16>>());
-        assert!(kept(|s| compare_string(&column, Comparison::Less, b"ab", s, None)).is_empty());
+        assert!(kept(|s| compare_string(&column, Comparison::Less, b"ab", s)).is_empty());
     }
 }

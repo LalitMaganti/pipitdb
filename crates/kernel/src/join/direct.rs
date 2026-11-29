@@ -70,7 +70,7 @@ impl Direct {
         let mut key = pairs.column(key).clone();
         key.make_in(context, Forms::FLAT)?;
         let Range { lo, span } = self.keys.range();
-        filter::keep_within(&key, self.keys.range(), pairs.selection_mut(), None);
+        filter::keep_within(&key, self.keys.range(), pairs.selection_mut());
         // Each row's place above the smallest key, in one loop that
         // vectorizes: 0 for one outside the range, which isn't kept. A bound
         // of 32 bits, so the loop works in 32 bits.

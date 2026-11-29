@@ -1169,7 +1169,7 @@ impl Join {
             condition.process(context, state, pairs)?;
             let (columns, selection) = pairs.columns_and_selection();
             for truth in at!(columns, first..) {
-                filter::compare(truth, Comparison::NotEqual, Value::Int64(0), selection, None);
+                filter::compare(truth, Comparison::NotEqual, Value::Int64(0), selection);
             }
         }
         // Only the condition read the columns after the output's.
