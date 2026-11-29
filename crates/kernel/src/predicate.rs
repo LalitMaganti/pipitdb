@@ -497,7 +497,7 @@ pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Form
                         | ExprOp::Gt
                         | ExprOp::Ge => constant(if read == node.a { node.b } else { node.a }),
                         ExprOp::Like => Some(DataType::String),
-                        ExprOp::In if node.data_type == DataType::String => Some(DataType::String),
+                        ExprOp::In => Some(node.data_type),
                         _ => None,
                     });
                 }

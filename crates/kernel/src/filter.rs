@@ -18,6 +18,7 @@ use crate::env::Env;
 use crate::flat_hash_map::{FlatHashMap, Key};
 use crate::murmur_hash;
 use crate::ordered::float_key;
+use crate::row_batch::BATCH_ROWS_MAX;
 use crate::selection::Selection;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -197,8 +198,12 @@ pub fn is_in(
     dropped: Option<&mut Selection>,
 ) {
     check!(!values.is_empty());
-    check_covers(column, selection);
     check!(column.data_type() == DataType::Int64);
+    // A sequence holds one value, not one a row.
+    if let Form::Sequence(first) = column.form() {
+        return sequence_in(column, first, values, set, want, selection, dropped);
+    }
+    check_covers(column, selection);
     let cells = column.values().int64s();
     match column.form() {
         Form::Flat => {}
@@ -207,8 +212,7 @@ pub fn is_in(
             return keep_all(selection, dropped);
         }
         Form::Constant => return drop_all(selection, dropped),
-        // Only string conditions take dictionaries, and only comparisons
-        // sequences: see `FilterOp::accepts`.
+        // Only string conditions take dictionaries: see `FilterOp::accepts`.
         Form::Dictionary(_) | Form::Sequence(_) => failed!(),
     }
     // One loop for each case, which keeps rows: those dropped are found from
@@ -255,6 +259,54 @@ fn scan<const N: usize>(
         crate::listed::listed(&list, cell) == want
     };
     retain_valid(column, selection, None, listed);
+}
+
+/// As `is_in`, for `column`, a sequence from `first`: each listed value is
+/// one row, its number from `first`, so the rows are marked from the values
+/// if there are fewer of them, and no value is read.
+#[inline(never)]
+fn sequence_in(
+    column: &ColumnView,
+    first: i64,
+    values: &[i64],
+    set: Option<&FlatHashMap<Listed, ()>>,
+    want: bool,
+    selection: &mut Selection,
+    dropped: Option<&mut Selection>,
+) {
+    let rows = column.row_count();
+    check!(selection.rows() <= rows);
+    let mut marked = [0_u64; BATCH_ROWS_MAX as usize / 64];
+    let mut mark = |row: u32| *at_mut!(marked, row as usize / 64) |= 1 << (row % 64);
+    match set {
+        Some(set) if values.len() > rows as usize => {
+            for row in 0..rows {
+                let value = first.wrapping_add(i64::from(row));
+                let hash = murmur_hash::mix(value.cast_unsigned());
+                if set.find_by(hash, |held| held.value == value).is_some() {
+                    mark(row);
+                }
+            }
+        }
+        _ => {
+            for &value in values {
+                let row = value.checked_sub(first).and_then(|row| u32::try_from(row).ok());
+                if let Some(row) = row.filter(|&row| row < rows) {
+                    mark(row);
+                }
+            }
+        }
+    }
+    // Kept rows are marked, `want` or not.
+    let flip = if want { 0 } else { u64::MAX };
+    for word in &mut marked {
+        *word ^= flip;
+    }
+    let kept = |row: usize| *at!(marked, row / 64) >> (row % 64) & 1 != 0;
+    if dropped.is_none() && selection.is_prefix() {
+        return selection.keep_marked(&marked);
+    }
+    retain(selection, dropped, move |row| kept(usize::from(row)));
 }
 
 /// Narrows `selection` to the rows of `column`, a string column that isn't a
