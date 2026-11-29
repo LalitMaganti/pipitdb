@@ -21,7 +21,7 @@ pub fn compile_expr(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Expr,
 
 /// Takes the expression built, compiled from `node`.
 pub fn finish_expr(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Expr, Error> {
-    compiler.builder.expr().map_err(|error| Error::from(error).at(compiler.span(node)))
+    compiler.builder.expr().map_err(|e| compiler.at(e, node))
 }
 
 /// Whether `node` is the literal `NULL`.
@@ -34,37 +34,26 @@ pub fn is_null(compiler: &Compiler<'_, '_>, node: Node) -> bool {
 /// With a `NULL` too, it's never false, as in SQL: null where it isn't
 /// true.
 fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
-    let operand = compile(compiler, compiler.node(node.first_child()), depth + 1)?;
-    let list = compiler.node(node.first_child() + 1);
+    let operand = compile(compiler, compiler.child(node, 0), depth + 1)?;
+    let list = compiler.child(node, 1);
     let mut listed = compiler.builder.in_list(operand);
     let (mut nulls, mut values) = (false, false);
     for i in 0..list.child_count() {
-        let mut item = compiler.node(list.first_child() + i);
+        let item = compiler.child(list, i);
         if is_null(compiler, item) {
             nulls = true;
             continue;
         }
         values = true;
-        let negative = item.tag() == Tag::Unary && item.operator() == Operator::Negate;
-        if negative {
-            item = compiler.node(item.first_child());
-        }
-        let added = match item.tag() {
-            Tag::Integer => {
-                let value = integer(compiler, item, negative)?;
-                compiler.builder.list_int(&mut listed, value)
-            }
-            Tag::Float => {
-                let value = double(compiler, item, negative)?;
-                compiler.builder.list_double(&mut listed, value)
-            }
-            Tag::String if !negative => {
-                let value = unquoted(compiler, item)?;
-                compiler.builder.list_string(&mut listed, &value)
-            }
-            _ => return Err(Error::unsupported(Unsupported::Where, compiler.span(item))),
+        let Some(literal) = literal(compiler, item)? else {
+            return Err(Error::unsupported(Unsupported::Where, compiler.span(item)));
         };
-        added.map_err(|error| Error::from(error).at(compiler.span(item)))?;
+        let added = match literal {
+            Literal::Int(value) => compiler.builder.list_int(&mut listed, value),
+            Literal::Double(value) => compiler.builder.list_double(&mut listed, value),
+            Literal::String(value) => compiler.builder.list_string(&mut listed, &value),
+        };
+        added.map_err(|e| compiler.at(e, item))?;
     }
     if !values {
         return Ok(compiler.builder.null()?);
@@ -89,40 +78,34 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
     if depth == NESTING_MAX {
         return Err(Error::new(ErrorCode::NestingTooDeep, compiler.span(node)));
     }
-    let child = |compiler: &Compiler<'_, '_>, i: u32| compiler.node(node.first_child() + i);
+    if let Some(literal) = literal(compiler, node)? {
+        return constant(compiler, literal);
+    }
     let value = match node.tag() {
         Tag::Name if is_null(compiler, node) => compiler.builder.null()?,
         Tag::Name => {
             let column = compiler.find_column(node)?.column;
             compiler.builder.column_value(column)?
         }
-        Tag::Integer => {
-            let value = integer(compiler, node, false)?;
-            compiler.builder.int(value)?
-        }
-        Tag::Float => {
-            let value = double(compiler, node, false)?;
-            compiler.builder.double(value)?
-        }
-        Tag::String => {
-            let value = unquoted(compiler, node)?;
-            compiler.builder.string(&value)?
-        }
+        // As in SQLite, -x is x * -1: an integer overflows only at its
+        // smallest.
         Tag::Unary if node.operator() == Operator::Negate => {
-            return negate(compiler, child(compiler, 0), depth);
+            let x = compile(compiler, compiler.child(node, 0), depth + 1)?;
+            let minus_one = compiler.builder.int(-1)?;
+            compiler.builder.binary(Binary::Multiply, x, minus_one)?
         }
         Tag::Unary if let Some(op) = unary(node.operator()) => {
-            let x = compile(compiler, child(compiler, 0), depth + 1)?;
+            let x = compile(compiler, compiler.child(node, 0), depth + 1)?;
             compiler.builder.unary(op, x)?
         }
         // The pattern must be a string literal, as Perfetto's `GLOB`'s must.
         Tag::Binary if node.operator() == Operator::Like => {
-            let pattern = child(compiler, 1);
+            let pattern = compiler.child(node, 1);
             if pattern.tag() != Tag::String {
                 let span = compiler.span(pattern);
                 return Err(Error::unsupported(Unsupported::SelectExpression, span));
             }
-            let a = compile(compiler, child(compiler, 0), depth + 1)?;
+            let a = compile(compiler, compiler.child(node, 0), depth + 1)?;
             let pattern = unquoted(compiler, pattern)?;
             compiler.builder.like(a, &pattern)?
         }
@@ -130,8 +113,8 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
         Tag::Call => return (compiler.registry().call)(compiler, node, depth),
         Tag::Case => return case(compiler, node, depth),
         Tag::Binary if let Some(op) = binary(node.operator()) => {
-            let a = compile(compiler, child(compiler, 0), depth + 1)?;
-            let b = compile(compiler, child(compiler, 1), depth + 1)?;
+            let a = compile(compiler, compiler.child(node, 0), depth + 1)?;
+            let b = compile(compiler, compiler.child(node, 1), depth + 1)?;
             compiler.builder.binary(op, a, b)?
         }
         _ => return Err(Error::unsupported(Unsupported::SelectExpression, compiler.span(node))),
@@ -139,21 +122,35 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
     Ok(value)
 }
 
-/// `-x`, of the operand `x`, `depth` deep.
-fn negate(compiler: &mut Compiler<'_, '_>, x: Node, depth: usize) -> Result<Value, Error> {
-    if x.tag() == Tag::Integer {
-        // Read as negative, so the smallest integer can be written.
-        let value = integer(compiler, x, true)?;
-        return Ok(compiler.builder.int(value)?);
+/// A literal number or string's value.
+enum Literal {
+    Int(i64),
+    Double(f64),
+    String(SmallVec<u8>),
+}
+
+/// The value of `node` if it's a literal number or string, or a number's
+/// negation, read as negative so the smallest integer can be written.
+fn literal(compiler: &Compiler<'_, '_>, mut node: Node) -> Result<Option<Literal>, Error> {
+    let negative = node.tag() == Tag::Unary && node.operator() == Operator::Negate;
+    if negative {
+        node = compiler.child(node, 0);
     }
-    if x.tag() == Tag::Float {
-        let value = double(compiler, x, true)?;
-        return Ok(compiler.builder.double(value)?);
-    }
-    // As in SQLite, -x is x * -1: an integer overflows only at its smallest.
-    let x = compile(compiler, x, depth + 1)?;
-    let minus_one = compiler.builder.int(-1)?;
-    Ok(compiler.builder.binary(Binary::Multiply, x, minus_one)?)
+    Ok(Some(match node.tag() {
+        Tag::Integer => Literal::Int(integer(compiler, node, negative)?),
+        Tag::Float => Literal::Double(double(compiler, node, negative)?),
+        Tag::String if !negative => Literal::String(unquoted(compiler, node)?),
+        _ => return Ok(None),
+    }))
+}
+
+/// The value of `literal`.
+fn constant(compiler: &mut Compiler<'_, '_>, literal: Literal) -> Result<Value, Error> {
+    Ok(match literal {
+        Literal::Int(value) => compiler.builder.int(value)?,
+        Literal::Double(value) => compiler.builder.double(value)?,
+        Literal::String(value) => compiler.builder.string(&value)?,
+    })
 }
 
 /// The kernel's operation of the unary `operator`, if it has one.
@@ -206,7 +203,7 @@ pub(crate) fn call_function(
     node: Node,
     depth: usize,
 ) -> Result<Value, Error> {
-    let name = compiler.node(node.first_child()).span();
+    let name = compiler.child(node, 0).span();
     let text = compiler.text(name).as_bytes();
     let Some(rule) = compiler.registry().function(text) else {
         // An aggregate can't be called here.
@@ -232,7 +229,7 @@ pub fn compile_arguments(
     }
     let mut values = SmallVec::fixed(compiler.env(), count as usize)?;
     for i in 1..=count {
-        values.push(compile(compiler, compiler.node(node.first_child() + i), depth + 1)?)?;
+        values.push(compile(compiler, compiler.child(node, i), depth + 1)?)?;
     }
     Ok(values)
 }
@@ -266,21 +263,20 @@ pub fn call_bound(
 /// `CASE s WHEN v` tests `s = v`, with `s` computed once.
 fn case(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
     let count = node.child_count();
-    let child = |compiler: &Compiler<'_, '_>, i: u32| compiler.node(node.first_child() + i);
-    let subject = child(compiler, 0);
+    let subject = compiler.child(node, 0);
     let subject =
         if subject.is_empty() { None } else { Some(compile(compiler, subject, depth + 1)?) };
     // Each `WHEN`'s condition and value.
     let mut branches = SmallVec::fixed(compiler.env(), (count as usize - 2) / 2)?;
     for i in (1..count - 1).step_by(2) {
-        let mut condition = compile(compiler, child(compiler, i), depth + 1)?;
+        let mut condition = compile(compiler, compiler.child(node, i), depth + 1)?;
         if let Some(subject) = subject {
             condition = compiler.builder.binary(Binary::Equal, subject, condition)?;
         }
-        let value = compile(compiler, child(compiler, i + 1), depth + 1)?;
+        let value = compile(compiler, compiler.child(node, i + 1), depth + 1)?;
         branches.push((Some(condition), value))?;
     }
-    let otherwise = child(compiler, count - 1);
+    let otherwise = compiler.child(node, count - 1);
     let otherwise = if otherwise.is_empty() {
         compiler.builder.null()?
     } else {

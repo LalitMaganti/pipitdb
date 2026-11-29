@@ -163,9 +163,9 @@ pub(crate) fn aggregate(name: &[u8]) -> Option<(&'static str, Function)> {
 /// `FROM t [AS a]`: reads source `t`, a table or a query, whose columns are
 /// then in scope, and named by alias `a`, or else by `t` if it's a name.
 fn compile_from(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
-    let source = compiler.node(stage.first_child());
+    let source = compiler.child(stage, 0);
     let relation = compiler.compile_relation(source)?;
-    if let Some(alias) = alias_of(compiler, compiler.node(stage.first_child() + 1), source)? {
+    if let Some(alias) = alias_of(compiler, compiler.child(stage, 1), source)? {
         compiler.add_alias(alias, &relation.columns)?;
     }
     compiler.scope = relation.columns;
@@ -178,7 +178,7 @@ fn compile_as(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error>
     compiler.clear_aliases();
     let mut scope = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
     scope.extend_from_slice(&compiler.scope)?;
-    compiler.add_alias(compiler.node(stage.first_child()), &scope)
+    compiler.add_alias(compiler.child(stage, 0), &scope)
 }
 
 /// The alias in the list `alias`, `AS`'s, or if it's empty, `source` if it's
@@ -190,17 +190,12 @@ fn alias_of(compiler: &Compiler<'_, '_>, alias: Node, source: Node) -> Result<Op
     Ok((source.tag() == Tag::Name).then_some(source))
 }
 
-/// The kernel's `error`, about `node`.
-fn at(compiler: &Compiler<'_, '_>, error: pipit_kernel::error::Error, node: Node) -> Error {
-    Error::from(error).at(compiler.span(node))
-}
-
 /// `WHERE c`: keeps the rows condition `c` is true for.
 fn compile_where(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
-    let node = compiler.node(stage.first_child());
+    let node = compiler.child(stage, 0);
     let condition = compile_expr(compiler, node)?;
     let rows = compiler.rows();
-    let rows = compiler.builder.filter(rows, condition).map_err(|e| at(compiler, e, node))?;
+    let rows = compiler.builder.filter(rows, condition).map_err(|e| compiler.at(e, node))?;
     compiler.set_rows(rows);
     Ok(())
 }
@@ -209,40 +204,37 @@ fn compile_where(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Err
 /// that condition `c` is true for, with the columns of both. Or `USING (k)`,
 /// as `ON k = t.k`, with `k` once.
 fn compile_inner_join(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
-    let first = stage.first_child();
-    let condition = (compiler.node(first + 2), compiler.node(first + 3));
-    let (table, alias) = (compiler.node(first), compiler.node(first + 1));
-    join(compiler, table, alias, JoinKind::Inner, Some(condition))
+    join(compiler, stage, 0, JoinKind::Inner, true)
 }
 
 /// `LEFT [OUTER] JOIN t ON c`: as `JOIN`, and each row so far that `c` is
 /// true for with no row of `t`, with nulls for `t`'s columns.
 fn compile_left_join(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
-    let first = stage.first_child();
-    let condition = (compiler.node(first + 3), compiler.node(first + 4));
-    let (table, alias) = (compiler.node(first + 1), compiler.node(first + 2));
-    join(compiler, table, alias, JoinKind::Left, Some(condition))
+    join(compiler, stage, 1, JoinKind::Left, true)
 }
 
 /// `CROSS JOIN t`: each pair of a row so far and a row of table `t`.
 fn compile_cross_join(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
-    let first = stage.first_child();
-    join(compiler, compiler.node(first), compiler.node(first + 1), JoinKind::Inner, None)
+    join(compiler, stage, 0, JoinKind::Inner, false)
 }
 
-/// Joins the rows so far to source `table`, a table or a query, or a list
-/// of one, named by the alias in the list `alias` or else its own name, if
-/// it's a table's, of `kind`, on a
-/// condition given as the lists of an `ON` and a `USING`, one of them
-/// empty, or on none. The scope is `USING`'s columns, then the rest of both
-/// sides', so another name in both is ambiguous.
+/// Joins the rows so far to the source of the join `stage`, its child
+/// `first`: a table or a query, or a list of one, named by the alias in the
+/// list after it or else its own name, if it's a table's. It's of `kind`,
+/// on a condition, if `conditioned`, given as the lists of an `ON` and a
+/// `USING` after the alias, one of them empty. The scope is `USING`'s
+/// columns, then the rest of both sides', so another name in both is
+/// ambiguous.
 fn join(
     compiler: &mut Compiler<'_, '_>,
-    mut table: Node,
-    alias: Node,
+    stage: Node,
+    first: u32,
     kind: JoinKind,
-    condition: Option<(Node, Node)>,
+    conditioned: bool,
 ) -> Result<(), Error> {
+    let (mut table, alias) = (compiler.child(stage, first), compiler.child(stage, first + 1));
+    let condition =
+        conditioned.then(|| (compiler.child(stage, first + 2), compiler.child(stage, first + 3)));
     if table.tag() == Tag::List {
         table = only(compiler, table)?;
     }
@@ -275,7 +267,7 @@ fn join(
             (None, table)
         }
     };
-    let joined = compiler.builder.joined(joining, condition).map_err(|e| at(compiler, e, node))?;
+    let joined = compiler.builder.joined(joining, condition).map_err(|e| compiler.at(e, node))?;
     compiler.set_rows(joined);
     Ok(())
 }
@@ -328,10 +320,10 @@ fn using_columns(
 /// The one item of `list`.
 fn only(compiler: &Compiler<'_, '_>, list: Node) -> Result<Node, Error> {
     if list.child_count() != 1 {
-        let second = compiler.node(list.first_child() + 1);
+        let second = compiler.child(list, 1);
         return Err(Error::new(ErrorCode::UnexpectedToken, compiler.span(second)));
     }
-    Ok(compiler.node(list.first_child()))
+    Ok(compiler.child(list, 0))
 }
 
 // These stages change which columns are in scope and what they're called,
@@ -356,15 +348,12 @@ fn project(compiler: &mut Compiler<'_, '_>, stage: Node, extend: bool) -> Result
     if extend {
         scope.extend_from_slice(&compiler.scope)?;
     }
-    let list = compiler.node(stage.first_child());
+    let list = compiler.child(stage, 0);
     let rows = compiler.rows();
     let mut extension = compiler.builder.extend(rows, list.child_count() as usize)?;
     for i in 0..list.child_count() {
-        let (value, alias) = unalias(compiler, compiler.node(list.first_child() + i));
-        let name = match alias {
-            Some(alias) => Some(compiler.add_name(alias.span())?),
-            None => None,
-        };
+        let (value, alias) = unalias(compiler, compiler.child(list, i));
+        let name = name_of(compiler, alias)?;
         scope.push(value_of(compiler, value, name, &mut extension)?)?;
     }
     let rows = compiler.builder.extended(extension)?;
@@ -382,23 +371,18 @@ fn unalias(compiler: &Compiler<'_, '_>, item: Node) -> (Node, Option<Node>) {
     if item.tag() != Tag::Named {
         return (item, None);
     }
-    (compiler.node(item.first_child()), Some(compiler.node(item.first_child() + 1)))
+    (compiler.child(item, 0), Some(compiler.child(item, 1)))
 }
 
-/// `column`, under the name `alias` if there is one.
-fn named(
-    compiler: &mut Compiler<'_, '_>,
-    column: Named,
-    alias: Option<Node>,
-) -> Result<Named, Error> {
-    let Some(alias) = alias else { return Ok(column) };
-    let name = compiler.add_name(alias.span())?;
-    Ok(Named { name, column: column.column })
+/// The name `alias` gives, if there is one.
+fn name_of(compiler: &mut Compiler<'_, '_>, alias: Option<Node>) -> Result<Option<Name>, Error> {
+    let Some(alias) = alias else { return Ok(None) };
+    Ok(Some(compiler.add_name(alias.span())?))
 }
 
 /// `DROP a, b`: removes every column named `a` or `b`. One must be left.
 fn compile_drop(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
-    let list = compiler.node(stage.first_child());
+    let list = compiler.child(stage, 0);
     let mut scope = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
     scope.extend_from_slice(&compiler.scope)?;
     for i in 0..list.child_count() {
@@ -406,13 +390,14 @@ fn compile_drop(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Erro
         let text = compiler.text(name.span()).as_bytes();
         let kept =
             |column: &Named| !same_word(compiler.builder.names().get(column.name).as_bytes(), text);
-        if scope.iter().all(kept) {
+        let before = scope.len();
+        scope.retain(kept);
+        if scope.len() == before {
             return Err(Error::new(ErrorCode::UnknownColumn, name.span()));
         }
-        scope.retain(kept);
     }
     if scope.is_empty() {
-        let first = compiler.node(list.first_child());
+        let first = compiler.child(list, 0);
         return Err(Error::new(ErrorCode::NoColumnsLeft, first.span()));
     }
     compiler.scope = scope;
@@ -439,7 +424,7 @@ fn change_in_place(
     stage: Node,
     renames: bool,
 ) -> Result<(), Error> {
-    let list = compiler.node(stage.first_child());
+    let list = compiler.child(stage, 0);
     let mut scope = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
     scope.extend_from_slice(&compiler.scope)?;
     let rows = compiler.rows();
@@ -450,13 +435,13 @@ fn change_in_place(
         let Some(at) = compiler.scope.iter().position(|column| column.name == found.name) else {
             pipit_kernel::failed!()
         };
-        let item = compiler.node(list.first_child() + i);
+        let item = compiler.child(list, i);
         let column = at_mut!(scope, at);
         if renames {
-            let alias = compiler.node(item.first_child() + 1);
+            let alias = compiler.child(item, 1);
             column.name = compiler.add_name(alias.span())?;
         } else {
-            let value = compiler.node(item.first_child());
+            let value = compiler.child(item, 0);
             column.column = value_of(compiler, value, Some(found.name), &mut extension)?.column;
         }
     }
@@ -477,14 +462,15 @@ fn listed_once(
     target: u32,
 ) -> Result<Node, Error> {
     let name = |i: u32| {
-        let item = compiler.node(list.first_child() + i);
-        if item.tag() == Tag::Named { compiler.node(item.first_child() + target) } else { item }
+        let item = compiler.child(list, i);
+        if item.tag() == Tag::Named { compiler.child(item, target) } else { item }
     };
-    let text = compiler.text(name(i).span()).as_bytes();
+    let listed = name(i);
+    let text = compiler.text(listed.span()).as_bytes();
     if (0..i).any(|j| same_word(compiler.text(name(j).span()).as_bytes(), text)) {
-        return Err(Error::new(ErrorCode::ListedTwice, name(i).span()));
+        return Err(Error::new(ErrorCode::ListedTwice, listed.span()));
     }
-    Ok(name(i))
+    Ok(listed)
 }
 
 /// The column `value` names, under `name` if given; or else a new column
@@ -510,12 +496,12 @@ fn value_of(
 /// `ORDER BY a, b DESC`: the rows sorted by `a`, then `b` descending,
 /// stably. Keys are columns.
 fn compile_order_by(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
-    let list = compiler.node(stage.first_child());
+    let list = compiler.child(stage, 0);
     let rows = compiler.rows();
     let mut sorting = compiler.builder.sort(rows, list.child_count() as usize)?;
     for i in 0..list.child_count() {
-        let key = compiler.node(list.first_child() + i);
-        let column = compiler.node(key.first_child());
+        let key = compiler.child(list, i);
+        let column = compiler.child(key, 0);
         let unsupported = Error::unsupported(Unsupported::OrderBy, compiler.span(column));
         if column.tag() != Tag::Name {
             return Err(unsupported);
@@ -531,13 +517,13 @@ fn compile_order_by(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), 
 /// `LIMIT 10 OFFSET 20`: the first 10 rows after skipping 20. Both are
 /// integers.
 fn compile_limit(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
-    let count = count(compiler, compiler.node(stage.first_child()))?;
-    let offsets = compiler.node(stage.first_child() + 1);
+    let count = count(compiler, compiler.child(stage, 0))?;
+    let offsets = compiler.child(stage, 1);
     let offset = match offsets.child_count() {
         0 => 0,
-        1 => self::count(compiler, compiler.node(offsets.first_child()))?,
+        1 => self::count(compiler, compiler.child(offsets, 0))?,
         _ => {
-            let second = compiler.node(offsets.first_child() + 1);
+            let second = compiler.child(offsets, 1);
             return Err(Error::unsupported(Unsupported::Limit, compiler.span(second)));
         }
     };
@@ -559,8 +545,8 @@ fn count(compiler: &Compiler<'_, '_>, node: Node) -> Result<u64, Error> {
 /// with the same keys, or one for all rows with none, is the new scope: the
 /// keys, then the aggregates, named as `count(*)` and `sum(a)`.
 fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
-    let list = compiler.node(stage.first_child());
-    let by = compiler.node(stage.first_child() + 1);
+    let list = compiler.child(stage, 0);
+    let by = compiler.child(stage, 1);
     let env = compiler.env();
     let (keys, aggregates) = (by.child_count() as usize, list.child_count() as usize);
     let mut grouping = compiler.builder.group(keys, aggregates)?;
@@ -570,43 +556,46 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
     let rows = compiler.rows();
     let mut extension = compiler.builder.extend(rows, keys + aggregates)?;
     for i in 0..by.child_count() {
-        let (key, alias) = unalias(compiler, compiler.node(by.first_child() + i));
-        let column = input_column(compiler, key, alias, &mut extension)?;
+        let (key, alias) = unalias(compiler, compiler.child(by, i));
+        let name = name_of(compiler, alias)?;
+        let column = value_of(compiler, key, name, &mut extension)?;
         let grouped = compiler.builder.group_by(&mut grouping, column.column);
-        grouped.map_err(|e| at(compiler, e, key))?;
-        scope.push(named(compiler, column, alias)?)?;
+        grouped.map_err(|e| compiler.at(e, key))?;
+        scope.push(column)?;
     }
     for i in 0..list.child_count() {
-        let (item, alias) = unalias(compiler, compiler.node(list.first_child() + i));
+        let (item, alias) = unalias(compiler, compiler.child(list, i));
         let span = compiler.span(item);
         let unsupported = Error::unsupported(Unsupported::Aggregate, span);
         if item.tag() != Tag::Call || item.child_count() != 2 {
             return Err(unsupported);
         }
-        let name = compiler.node(item.first_child()).span();
+        let name = compiler.child(item, 0).span();
         let text = compiler.text(name);
         let Some((function_name, function)) = aggregate(text.as_bytes()) else {
             return Err(Error::new(ErrorCode::UnknownFunction, name));
         };
-        let mut argument = compiler.node(item.first_child() + 1);
+        let mut argument = compiler.child(item, 1);
         let distinct = argument.tag() == Tag::Unary && argument.operator() == Operator::Distinct;
         if distinct {
-            argument = compiler.node(argument.first_child());
+            argument = compiler.child(argument, 0);
         }
+        // The alias names both the aggregate and an argument it computes.
+        let name = name_of(compiler, alias)?;
         let (function, input) = match argument.tag() {
             Tag::Star if function == Function::Count && !distinct => (Function::CountStar, None),
             Tag::Star => return Err(unsupported),
-            _ => (function, Some(input_column(compiler, argument, alias, &mut extension)?.column)),
+            _ => (function, Some(value_of(compiler, argument, name, &mut extension)?.column)),
         };
-        let name = if let Some(alias) = alias {
-            compiler.add_name(alias.span())?
+        let name = if let Some(name) = name {
+            name
         } else {
             // Unnamed, the argument is `*` or a column's name.
             let argument = if input.is_some() { compiler.text(argument.span()) } else { "*" };
             aggregate_name(compiler, function_name, distinct, argument)?
         };
         let column = compiler.builder.aggregate(&mut grouping, function, input, distinct);
-        let column = column.map_err(|error| Error::from(error).at(span))?;
+        let column = column.map_err(|e| compiler.at(e, item))?;
         scope.push(Named { name, column: (column) })?;
     }
     let rows = compiler.builder.extended(extension)?;
@@ -615,24 +604,6 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
     compiler.scope = scope;
     compiler.clear_aliases();
     Ok(())
-}
-
-/// The column `value` is: one in scope if it names one, else one computed
-/// into `computed`, named `alias`, which an expression needs, as in `SELECT`.
-fn input_column(
-    compiler: &mut Compiler<'_, '_>,
-    value: Node,
-    alias: Option<Node>,
-    extension: &mut Extension,
-) -> Result<Named, Error> {
-    if value.tag() == Tag::Name && !is_null(compiler, value) {
-        return compiler.find_column(value);
-    }
-    let name = match alias {
-        Some(alias) => Some(compiler.add_name(alias.span())?),
-        None => None,
-    };
-    value_of(compiler, value, name, extension)
 }
 
 /// The name of an aggregate without an alias, such as `count(DISTINCT a)`.

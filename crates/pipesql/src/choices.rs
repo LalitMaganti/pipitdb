@@ -12,33 +12,37 @@ use crate::expression::compile_arguments;
 use crate::registry::FunctionRule;
 
 pub const CHOICES: &[FunctionRule] = &[
-    FunctionRule { name: "iif", compile: |c, node, depth| iif(c, (node, depth)) },
-    FunctionRule { name: "ifnull", compile: |c, node, depth| coalesce(c, (node, depth), 2) },
+    // `iif(c, a, b)`: `a` where `c` is true, else `b`.
+    FunctionRule { name: "iif", compile: |c, node, depth| choose(c, (node, depth), (3, 3), true) },
+    // `ifnull(a, b)`: `a`, or `b` where `a` is null.
+    FunctionRule {
+        name: "ifnull",
+        compile: |c, node, depth| choose(c, (node, depth), (2, 2), false),
+    },
+    // `coalesce(a, b, …)`: the first argument that isn't null.
     FunctionRule {
         name: "coalesce",
-        compile: |c, node, depth| coalesce(c, (node, depth), u32::MAX),
+        compile: |c, node, depth| choose(c, (node, depth), (2, u32::MAX), false),
     },
 ];
 
-/// `iif(c, a, b)`: `a` where `c` is true, else `b`.
-fn iif(compiler: &mut Compiler<'_, '_>, (node, depth): (Node, usize)) -> Result<Value, Error> {
-    let values = compile_arguments(compiler, (node, depth), 3, 3)?;
-    let branch = [(Some(*at!(values, 0)), *at!(values, 1))];
-    Ok(compiler.builder.case(&branch, *at!(values, 2))?)
-}
-
-/// `coalesce(a, b, …)`: the first argument that isn't null.
-fn coalesce(
+/// Chooses from the arguments of the call `node`, `depth` deep, of which it
+/// has from `fewest` to `most`: if `conditions`, the value after the first
+/// that's true, else the first that isn't null; or else the last.
+fn choose(
     compiler: &mut Compiler<'_, '_>,
     (node, depth): (Node, usize),
-    most: u32,
+    (fewest, most): (u32, u32),
+    conditions: bool,
 ) -> Result<Value, Error> {
-    let values = compile_arguments(compiler, (node, depth), 2, most)?;
+    let values = compile_arguments(compiler, (node, depth), fewest, most)?;
     // At least two, as `compile_arguments` checked.
     let Some((otherwise, tested)) = values.split_last() else { pipit_kernel::failed!() };
-    let mut branches = SmallVec::fixed(compiler.env(), tested.len())?;
-    for &value in tested {
-        branches.push((None, value))?;
+    let step = 1 + usize::from(conditions);
+    let mut branches = SmallVec::fixed(compiler.env(), tested.len() / step)?;
+    for i in (0..tested.len()).step_by(step) {
+        let condition = conditions.then(|| *at!(tested, i));
+        branches.push((condition, *at!(tested, i + step - 1)))?;
     }
     Ok(compiler.builder.case(&branches, *otherwise)?)
 }
