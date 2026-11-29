@@ -4,7 +4,7 @@
 
 #![allow(unsafe_code)]
 
-use pipit_kernel::containers::{SmallVec, SpillVec};
+use pipit_kernel::containers::{Array, SmallVec, SpillVec};
 use pipit_kernel::names::Name;
 use pipit_kernel::ops::Scan;
 pub use pipit_kernel::query::Named;
@@ -14,7 +14,7 @@ use pipit_kernel::scannable::Catalog;
 
 use crate::ast::{Ast, Node, Tag};
 use crate::error::{Error, ErrorCode, Span, Unsupported};
-use crate::keywords::same_word;
+use crate::keywords::{hash, same_word};
 use crate::parser::{QUERIES_NESTED_MAX, parse_query};
 use crate::registry::Registry;
 use pipit_kernel::env::Env;
@@ -145,12 +145,30 @@ impl<'q, 'c> Compiler<'q, 'c> {
     }
 
     /// Whether two of `columns` have one name, ignoring case: a relation's
-    /// columns must each have their own, as in Perfetto.
+    /// columns must each have their own, as in Perfetto. Each is put in a
+    /// table by its hash, so only names of one slot are compared.
     #[inline(never)]
-    fn repeats_a_name(&self, columns: &[Named]) -> bool {
-        let name = |i: usize| self.builder.names().get(at!(columns, i).name);
-        (1..columns.len())
-            .any(|i| (0..i).any(|j| same_word(name(j).as_bytes(), name(i).as_bytes())))
+    fn repeats_a_name(&self, columns: &[Named]) -> Result<bool, Error> {
+        let names = self.builder.names();
+        let mask = (columns.len() * 2).next_power_of_two() - 1;
+        // Each slot holds one more than a column's index, or 0 if empty.
+        let mut slots = Array::<u32>::zeroed(self.env, mask + 1)?;
+        for (i, column) in (1..).zip(columns) {
+            let word = names.get(column.name).as_bytes();
+            let mut slot = hash(word) as usize;
+            loop {
+                let held = at_mut!(slots, slot & mask);
+                if *held == 0 {
+                    *held = i;
+                    break;
+                }
+                if same_word(names.get(at!(columns, *held as usize - 1).name).as_bytes(), word) {
+                    return Ok(true);
+                }
+                slot += 1;
+            }
+        }
+        Ok(false)
     }
 
     /// The column in scope that `name`, a `Name` node, names, ignoring ASCII
@@ -227,7 +245,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
                 column,
             })?;
         }
-        if self.repeats_a_name(&columns) {
+        if self.repeats_a_name(&columns)? {
             return Err(Error::new(ErrorCode::DuplicateColumn, span));
         }
         Ok(Scanned { rows: relation, columns })
@@ -265,7 +283,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         let columns = core::mem::replace(&mut self.scope, scope);
         let made = core::mem::replace(&mut self.rows, rows);
         compiled?;
-        if self.repeats_a_name(&columns) {
+        if self.repeats_a_name(&columns)? {
             return Err(Error::new(ErrorCode::DuplicateColumn, self.span(query)));
         }
         let Some(made) = made else { failed!() };

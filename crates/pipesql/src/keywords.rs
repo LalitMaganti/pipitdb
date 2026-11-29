@@ -77,7 +77,7 @@ impl<const SLOTS: usize> Default for KeywordTable<SLOTS> {
 }
 
 /// FNV-1a over `word`, lowercased.
-const fn hash(word: &[u8]) -> u32 {
+pub const fn hash(word: &[u8]) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
     let mut i = 0;
     while i < word.len() {
