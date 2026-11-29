@@ -100,9 +100,6 @@ pub struct ParquetFile {
 /// The magic bytes at the start and end of every Parquet file.
 const MAGIC: &[u8; 4] = b"PAR1";
 
-/// The most row groups a file can have.
-const GROUPS_MAX: usize = 1 << 20;
-
 impl ParquetFile {
     /// Reads `source`'s footer, with memory from `env`.
     pub fn open(env: &Env, source: &dyn ByteSource) -> Result<ParquetFile, Error> {
@@ -147,7 +144,7 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
     let (Ok(mut names), Ok(mut columns), Ok(mut group_rows), Ok(mut chunks)) = (
         Names::new(env, SMALL_VEC_MAX),
         SmallVec::new(env, SMALL_VEC_MAX),
-        SmallVec::new(env, GROUPS_MAX),
+        SmallVec::new(env, SMALL_VEC_MAX),
         SmallVec::new(env, SMALL_VEC_MAX),
     ) else {
         return Some(Err(Error::OutOfMemory));
@@ -194,7 +191,7 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
                             continue;
                         }
                         if chunks.push(column_chunk(&mut c, *next.next()?)?).is_err() {
-                            return Some(Err(Error::Unsupported));
+                            return Some(Err(Error::OutOfMemory));
                         }
                     }
                 }
@@ -203,7 +200,7 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
             }
         }
         if group_rows.push(u64::try_from(rows?).ok()?).is_err() {
-            return Some(Err(Error::Unsupported));
+            return Some(Err(Error::OutOfMemory));
         }
     }
     Some(Ok(ParquetFile { names, columns, group_rows, chunks }))
@@ -235,7 +232,7 @@ fn schema(
         if nested > 0 || children > 0 {
             nested = (nested + children).checked_sub(usize::from(nested > 0))?;
             if children == 0 && kept.push(false).is_err() {
-                return Some(Err(Error::Unsupported));
+                return Some(Err(Error::OutOfMemory));
             }
             continue;
         }
@@ -256,7 +253,7 @@ fn schema(
         let column = Column { name, physical, logical, optional };
         let readable = column.data_type().is_some() && element[1].int() != Some(2);
         if kept.push(readable).is_err() {
-            return Some(Err(Error::Unsupported));
+            return Some(Err(Error::OutOfMemory));
         }
         if !readable {
             continue;
@@ -265,7 +262,7 @@ fn schema(
             return Some(Err(Error::OutOfMemory));
         };
         if columns.push(Column { name, ..column }).is_err() {
-            return Some(Err(Error::Unsupported));
+            return Some(Err(Error::OutOfMemory));
         }
     }
     Some(Ok(()))
@@ -379,6 +376,8 @@ fn integer(bytes: &[u8], column: Column) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use pipit_file::source::FileSource;
+    use pipit_kernel::allocator::Heap;
+    use pipit_kernel::env::Memory;
 
     use super::*;
 
@@ -433,6 +432,25 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/small.parquet");
         let file = ParquetFile::open(env, &FileSource::open(path).unwrap()).unwrap();
         assert_eq!(file.row_groups(), 3);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri can't use real files")]
+    fn runs_out_of_memory_as_an_error() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/mixed.parquet");
+        let file = FileSource::open(path).unwrap();
+        let mut failed = false;
+        for limit in (1 << 10..1 << 16).step_by(256) {
+            let Ok(env) = Env::new(Memory::new(Heap, limit)) else { continue };
+            match ParquetFile::open(&env, &file) {
+                Ok(_) => {}
+                Err(error) => {
+                    assert_eq!(error, Error::OutOfMemory, "at {limit} bytes");
+                    failed = true;
+                }
+            }
+        }
+        assert!(failed);
     }
 
     #[test]
