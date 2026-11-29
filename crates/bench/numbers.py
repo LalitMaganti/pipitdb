@@ -6,7 +6,8 @@ written between markers in the description, so they're never typed by hand.
 
 Usage:
   crates/bench/numbers.py BASE HEAD
-      Prints the numbers HEAD's files give over BASE's.
+      Prints the numbers HEAD's files give over those where it branched
+      off BASE, so a change behind BASE isn't credited with BASE's.
   crates/bench/numbers.py BASE HEAD --check DESCRIPTION
       Fails unless the file DESCRIPTION holds exactly those numbers.
 """
@@ -81,7 +82,10 @@ parser.add_argument("base")
 parser.add_argument("head")
 parser.add_argument("--check", metavar="DESCRIPTION")
 args = parser.parse_args()
-expected = numbers(args.base, args.head)
+fork = subprocess.run(
+    ["git", "merge-base", args.base, args.head], capture_output=True, text=True, check=True
+).stdout.strip()
+expected = numbers(fork, args.head)
 if not args.check:
     print(expected)
     sys.exit(0)
