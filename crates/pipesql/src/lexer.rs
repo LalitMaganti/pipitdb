@@ -31,6 +31,7 @@ pub enum TokenKind {
     LessEqual,
     Greater,
     GreaterEqual,
+    Quoted,
     End,
 }
 
@@ -60,7 +61,8 @@ const PIPE: u8 = 36;
 const BANG: u8 = 37;
 const LESS: u8 = 38;
 const GREATER: u8 = 39;
-const INVALID: u8 = 40;
+const DOUBLE_QUOTE: u8 = 40;
+const INVALID: u8 = 41;
 
 const _: () = assert!((TokenKind::End as u8) < SPACE);
 
@@ -78,6 +80,7 @@ const fn classes() -> [u8; 256] {
             b'0'..=b'9' => DIGIT,
             _ if byte.is_ascii_whitespace() => SPACE,
             b'\'' => QUOTE,
+            b'"' => DOUBLE_QUOTE,
             b'|' => PIPE,
             b'!' => BANG,
             b'<' => LESS,
@@ -162,6 +165,7 @@ impl<'a> Lexer<'a> {
             }
             DIGIT => self.number(),
             QUOTE => self.string(start)?,
+            DOUBLE_QUOTE => return self.quoted(start),
             PIPE if self.eat(b'>') => TokenKind::Pipe,
             BANG if self.eat(b'=') => TokenKind::NotEqual,
             LESS if self.eat(b'=') => TokenKind::LessEqual,
@@ -205,6 +209,23 @@ impl<'a> Lexer<'a> {
                 return Ok(TokenKind::String);
             }
         }
+    }
+
+    /// A name in double quotes, as `"my col"`, which can hold any UTF-8 but a
+    /// double quote: an identifier whose span is inside the quotes.
+    #[inline(never)]
+    fn quoted(&mut self, start: u32) -> Result<Token, Error> {
+        let Some(end) = find_byte(self.rest(), b'"') else {
+            self.position = u32::try_from(self.source.len()).unwrap_or(u32::MAX);
+            return Err(self.error(ErrorCode::UnterminatedString, start));
+        };
+        let name = at!(self.rest(), ..end);
+        self.advance(end + 1);
+        if name.is_empty() || core::str::from_utf8(name).is_err() {
+            return Err(self.error(ErrorCode::UnexpectedCharacter, start));
+        }
+        let span = Span { start: start + 1, len: self.position - start - 2 };
+        Ok(Token { kind: TokenKind::Quoted, span })
     }
 
     fn skip_whitespace_and_comments(&mut self) {

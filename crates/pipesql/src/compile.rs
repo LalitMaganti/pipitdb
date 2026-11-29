@@ -102,13 +102,12 @@ impl<'q, 'c> Compiler<'q, 'c> {
         self.ast.node(node.first_child() + i)
     }
 
-    /// The text of a name, such as a table's or a column's. Names are ASCII:
-    /// the lexer allows no other bytes in them.
+    /// The text of a name, such as a table's or a column's: ASCII, or UTF-8
+    /// in double quotes, as the lexer checks.
     pub fn text(&self, span: Span) -> &'q str {
         let start = span.start as usize;
         let bytes = at!(self.source, start..start + span.len as usize);
-        check!(bytes.is_ascii());
-        // SAFETY: ASCII is UTF-8.
+        // SAFETY: the lexer checks a name is ASCII or, quoted, UTF-8.
         unsafe { core::str::from_utf8_unchecked(bytes) }
     }
 
@@ -1014,6 +1013,20 @@ mod tests {
         // Renames happen at once, and values are set from the scope before.
         assert_eq!(kept("FROM t |> RENAME a AS b, b AS a |> SELECT a"), [10.0, 20.0]);
         assert_eq!(kept("FROM t |> SET a = b, b = a |> SELECT b"), [1.0, 2.0]);
+    }
+
+    /// A name in double quotes can hold spaces, be a keyword, or be one a
+    /// stage made.
+    #[test]
+    fn names_columns_in_double_quotes() {
+        assert_eq!(
+            kept(r#"FROM t |> SELECT a AS "my col" |> SELECT "my col" + 1 AS x"#),
+            [2.0, 3.0]
+        );
+        assert_eq!(kept(r#"FROM t |> SELECT a AS "end" |> WHERE "end" > 1"#), [2.0]);
+        assert_eq!(kept(r#"FROM t |> SELECT a AS "null" |> WHERE "null" > 1"#), [2.0]);
+        assert_eq!(kept(r#"FROM t |> AGGREGATE count(*) |> SELECT "count(*)""#), [2.0]);
+        assert_eq!(error(r#"FROM t |> SELECT "a"#), (ErrorCode::UnterminatedString, 17));
     }
 
     /// A column of an alias, named in DROP, RENAME and SET as in expressions.

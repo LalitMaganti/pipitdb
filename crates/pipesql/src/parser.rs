@@ -576,9 +576,11 @@ impl Parser<'_> {
     /// What `token`, in operand position, does.
     fn prefix(&mut self, token: Token) -> Result<Step, Error> {
         Ok(match token.kind {
-            TokenKind::Integer | TokenKind::Float | TokenKind::String | TokenKind::Star => {
-                Step::Operand(leaf(token)?)
-            }
+            TokenKind::Integer
+            | TokenKind::Float
+            | TokenKind::String
+            | TokenKind::Star
+            | TokenKind::Quoted => Step::Operand(leaf(token)?),
             TokenKind::Minus => Step::Push(Pending::Unary(Operator::Negate), NEGATE),
             TokenKind::LeftParen => Step::Push(Pending::Parenthesis, 0),
             TokenKind::Identifier => match self.keyword(token) {
@@ -598,7 +600,7 @@ impl Parser<'_> {
                 // `t.x`, a column of alias `t`, as one name.
                 Keyword::None if self.current().kind == TokenKind::Dot => {
                     self.advance()?;
-                    let column = self.expect(TokenKind::Identifier)?;
+                    let column = self.name()?;
                     let len = column.span.start + column.span.len - token.span.start;
                     let span = Span { start: token.span.start, len };
                     Step::Operand(leaf(Token { kind: token.kind, span })?)
@@ -784,15 +786,15 @@ impl Parser<'_> {
     fn shared(&mut self, shared: Shared) -> Result<Node, Error> {
         match shared {
             Shared::Name => {
-                let token = self.expect(TokenKind::Identifier)?;
+                let token = self.name()?;
                 Ok(Node::leaf(Tag::Name, token.span))
             }
             Shared::Column => {
-                let token = self.expect(TokenKind::Identifier)?;
+                let token = self.name()?;
                 let mut span = token.span;
                 if self.current().kind == TokenKind::Dot {
                     self.advance()?;
-                    let column = self.expect(TokenKind::Identifier)?;
+                    let column = self.name()?;
                     span.len = column.span.start + column.span.len - span.start;
                 }
                 Ok(Node::leaf(Tag::Name, span))
@@ -881,6 +883,14 @@ impl Parser<'_> {
     fn at_word(&self, word: &str) -> bool {
         let current = self.current();
         current.kind == TokenKind::Identifier && same_word(self.text(current), word.as_bytes())
+    }
+
+    /// A name, written plainly or in double quotes.
+    fn name(&mut self) -> Result<Token, Error> {
+        if self.current().kind == TokenKind::Quoted {
+            return self.advance();
+        }
+        self.expect(TokenKind::Identifier)
     }
 
     /// Items `item` parses, whether each is the first, separated by
