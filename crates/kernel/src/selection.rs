@@ -177,6 +177,32 @@ impl Selection {
         self.len = kept as u32;
     }
 
+    /// As `retain`, for a prefix: keeps the rows whose bits in `marked` are
+    /// set, finding each from the last, so at a cost of the words and the
+    /// rows kept.
+    #[expect(clippy::cast_possible_truncation, reason = "rows are below `BATCH_ROWS_MAX`")]
+    pub fn keep_marked(&mut self, marked: &[u64]) {
+        check!(self.prefix && marked.len() * 64 >= self.len as usize);
+        let indices = self.indices.as_mut_ptr().cast::<u16>();
+        let mut kept = 0;
+        for (i, &word) in marked.iter().enumerate() {
+            let mut word = word;
+            while word != 0 {
+                let row = i * 64 + word.trailing_zeros() as usize;
+                if row >= self.len as usize {
+                    break;
+                }
+                // SAFETY: rows are kept in order, each at most `row`, below
+                // `len`, so `kept` is below `len` too.
+                unsafe { indices.add(kept).write(row as u16) };
+                kept += 1;
+                word &= word - 1;
+            }
+        }
+        self.prefix = kept == self.len as usize;
+        self.len = kept as u32;
+    }
+
     /// Drops the rows `removed` keeps, which must be among these.
     pub fn subtract(&mut self, removed: &Selection) {
         check!(removed.rows == self.rows);
