@@ -14,7 +14,7 @@ use crate::column::{ColumnView, DataType, Form, Validity};
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
-use crate::group_table::write_strings;
+use crate::group_table::{Interned, load_string_words, write_strings};
 use crate::ordered::ordered_if;
 use crate::row_batch::BATCH_ROWS_MAX;
 use crate::string_pool::Id;
@@ -73,9 +73,71 @@ impl AggregateInputLoader {
     ) -> Result<AggregateInput<'a>, Error> {
         let AggregateInputLoader { values, valid } = self;
         let values = gathered(context, select, column.values().words(), values)?;
-        *valid = validity(context, column, select, rows)?;
+        *valid = valid_rows(context, column, select, rows)?;
         Ok(AggregateInput { values, valid: valid.as_ref().map(Buffer::as_slice), rows })
     }
+
+    /// As `load`, with no values: only which rows hold one, of a column of
+    /// any type and form, for `COUNT(x)`.
+    pub(crate) fn load_valid<'a>(
+        &'a mut self,
+        context: &mut Context,
+        column: &ColumnView,
+        select: &[u16],
+        rows: usize,
+    ) -> Result<AggregateInput<'a>, Error> {
+        self.valid = valid_rows(context, column, select, rows)?;
+        Ok(AggregateInput { values: &[], valid: self.valid.as_ref().map(Buffer::as_slice), rows })
+    }
+
+    /// As `load`, of a string column, flat, a dictionary or a constant: each
+    /// value as its word in the run's string pool, which is the same for the
+    /// same string in every batch, as a `DISTINCT` aggregate hashes it.
+    pub(crate) fn load_strings<'a>(
+        &'a mut self,
+        context: &mut Context,
+        interned: &mut Option<Interned>,
+        column: &ColumnView,
+        select: &[u16],
+        rows: usize,
+    ) -> Result<AggregateInput<'a>, Error> {
+        let words = self.values.insert(load_string_words(context, interned, column, select, rows)?);
+        self.valid = valid_rows(context, column, select, rows)?;
+        let values = at!(words.as_slice::<i64>(), ..rows);
+        Ok(AggregateInput { values, valid: self.valid.as_ref().map(Buffer::as_slice), rows })
+    }
+}
+
+/// Which of the first `rows` rows `select` keeps of `column`, of any form,
+/// hold a value, bit `i` for row `i`: `None` if every row does.
+fn valid_rows(
+    context: &mut Context,
+    column: &ColumnView,
+    select: &[u16],
+    rows: usize,
+) -> Result<Option<Buffer>, Error> {
+    if column.values().validity().is_none() {
+        return Ok(None);
+    }
+    let mut words = context.small_buffer(BitSlice::<u64>::words_for(rows) * 8)?;
+    words.as_mut_slice::<u64>().fill(0);
+    let out = BitSlice::of_mut(words.as_mut_slice::<u64>());
+    let row_of = |i: usize| if select.is_empty() { i } else { usize::from(*at!(select, i)) };
+    match (column.form(), column.validity()) {
+        // A flat column's bits are read as they are, as most are.
+        (Form::Flat, Some(validity)) => {
+            for i in 0..rows {
+                out.set_if(i, is_valid(validity, row_of(i)));
+            }
+        }
+        _ => {
+            for i in 0..rows {
+                #[expect(clippy::cast_possible_truncation, reason = "a batch's row")]
+                out.set_if(i, !column.is_null(row_of(i) as u32));
+            }
+        }
+    }
+    Ok(Some(words))
 }
 
 /// Where each group's state for one aggregate is: group g's record is in
@@ -768,25 +830,6 @@ pub(crate) fn is_valid(validity: Validity, row: usize) -> bool {
     unsafe {
         validity.is_valid_unchecked(row as u32)
     }
-}
-
-/// Which of `column`'s rows `select` keeps, all if empty, aren't null: a bit
-/// for each of `rows`, from the first. `None` if none are.
-fn validity(
-    context: &mut Context,
-    column: &ColumnView,
-    select: &[u16],
-    rows: usize,
-) -> Result<Option<Buffer>, Error> {
-    let Some(validity) = column.validity() else { return Ok(None) };
-    let mut words = context.small_buffer(BitSlice::<u64>::words_for(rows) * 8)?;
-    words.as_mut_slice::<u64>().fill(0);
-    let out = BitSlice::of_mut(words.as_mut_slice::<u64>());
-    for i in 0..rows {
-        let row = if select.is_empty() { i } else { usize::from(*at!(select, i)) };
-        out.set_if(i, is_valid(validity, row));
-    }
-    Ok(Some(words))
 }
 
 /// The words of `column` at the rows `select` keeps: all of them if it's

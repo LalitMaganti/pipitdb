@@ -92,7 +92,7 @@ pub(crate) const NONE: u32 = u32::MAX;
 
 /// A string key's dictionary, and the words of its entries: kept while
 /// batches share it, as a chunk's do, so each entry is interned once.
-struct Interned {
+pub(crate) struct Interned {
     /// A column of the dictionary, kept so its values aren't freed, and
     /// their address reused, while the words are.
     dictionary: ColumnView,
@@ -499,7 +499,8 @@ impl GroupTable {
 /// the run's string pool. A dictionary's entries are each interned once, when
 /// a row with it is first found, and their words kept in `interned` while
 /// batches share the dictionary. A constant is interned once a batch.
-fn load_string_words(
+#[inline(never)]
+pub(crate) fn load_string_words(
     context: &mut Context,
     interned: &mut Option<Interned>,
     column: &ColumnView,

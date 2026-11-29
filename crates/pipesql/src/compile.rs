@@ -1068,6 +1068,16 @@ mod tests {
         let mut keys = kept("FROM t |> AGGREGATE count(*) GROUP BY a |> SELECT a");
         keys.sort_by(f64::total_cmp);
         assert_eq!(keys, [1.0, 2.0]);
+        // Counts of any type, distinct or not.
+        let counts =
+            run("FROM t |> AGGREGATE count(s), count(DISTINCT s), count(f), count(DISTINCT f)");
+        assert!(counts.iter().all(|(_, values)| values == &[2.0]));
+        assert_eq!(
+            kept(
+                "FROM t |> SELECT s, a |> CROSS JOIN (FROM t |> SELECT s AS u) |> AGGREGATE count(DISTINCT u) AS n GROUP BY a |> SELECT n"
+            ),
+            [2.0, 2.0]
+        );
         let doubles = run("FROM t |> AGGREGATE count(*) GROUP BY f");
         assert_eq!(doubles[0], (b"f".to_vec(), [0.5, 2.5].to_vec()));
         // A string key, shown as its length.

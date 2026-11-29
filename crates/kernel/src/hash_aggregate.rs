@@ -13,7 +13,7 @@ use crate::containers::{SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::error::Error;
 use crate::flat_hash_map::{FlatHashMap, Key};
-use crate::group_table::{GroupTable, KEYS_MAX};
+use crate::group_table::{GroupTable, Interned, KEYS_MAX};
 use crate::murmur_hash;
 use crate::ordered::canonical;
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
@@ -49,8 +49,8 @@ pub struct State {
     consumed: bool,
     /// For each aggregate, which groups have seen a value.
     seen: SmallVec<SeenBytes>,
-    /// For each `DISTINCT` aggregate, the values of each group it's read.
-    distinct: SmallVec<Option<FlatHashMap<GroupValue, ()>>>,
+    /// For each `DISTINCT` aggregate, what it's read.
+    distinct: SmallVec<Option<Distinct>>,
     /// How many groups have been output.
     emitted: usize,
 }
@@ -104,7 +104,8 @@ impl HashAggregate {
 
 /// The function that computes `call`, if it's `MIN` or `MAX` of strings.
 fn string_extreme(call: AggregateCall) -> Option<StringExtreme> {
-    (call.input_type == DataType::String)
+    let extreme = matches!(call.function, Function::Min | Function::Max);
+    (extreme && call.input_type == DataType::String)
         .then(|| StringExtreme { max: call.function == Function::Max })
 }
 
@@ -114,6 +115,40 @@ fn state_words(call: AggregateCall) -> usize {
         Some(_) => StringExtreme::STATE_WORDS,
         None => make_aggregate_function(call.function, call.input_type).state_words(),
     }
+}
+
+/// Loads `call`'s input column of `input`, as `call`'s function reads it, if
+/// it reads one at all: only which rows hold a value for `COUNT(x)`, and each
+/// string as its word in the run's pool for a `DISTINCT` aggregate.
+#[inline(never)]
+fn load_input<'a>(
+    context: &mut Context,
+    buffers: &'a mut AggregateInputLoader,
+    distinct: &mut Option<Distinct>,
+    call: AggregateCall,
+    reads: bool,
+    input: &'a Flat,
+    rows: usize,
+) -> Result<AggregateInput<'a>, Error> {
+    let (column, select) = (input.column(call.column), input.select());
+    match distinct {
+        Some(Distinct { interned, .. }) if call.input_type == DataType::String => {
+            buffers.load_strings(context, interned, column, select, rows)
+        }
+        None if call.function == Function::Count => {
+            buffers.load_valid(context, column, select, rows)
+        }
+        _ if reads => buffers.load(context, column, select, rows),
+        _ => Ok(AggregateInput { values: &[], valid: None, rows }),
+    }
+}
+
+/// What a `DISTINCT` aggregate has read.
+struct Distinct {
+    /// The values of each group.
+    set: FlatHashMap<GroupValue, ()>,
+    /// If it reads strings, the words of their last dictionary's entries.
+    interned: Option<Interned>,
 }
 
 /// A value of a group, as a `DISTINCT` aggregate keeps the ones it's read.
@@ -250,7 +285,11 @@ impl Breaker for HashAggregate {
         for call in self.spec.aggregates.iter() {
             check!(!call.distinct || call.function != Function::CountStar);
             check!(!call.distinct || string_extreme(*call).is_none());
-            let set = if call.distinct { Some(FlatHashMap::for_len(env, 0)?) } else { None };
+            let set = if call.distinct {
+                Some(Distinct { set: FlatHashMap::for_len(env, 0)?, interned: None })
+            } else {
+                None
+            };
             distinct.push(set)?;
         }
         Ok(State { groups, total, consumed: false, seen, distinct, emitted: 0 })
@@ -298,10 +337,10 @@ impl Breaker for HashAggregate {
             }
             let function = make_aggregate_function(call.function, call.input_type);
             let mut buffers = AggregateInputLoader::default();
-            let mut loaded = AggregateInput { values: &[], valid: None, rows };
-            if function.reads_input() {
-                loaded = buffers.load(context, input.column(call.column), input.select(), rows)?;
-            }
+            let reads = function.reads_input();
+            let distinct_state = at_mut!(distinct, a);
+            let loaded =
+                load_input(context, &mut buffers, distinct_state, *call, reads, &input, rows)?;
             let seen = if function.tracks_seen() {
                 at_mut!(seen, a).get(context.env(), group_count, loaded.valid.is_some())?
             } else {
@@ -309,7 +348,7 @@ impl Breaker for HashAggregate {
             };
             let states = Self::states(base, offset, seen);
             offset += function.state_words();
-            if let Some(set) = at_mut!(distinct, a) {
+            if let Some(Distinct { set, .. }) = at_mut!(distinct, a) {
                 // Only the rows with values their group hasn't had, as if the
                 // batch were only those.
                 let float = call.input_type == DataType::Float64;
