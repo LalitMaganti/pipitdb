@@ -1043,8 +1043,8 @@ static RULES: [Option<Rule>; OP_COUNT] = rules();
 const fn rules() -> [Option<Rule>; OP_COUNT] {
     let arithmetic =
         Rule { errors: [Some(TypeError::Numbers), None], null_is_null: true, integer: false };
-    let condition = Some(TypeError::Condition);
-    let logic = Rule { errors: [condition, condition], null_is_null: false, integer: true };
+    let logic =
+        Rule { errors: [Some(TypeError::Condition), None], null_is_null: false, integer: true };
     let test = Rule { errors: [None, None], null_is_null: false, integer: true };
     let mut rules = [None; OP_COUNT];
     rules[ExprOp::Add as usize] = Some(arithmetic);
@@ -1209,7 +1209,10 @@ impl Typer<'_> {
         };
         let mut registers = [0; 2];
         for (register, &operand) in registers.iter_mut().zip(operands) {
-            *register = self.materialize(operand, data_type)?;
+            *register = match node.op {
+                ExprOp::And | ExprOp::Or | ExprOp::Not => self.condition(operand)?,
+                _ => self.materialize(operand, data_type)?,
+            };
         }
         let result = if rule.integer { DataType::Int64 } else { data_type };
         let [a, b] = registers;

@@ -56,8 +56,6 @@ pub enum TypeError {
     Arguments,
     /// A column of a type the operation reading it doesn't take.
     Read,
-    /// A double, not an integer, as the condition of a filter or a join.
-    DoubleCondition,
     /// A column of a type an aggregate doesn't read.
     Aggregated,
 }

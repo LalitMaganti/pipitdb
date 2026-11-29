@@ -124,8 +124,6 @@ pub enum Unsupported {
     OrderBy = 9,
     /// A join, which can't be run yet.
     Join = 10,
-    /// A condition that's a double, not a comparison or an integer.
-    DoubleCondition = 11,
     /// A query `WITH` named, read a second time: each read would run it
     /// again, where it should be built once and read by each.
     ReadTwice = 12,
@@ -164,9 +162,6 @@ impl From<pipit_kernel::error::Error> for Error {
                 TypeError::Inexact => return Error::unsupported(Unsupported::NumberType, UNPLACED),
                 TypeError::Read => {
                     return Error::unsupported(Unsupported::SelectExpression, UNPLACED);
-                }
-                TypeError::DoubleCondition => {
-                    return Error::unsupported(Unsupported::DoubleCondition, UNPLACED);
                 }
                 TypeError::Aggregated => {
                     return Error::unsupported(Unsupported::AggregateType, UNPLACED);

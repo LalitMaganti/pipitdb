@@ -352,7 +352,7 @@ impl<'c> Op<'c> for JoinOp {
         for &condition in self.conjuncts.iter() {
             let nodes = c.exprs().nodes(condition);
             let data_type = check_expr_type(c.env(), nodes, &|column| pairs.type_of(column));
-            if data_type != Ok(DataType::Int64) {
+            if !matches!(data_type, Ok(DataType::Int64 | DataType::Float64)) {
                 // Named by the first column it reads.
                 let column = nodes.iter().find(|node| node.op == ExprOp::Column);
                 return Err(LowerError::WrongType(column.map_or(0, |node| node.a)));

@@ -25,12 +25,11 @@ pub use sort::{Order, Sort, Sorting};
 use crate::column::DataType;
 use crate::error::{Error, TypeError};
 
-/// Checks a condition of type `data_type` is an integer, true where it
-/// isn't 0, as a comparison is.
+/// Checks a condition of type `data_type` is a number, true where it isn't
+/// 0, as a comparison is.
 pub(crate) fn check_condition(data_type: DataType) -> Result<(), Error> {
     match data_type {
-        DataType::Int64 => Ok(()),
+        DataType::Int64 | DataType::Float64 => Ok(()),
         DataType::String => Err(Error::WrongType(TypeError::Condition)),
-        DataType::Float64 => Err(Error::WrongType(TypeError::DoubleCondition)),
     }
 }
