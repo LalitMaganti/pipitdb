@@ -1172,6 +1172,13 @@ mod tests {
         // `ids`' bounds of `id`, known without reading it.
         let extremes = run("FROM ids |> AGGREGATE min(id), max(id)");
         assert_eq!((extremes[0].1[0], extremes[1].1[0]), (10.0, 12.0));
+        // `ids`' `id`s, a sequence, are tested by the rows of those listed,
+        // or with more listed than rows, each row's in the list's set.
+        assert_eq!(kept("FROM ids |> WHERE id IN (11, 99, -5) |> SELECT id"), [11.0]);
+        assert_eq!(kept("FROM ids |> WHERE NOT id IN (11, 12) |> SELECT id"), [10.0]);
+        let many = (20..36).map(|i: i32| format!("{i}")).collect::<StdVec<_>>().join(", ");
+        let many = format!("FROM ids |> WHERE id IN (12, {many}) |> SELECT id");
+        assert_eq!(kept(&many), [12.0]);
         // `ids` is in order of `id`, which needs no sort, but still can be.
         assert_eq!(kept("FROM ids |> ORDER BY id |> SELECT id"), [10.0, 11.0, 12.0]);
         assert_eq!(kept("FROM ids |> ORDER BY id DESC |> LIMIT 2 |> SELECT id"), [12.0, 11.0]);
