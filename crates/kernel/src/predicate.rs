@@ -13,10 +13,14 @@ use crate::containers::{SmallVec, SpillVec};
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
-use crate::expression::{Compute, ComputeState, EXPR_NODES_MAX, Expr, ExprOp, ExprStep, Exprs};
+use crate::expression::{
+    Compute, ComputeState, EXPR_NODES_MAX, Expr, ExprOp, ExprStep, Exprs, type_expr,
+};
 use crate::filter::{self, Comparison, Entries, EntryTest, Value};
 use crate::flat_hash_map::FlatHashMap;
+use crate::lower::LowerError;
 use crate::murmur_hash;
+use crate::output_properties::OutputProperties;
 use crate::plan::ColumnId;
 use crate::row_batch::RowBatch;
 use crate::selection::Selection;
@@ -690,6 +694,49 @@ pub struct FilterState {
     entries: SmallVec<Entries>,
     /// What computing keeps.
     compute: Option<ComputeState>,
+}
+
+impl Filter {
+    /// The filter of `conjuncts`, of `exprs`, all true, of rows `rows`, which
+    /// tests what it can of them itself, first computing the rest.
+    pub fn new(
+        env: &Env,
+        exprs: &Exprs,
+        values: Option<&Buffer>,
+        rows: &OutputProperties,
+        conjuncts: &[Expr],
+    ) -> Result<Filter, LowerError> {
+        let column = |column| {
+            let Some(position) = rows.position_of(column) else { failed!() };
+            (position, rows.type_of(column))
+        };
+        let mut computed = SmallVec::new(env, EXPR_NODES_MAX)?;
+        let at = rows.column_count();
+        let predicate = Predicate::from_expr(
+            env,
+            exprs,
+            conjuncts,
+            values.cloned(),
+            &column,
+            at,
+            &mut computed,
+        )?;
+        if computed.is_empty() {
+            return Ok(Filter { compute: None, predicate });
+        }
+        let mut programs = SmallVec::fixed(env, computed.len())?;
+        for &part in computed.iter() {
+            let nodes = exprs.nodes(part);
+            // Typed when the query was built.
+            let program = match type_expr(env, rows, nodes, values.cloned(), true) {
+                Ok(program) => program,
+                Err(Error::OutOfMemory) => return Err(LowerError::OutOfMemory),
+                Err(_) => failed!(),
+            };
+            programs.push(program)?;
+        }
+        Ok(Filter { compute: Some(Compute { programs }), predicate })
+    }
 }
 
 impl Transform for Filter {

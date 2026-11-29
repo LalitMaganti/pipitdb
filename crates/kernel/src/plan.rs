@@ -19,8 +19,7 @@ use crate::erase::{value_mut_of, value_of};
 use crate::error::Error;
 use crate::estimate::{Estimate, RowEstimate};
 use crate::expression::{
-    Compute, EXPR_NODES_MAX, Expr, ExprOp, Exprs, columns_of, conjuncts, mark_expr_columns,
-    type_expr,
+    EXPR_NODES_MAX, Expr, ExprOp, Exprs, columns_of, conjuncts, mark_expr_columns,
 };
 use crate::function::DynFunction;
 use crate::join::JoinOp;
@@ -1158,8 +1157,7 @@ impl<'c> Op<'c> for FilterOp {
         Ok(out)
     }
 
-    /// A filter of a predicate, which tests what it can of the conditions
-    /// itself, first computing the rest.
+    /// A filter of its conjuncts.
     fn lower(
         &self,
         node: &PlanNode<'c>,
@@ -1169,42 +1167,7 @@ impl<'c> Op<'c> for FilterOp {
         lowering.lower_input(node, 0)?;
         let (env, exprs, values) = (lowering.env(), lowering.exprs(), lowering.expr_values());
         let rows = lowering.query_rows();
-        let column = |column| {
-            let Some(position) = rows.position_of(column) else { failed!() };
-            (position, rows.type_of(column))
-        };
-        let mut computed = SmallVec::new(env, EXPR_NODES_MAX)?;
-        let at = rows.column_count();
-        let conjuncts = &self.conjuncts;
-        let predicate = Predicate::from_expr(
-            env,
-            exprs,
-            conjuncts,
-            values.clone(),
-            &column,
-            at,
-            &mut computed,
-        )?;
-        let mut compute = None;
-        if !computed.is_empty() {
-            let mut programs = SmallVec::fixed(env, computed.len())?;
-            for &part in computed.iter() {
-                let nodes = exprs.nodes(part);
-                let program = match type_expr(env, rows, nodes, values.clone(), true) {
-                    Ok(program) => program,
-                    Err(crate::error::Error::OutOfMemory) => return Err(LowerError::OutOfMemory),
-                    // Named by the first column it reads.
-                    Err(_) => {
-                        let mut first = None;
-                        columns_of(nodes, part.root, &mut |column| _ = first.get_or_insert(column));
-                        return Err(LowerError::WrongType(first.unwrap_or(0)));
-                    }
-                };
-                programs.push(program)?;
-            }
-            compute = Some(Compute { programs });
-        }
-        let filter = Filter { compute, predicate };
+        let filter = Filter::new(env, exprs, values.as_ref(), rows, &self.conjuncts)?;
         lowering.add_operator(Step::Transform(DynTransform::new(env, filter)?))
     }
 }

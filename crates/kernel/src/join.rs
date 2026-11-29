@@ -15,11 +15,7 @@ use crate::containers::{Array, BitSlice, Bitmap, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::error::Error;
 use crate::estimate::Estimate;
-use crate::expression::{
-    Compute, ComputeState, Expr, ExprOp, ExprStep, Exprs, check_expr_type, columns_of, constant,
-    mark_expr_columns, type_expr,
-};
-use crate::filter::{self, Comparison, Value};
+use crate::expression::{Expr, ExprOp, ExprStep, Exprs, columns_of, constant, mark_expr_columns};
 use crate::group_table::{GroupTable, NONE};
 use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
@@ -29,6 +25,7 @@ use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 
 use crate::env::Env;
 use crate::pipeline::{SinkId, with_built};
+use crate::predicate::{Filter, FilterState};
 use crate::row_store::RowStore;
 use crate::scannable::Key;
 use crate::selection::{Kept, Selection};
@@ -347,17 +344,6 @@ impl<'c> Op<'c> for JoinOp {
     /// an inner or left join, whose rows come out by build row, in no order.
     fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
         let (probe, build) = (self.probe(), self.build);
-        let held = self.held(c.env(), c.exprs(), c.input(build), &self.conjuncts)?;
-        let pairs = self.pairs(c.env(), c.input(probe), c.input(build), &held)?;
-        for &condition in self.conjuncts.iter() {
-            let nodes = c.exprs().nodes(condition);
-            let data_type = check_expr_type(c.env(), nodes, &|column| pairs.type_of(column));
-            if !matches!(data_type, Ok(DataType::Int64 | DataType::Float64)) {
-                // Named by the first column it reads.
-                let column = nodes.iter().find(|node| node.op == ExprOp::Column);
-                return Err(LowerError::WrongType(column.map_or(0, |node| node.a)));
-            }
-        }
         let mut out = c.input(probe).try_clone(c.env())?;
         if self.keeps_build() {
             out.make_nullable();
@@ -382,20 +368,15 @@ impl<'c> Op<'c> for JoinOp {
         let probe = lowering.query_rows();
         let exprs = lowering.exprs();
         // The conjuncts it hashes by need no test once their keys are found
-        // equal; the rest are computed, a column each, and tested.
+        // equal; the rest are tested as a filter tests them.
         let mut tested = SmallVec::fixed(env, self.conjuncts.len())?;
         let keys = Self::keys(exprs, probe, rows, &self.conjuncts, &mut tested);
         let held = self.held(env, exprs, rows, &tested)?;
         let mut condition = None;
         if !tested.is_empty() {
             let pairs = self.pairs(env, probe, rows, &held)?;
-            let mut programs = SmallVec::fixed(env, tested.len())?;
-            for &conjunct in tested.iter() {
-                let (nodes, values) = (exprs.nodes(conjunct), lowering.expr_values());
-                let Ok(program) = type_expr(env, &pairs, nodes, values, true) else { failed!() };
-                programs.push(program)?;
-            }
-            condition = Some(Compute { programs });
+            let values = lowering.expr_values();
+            condition = Some(Filter::new(env, exprs, values.as_ref(), &pairs, &tested)?);
         }
         let position = |&column: &ColumnId| {
             let Some(position) = rows.position_of(column) else { failed!() };
@@ -520,8 +501,8 @@ struct Join {
     build_types: SmallVec<DataType>,
     /// How many of the build columns it holds it outputs.
     outputs: usize,
-    /// Computes the condition, as a column after a pair's.
-    condition: Option<Compute>,
+    /// Tests the condition on a round's pairs.
+    condition: Option<Filter>,
     /// The keys it hashes by, if any.
     keys: Option<Keys>,
     /// Whether it outputs the build rows no probe row matched, at the end,
@@ -662,8 +643,8 @@ struct Probing {
     /// Each input row's build row in this round, for `gather`: always a
     /// build row's number, as every row is gathered.
     paired: Array<u32>,
-    /// What computing the condition keeps.
-    condition: Option<ComputeState>,
+    /// What testing the condition keeps.
+    condition: Option<FilterState>,
     /// When it keeps the build rows, a bit for each, set once a probe row
     /// matched it.
     build_matched: Bitmap,
@@ -1165,12 +1146,7 @@ impl Join {
             gathered.reset(0);
         }
         if let (Some(condition), Some(state)) = (&self.condition, &mut probing.condition) {
-            let first = pairs.column_count() as usize;
             condition.process(context, state, pairs)?;
-            let (columns, selection) = pairs.columns_and_selection();
-            for truth in at!(columns, first..) {
-                filter::compare(truth, Comparison::NotEqual, Value::Int64(0), selection);
-            }
         }
         // Only the condition read the columns after the output's.
         while pairs.column_count() > outputs {
