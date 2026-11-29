@@ -1013,6 +1013,14 @@ mod tests {
         assert_eq!(overflow, Some(pipit_kernel::error::Error::Overflow));
     }
 
+    /// Found by fuzzing: three keys and no aggregate read leave records with
+    /// no payload.
+    #[test]
+    fn groups_with_no_aggregate_read() {
+        let query = "FROM t |> AGGREGATE count(*) AS g GROUP BY 1 AS x, 2 AS y, 3 AS z |> SELECT x";
+        assert_eq!(kept(query), [1.0]);
+    }
+
     #[test]
     fn limits_rows() {
         assert_eq!(kept("FROM t |> LIMIT 1 |> SELECT b"), [10.0]);
