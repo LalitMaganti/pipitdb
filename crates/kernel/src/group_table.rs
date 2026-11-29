@@ -274,7 +274,8 @@ impl GroupTable {
         check!(keys.iter().all(|keys| keys.len() >= count));
         check!(nulls.is_none_or(|nulls| nulls.len() >= count));
         check!(hashes.len() == count);
-        check!(self.stride > keys.len());
+        // A record may have no payload, when no aggregate is read.
+        check!(self.stride >= self.first + keys.len());
         // SAFETY: checked above.
         let null = |row: usize| nulls.map_or(0, |nulls| unsafe { *nulls.get_unchecked(row) });
         let ahead = cfg!(target_arch = "x86_64") && self.slots.len() > CACHED_SLOTS;
