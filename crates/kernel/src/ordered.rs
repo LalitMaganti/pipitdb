@@ -9,6 +9,21 @@ pub(crate) const fn ordered(bits: i64) -> i64 {
     bits ^ ((bits >> 63).cast_unsigned() >> 1).cast_signed()
 }
 
+/// `value` as SQL engines like DuckDB compare doubles: -0 is 0, and every
+/// NaN is one NaN.
+#[inline]
+pub(crate) fn canonical(value: f64) -> f64 {
+    // Adding 0 turns -0 into 0.
+    if value.is_nan() { f64::NAN } else { value + 0.0 }
+}
+
+/// A double's place in the order `canonical` compares doubles in, where NaN
+/// is above every other number.
+#[inline]
+pub(crate) fn float_key(value: f64) -> i64 {
+    if value.is_nan() { i64::MAX } else { ordered(canonical(value).to_bits().cast_signed()) }
+}
+
 /// As `ordered` if `float`, and `bits` as they are if not. Takes whether
 /// they're a double's as a flag, so a loop over one type compiles to one
 /// without the other's work.
