@@ -75,8 +75,8 @@ pub const AGGREGATE: Rule = Rule {
     keyword: "aggregate",
     point: Point::Stage,
     items: &[
-        Item::ListUnless("group", Shared::Aliased),
-        Item::Clause(&["group", "by"], Shared::Aliased),
+        Item::ListUnless("group", Shared::Written),
+        Item::Clause(&["group", "by"], Shared::Written),
     ],
     compile: compile_aggregate,
 };
@@ -504,22 +504,6 @@ fn value_of(
     Ok(Named { name, column: (column) })
 }
 
-/// The name of `value` given `alias`, or, unnamed, its text as written, as
-/// `sum(a)` is named. A column's name is kept.
-fn written_name(
-    compiler: &mut Compiler<'_, '_>,
-    value: Node,
-    alias: Option<Node>,
-) -> Result<Option<Name>, Error> {
-    if alias.is_some() || value.tag() == Tag::Name {
-        return name_of(compiler, alias);
-    }
-    match compiler.written(value) {
-        Some(text) => Ok(Some(compiler.builder.names_mut().add(text)?)),
-        None => Ok(None),
-    }
-}
-
 /// `ORDER BY a, b + 1 DESC`: the rows sorted by `a`, then `b + 1`
 /// descending, stably. A key that's an expression is computed first, as an
 /// `EXTEND` before the stage would, but isn't in scope after it. A bare
@@ -589,7 +573,7 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
     let mut extension = compiler.builder.extend(rows, keys + aggregates)?;
     for i in 0..by.child_count() {
         let (key, alias) = unalias(compiler, compiler.child(by, i));
-        let name = written_name(compiler, key, alias)?;
+        let name = name_of(compiler, alias)?;
         let column = value_of(compiler, key, name, &mut extension)?;
         let grouped = compiler.builder.group_by(&mut grouping, column.column);
         grouped.map_err(|e| compiler.at(e, key))?;
@@ -612,32 +596,23 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
         if distinct {
             argument = compiler.child(argument, 0);
         }
-        // The alias names both the aggregate and an argument it computes.
-        let name = name_of(compiler, alias)?;
         let (function, input) = match argument.tag() {
             Tag::Star if function == Function::Count && !distinct => (Function::CountStar, None),
             Tag::Star => return Err(unsupported),
+            // The alias names both the aggregate and an argument it computes.
             _ => {
-                let argument_name = match name {
-                    Some(name) => Some(name),
-                    None => written_name(compiler, argument, None)?,
-                };
-                (
-                    function,
-                    Some(value_of(compiler, argument, argument_name, &mut extension)?.column),
-                )
+                let name = name_of(compiler, alias)?;
+                (function, Some(value_of(compiler, argument, name, &mut extension)?.column))
             }
         };
-        let name = if let Some(name) = name {
-            name
-        } else {
-            // Unnamed, it is named after its argument, as written.
-            // As it's written, its function's name as the registry spells it.
-            let Some(text) = compiler.written(item) else {
-                return Err(Error::new(ErrorCode::ExpectedName, span));
-            };
-            let call = at!(text, compiler.text(called).len()..);
-            compiler.builder.names_mut().add_parts(&[function_name, call])?
+        let name = match alias {
+            // Named as written, but its function as the registry spells it.
+            Some(alias) if alias.span().start == called.start => {
+                let call = at!(compiler.text(alias.span()), called.len as usize..);
+                compiler.builder.names_mut().add_parts(&[function_name, call])?
+            }
+            Some(alias) => compiler.add_name(alias.span())?,
+            None => return Err(Error::new(ErrorCode::ExpectedName, span)),
         };
         let column = compiler.builder.aggregate(&mut grouping, function, input, distinct);
         let column = column.map_err(|e| compiler.at(e, item))?;
@@ -744,11 +719,12 @@ mod tests {
         );
         assert_eq!(
             parse("FROM t |> AGGREGATE count(*), sum(x) group by a, b"),
-            "(Query (FROM t (List )) (AGGREGATE (List (Call count *) (Call sum x)) (List a b)))"
+            "(Query (FROM t (List )) (AGGREGATE (List (Named (Call count *) count(*)) \
+             (Named (Call sum x) sum(x))) (List a b)))"
         );
         assert_eq!(
             parse("FROM t |> AGGREGATE count(*)"),
-            "(Query (FROM t (List )) (AGGREGATE (List (Call count *)) (List )))"
+            "(Query (FROM t (List )) (AGGREGATE (List (Named (Call count *) count(*))) (List )))"
         );
         assert_eq!(
             parse("FROM t |> AGGREGATE count(*) AS n GROUP BY a AS k"),

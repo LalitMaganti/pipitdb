@@ -103,53 +103,12 @@ impl<'q, 'c> Compiler<'q, 'c> {
     }
 
     /// The text of a name, such as a table's or a column's: ASCII, or UTF-8
-    /// in double quotes, as the lexer checks.
+    /// in double quotes or written as an item, as the parser checks.
     pub fn text(&self, span: Span) -> &'q str {
         let start = span.start as usize;
         let bytes = at!(self.source, start..start + span.len as usize);
-        // SAFETY: the lexer checks a name is ASCII or, quoted, UTF-8.
+        // SAFETY: a name is ASCII or, quoted or written, checked UTF-8.
         unsafe { core::str::from_utf8_unchecked(bytes) }
-    }
-
-    /// The text `node`, an item of a stage's list, is written as, to name a
-    /// column after it, as `sum(a)` is: from its first leaf, and the
-    /// parentheses just before it, to its last leaf and the parentheses
-    /// that close. `None` for one with a `CASE`, which has no leaf for its
-    /// first and last words.
-    pub fn written(&self, node: Node) -> Option<&'q str> {
-        let (mut first, mut last) = (node, node);
-        while !first.is_leaf() {
-            first = self.node(first.first_child());
-        }
-        while !last.is_leaf() {
-            let children = match last.tag() {
-                Tag::Unary => 1,
-                Tag::Binary => 2,
-                Tag::Call | Tag::List => last.child_count(),
-                _ => return None,
-            };
-            last = self.node(last.first_child() + children - 1);
-        }
-        // An item follows a comma or a word, so parentheses just before its
-        // first leaf are its own.
-        let source = self.source;
-        let mut start = first.span().start as usize;
-        while start > 0 && *at!(source, start - 1) == b'(' {
-            start -= 1;
-        }
-        let mut end = (last.span().start + last.span().len) as usize;
-        let mut open = at!(source, start..end)
-            .iter()
-            .fold(0_i32, |open, &byte| open + i32::from(byte == b'(') - i32::from(byte == b')'));
-        while open > 0 && end < source.len() {
-            match *at!(source, end) {
-                b')' => open -= 1,
-                b' ' | b'\t' | b'\n' => {}
-                _ => break,
-            }
-            end += 1;
-        }
-        core::str::from_utf8(at!(source, start..end)).ok()
     }
 
     /// The bytes of `span`, such as a string literal's, which can hold any.
@@ -1233,9 +1192,10 @@ mod tests {
             names,
             [b"a + b".as_slice(), b"b", b"sum((a + 1) * 2)", b"count(DISTINCT a % 2)"]
         );
-        // A `CASE`'s first word is no leaf, so it isn't named after.
-        let case = "FROM t |> AGGREGATE count(*) GROUP BY CASE WHEN a > 1 THEN 1 ELSE 0 END";
-        assert_eq!(error(case).0, ErrorCode::ExpectedName);
+        // Comments and parentheses around it are its own; one after it isn't.
+        let case = "FROM t |> AGGREGATE COUNT(*) GROUP BY (CASE WHEN a > 1 THEN 1 ELSE 0 END) -- k";
+        let names: StdVec<_> = run(case).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, [b"(CASE WHEN a > 1 THEN 1 ELSE 0 END)".to_vec(), b"count(*)".to_vec()]);
         // A string key, shown as its length.
         let strings = run("FROM t |> AGGREGATE count(*) GROUP BY s");
         let s = (b"s".to_vec(), [4.0, 0.0].to_vec());
