@@ -29,8 +29,8 @@ pub fn is_null(compiler: &Compiler<'_, '_>, node: Node) -> bool {
     node.tag() == Tag::Name && same_word(compiler.text(node.span()).as_bytes(), b"null")
 }
 
-/// `a IN (1, 2)` or `a IN ('x', 'y')`: a list of integers, or of strings,
-/// all literals.
+/// `a IN (1, 2)`, `a IN (0.5, 2)` or `a IN ('x', 'y')`: a list of
+/// integers, of doubles if any is a decimal, or of strings, all literals.
 fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
     let operand = compile(compiler, compiler.node(node.first_child()), depth + 1)?;
     let list = compiler.node(node.first_child() + 1);
@@ -46,11 +46,14 @@ fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<
                 let value = integer(compiler, item, negative)?;
                 compiler.builder.list_int(&mut listed, value)
             }
+            Tag::Float => {
+                let value = double(compiler, item, negative)?;
+                compiler.builder.list_double(&mut listed, value)
+            }
             Tag::String if !negative => {
                 let value = unquoted(compiler, item)?;
                 compiler.builder.list_string(&mut listed, &value)
             }
-            Tag::Float => return Err(Error::unsupported(Unsupported::Decimal, item.span())),
             _ => return Err(Error::unsupported(Unsupported::Where, compiler.span(item))),
         };
         added.map_err(|error| Error::from(error).at(compiler.span(item)))?;

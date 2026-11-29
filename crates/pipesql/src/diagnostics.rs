@@ -214,7 +214,7 @@ fn unsupported(found: &str, detail: u16) -> (String, String) {
         ),
         what if what == Unsupported::Decimal as u16 => (
             "this decimal can't be read yet".into(),
-            "in an `IN` list, or with more digits than a double holds exactly".into(),
+            "it has more digits than a double holds exactly".into(),
         ),
         what if what == Unsupported::Limit as u16 => {
             ("`LIMIT` and `OFFSET` take an integer".into(), "not an integer".into())

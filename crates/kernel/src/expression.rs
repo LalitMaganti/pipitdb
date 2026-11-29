@@ -68,9 +68,10 @@ pub enum ExprOp {
     /// Whether `a` isn't null, as 0 or 1, never null.
     IsNotNull,
     /// Whether `a` is one of the `c` values from value `b` of the
-    /// expression's values, as 0 or 1: null if `a` is. They're integers, or
-    /// for a string `a`, ids of strings in the statement's literals; in an
-    /// `Expr`, its type says which.
+    /// expression's values, as 0 or 1: null if `a` is. They're integers,
+    /// the keys `float_key` gives doubles, or for a string `a`, ids of
+    /// strings in the statement's literals; in an `Expr`, its type says
+    /// which, and in a program, `int_value` is 1 for doubles.
     In,
     /// `a AND b`, of integers true where they aren't 0, as 0 or 1: null
     /// only where it's unknown, as SQL's is: `NULL AND 0` is 0.
@@ -252,7 +253,7 @@ fn prepare(
     let leaf = match step.op {
         ExprOp::Like => Leaf::Like { column, pattern: Id::raw(step.b) },
         ExprOp::In if operand() == DataType::String => Leaf::InStrings { column, start, len },
-        ExprOp::In if keyed => {
+        ExprOp::In if keyed && step.int_value == 0 => {
             // Each integer listed as the key of the double it equals.
             let Some(all) = &program.values else { failed!() };
             let mut keys = Buffer::allocate(env, len as usize * 8)?;
@@ -1006,6 +1007,11 @@ impl Exprs {
     }
 
     /// Adds a value of an `IN` list, and returns where it is.
+    /// The values from `start` on, to change.
+    pub(crate) fn values_from(&mut self, start: u32) -> &mut [i64] {
+        at_mut!(self.values, start as usize..)
+    }
+
     pub fn add_value(&mut self, value: i64) -> Result<u32, AllocError> {
         #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_EXPR_VALUES_MAX`")]
         let at = self.values.len() as u32;
@@ -1223,20 +1229,20 @@ impl Typer<'_> {
     /// integers, or strings.
     fn type_in(&mut self, node: &ExprStep) -> Result<(Option<DataType>, u32), Error> {
         let (a_type, a, _) = *at!(self.nodes, node.a as usize);
-        match a_type {
+        let doubles = node.data_type == DataType::Float64;
+        let a = match a_type {
             // `NULL IN (...)` is NULL.
-            None => Ok((None, 0)),
-            // A double is tested against integers as a comparison widens them.
-            Some(data_type)
-                if data_type == node.data_type
-                    || (data_type == DataType::Float64 && node.data_type == DataType::Int64) =>
-            {
-                let mut test = step(ExprOp::In, DataType::Int64, a, node.b);
-                test.c = node.c;
-                Ok((Some(DataType::Int64), self.add(test)?))
-            }
-            Some(_) => Err(Error::WrongType(TypeError::Kinds)),
-        }
+            None => return Ok((None, 0)),
+            Some(data_type) if data_type == node.data_type => a,
+            // A double is tested against integers as a comparison widens them,
+            // and an integer against doubles as one.
+            Some(DataType::Float64) if node.data_type == DataType::Int64 => a,
+            Some(DataType::Int64) if doubles => self.materialize(node.a, DataType::Float64)?,
+            Some(_) => return Err(Error::WrongType(TypeError::Kinds)),
+        };
+        let mut test = step(ExprOp::In, DataType::Int64, a, node.b);
+        (test.c, test.int_value) = (node.c, i64::from(doubles));
+        Ok((Some(DataType::Int64), self.add(test)?))
     }
 
     /// Whether computing `node`, one of `nodes`, of type `data_type`, can
