@@ -298,13 +298,15 @@ impl<'a> ParquetTable<'a> {
     }
 }
 
-/// Fails unless `file` has the columns `first` has.
+/// Fails unless `file` has the columns `first` has, by name and the type
+/// they're read as: whether they're required, or how wide their integers
+/// are, can differ, as each file's chunks are read by its own columns.
 fn check_same_columns(first: &ParquetFile, file: &ParquetFile) -> Result<(), Error> {
     let (a, b) = (first.columns(), file.columns());
     let same = a.len() == b.len()
-        && a.iter().zip(b).all(|(a, b)| {
-            (a.physical, a.optional) == (b.physical, b.optional) && first.name(a) == file.name(b)
-        });
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.data_type() == b.data_type() && first.name(a) == file.name(b));
     if same { Ok(()) } else { Err(Error::Unsupported) }
 }
 
@@ -645,6 +647,18 @@ mod tests {
         let env = Env::current();
         let opened = ParquetTable::open(env, &Uncompressed, &[&NULLS, &SMALL]);
         assert_eq!(opened.err(), Some(Error::Unsupported));
+    }
+
+    /// A required 32-bit `a` in one file and an optional 64-bit one, with a
+    /// null, in another are one column.
+    #[test]
+    fn files_can_differ_in_nullness_and_width() {
+        const REQUIRED: &[u8] = include_bytes!("../tests/data/required_int32.parquet");
+        const OPTIONAL: &[u8] = include_bytes!("../tests/data/optional_int64.parquet");
+        let env = Env::current();
+        let table = ParquetTable::open(env, &Uncompressed, &[&REQUIRED, &OPTIONAL]).unwrap();
+        assert!(table.column_nullable(0));
+        assert_eq!(scan(&table, &[0, 1]), (4, Vec::from([1, 2, 3, -1])));
     }
 
     /// 5000 rows: `a` is the row less 2500, a 32-bit integer; `u` 4e9 and
