@@ -212,6 +212,8 @@ const fn keyword_infix() -> [Option<(Operator, u8)>; KEYWORD_COUNT] {
     infix[Keyword::Like as usize] = Some((Operator::Like, COMPARISON));
     infix[Keyword::Is as usize] = Some((Operator::IsNull, COMPARISON));
     infix[Keyword::In as usize] = Some((Operator::In, COMPARISON));
+    // `x NOT IN (...)` and `x NOT LIKE p`.
+    infix[Keyword::Not as usize] = Some((Operator::Not, COMPARISON));
     infix
 }
 
@@ -331,6 +333,12 @@ impl Parser<'_> {
                     operand = match operator {
                         Operator::IsNull => self.is_null(operand)?,
                         Operator::In => self.in_list(operand)?,
+                        Operator::Not => {
+                            let not = self.negated_test()?;
+                            stack.push(Pending::Unary(Operator::Not), min_power, not)?;
+                            min_power = COMPARISON - 1;
+                            continue;
+                        }
                         _ => {
                             let token = self.advance()?;
                             stack.push(Pending::Binary(operator, operand), min_power, token)?;
@@ -372,6 +380,17 @@ impl Parser<'_> {
                 };
             }
         }
+    }
+
+    /// The `NOT` of `x NOT IN (...)` or `x NOT LIKE p`, which negates the
+    /// test after it: an error if there's none.
+    fn negated_test(&mut self) -> Result<Token, Error> {
+        let not = self.advance()?;
+        let tested = self.infix(self.current()).map(|(tested, _)| tested);
+        if !matches!(tested, Some(Operator::In | Operator::Like)) {
+            return Err(Error::new(ErrorCode::UnexpectedToken, self.current().span));
+        }
+        Ok(not)
     }
 
     /// `operand IN (1, -2, 'a')`, from the `IN`. The list holds literals
@@ -938,6 +957,16 @@ mod tests {
             parse("(a - b) - c * (d / 2.5) % e"),
             "(Subtract (Subtract a b) (Modulo (Multiply c (Divide d 2.5)) e))"
         );
+    }
+
+    /// `NOT` after an operand negates its `IN` or `LIKE`, binding tighter
+    /// than `AND`.
+    #[test]
+    fn parses_negated_tests() {
+        assert_eq!(parse("a NOT IN (1, 2)"), "(Not (In a (List 1 2)))");
+        assert_eq!(parse("a NOT LIKE 'x%' AND b"), "(And (Not (Like a 'x%')) b)");
+        assert_eq!(parse("a + 1 NOT LIKE c"), "(Not (Like (Add a 1) c))");
+        assert_eq!(error("a NOT b"), (ErrorCode::UnexpectedToken, 6));
     }
 
     #[test]
