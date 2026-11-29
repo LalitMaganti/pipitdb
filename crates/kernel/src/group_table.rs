@@ -14,6 +14,7 @@ use crate::env::Env;
 use crate::error::Error;
 use crate::flat_hash_map::prefetch;
 use crate::murmur_hash::{SEED, combine};
+use crate::ordered::canonical;
 use crate::row_batch::BATCH_ROWS_MAX;
 use crate::string_pool::{CACHED_SLOTS, Id, NO_NUMBER};
 
@@ -72,6 +73,9 @@ pub(crate) struct GroupTable {
     /// Bit `k` set if key `k` is a string, stored as its word in the run's
     /// pool: as in Perfetto, a null string is a key, not a null one.
     string_keys: u64,
+    /// Bit `k` set if key `k` is a double, stored as its `canonical` bits,
+    /// so -0 and 0 are one group, and every NaN another.
+    float_keys: u64,
     /// For each key, the last dictionary it came in, if it's a string key.
     dictionaries: SmallVec<Option<Interned>>,
     /// With a single key, a string, each string's group plus one, 0 until it
@@ -121,6 +125,7 @@ impl GroupTable {
             nullable,
             keys,
             string_keys,
+            float_keys: 0,
             dictionaries: SmallVec::fixed_from(env, (0..keys).map(|_| None))?,
             number_groups: SmallVec::new(env, 1 << 31)?,
             frozen: false,
@@ -163,7 +168,7 @@ impl GroupTable {
     /// Writes the group of each row `select` keeps of `columns`, all if it's
     /// empty, to `groups`, with `columns` as the key. New keys get new
     /// groups. Each column is flat, or a dictionary or a constant for a string
-    /// key, of strings for a string key, else of `Int64`s.
+    /// key, of strings for a string key, else of `Int64`s or `Float64`s.
     pub(crate) fn find_or_create(
         &mut self,
         context: &mut Context,
@@ -190,6 +195,10 @@ impl GroupTable {
             } else {
                 let nulls = if self.nullable >> k & 1 != 0 { Some(&mut nulls) } else { None };
                 load_key_words(context, column, select, count, k, copy, nulls)?;
+                if column.data_type() == DataType::Float64 {
+                    self.float_keys |= 1 << k;
+                    canonical_words(context, column, select, count, copy)?;
+                }
             }
         }
         let mut keys: [&[i64]; KEYS_MAX] = [&[]; KEYS_MAX];
@@ -468,8 +477,10 @@ impl GroupTable {
         if self.string_keys >> k & 1 != 0 {
             return write_strings(context, at!(values.as_slice::<i64>(), ..rows));
         }
+        let data_type =
+            if self.float_keys >> k & 1 != 0 { DataType::Float64 } else { DataType::Int64 };
         if !nulls {
-            return Ok(ColumnView::new(context, DataType::Int64, values, None)?);
+            return Ok(ColumnView::new(context, data_type, values, None)?);
         }
         let mut validity = context.small_buffer(BitSlice::<u8>::words_for(rows))?;
         let starts = range.clone().step_by(8);
@@ -479,7 +490,7 @@ impl GroupTable {
                 bits | u8::from(*at!(self.records.record(group), 0) >> k & 1 == 0) << i
             });
         }
-        Ok(ColumnView::new(context, DataType::Int64, values, Some(validity))?)
+        Ok(ColumnView::new(context, data_type, values, Some(validity))?)
     }
 }
 
@@ -608,6 +619,31 @@ pub(crate) fn write_strings(context: &mut Context, ids: &[i64]) -> Result<Column
     Ok(unsafe { ColumnView::strings_unchecked(context, words, stored, validity)? })
 }
 
+/// Makes `copy` the `count` rows that `select` keeps of `column`, a double
+/// key's, as `load_key_words` loads them, each made `canonical`.
+fn canonical_words(
+    context: &mut Context,
+    column: &ColumnView,
+    select: &[u16],
+    count: usize,
+    copy: &mut Option<Buffer>,
+) -> Result<(), Error> {
+    if copy.is_none() {
+        let mut words = context.values_buffer(count * 8)?;
+        let values = column.values().words();
+        for (i, out) in words.as_mut_slice::<i64>().iter_mut().enumerate().take(count) {
+            let row = if select.is_empty() { i } else { usize::from(*at!(select, i)) };
+            *out = *at!(values, row);
+        }
+        *copy = Some(words);
+    }
+    let Some(copy) = copy else { failed!() };
+    for word in at_mut!(copy.as_mut_slice::<i64>(), ..count) {
+        *word = canonical(f64::from_bits(word.cast_unsigned())).to_bits().cast_signed();
+    }
+    Ok(())
+}
+
 /// Loads `count` rows that `select` keeps of key column `column`, all if
 /// it's empty, as words: copied to `copy` unless every row is kept and none
 /// is null, and 0 where null. Sets bit `k` of each null row's word in
@@ -622,7 +658,7 @@ fn load_key_words(
     copy: &mut Option<Buffer>,
     nulls: Option<&mut Option<Buffer>>,
 ) -> Result<(), Error> {
-    let values = column.int64s();
+    let values = column.values().words();
     // A key that can't be null is read without its validity, if it has one.
     let (Some(validity), Some(nulls)) = (column.validity(), nulls) else {
         gathered(context, select, values, copy)?;
@@ -783,7 +819,27 @@ fn hash_rows(hashes: &mut [u64], keys: &[&[i64]], nulls: Option<&[u64]>) {
 
 #[cfg(test)]
 mod tests {
-    use super::slot_of;
+    use super::*;
+
+    /// Doubles group as filters compare them: -0 with 0, and every NaN as
+    /// one, and come back as doubles.
+    #[test]
+    fn groups_doubles_by_their_canonical_value() {
+        let env = Env::current();
+        let mut context = Context::new(env, None);
+        let other_nan = f64::from_bits(f64::NAN.to_bits() | 1);
+        let values = [0.0, -0.0, f64::NAN, other_nan, -f64::NAN, 1.5];
+        let mut buffer = Buffer::allocate(env, values.len() * 8).unwrap();
+        buffer.as_mut_slice::<f64>().copy_from_slice(&values);
+        let column = ColumnView::new(&mut context, DataType::Float64, buffer, None).unwrap();
+        let mut table = GroupTable::new(env, 1, 0, 0, 0).unwrap();
+        let mut groups = [0; 6];
+        table.find_or_create(&mut context, &[&column], &[], &mut groups).unwrap();
+        assert_eq!(groups, [0, 0, 1, 1, 1, 2]);
+        let keys = table.write_keys(&mut context, 0, 0..3).unwrap();
+        assert!(keys.data_type() == DataType::Float64);
+        assert!(keys.float64s()[1].is_nan());
+    }
 
     #[test]
     fn picks_a_slot_by_the_hashs_top_bits() {

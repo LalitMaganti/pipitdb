@@ -185,15 +185,9 @@ impl<'c> Op<'c> for AggregateOp {
 
     /// A row per group: its keys, then its aggregates. Groups are output in
     /// the order first seen, so if the input is sorted by the keys, the
-    /// output is too. Its keys must be `Int64` or strings, which are all the
-    /// hash aggregate groups by, and its aggregates' inputs of types their
-    /// functions read.
+    /// output is too. Its keys can be of any type, and its aggregates'
+    /// inputs must be of types their functions read.
     fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
-        for &key in self.keys.iter() {
-            if !matches!(c.input(0).type_of(key), DataType::Int64 | DataType::String) {
-                return Err(LowerError::WrongType(key));
-            }
-        }
         check!(self.keys.len() <= KEYS_MAX);
         // Answered, it has no input to check.
         if self.answer.is_none() {

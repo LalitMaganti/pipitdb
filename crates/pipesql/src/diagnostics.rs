@@ -235,10 +235,6 @@ fn unsupported(found: &str, detail: u16) -> (String, String) {
         what if what == Unsupported::OrderBy as u16 => {
             ("only columns can be sorted by yet".into(), "not a column".into())
         }
-        what if what == Unsupported::GroupKey as u16 => (
-            "only integers and strings can be grouped by yet".into(),
-            "not an integer or string".into(),
-        ),
         what if what == Unsupported::DoubleCondition as u16 => (
             "only comparisons and integers can be conditions yet".into(),
             "a double".into(),

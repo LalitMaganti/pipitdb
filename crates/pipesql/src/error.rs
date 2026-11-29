@@ -123,8 +123,6 @@ pub enum Unsupported {
     /// An aggregate of a column whose type it can't take, such as a string's
     /// sum.
     AggregateType = 7,
-    /// A key to group by that isn't an `Int64` or string.
-    GroupKey = 8,
     /// An `ORDER BY` key that isn't a column.
     OrderBy = 9,
     /// A join, which can't be run yet.
@@ -174,7 +172,6 @@ impl From<pipit_kernel::error::Error> for Error {
                 TypeError::DoubleCondition => {
                     return Error::unsupported(Unsupported::DoubleCondition, UNPLACED);
                 }
-                TypeError::GroupKey => return Error::unsupported(Unsupported::GroupKey, UNPLACED),
                 TypeError::Aggregated => {
                     return Error::unsupported(Unsupported::AggregateType, UNPLACED);
                 }

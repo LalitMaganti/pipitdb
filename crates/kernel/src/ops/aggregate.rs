@@ -61,9 +61,6 @@ pub trait Aggregate {
 
 impl Aggregate for Builder<'_> {
     fn group_by(&mut self, grouping: &mut Grouping, column: Column) -> Result<(), Error> {
-        if !matches!(self.column_type(column), DataType::Int64 | DataType::String) {
-            return Err(Error::WrongType(TypeError::GroupKey));
-        }
         Ok(grouping.keys.push(column.0)?)
     }
 
