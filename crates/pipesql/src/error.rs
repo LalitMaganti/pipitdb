@@ -117,7 +117,7 @@ pub enum Unsupported {
     /// An aggregate of a column whose type it can't take, such as a string's
     /// sum.
     AggregateType = 7,
-    /// An `ORDER BY` key that isn't a column.
+    /// An `ORDER BY` key that's a column's position.
     OrderBy = 9,
     /// A join, which can't be run yet.
     Join = 10,

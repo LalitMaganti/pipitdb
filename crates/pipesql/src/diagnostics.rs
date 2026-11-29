@@ -223,7 +223,7 @@ fn unsupported(found: &str, detail: u16) -> (String, String) {
             "a string column".into(),
         ),
         what if what == Unsupported::OrderBy as u16 => {
-            ("only columns can be sorted by yet".into(), "not a column".into())
+            ("a column's position can't be sorted by yet".into(), "name the column".into())
         }
         what if what == Unsupported::Join as u16 => {
             ("joins can't be run yet".into(), "a join".into())
