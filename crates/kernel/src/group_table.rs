@@ -640,7 +640,7 @@ fn canonical_words(
     }
     let Some(copy) = copy else { failed!() };
     for word in at_mut!(copy.as_mut_slice::<i64>(), ..count) {
-        *word = canonical(f64::from_bits(word.cast_unsigned())).to_bits().cast_signed();
+        *word = canonical(*word);
     }
     Ok(())
 }
