@@ -85,8 +85,7 @@ pub enum ExprOp {
     /// value `b`. Computes nothing itself.
     When,
     /// For each row, the value of the first of the `b` `When`s from step `a`
-    /// whose condition isn't null or zero, else `c`. Every step runs for
-    /// every row, so what only some rows use mustn't be able to fail.
+    /// whose condition isn't null or zero, else `c`.
     Case,
     /// An argument of the `Call` after it: its value `a`, of the type the
     /// function takes. Computes nothing itself.
@@ -158,7 +157,9 @@ pub struct ExprStep {
 ///
 /// Any null operand gives null. Division or remainder by zero gives null, as
 /// in SQLite. An integer overflow, which SQLite would answer with a double,
-/// fails the run.
+/// fails the run, at a row the batch keeps. Which steps run for which rows
+/// is unspecified, so one in a branch of a `Case` may fail for a row that
+/// doesn't take it.
 pub struct ExprProgram {
     /// Its steps, each reading only steps before it.
     pub steps: SmallVec<ExprStep>,
@@ -1082,15 +1083,14 @@ struct Typer<'t> {
     type_of: &'t dyn Fn(ColumnId) -> DataType,
     /// The rows the program reads, and its steps so far, if building one.
     build: Option<(&'t OutputProperties, &'t mut SmallVec<ExprStep>)>,
-    /// By node, its type, the register holding it, and whether computing it
-    /// can fail. A bare NULL has no type of its own: it takes the type of
-    /// whatever it meets. Until a node is typed, its flag says whether the
-    /// root reads it.
+    /// By node, its type, the register holding it, and whether the root
+    /// reads it. A bare NULL has no type of its own: it takes the type of
+    /// whatever it meets.
     nodes: &'t mut [Typed],
 }
 
-/// A node's type, the register holding it, and whether computing it can
-/// fail, as `Typer` finds them.
+/// A node's type, the register holding it, and whether the root reads it,
+/// as `Typer` finds them.
 type Typed = (Option<DataType>, u32, bool);
 
 impl Typer<'_> {
@@ -1103,8 +1103,7 @@ impl Typer<'_> {
         for (i, node) in nodes.iter().enumerate() {
             if at!(self.nodes, i).2 {
                 let (data_type, register) = self.type_node(nodes, node)?;
-                let fails = self.can_fail(nodes, node, data_type);
-                *at_mut!(self.nodes, i) = (data_type, register, fails);
+                *at_mut!(self.nodes, i) = (data_type, register, true);
             }
         }
         Ok(at!(self.nodes, nodes.len() - 1).0)
@@ -1245,33 +1244,9 @@ impl Typer<'_> {
         Ok((Some(DataType::Int64), self.add(test)?))
     }
 
-    /// Whether computing `node`, one of `nodes`, of type `data_type`, can
-    /// fail: only integer arithmetic can, or what reads it.
-    fn can_fail(&self, nodes: &[ExprStep], node: &ExprStep, data_type: Option<DataType>) -> bool {
-        let fails = |i: u32| at!(self.nodes, i as usize).2;
-        match node.op {
-            ExprOp::Add | ExprOp::Sub | ExprOp::Mul | ExprOp::Div | ExprOp::Mod
-                if data_type == Some(DataType::Int64) =>
-            {
-                true
-            }
-            // Only its first condition is computed for every row: a `PRESENT`
-            // one tests its value.
-            ExprOp::Case => {
-                let first = at!(nodes, node.a as usize);
-                fails(if first.a == PRESENT { first.b } else { first.a })
-            }
-            // Its `Case` reads what it does.
-            ExprOp::When => false,
-            _ => node.operands().into_iter().any(|(start, len)| (start..start + len).any(fails)),
-        }
-    }
-
     /// Types `node`, a `Case` of the `When`s from node `a`, one of `nodes`:
     /// its values and `ELSE` of one type, `NULL` going with any, and its
-    /// conditions numbers. Every step runs for every row, so only its first
-    /// condition, which every row is tested by, can fail: a `PRESENT` one
-    /// tests its value, as `coalesce`'s first argument.
+    /// conditions numbers.
     fn type_case(
         &mut self,
         nodes: &[ExprStep],
@@ -1280,17 +1255,10 @@ impl Typer<'_> {
         let whens = at!(nodes, node.a as usize..(node.a + node.b) as usize);
         check!(!whens.is_empty() && whens.iter().all(|when| when.op == ExprOp::When));
         let at = |i: u32| *at!(self.nodes, i as usize);
-        for (k, when) in whens.iter().enumerate() {
-            let tested = if when.a == PRESENT { when.b } else { when.a };
-            if (k > 0 && at(tested).2) || (tested != when.b && at(when.b).2) {
-                return Err(Error::WrongType(TypeError::SomeRows));
-            }
+        for when in whens {
             if when.a != PRESENT && at(when.a).0 == Some(DataType::String) {
                 return Err(Error::WrongType(TypeError::Condition));
             }
-        }
-        if at(node.c).2 {
-            return Err(Error::WrongType(TypeError::SomeRows));
         }
         let types = whens.iter().map(|when| at(when.b).0).chain([at(node.c).0]);
         let Some(data_type) = one_type(types)? else { return Ok((None, 0)) };

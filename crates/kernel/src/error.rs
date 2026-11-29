@@ -43,9 +43,6 @@ pub enum TypeError {
     Inexact,
     /// A string, not a number, on the left of `LIKE`.
     Strings,
-    /// Integer arithmetic in an argument of `coalesce`, or a branch of
-    /// `CASE`, which only some rows use, which could overflow on the others.
-    SomeRows,
     /// A number, not a string, as a condition of `CASE`, or an integer as
     /// an operand of `AND`, `OR` or `NOT`.
     Condition,

@@ -89,9 +89,6 @@ pub enum ErrorCode {
     ChoicesOfOneType = 34,
     /// A string as `iif`'s condition.
     NumberCondition = 35,
-    /// Integer arithmetic in an argument of `coalesce` or `iif` which only
-    /// some rows use, which could overflow on the others.
-    ArithmeticOnSomeRows = 36,
     /// An argument of a type its function doesn't take.
     ArgumentType = 37,
     /// An argument a function can't take, such as a pattern that isn't a
@@ -155,7 +152,6 @@ impl From<pipit_kernel::error::Error> for Error {
                 TypeError::Integers => ErrorCode::ExpectedInteger,
                 TypeError::Kinds => ErrorCode::ExpectedOneKind,
                 TypeError::Strings => ErrorCode::ExpectedString,
-                TypeError::SomeRows => ErrorCode::ArithmeticOnSomeRows,
                 TypeError::Condition => ErrorCode::NumberCondition,
                 TypeError::Choices => ErrorCode::ChoicesOfOneType,
                 TypeError::Arguments => ErrorCode::ArgumentType,

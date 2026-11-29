@@ -1029,13 +1029,26 @@ mod tests {
         assert_eq!(kept("FROM t |> SELECT '' AS x"), [0.0, 0.0]);
         let grouped = "FROM t |> EXTEND 'ab' AS k |> WHERE k = 'ab' |> AGGREGATE count(*) AS c GROUP BY k |> SELECT c";
         assert_eq!(kept(grouped), [2.0]);
-        // An integer overflow fails the query.
-        let catalog = catalog();
-        let query = b"FROM t |> SELECT -(-9223372036854775808) AS x";
-        let mut session = Session::new(Env::current());
-        let prepared = prepare(&session, &catalog, query);
-        let overflow = prepared.run(&mut session).unwrap().next().err();
-        assert_eq!(overflow, Some(pipit_kernel::error::Error::Overflow));
+    }
+
+    #[test]
+    fn computes_arithmetic_in_branches() {
+        // Integer arithmetic can be in any branch. An overflow fails the
+        // query, though which branches are computed for which rows is
+        // unspecified, so one may fail for a row that doesn't take it.
+        let fails = |query: &str| {
+            let catalog = catalog();
+            let mut session = Session::new(Env::current());
+            let prepared = prepare(&session, &catalog, query.as_bytes());
+            prepared.run(&mut session).unwrap().next().err()
+        };
+        let overflow = Some(pipit_kernel::error::Error::Overflow);
+        assert_eq!(fails("FROM t |> SELECT -(-9223372036854775808) AS x"), overflow);
+        assert_eq!(kept("FROM t |> SELECT iif(a > 1, b * 2, 0) AS y"), [0.0, 40.0]);
+        let second = "FROM t |> SELECT CASE WHEN a = 2 THEN 0 WHEN a + 1 > 2 THEN 1 END AS y";
+        assert_eq!(kept(second), [f64::NEG_INFINITY, 0.0]);
+        assert_eq!(kept("FROM t |> SELECT coalesce(a, a * 2) AS y"), [1.0, 2.0]);
+        assert_eq!(fails("FROM t |> SELECT iif(a > 1, a * 9223372036854775807, 0) AS y"), overflow);
     }
 
     /// Found by fuzzing: three keys and no aggregate read leave records with
@@ -1164,8 +1177,6 @@ mod tests {
         assert_eq!(error("FROM t |> SELECT iif(a, 1) AS y"), (ErrorCode::ArgumentCount, 17));
         assert_eq!(error("FROM t |> SELECT coalesce(a) AS y"), (ErrorCode::ArgumentCount, 17));
         assert_eq!(error("FROM t |> SELECT iif(s, 1, 0) AS y"), (ErrorCode::NumberCondition, 17));
-        let overflows = "FROM t |> SELECT iif(a > 1, b * 2, 0) AS y";
-        assert_eq!(error(overflows), (ErrorCode::ArithmeticOnSomeRows, 17));
         assert_eq!(error("FROM t |> SELECT upper(s) AS y"), (ErrorCode::UnknownFunction, 17));
         assert_eq!(error("FROM t |> SELECT half(s) AS y"), (ErrorCode::ArgumentType, 17));
         assert_eq!(error("FROM t |> SELECT half(a, b) AS y"), (ErrorCode::ArgumentCount, 17));

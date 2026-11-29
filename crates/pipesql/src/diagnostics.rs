@@ -77,7 +77,6 @@ fn describe(found: &str, error: &Error) -> Message {
         | ErrorCode::ArgumentCount
         | ErrorCode::ChoicesOfOneType
         | ErrorCode::NumberCondition
-        | ErrorCode::ArithmeticOnSomeRows
         | ErrorCode::ArgumentType
         | ErrorCode::InvalidArgument => expression(error.code),
         ErrorCode::UnknownTable
@@ -153,10 +152,6 @@ fn expression(code: ErrorCode) -> (String, String) {
         ErrorCode::NumberCondition => {
             ("`iif`'s condition needs a number".into(), "this is a string".into())
         }
-        ErrorCode::ArithmeticOnSomeRows => (
-            "integer arithmetic only some rows use could overflow on the others".into(),
-            "compute this before `coalesce` or `iif`, or as a double".into(),
-        ),
         ErrorCode::ArgumentType => {
             ("a function's argument is of a type it doesn't take".into(), "this call".into())
         }
