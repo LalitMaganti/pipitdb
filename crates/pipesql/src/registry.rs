@@ -58,6 +58,8 @@ pub enum Item {
 pub enum Shared {
     /// A name, as a `Name`.
     Name,
+    /// A column's name, or an alias's column's, as `t.x`: as one `Name`.
+    Column,
     /// What rows are read from: a table's or a `WITH` query's name, as a
     /// `Name`, or a query in parentheses, as a `Query`.
     Source,
@@ -66,7 +68,7 @@ pub enum Shared {
     /// An expression, then maybe `AS` and its name: a `Named` if there is
     /// one.
     Aliased,
-    /// A name, `AS`, and a new name for it, as a `Named`.
+    /// A column's name, `AS`, and a new name for it, as a `Named`.
     Renamed,
     /// A name, `=`, and an expression for it, as a `Named`.
     Assigned,

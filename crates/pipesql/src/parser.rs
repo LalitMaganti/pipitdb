@@ -787,6 +787,16 @@ impl Parser<'_> {
                 let token = self.expect(TokenKind::Identifier)?;
                 Ok(Node::leaf(Tag::Name, token.span))
             }
+            Shared::Column => {
+                let token = self.expect(TokenKind::Identifier)?;
+                let mut span = token.span;
+                if self.current().kind == TokenKind::Dot {
+                    self.advance()?;
+                    let column = self.expect(TokenKind::Identifier)?;
+                    span.len = column.span.start + column.span.len - span.start;
+                }
+                Ok(Node::leaf(Tag::Name, span))
+            }
             Shared::Source if self.current().kind == TokenKind::LeftParen => self.subquery(),
             Shared::Source => self.shared(Shared::Name),
             Shared::Expr => self.expression(),
@@ -806,11 +816,11 @@ impl Parser<'_> {
     /// an expression alone, if `Aliased` has no `AS`.
     fn named(&mut self, shared: Shared) -> Result<Node, Error> {
         let (expression, name) = if shared == Shared::Assigned {
-            let name = self.shared(Shared::Name)?;
+            let name = self.shared(Shared::Column)?;
             self.expect(TokenKind::Equal)?;
             (self.expression()?, name)
         } else {
-            let first = if shared == Shared::Aliased { Shared::Expr } else { Shared::Name };
+            let first = if shared == Shared::Aliased { Shared::Expr } else { Shared::Column };
             let expression = self.shared(first)?;
             if !self.at_word("as") {
                 if shared == Shared::Aliased {

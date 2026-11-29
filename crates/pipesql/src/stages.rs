@@ -46,7 +46,7 @@ pub const EXTEND: Rule = Rule {
 pub const DROP: Rule = Rule {
     keyword: "drop",
     point: Point::Stage,
-    items: &[Item::List(Shared::Name)],
+    items: &[Item::List(Shared::Column)],
     compile: compile_drop,
 };
 
@@ -391,8 +391,13 @@ fn compile_drop(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Erro
     for i in 0..list.child_count() {
         let name = listed_once(compiler, list, i, 0)?;
         let text = compiler.text(name.span()).as_bytes();
-        let kept =
-            |column: &Named| !same_word(compiler.builder.names().get(column.name).as_bytes(), text);
+        // A qualified name drops the one column it finds; a name alone,
+        // every column of that name.
+        let qualified = if text.contains(&b'.') { Some(compiler.find_column(name)?) } else { None };
+        let kept = |column: &Named| match qualified {
+            Some(found) => column.column != found.column || column.name != found.name,
+            None => !same_word(compiler.builder.names().get(column.name).as_bytes(), text),
+        };
         let before = scope.len();
         scope.retain(kept);
         if scope.len() == before {
@@ -434,9 +439,12 @@ fn change_in_place(
     let mut extension = compiler.builder.extend(rows, list.child_count() as usize)?;
     let target = u32::from(!renames);
     for i in 0..list.child_count() {
-        let found = compiler.find_column(listed_once(compiler, list, i, target)?)?;
-        let Some(at) = compiler.scope.iter().position(|column| column.name == found.name) else {
-            pipit_kernel::failed!()
+        let listed = listed_once(compiler, list, i, target)?;
+        let found = compiler.find_column(listed)?;
+        // An alias's column can have left scope since, as by a `DROP`.
+        let same = |column: &Named| (column.name, column.column) == (found.name, found.column);
+        let Some(at) = compiler.scope.iter().position(same) else {
+            return Err(Error::new(ErrorCode::UnknownColumn, listed.span()));
         };
         let item = compiler.child(list, i);
         let column = at_mut!(scope, at);
