@@ -234,7 +234,7 @@ fn unsupported(found: &str, detail: u16) -> (String, String) {
 
 fn token(kind: TokenKind) -> &'static str {
     match kind {
-        TokenKind::Identifier => "a name",
+        TokenKind::Identifier | TokenKind::Quoted => "a name",
         TokenKind::Integer => "an integer",
         TokenKind::Float => "a number",
         TokenKind::String => "a string",
