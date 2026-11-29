@@ -112,6 +112,47 @@ impl<'q, 'c> Compiler<'q, 'c> {
         unsafe { core::str::from_utf8_unchecked(bytes) }
     }
 
+    /// The text `node`, an item of a stage's list, is written as, to name a
+    /// column after it, as `sum(a)` is: from its first leaf, and the
+    /// parentheses just before it, to its last leaf and the parentheses
+    /// that close. `None` for one with a `CASE`, which has no leaf for its
+    /// first and last words.
+    pub fn written(&self, node: Node) -> Option<&'q str> {
+        let (mut first, mut last) = (node, node);
+        while !first.is_leaf() {
+            first = self.node(first.first_child());
+        }
+        while !last.is_leaf() {
+            let children = match last.tag() {
+                Tag::Unary => 1,
+                Tag::Binary => 2,
+                Tag::Call | Tag::List => last.child_count(),
+                _ => return None,
+            };
+            last = self.node(last.first_child() + children - 1);
+        }
+        // An item follows a comma or a word, so parentheses just before its
+        // first leaf are its own.
+        let source = self.source;
+        let mut start = first.span().start as usize;
+        while start > 0 && *at!(source, start - 1) == b'(' {
+            start -= 1;
+        }
+        let mut end = (last.span().start + last.span().len) as usize;
+        let mut open = at!(source, start..end)
+            .iter()
+            .fold(0_i32, |open, &byte| open + i32::from(byte == b'(') - i32::from(byte == b')'));
+        while open > 0 && end < source.len() {
+            match *at!(source, end) {
+                b')' => open -= 1,
+                b' ' | b'\t' | b'\n' => {}
+                _ => break,
+            }
+            end += 1;
+        }
+        core::str::from_utf8(at!(source, start..end)).ok()
+    }
+
     /// The bytes of `span`, such as a string literal's, which can hold any.
     pub fn bytes(&self, span: Span) -> &'q [u8] {
         let start = span.start as usize;
@@ -1137,6 +1178,20 @@ mod tests {
         );
         let doubles = run("FROM t |> AGGREGATE count(*) GROUP BY f");
         assert_eq!(doubles[0], (b"f".to_vec(), [0.5, 2.5].to_vec()));
+        // A computed key or argument is named as it's written.
+        let computed = run("FROM t |> AGGREGATE sum(a + 1) GROUP BY b * 2");
+        assert_eq!(computed[0], (b"b * 2".to_vec(), [20.0, 40.0].to_vec()));
+        assert_eq!(computed[1], (b"sum(a + 1)".to_vec(), [2.0, 3.0].to_vec()));
+        let nested =
+            run("FROM t |> AGGREGATE sum((a + 1) * 2), count(DISTINCT a % 2) GROUP BY a + b, b");
+        let names: StdVec<&[u8]> = nested.iter().map(|(name, _)| name.as_slice()).collect();
+        assert_eq!(
+            names,
+            [b"a + b".as_slice(), b"b", b"sum((a + 1) * 2)", b"count(DISTINCT a % 2)"]
+        );
+        // A `CASE`'s first word is no leaf, so it isn't named after.
+        let case = "FROM t |> AGGREGATE count(*) GROUP BY CASE WHEN a > 1 THEN 1 ELSE 0 END";
+        assert_eq!(error(case).0, ErrorCode::ExpectedName);
         // A string key, shown as its length.
         let strings = run("FROM t |> AGGREGATE count(*) GROUP BY s");
         let s = (b"s".to_vec(), [4.0, 0.0].to_vec());
@@ -1304,11 +1359,6 @@ mod tests {
         assert_eq!(error("FROM t |> ORDER BY 1"), (ErrorCode::Unsupported, 19));
         assert_eq!(error("FROM t |> AGGREGATE sum(s)"), (ErrorCode::Unsupported, 20));
         assert_eq!(error("FROM t |> AGGREGATE count(DISTINCT *)"), (ErrorCode::Unsupported, 20));
-        assert_eq!(error("FROM t |> AGGREGATE sum(a + 1)"), (ErrorCode::ExpectedName, 24));
-        assert_eq!(
-            error("FROM t |> AGGREGATE count(*) GROUP BY a + 1"),
-            (ErrorCode::ExpectedName, 38)
-        );
         assert_eq!(error("FROM t |> WHERE DISTINCT a"), (ErrorCode::ExpectedExpression, 16));
     }
 
