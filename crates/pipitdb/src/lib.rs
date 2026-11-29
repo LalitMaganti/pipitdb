@@ -181,6 +181,23 @@ mod tests {
         db
     }
 
+    /// Found by fuzzing: a scan nothing read a column of kept one anyway,
+    /// lazy, which a sort above a join met and held.
+    #[test]
+    #[cfg(feature = "parquet")]
+    fn sorts_what_reads_no_column_of_a_table() {
+        let file: &[u8] = include_bytes!("../../parquet/tests/data/small.parquet");
+        let mut db = database();
+        db.add_parquet("small", &[&file]).unwrap();
+        let query = "FROM small |> SELECT 'x' AS c |> CROSS JOIN ids |> ORDER BY id |> LIMIT 2";
+        let output = db.query(query, 1 << 26).unwrap();
+        let x = || Value::String(b"x".to_vec());
+        assert_eq!(
+            output.rows,
+            [[x(), Value::Int64(10), Value::Int64(1)], [x(), Value::Int64(10), Value::Int64(1)]]
+        );
+    }
+
     #[test]
     fn runs_queries() {
         let db = database();

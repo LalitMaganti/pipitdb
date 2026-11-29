@@ -686,7 +686,8 @@ mod tests {
     }
 
     /// `Ab` scanned with `output` as the plan's output, and pruned.
-    fn pruned(output: &[usize]) -> (usize, StdVec<i64>) {
+    /// The first batch's rows, its columns, and its first column's values.
+    fn pruned(output: &[usize]) -> (u32, usize, StdVec<i64>) {
         let env = Env::current();
         let table = DynScannable::new(env, AB).unwrap();
         let mut plan = LogicalPlan::new(env).unwrap();
@@ -714,15 +715,17 @@ mod tests {
         let mut execution = physical.start(query, &mut memory).unwrap();
         let mut batch = RowBatch::new();
         assert!(execution.next(&mut batch).unwrap());
-        (batch.column_count() as usize, batch.column(0).int64s().into())
+        let first =
+            if batch.column_count() == 0 { StdVec::new() } else { batch.column(0).int64s().into() };
+        (batch.row_count(), batch.column_count() as usize, first)
     }
 
     #[test]
     fn scans_only_needed_columns() {
-        assert_eq!(pruned(&[1]), (1, [10, 20].into()));
-        assert_eq!(pruned(&[1, 0]), (2, [1, 2].into()));
-        // A batch with no columns has no rows, so one is kept.
-        assert_eq!(pruned(&[]), (1, [1, 2].into()));
+        assert_eq!(pruned(&[1]), (2, 1, [10, 20].into()));
+        assert_eq!(pruned(&[1, 0]), (2, 2, [1, 2].into()));
+        // None: its batches still have their rows.
+        assert_eq!(pruned(&[]), (2, 0, StdVec::new()));
     }
 
     /// What a scan is given to skip by: its conditions' columns, and its
