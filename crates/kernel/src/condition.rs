@@ -157,11 +157,10 @@ fn kept(nodes: &[Node], listed: &[i64], node: u32) -> (Values, Option<bool>) {
         }
         Node::Leaf(Leaf::In { start, len, .. }) => {
             let list = at!(listed, start as usize..(start + len) as usize);
-            let (lo, hi) = (list.iter().min(), list.iter().max());
-            let values = match (lo, hi) {
-                (Some(&lo), Some(&hi)) => Values::Within(Range::between(lo, hi)),
-                _ => Values::None,
-            };
+            let (lo, hi) =
+                list.iter().fold((i64::MAX, i64::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            let values =
+                if lo <= hi { Values::Within(Range::between(lo, hi)) } else { Values::None };
             (values, None)
         }
         // No value that isn't null is null.

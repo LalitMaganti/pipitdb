@@ -10,7 +10,7 @@ use crate::containers::{Array, BitSlice};
 use core::cmp::Ordering;
 
 use crate::allocator::AllocError;
-use crate::column::{ColumnView, DataType, Form, Forms, Validity, Values};
+use crate::column::{ColumnView, DataType, Form, Forms};
 use crate::eight;
 use crate::env::Env;
 use crate::flat_hash_map::{FlatHashMap, Key};
@@ -41,6 +41,16 @@ impl Comparison {
             Comparison::GreaterEqual => order.is_ge(),
         }
     }
+    /// Whether it holds for `cell` against `string`, byte by byte. Equality
+    /// needn't order, so reads no string of another length.
+    pub(crate) fn holds_for(self, cell: &[u8], string: &[u8]) -> bool {
+        match self {
+            Comparison::Equal => cell == string,
+            Comparison::NotEqual => cell != string,
+            _ => self.holds(cell.cmp(string)),
+        }
+    }
+
     /// The comparison with its sides swapped.
     pub fn flipped(self) -> Comparison {
         match self {
@@ -118,10 +128,13 @@ pub(crate) fn keep_within(column: &ColumnView, range: Range, selection: &mut Sel
         return keep_sequence(column, range, selection);
     }
     let cells = column.values().int64s();
-    if eight::EIGHT_AT_A_TIME && matches!(column.form(), Form::Flat) && selection.is_prefix() {
+    let flat = matches!(column.form(), Form::Flat);
+    let validity = flat.then(|| column.validity()).flatten();
+    // Eight at a time, but where a slice's first row isn't a byte's first
+    // bit, which is rare.
+    let aligned = validity.is_none_or(|validity| validity.bits().1 == 0);
+    if eight::EIGHT_AT_A_TIME && flat && selection.is_prefix() && aligned {
         let cells = at!(cells, ..selection.len() as usize);
-        let validity = column.validity();
-        let valid = validity.map(crate::column::Validity::bits);
         // SAFETY: `keep_prefix` asks for eights below `len()`, which
         // `cells` has a cell for each of.
         let kept = |at| unsafe { eight::in_range(cells, at, range.lo, range.span) };
@@ -132,21 +145,16 @@ pub(crate) fn keep_within(column: &ColumnView, range: Range, selection: &mut Sel
                 validity.is_none_or(|validity| unsafe { validity.is_valid_unchecked(row as u32) });
             valid & range.contains(*at!(cells, row))
         };
-        let Some((bits, shift)) = valid else {
+        let Some(validity) = validity else {
             return selection.keep_prefix(kept, one);
         };
-        // Every row has a bit, so each eight's bits are in the bitmap: in
-        // one byte unless they start partway through one.
-        check!(bits.len() * 8 >= cells.len() + shift as usize);
+        let (bits, _) = validity.bits();
+        // Every row has a bit, so each eight's bits are a byte of the bitmap.
+        check!(bits.len() * 8 >= cells.len());
         // Each half kept and not null.
         let both = |(low, high): eight::Halves, valid: u8| (low & valid, high & valid >> 4);
-        if shift == 0 {
-            // SAFETY: as checked.
-            let valid = |at: usize| unsafe { *bits.get_unchecked(at / 8) };
-            return selection.keep_prefix(|at| both(kept(at), valid(at)), one);
-        }
         // SAFETY: as checked.
-        let valid = |at| unsafe { eight_valid(bits, shift, at) };
+        let valid = |at: usize| unsafe { *bits.get_unchecked(at / 8) };
         return selection.keep_prefix(|at| both(kept(at), valid(at)), one);
     }
     compare_form(column, cells, |cell| cell, range, selection);
@@ -285,30 +293,6 @@ fn sequence_in(
     keep(selection, move |row| kept(usize::from(row)));
 }
 
-/// Narrows `selection` to the rows of `column`, a string column that isn't a
-/// dictionary, whose string `listed` is true for if `want`, or false for if
-/// not. Null rows are dropped either way.
-pub fn is_in_strings(
-    column: &ColumnView,
-    listed: &dyn Fn(&[u8]) -> bool,
-    want: bool,
-    selection: &mut Selection,
-) {
-    keep_strings(column, &|cell| listed(cell) == want, selection);
-}
-
-/// Sets the bit of each of a dictionary's entries, `values`, that `listed`
-/// is `want` for, as `is_in_strings` keeps rows.
-pub fn in_strings_bits(
-    values: Values<'_>,
-    listed: &dyn Fn(&[u8]) -> bool,
-    want: bool,
-    bits: &mut [u64],
-) {
-    let entries = values.strings();
-    set(bits, values, |e| listed(entries.get(e as usize)) == want);
-}
-
 /// Narrows `selection` to the rows where `column <comparison> string`, a
 /// string column compared byte by byte.
 pub fn compare_string(
@@ -319,7 +303,7 @@ pub fn compare_string(
 ) {
     let equality = matches!(comparison, Comparison::Equal | Comparison::NotEqual);
     if !equality || !matches!(column.form(), Form::Flat) {
-        let holds = |cell: &[u8]| comparison.holds(cell.cmp(string));
+        let holds = |cell: &[u8]| comparison.holds_for(cell, string);
         return keep_strings(column, &holds, selection);
     }
     check_covers(column, selection);
@@ -339,21 +323,11 @@ pub fn compare_string(
     });
 }
 
-/// Narrows `selection` to the rows where `column LIKE pattern` is `want`.
-/// Null rows are dropped either way.
-pub fn like(column: &ColumnView, pattern: &[u8], want: bool, selection: &mut Selection) {
-    if let Some(needle) = crate::like::contained(pattern) {
-        let contains = crate::like::Contains::new(column.values().strings().bytes(), needle);
-        return keep_strings(column, &|cell| contains.within(cell) == want, selection);
-    }
-    keep_strings(column, &|cell| crate::like::like(cell, pattern) == want, selection);
-}
-
 /// Narrows `selection` to the rows of `column`, a string column that isn't a
 /// dictionary, whose string `holds` is true for. One loop for every such
 /// test, so it isn't copied.
 #[inline(never)]
-fn keep_strings(column: &ColumnView, holds: &dyn Fn(&[u8]) -> bool, selection: &mut Selection) {
+pub fn keep_strings(column: &ColumnView, holds: &dyn Fn(&[u8]) -> bool, selection: &mut Selection) {
     check_covers(column, selection);
     check!(column.data_type() == DataType::String);
     let strings = column.values().strings();
@@ -371,11 +345,16 @@ fn keep_strings(column: &ColumnView, holds: &dyn Fn(&[u8]) -> bool, selection: &
     retain_valid(column, selection, |row| holds(strings.get(usize::from(row))));
 }
 
-/// Sets the bit of each of a dictionary's entries, `values`, where
-/// `entry LIKE pattern` is `want`, as `like` keeps rows.
-pub fn like_bits(values: Values<'_>, pattern: &[u8], want: bool, bits: &mut [u64]) {
-    let strings = values.strings();
-    set(bits, values, |e| crate::like::like(strings.get(e as usize), pattern) == want);
+/// What `Entries::find` sets an entry's bit for.
+#[derive(Clone, Copy)]
+pub enum EntryTest<'a> {
+    /// Being null if wanted, or else not.
+    Null,
+    /// Not being null, and the function being true for its string.
+    String(&'a dyn Fn(&[u8]) -> bool),
+    /// Not being null, and its string comparing so with this one: the
+    /// commonest test, made without a call.
+    Compare(Comparison, &'a [u8]),
 }
 
 /// Which entries of a dictionary a condition is `want` for, a bit for each:
@@ -398,21 +377,35 @@ pub struct Entries {
 }
 
 impl Entries {
-    /// Finds the bits for `column`'s dictionary and `want`, set by `set` for
-    /// its entries, unless found already.
+    /// Finds the bits for `column`'s dictionary and `want`, set by `test`,
+    /// unless found already.
     pub fn find(
         &mut self,
         env: &Env,
         column: &ColumnView,
         want: bool,
-        set: &dyn Fn(Values<'_>, &mut [u64]),
+        test: EntryTest<'_>,
     ) -> Result<&Self, AllocError> {
         let found = self.want == want
             && self.dictionary.as_ref().is_some_and(|dictionary| dictionary.shares_values(column));
         if !found {
             let values = column.values();
-            let mut bits = Array::zeroed(env, BitSlice::<u64>::words_for(values.len() as usize))?;
-            set(values, &mut bits);
+            let mut bits: Array<u64> =
+                Array::zeroed(env, BitSlice::<u64>::words_for(values.len() as usize))?;
+            let strings = (!matches!(test, EntryTest::Null)).then(|| values.strings());
+            for e in 0..values.len() {
+                let null = values.is_null(e);
+                let passes = match (test, strings) {
+                    (EntryTest::String(holds), Some(strings)) => {
+                        !null && holds(strings.get(e as usize))
+                    }
+                    (EntryTest::Compare(comparison, string), Some(strings)) => {
+                        !null && comparison.holds_for(strings.get(e as usize), string)
+                    }
+                    _ => null == want,
+                };
+                BitSlice::of_mut(&mut bits).set_if(e as usize, passes);
+            }
             self.matched = BitSlice::of(&bits).count_ones();
             if self.matched == 1 {
                 for (word, &set) in (0..).zip(bits.iter()) {
@@ -424,35 +417,6 @@ impl Entries {
             (self.dictionary, self.want, self.bits) = (Some(column.clone()), want, Some(bits));
         }
         Ok(self)
-    }
-}
-
-/// Sets the bit of each of a dictionary's entries, `values`, where
-/// `entry <comparison> string`, as `compare_string` keeps rows.
-pub fn compare_string_bits(
-    values: Values<'_>,
-    comparison: Comparison,
-    string: &[u8],
-    bits: &mut [u64],
-) {
-    let strings = values.strings();
-    set(bits, values, |e| comparison.holds(strings.get(e as usize).cmp(string)));
-}
-
-/// Sets the bit of each of a dictionary's entries, `values`, that is null if
-/// `nulls`, or else isn't, as `is_null` keeps rows.
-pub fn null_bits(values: Values<'_>, nulls: bool, bits: &mut [u64]) {
-    for e in 0..values.len() {
-        BitSlice::of_mut(&mut *bits).set_if(e as usize, values.is_null(e) == nulls);
-    }
-}
-
-/// Sets bit `e` of `bits` for each entry `e` of `values` that isn't null and
-/// that `test` is true for: a null's value isn't read.
-fn set(bits: &mut [u64], values: Values<'_>, test: impl Fn(u32) -> bool) {
-    for e in 0..values.len() {
-        let passes = !values.is_null(e) && test(e);
-        BitSlice::of_mut(&mut *bits).set_if(e as usize, passes);
     }
 }
 
@@ -550,17 +514,10 @@ pub fn is_null(column: &ColumnView, nulls: bool, selection: &mut Selection) {
         // A sequence has no nulls.
         Form::Sequence(_) if nulls => return drop_all(selection),
         Form::Sequence(_) => return,
-        // Tested by entry: see `filter::null_bits`.
+        // Tested by entry: see `Entries::find`.
         Form::Dictionary(_) => failed!(),
     }
-    match column.validity() {
-        // No row is null.
-        None if nulls => drop_all(selection),
-        None => {}
-        Some(validity) => {
-            keep_valid(validity, nulls, selection);
-        }
-    }
+    keep_valid(column, nulls, selection);
 }
 
 /// The keys `lo` to `lo + span`, wrapping from `i64::MAX` to `i64::MIN`, so
@@ -598,20 +555,6 @@ impl Range {
     }
 }
 
-/// Which of the eight rows from `at` aren't null, as the bits of a byte, from
-/// a bitmap whose first row is bit `shift`, above 0, of its first byte.
-///
-/// # Safety
-///
-/// `bits` must have a byte at `at / 8 + 1`.
-unsafe fn eight_valid(bits: &[u8], shift: u32, at: usize) -> u8 {
-    // SAFETY: as the caller promises.
-    let (low, high) = unsafe { (*bits.get_unchecked(at / 8), *bits.get_unchecked(at / 8 + 1)) };
-    #[expect(clippy::cast_possible_truncation, reason = "8 bits")]
-    let eight = ((u16::from(low) | u16::from(high) << 8) >> shift) as u8;
-    eight
-}
-
 /// `compare` for `cells`, the values of `column`, whose keys are `key`.
 fn compare_cells<T: Copy>(
     column: &ColumnView,
@@ -629,21 +572,25 @@ fn compare_cells<T: Copy>(
 /// As `retain`, but first drops the null rows of `column`, in one loop
 /// every test shares, so `test` reads only rows that aren't null.
 fn retain_valid(column: &ColumnView, selection: &mut Selection, test: impl FnMut(u16) -> bool) {
-    if let Some(validity) = column.validity() {
-        keep_valid(validity, false, selection);
-    }
+    keep_valid(column, false, selection);
     keep(selection, test);
 }
 
-/// Narrows `selection` to the rows `validity` says are null if `nulls`, or
-/// else to the others. One loop for every test that drops null rows.
+/// Narrows `selection` to the null rows of `column`, a flat column, if
+/// `nulls`, or else to the others. One loop for every test that drops null
+/// rows.
 #[inline(never)]
-fn keep_valid(validity: Validity<'_>, nulls: bool, selection: &mut Selection) {
-    selection.retain(|row| {
-        // SAFETY: callers check with `check_covers` first.
-        let valid = unsafe { validity.is_valid_unchecked(u32::from(row)) };
-        valid != nulls
-    });
+fn keep_valid(column: &ColumnView, nulls: bool, selection: &mut Selection) {
+    match column.validity() {
+        // No row is null.
+        None if nulls => drop_all(selection),
+        None => {}
+        Some(validity) => selection.retain(|row| {
+            // SAFETY: callers check with `check_covers` first.
+            let valid = unsafe { validity.is_valid_unchecked(u32::from(row)) };
+            valid != nulls
+        }),
+    }
 }
 
 /// Drops every row.

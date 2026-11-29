@@ -98,41 +98,40 @@ fn starts_with(text: &[u8], segment: &[u8]) -> bool {
 }
 
 /// Where `segment` first starts in `text`, its `_`s matching any byte. A
-/// segment of more than one byte, with neither its first nor its last a `_`,
-/// is looked for where both its first and last bytes are, 32 places at a
-/// time, so a common first byte alone doesn't stop the search at each.
+/// segment with neither its first nor its last byte a `_` is looked for
+/// where both are, 32 places at a time, so a common first byte alone
+/// doesn't stop the search at each.
 fn find(text: &[u8], segment: &[u8]) -> Option<usize> {
     let starts = text.len().checked_sub(segment.len())?;
-    let Some(&first) = segment.first().filter(|&&first| first != b'_') else {
-        return (0..=starts).find(|&at| starts_with(at!(text, at..), segment));
+    let (Some(&first), Some(&last)) = (segment.first(), segment.last()) else {
+        return Some(0);
     };
+    if first == b'_' || last == b'_' {
+        return (0..=starts).find(|&at| starts_with(at!(text, at..), segment));
+    }
+    let gap = segment.len() - 1;
     let mut at = 0;
-    if let [_, .., last] = *segment
-        && last != b'_'
-    {
-        let gap = segment.len() - 1;
-        // Where a block's last byte, `gap` on, is still in `text`.
-        let blocks_end = text.len().saturating_sub(gap + 31);
-        while at < blocks_end {
-            // SAFETY: `at + gap + 32` is at most `text.len()`, so both
-            // blocks are in it.
-            let (firsts, lasts) = unsafe {
-                let block = |at: usize| &*text.as_ptr().add(at).cast::<[u8; 32]>();
-                (block(at), block(at + gap))
-            };
-            let mut found = block::pairs(firsts, lasts, first, last);
-            while found != 0 {
-                let candidate = at + found.trailing_zeros() as usize;
-                if starts_with(at!(text, candidate..), segment) {
-                    return Some(candidate);
-                }
-                found &= found - 1;
+    // Where a block's last byte, `gap` on, is still in `text`.
+    let blocks_end = text.len().saturating_sub(gap + 31);
+    while at < blocks_end {
+        // SAFETY: `at + gap + 32` is at most `text.len()`, so both blocks
+        // are in it.
+        let (firsts, lasts) = unsafe {
+            let block = |at: usize| &*text.as_ptr().add(at).cast::<[u8; 32]>();
+            (block(at), block(at + gap))
+        };
+        let mut found = block::pairs(firsts, lasts, first, last);
+        while found != 0 {
+            let candidate = at + found.trailing_zeros() as usize;
+            if starts_with(at!(text, candidate..), segment) {
+                return Some(candidate);
             }
-            at += 32;
+            found &= found - 1;
         }
+        at += 32;
     }
     while at <= starts {
-        at += find_byte(at!(text, at..=starts), first)?;
+        at += at!(text, at..=starts).iter().position(|&byte| byte == first)?;
         if starts_with(at!(text, at..), segment) {
             return Some(at);
         }
@@ -141,51 +140,11 @@ fn find(text: &[u8], segment: &[u8]) -> Option<usize> {
     None
 }
 
-/// Where `byte` first is in `text`. Blocks of 32 bytes without it are skipped
-/// whole.
-fn find_byte(text: &[u8], byte: u8) -> Option<usize> {
-    let mut at = 0;
-    while let Some(block) = text.get(at..at + 32).and_then(<[u8]>::first_chunk::<32>) {
-        if block::holds(block, byte) {
-            break;
-        }
-        at += 32;
-    }
-    at!(text, at..).iter().position(|&b| b == byte).map(|found| at + found)
-}
-
-/// Whether a block of 32 bytes holds a byte, compared with every byte at once
-/// with each target's vector instructions. Left to itself, the compiler
-/// vectorizes the comparison or not depending on what it's inlined into.
+/// Which places of a block of 32 bytes hold a pair of bytes, compared with
+/// every byte at once with each target's vector instructions. Left to
+/// itself, the compiler vectorizes the comparison or not depending on what
+/// it's inlined into.
 mod block {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    #[inline]
-    pub(super) fn holds(block: &[u8; 32], byte: u8) -> bool {
-        use core::arch::x86_64::{
-            __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_testz_si256,
-        };
-        // SAFETY: the build has AVX2, and the load reads `block`'s 32 bytes.
-        unsafe {
-            #[expect(clippy::cast_ptr_alignment, reason = "an unaligned load")]
-            let bytes = _mm256_loadu_si256(block.as_ptr().cast::<__m256i>());
-            let equal = _mm256_cmpeq_epi8(bytes, _mm256_set1_epi8(byte.cast_signed()));
-            _mm256_testz_si256(equal, equal) == 0
-        }
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    #[inline]
-    pub(super) fn holds(block: &[u8; 32], byte: u8) -> bool {
-        use core::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
-        // SAFETY: NEON is part of aarch64, and the loads read `block`'s 32
-        // bytes.
-        unsafe {
-            let byte = vdupq_n_u8(byte);
-            let half = |at: usize| vceqq_u8(vld1q_u8(block.as_ptr().add(at)), byte);
-            vmaxvq_u8(vorrq_u8(half(0), half(16))) != 0
-        }
-    }
-
     /// Which of 32 places hold `first`, and `last` the same distance on,
     /// in `firsts` and `lasts`: a bit each.
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -213,19 +172,6 @@ mod block {
     pub(super) fn pairs(firsts: &[u8; 32], lasts: &[u8; 32], first: u8, last: u8) -> u32 {
         let places = firsts.iter().zip(lasts).enumerate();
         places.fold(0, |found, (i, (&a, &b))| found | u32::from(a == first && b == last) << i)
-    }
-
-    /// Anywhere else: a fold the compiler can vectorize, as it can't a loop
-    /// that stops at a match. On wasm, explicit vectors made the build
-    /// bigger, with no benchmark there to show a gain.
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "avx2"),
-        all(target_arch = "aarch64", target_feature = "neon"),
-    )))]
-    #[inline]
-    #[expect(clippy::needless_bitwise_bool, reason = "`||` would stop it vectorizing")]
-    pub(super) fn holds(block: &[u8; 32], byte: u8) -> bool {
-        block.iter().fold(false, |found, &b| found | (b == byte))
     }
 }
 
@@ -267,6 +213,8 @@ mod tests {
             ("______________________________google____________________________", "%google%", true),
             ("_______________________________________________________goxgle__", "%go_gle%", true),
             ("_______________________________________________________googlx__", "%googl_%", true),
+            ("_______________________________________________________xoogle__", "%_oogle%", true),
+            ("________________________________________________________________", "%_x%", false),
         ];
         for &(text, pattern, expected) in cases {
             assert_eq!(
