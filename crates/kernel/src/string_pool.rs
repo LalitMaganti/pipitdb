@@ -21,12 +21,14 @@ const LARGE_STRING_FLAG_MASK: u32 = 1 << 31;
 const BLOCK_OFFSET_MASK: u32 = (1 << BLOCK_OFFSET_BITS) - 1;
 const BLOCK_INDEX_MASK: u32 = !LARGE_STRING_FLAG_MASK & !BLOCK_OFFSET_MASK;
 
-/// A block's allocation, its buffer's header and its strings: 2 MB, so on
-/// Linux it's aligned to a huge page, which holds it.
+/// The most a block's allocation takes, its buffer's header and its
+/// strings: 2 MB, so on Linux it's aligned to a huge page, which holds it.
 const BLOCK_BYTES: usize = BLOCK_OFFSET_MASK as usize + 1;
 
-/// How many bytes of strings a block holds.
-const BLOCK_CAPACITY: usize = BLOCK_BYTES - HEADER_BYTES;
+/// What the first block's allocation takes. Each next one takes twice the
+/// last's, up to `BLOCK_BYTES`, so a pool of a few strings costs a few KB
+/// of the budget, not 2 MB.
+const FIRST_BLOCK_BYTES: usize = 4096;
 
 const BLOCKS_MAX: usize = 1 << BLOCK_INDEX_BITS;
 
@@ -128,8 +130,8 @@ pub struct StringPool {
 /// Where a pool's strings are, apart from its index, so a string can be
 /// stored while its slot in the index is held.
 struct Store {
-    /// The blocks, of `BLOCK_CAPACITY` each, written up to `block_end` in
-    /// the last.
+    /// The blocks, each twice as big as the one before up to `BLOCK_BYTES`,
+    /// written up to `block_end` in the last.
     blocks: SmallVec<Buffer>,
     /// How many bytes of the last block are written.
     block_end: usize,
@@ -162,7 +164,7 @@ impl StringPool {
             block_end: 0,
             large_strings: SmallVec::new(env, 1 << 31)?,
         };
-        store.add_block(env)?;
+        store.add_block(env, 0)?;
         // The null string's slot, so no string's id is 0.
         store.insert_in_current_block(&[]);
         Ok(StringPool { store, string_index: FlatHashMap::new(env, INDEX_CAPACITY)? })
@@ -327,11 +329,19 @@ impl Store {
         at!(block, start..start + u32::from_ne_bytes(*size) as usize)
     }
 
+    /// Adds a block of room for at least `bytes`, which must fit in the
+    /// biggest.
     #[inline(never)]
-    fn add_block(&mut self, env: &Env) -> Result<(), AllocError> {
+    fn add_block(&mut self, env: &Env, bytes: usize) -> Result<(), AllocError> {
+        let last = self.blocks.last().map_or(0, |block| block.size_bytes() + HEADER_BYTES);
+        let mut size = (2 * last).clamp(FIRST_BLOCK_BYTES, BLOCK_BYTES);
+        while size - HEADER_BYTES < bytes {
+            size *= 2;
+        }
+        check!(size <= BLOCK_BYTES);
         // SAFETY: a block's bytes are read only below `block_end`, which
         // `insert_in_current_block` writes up to.
-        let block = unsafe { Buffer::allocate_uninit(env, MemoryKind::Base, BLOCK_CAPACITY) };
+        let block = unsafe { Buffer::allocate_uninit(env, MemoryKind::Base, size - HEADER_BYTES) };
         self.blocks.push(block?)?;
         self.block_end = 0;
         Ok(())
@@ -341,8 +351,10 @@ impl Store {
         if str.len() >= LARGE_STRING_BYTES_MIN {
             return self.insert_large_string(env, str);
         }
-        if self.block_end + str.len() + METADATA_BYTES > BLOCK_CAPACITY {
-            self.add_block(env)?;
+        let bytes = str.len() + METADATA_BYTES;
+        let Some(block) = self.blocks.last() else { failed!() };
+        if self.block_end + bytes > block.size_bytes() {
+            self.add_block(env, bytes)?;
         }
         Ok(Id::block_string(self.blocks.len() - 1, self.insert_in_current_block(str)))
     }
@@ -448,6 +460,16 @@ mod tests {
         assert_eq!(pool.size(), one_at_a_time.size());
     }
 
+    /// A pool of a few strings takes a block of a few KB, not 2 MB, so it
+    /// fits a budget smaller than one.
+    #[test]
+    fn starts_with_a_small_block() {
+        let limited = Env::new(crate::env::Memory::new(Heap, 1 << 20)).unwrap();
+        let mut pool = StringPool::new(&limited).unwrap();
+        let id = pool.intern_string(&limited, Some(b"kept")).unwrap();
+        assert_eq!(pool.get(id), Some(&b"kept"[..]));
+    }
+
     #[test]
     fn fails_past_its_allocator() {
         let limited = Env::new(crate::env::Memory::new(Heap, BLOCK_BYTES + (1 << 20))).unwrap();
@@ -456,7 +478,8 @@ mod tests {
         let ids: Vec<_> = (0..4_u8)
             .map(|i| pool.intern_string(&limited, Some(&[&long[..], &[i]].concat())))
             .collect();
-        assert!(ids[..3].iter().all(Result::is_ok));
-        assert!(ids[3].is_err());
+        // A block of 1 MB holds the first, and the second needs 2 MB more.
+        assert!(ids[0].is_ok());
+        assert!(ids[1].is_err());
     }
 }
