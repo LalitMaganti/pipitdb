@@ -1,0 +1,25 @@
+[package]
+name = "pipitdb"
+description = "pipitdb to embed: name tables, run PipeSQL over them, read the rows."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pipitdb-kernel = { path = "../kernel" }
+pipitdb-parquet = { path = "../parquet", optional = true }
+pipitdb-parquet-full = { path = "../parquet-full", optional = true }
+pipitdb-pipesql = { path = "../pipesql", features = ["string-functions"] }
+
+[features]
+default = ["parquet"]
+# Tables of Parquet files, with the codecs they're compressed with.
+parquet = ["dep:pipitdb-parquet", "dep:pipitdb-parquet-full"]
+
+[dev-dependencies]
+pipitdb-kernel = { path = "../kernel", features = ["std"] }
+
+[lints]
+workspace = true
