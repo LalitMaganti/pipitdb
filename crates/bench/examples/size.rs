@@ -22,9 +22,15 @@ use pipit_pipesql::compile::compile;
 use pipit_pipesql::registry::Registry;
 use pipit_pipesql::stages::{AGGREGATION, JOINS, RELATIONAL};
 
-/// Every stage and function PipeSQL comes with, but those behind features.
-static REGISTRY: Registry =
-    Registry::new(&[RELATIONAL, AGGREGATION, JOINS]).with_functions(&[CHOICES]);
+/// Every stage and function PipeSQL comes with, but those behind features,
+/// and the math and date functions if their features are on.
+static REGISTRY: Registry = Registry::new(&[RELATIONAL, AGGREGATION, JOINS]).with_functions(&[
+    CHOICES,
+    #[cfg(feature = "math")]
+    pipit_math::MATH_FUNCTIONS,
+    #[cfg(feature = "dates")]
+    pipit_dates::DATE_FUNCTIONS,
+]);
 
 /// A table a query can read: its name, and its Parquet file.
 #[repr(C)]
