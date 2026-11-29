@@ -249,4 +249,87 @@ mod tests {
             assert_eq!(contains.within(&bytes[range.clone()]), expected, "{range:?}");
         }
     }
+
+    /// Whether `text` matches `pattern`, by dynamic programming.
+    fn naive(text: &[u8], pattern: &[u8]) -> bool {
+        let mut row = alloc::vec![false; text.len() + 1];
+        row[0] = true;
+        for &want in pattern {
+            let mut next = alloc::vec![false; text.len() + 1];
+            if want == b'%' {
+                let mut any = false;
+                for (n, &r) in next.iter_mut().zip(&row) {
+                    any |= r;
+                    *n = any;
+                }
+            } else {
+                for (j, &byte) in text.iter().enumerate() {
+                    next[j + 1] = row[j] && (want == b'_' || want == byte);
+                }
+            }
+            row = next;
+        }
+        row[text.len()]
+    }
+
+    #[test]
+    fn matches_as_naive_does() {
+        // Bytes that are common, `%`, `_`, `\`, and UTF-8's lead and continuation bytes.
+        const BYTES: &[u8] = b"ggoole._%\\\x00\x80\xc3\xa9\xff";
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as usize % n
+        };
+        let rounds = option_env!("LIKE_ROUNDS").map_or(2_000, |n| n.parse().unwrap());
+        for _ in 0..rounds {
+            let segment: alloc::vec::Vec<u8> =
+                (0..=next(40)).map(|_| BYTES[next(BYTES.len())]).collect();
+            let plain: alloc::vec::Vec<u8> =
+                segment.iter().map(|&b| if b == b'%' || b == b'_' { b'g' } else { b }).collect();
+            let mut bytes = alloc::vec::Vec::new();
+            let mut ranges = alloc::vec::Vec::new();
+            for _ in 0..=next(6) {
+                let start = bytes.len();
+                for _ in 0..next(200) {
+                    match next(40) {
+                        0 => bytes.extend(&plain),
+                        1 => bytes.extend(&plain[..plain.len() - 1]),
+                        2 => bytes.extend(&plain[1..]),
+                        _ => bytes.push(BYTES[next(BYTES.len())]),
+                    }
+                }
+                ranges.push(start..bytes.len());
+            }
+            if next(2) == 0 {
+                bytes.extend(&plain);
+                let last = ranges.len() - 1;
+                ranges[last].end = bytes.len();
+            }
+            let patterns = [
+                [&b"%"[..], &segment, b"%"].concat(),
+                [&b"%"[..], &plain, b"%"].concat(),
+                [&segment[..], b"%"].concat(),
+                [&b"%"[..], &segment].concat(),
+                segment.clone(),
+                alloc::vec::Vec::new(),
+                b"%%".to_vec(),
+            ];
+            for pattern in &patterns {
+                for range in &ranges {
+                    let text = &bytes[range.clone()];
+                    assert_eq!(like(text, pattern), naive(text, pattern), "{text:?} {pattern:?}");
+                }
+            }
+            let contains = Contains::new(&bytes, &plain);
+            let pattern = &patterns[1];
+            for _ in 0..2 * ranges.len() {
+                let range = ranges[next(ranges.len())].clone();
+                let text = &bytes[range.clone()];
+                assert_eq!(contains.within(text), naive(text, pattern), "{text:?} {pattern:?}");
+            }
+        }
+    }
 }
