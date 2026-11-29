@@ -1050,7 +1050,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Int64")]
+    #[cfg_attr(debug_assertions, should_panic(expected = "Int64"))]
+    #[cfg_attr(not(debug_assertions), should_panic(expected = "check failed"))]
     fn reading_the_wrong_type_panics() {
         let env = Env::current();
         let values = Buffer::allocate(env, 8).unwrap();
@@ -1123,7 +1124,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "has_bytes")]
+    #[cfg_attr(debug_assertions, should_panic(expected = "has_bytes"))]
+    #[cfg_attr(not(debug_assertions), should_panic(expected = "check failed"))]
     fn strings_need_their_bytes() {
         let env = Env::current();
         let _ = ColumnView::new(

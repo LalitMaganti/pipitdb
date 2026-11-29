@@ -204,7 +204,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "slot_bytes")]
+    #[cfg_attr(debug_assertions, should_panic(expected = "slot_bytes"))]
+    #[cfg_attr(not(debug_assertions), should_panic(expected = "check failed"))]
     fn checks_nothing_asks_for_more_than_a_block() {
         let env = Env::current();
         // With its header, it's more than a small slot.

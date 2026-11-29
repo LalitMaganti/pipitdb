@@ -405,7 +405,8 @@ mod tests {
     static OUTLIVED: Arena = Arena::new();
 
     #[test]
-    #[should_panic(expected = "holds_nothing")]
+    #[cfg_attr(debug_assertions, should_panic(expected = "holds_nothing"))]
+    #[cfg_attr(not(debug_assertions), should_panic(expected = "check failed"))]
     fn checks_nothing_outlives_it() {
         let env = Env::new(Memory::new(Bump(&OUTLIVED), usize::MAX)).unwrap();
         // Forgotten, so never freed through the `Env` the check keeps.

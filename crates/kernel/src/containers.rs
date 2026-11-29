@@ -1438,7 +1438,8 @@ mod tests {
         }
 
         #[test]
-        #[should_panic(expected = "power_of_two")]
+        #[cfg_attr(debug_assertions, should_panic(expected = "power_of_two"))]
+        #[cfg_attr(not(debug_assertions), should_panic(expected = "check failed"))]
         fn max_is_a_power_of_two() {
             let env = Env::current();
             let _ = SmallVec::<u64>::new(env, 100);
