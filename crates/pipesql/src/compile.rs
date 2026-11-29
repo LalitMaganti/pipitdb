@@ -894,6 +894,12 @@ mod tests {
         assert_eq!(kept("FROM t |> SELECT 0.1 + 0.2 AS x |> LIMIT 1"), [0.1 + 0.2]);
         let precise = "FROM t |> SELECT 0.12345678901234567 AS x";
         assert_eq!(error(precise), (ErrorCode::Unsupported, 17));
+        // With a NULL, a list is true or null, never false, so its NOT is
+        // false or null.
+        assert_eq!(kept("FROM t |> SELECT a IN (2, NULL) AS x"), [f64::NEG_INFINITY, 1.0]);
+        assert_eq!(kept("FROM t |> WHERE NOT a IN (2, NULL) |> SELECT a"), []);
+        assert_eq!(kept("FROM t |> WHERE a IN (2, NULL) |> SELECT a"), [2.0]);
+        assert_eq!(kept("FROM t |> SELECT a IN (NULL) AS x"), [f64::NEG_INFINITY; 2]);
         // A list of decimals, and of integers with them, is of doubles.
         assert_eq!(kept("FROM t |> WHERE f IN (2.5, 7) |> SELECT f"), [2.5]);
         assert_eq!(kept("FROM t |> WHERE a IN (2.0, 0.5) |> SELECT a"), [2.0]);

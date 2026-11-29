@@ -31,12 +31,20 @@ pub fn is_null(compiler: &Compiler<'_, '_>, node: Node) -> bool {
 
 /// `a IN (1, 2)`, `a IN (0.5, 2)` or `a IN ('x', 'y')`: a list of
 /// integers, of doubles if any is a decimal, or of strings, all literals.
+/// With a `NULL` too, it's never false, as in SQL: null where it isn't
+/// true.
 fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
     let operand = compile(compiler, compiler.node(node.first_child()), depth + 1)?;
     let list = compiler.node(node.first_child() + 1);
     let mut listed = compiler.builder.in_list(operand);
+    let (mut nulls, mut values) = (false, false);
     for i in 0..list.child_count() {
         let mut item = compiler.node(list.first_child() + i);
+        if is_null(compiler, item) {
+            nulls = true;
+            continue;
+        }
+        values = true;
         let negative = item.tag() == Tag::Unary && item.operator() == Operator::Negate;
         if negative {
             item = compiler.node(item.first_child());
@@ -58,7 +66,15 @@ fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<
         };
         added.map_err(|error| Error::from(error).at(compiler.span(item)))?;
     }
-    Ok(compiler.builder.listed(listed)?)
+    if !values {
+        return Ok(compiler.builder.null()?);
+    }
+    let tested = compiler.builder.listed(listed)?;
+    if !nulls {
+        return Ok(tested);
+    }
+    let (one, null) = (compiler.builder.int(1)?, compiler.builder.null()?);
+    Ok(compiler.builder.case(&[(Some(tested), one)], null)?)
 }
 
 /// Builds the expression `node`, `depth` deep, and returns its value. A
