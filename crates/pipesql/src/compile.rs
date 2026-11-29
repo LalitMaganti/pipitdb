@@ -844,7 +844,7 @@ mod tests {
         // Both tables have `a`.
         assert_eq!(error("FROM t |> JOIN t ON a = 1"), (ErrorCode::AmbiguousColumn, 20));
         assert_eq!(error("FROM t |> JOIN ids ON s"), (ErrorCode::NumberCondition, 22));
-        assert_eq!(error("FROM t |> JOIN ids ON f"), (ErrorCode::Unsupported, 22));
+        assert_eq!(kept("FROM t |> JOIN ids ON a + 9 = id AND f |> SELECT a"), [1.0, 2.0]);
     }
 
     #[test]
@@ -886,7 +886,10 @@ mod tests {
         assert_eq!(kept("FROM t |> WHERE a * 10 = b AND a > 1 |> SELECT a"), [2.0]);
         assert_eq!(kept("FROM n |> WHERE x = x |> SELECT x"), [1.0]);
         assert_eq!(error("FROM t |> WHERE s"), (ErrorCode::NumberCondition, 16));
-        assert_eq!(error("FROM t |> WHERE f"), (ErrorCode::Unsupported, 16));
+        // A double is true unless it's 0, as an integer is.
+        assert_eq!(kept("FROM t |> WHERE f * 2 - 1 |> SELECT f"), [2.5]);
+        assert_eq!(kept("FROM t |> WHERE NOT f * 2 - 1 |> SELECT f"), [0.5]);
+        assert_eq!(kept("FROM t |> WHERE a = 1 AND f OR f * 2 - 1 |> SELECT f"), [0.5, 2.5]);
     }
 
     #[test]
