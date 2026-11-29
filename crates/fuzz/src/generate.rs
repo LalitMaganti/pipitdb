@@ -1,0 +1,282 @@
+//! Writes a case from the fuzzer's bytes: a query as PipeSQL and as DuckDB's
+//! SQL, over one of `DATASETS` tables. Each rule of the grammar writes both
+//! at once, of one type, so both are typed by construction.
+
+/// A column's type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ty {
+    Int,
+    Double,
+    Str,
+}
+
+/// A query, written for both engines.
+pub struct Case {
+    /// Which of `DATASETS` its table is.
+    pub dataset: usize,
+    /// The DuckDB statements making the table and its Parquet file.
+    pub setup: Vec<String>,
+    /// The table's Parquet file.
+    pub file: String,
+    /// The query as PipeSQL.
+    pub pipesql: String,
+    /// The query as DuckDB's SQL.
+    pub sql: String,
+}
+
+/// How many tables there are. Each is made from its number, not from the
+/// fuzzer's bytes, so it's made once and the bytes go to queries.
+pub const DATASETS: usize = 64;
+
+/// The table's columns.
+const COLUMNS: &[(&str, Ty)] =
+    &[("a", Ty::Int), ("b", Ty::Int), ("x", Ty::Double), ("y", Ty::Double), ("s", Ty::Str)];
+const TYPES: &[Ty] = &[Ty::Int, Ty::Double, Ty::Str];
+
+const INTS: &[i64] = &[0, 1, -1, 2, 7, 100, 4_294_967_296, i64::MAX, -i64::MAX];
+const DOUBLES: &[&str] = &["0.5", "2.0", "-0.25", "0.0"];
+const STRINGS: &[&str] = &["", "a", "A", "é", "k1", "日本"];
+
+/// Choices read from the fuzzer's bytes, all 0 once they run out.
+struct Choices<'a>(&'a [u8]);
+
+impl Choices<'_> {
+    fn below(&mut self, n: usize) -> usize {
+        let Some((&byte, rest)) = self.0.split_first() else { return 0 };
+        self.0 = rest;
+        usize::from(byte) % n
+    }
+
+    fn pick<'t, T>(&mut self, items: &'t [T]) -> &'t T {
+        &items[self.below(items.len())]
+    }
+}
+
+/// A value of the query, as PipeSQL and as DuckDB's SQL.
+struct E {
+    pipe: String,
+    duck: String,
+}
+
+fn e(pipe: impl Into<String>, duck: impl Into<String>) -> E {
+    E { pipe: pipe.into(), duck: duck.into() }
+}
+
+pub fn generate(bytes: &[u8], dir: &str) -> Case {
+    let mut choices = Choices(bytes);
+    let dataset = choices.below(DATASETS);
+    let (setup, file) = table(dataset, dir);
+    let scope = COLUMNS.iter().map(|&(name, ty)| (name.to_string(), ty)).collect();
+    let mut g = Generator { choices: &mut choices, scope, named: 0 };
+    let (mut pipe, mut duck) = ("FROM t".to_string(), "t".to_string());
+    for _ in 0..=g.choices.below(3) {
+        let (p, d) = match g.choices.below(3) {
+            0 => {
+                let condition = g.condition(2);
+                let sql = format!("SELECT * FROM {duck} WHERE {}", condition.duck);
+                (format!("WHERE {}", condition.pipe), sql)
+            }
+            1 => g.select(&duck),
+            _ => g.aggregate(&duck),
+        };
+        pipe = format!("{pipe} |> {p}");
+        duck = format!("({d})");
+    }
+    let sql = format!("WITH t AS (FROM t_{dataset}) SELECT * FROM {duck}");
+    Case { dataset, setup, file, pipesql: pipe, sql }
+}
+
+/// The DuckDB statements making `dataset`'s table, and writing it as a
+/// Parquet file in `dir`, and the file. DuckDB answers from its own table,
+/// as its Parquet reader takes -0 as other than 0 in comparisons.
+fn table(dataset: usize, dir: &str) -> (Vec<String>, String) {
+    let mut state = dataset as u64 + 1;
+    let bytes: Vec<u8> = (0..64)
+        .map(|_| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (state >> 56) as u8
+        })
+        .collect();
+    let mut choices = Choices(&bytes);
+    let rows = choices.pick(&[0, 1, 3, 17, 1000]);
+    let mut columns = Vec::new();
+    for (c, &(name, ty)) in COLUMNS.iter().enumerate() {
+        let hash = |salt: usize| format!("hash(i, {dataset}, {})", c * 10 + salt);
+        let pick =
+            |items: &str, n: usize| format!("[{items}][CAST({} % {n} AS BIGINT) + 1]", hash(1));
+        let small = format!("CAST({} % 10 AS BIGINT) - 5", hash(0));
+        let value = match (ty, choices.below(3)) {
+            (Ty::Int, 0) => "i".to_string(),
+            (Ty::Int, 1) => small,
+            (Ty::Int, _) => pick("9223372036854775807, -9223372036854775807 - 1, 0, 1, -1", 5),
+            (Ty::Double, 0) => format!("CAST({small} AS DOUBLE) / 2"),
+            (Ty::Double, _) => pick(
+                "'nan'::DOUBLE, -('nan'::DOUBLE), 'inf'::DOUBLE, -('inf'::DOUBLE), \
+                 '-0.0'::DOUBLE, 0.0::DOUBLE, 0.5::DOUBLE",
+                7,
+            ),
+            (Ty::Str, 0) => format!("'k' || CAST({} % 10 AS VARCHAR)", hash(0)),
+            (Ty::Str, _) => {
+                let items: Vec<String> = STRINGS.iter().map(|s| format!("'{s}'")).collect();
+                pick(&items.join(", "), items.len())
+            }
+        };
+        let nulls = choices.pick(&[0, 0, 10, 50, 100]);
+        columns.push(format!(
+            "CASE WHEN {} % 100 < {nulls} THEN NULL ELSE {value} END AS {name}",
+            hash(9)
+        ));
+    }
+    let file = format!("{dir}/{dataset}.parquet");
+    let group = choices.pick(&[100, 100_000]);
+    let codec = choices.pick(&["uncompressed", "snappy"]);
+    let setup = vec![
+        format!(
+            "CREATE OR REPLACE TABLE t_{dataset} AS SELECT {} FROM range({rows}) r(i)",
+            columns.join(", ")
+        ),
+        format!(
+            "COPY t_{dataset} TO '{file}' (FORMAT parquet, ROW_GROUP_SIZE {group}, COMPRESSION {codec})"
+        ),
+    ];
+    (setup, file)
+}
+
+struct Generator<'a, 'b> {
+    choices: &'b mut Choices<'a>,
+    /// The columns in scope.
+    scope: Vec<(String, Ty)>,
+    /// How many columns the query has named, for the next name.
+    named: usize,
+}
+
+impl Generator<'_, '_> {
+    fn column(&mut self, ty: Ty) -> Option<E> {
+        let of: Vec<String> =
+            self.scope.iter().filter(|(_, t)| *t == ty).map(|(n, _)| n.clone()).collect();
+        if of.is_empty() {
+            return None;
+        }
+        let name = self.choices.pick(&of).clone();
+        Some(e(name.clone(), name))
+    }
+
+    /// A value of `ty`: a column, a literal, or for numbers, `+`, `-` or `*`
+    /// of two values nested at most `depth` deep.
+    fn value(&mut self, ty: Ty, depth: usize) -> E {
+        let choice = self.choices.below(if depth == 0 || ty == Ty::Str { 2 } else { 3 });
+        match (ty, choice) {
+            (_, 0) if let Some(column) = self.column(ty) => column,
+            (Ty::Int, 0 | 1) => {
+                let v = *self.choices.pick(INTS);
+                let pipe = if v < 0 { format!("({v})") } else { v.to_string() };
+                e(pipe, format!("CAST({v} AS BIGINT)"))
+            }
+            (Ty::Double, 0 | 1) => {
+                let v = *self.choices.pick(DOUBLES);
+                let pipe = if v.starts_with('-') { format!("({v})") } else { v.to_string() };
+                e(pipe, format!("CAST({v} AS DOUBLE)"))
+            }
+            (Ty::Str, _) => {
+                let s = self.choices.pick(STRINGS);
+                e(format!("'{s}'"), format!("'{s}'"))
+            }
+            _ => {
+                let (a, b) = (self.value(ty, depth - 1), self.value(ty, depth - 1));
+                let op = *self.choices.pick(&["+", "-", "*"]);
+                e(format!("({} {op} {})", a.pipe, b.pipe), format!("({} {op} {})", a.duck, b.duck))
+            }
+        }
+    }
+
+    /// A comparison, `IS NULL`, or `NOT`, `AND` or `OR` of conditions
+    /// nested at most `depth` deep.
+    fn condition(&mut self, depth: usize) -> E {
+        match self.choices.below(if depth == 0 { 2 } else { 5 }) {
+            0 => {
+                let ty = *self.choices.pick(TYPES);
+                let (a, b) = (self.value(ty, 1), self.value(ty, 1));
+                let op = *self.choices.pick(&["=", "<>", "<", "<=", ">", ">="]);
+                e(format!("({} {op} {})", a.pipe, b.pipe), format!("({} {op} {})", a.duck, b.duck))
+            }
+            1 => {
+                let ty = *self.choices.pick(TYPES);
+                let a = self.value(ty, 1);
+                e(format!("({} IS NULL)", a.pipe), format!("({} IS NULL)", a.duck))
+            }
+            2 => {
+                let a = self.condition(depth - 1);
+                e(format!("(NOT {})", a.pipe), format!("(NOT {})", a.duck))
+            }
+            _ => {
+                let (a, b) = (self.condition(depth - 1), self.condition(depth - 1));
+                let op = *self.choices.pick(&["AND", "OR"]);
+                e(format!("({} {op} {})", a.pipe, b.pipe), format!("({} {op} {})", a.duck, b.duck))
+            }
+        }
+    }
+
+    /// A new column: a value of a type, and its name.
+    fn item(&mut self, depth: usize) -> (E, String, Ty) {
+        let ty = *self.choices.pick(TYPES);
+        let value = self.value(ty, depth);
+        self.named += 1;
+        (value, format!("c{}", self.named), ty)
+    }
+
+    fn select(&mut self, duck: &str) -> (String, String) {
+        let (mut pipe, mut sql, mut scope) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..=self.choices.below(3) {
+            let (value, name, ty) = self.item(2);
+            pipe.push(format!("{} AS {name}", value.pipe));
+            sql.push(format!("{} AS {name}", value.duck));
+            scope.push((name, ty));
+        }
+        self.scope = scope;
+        (format!("SELECT {}", pipe.join(", ")), format!("SELECT {} FROM {duck}", sql.join(", ")))
+    }
+
+    /// `count`, `sum`, `min` or `max`, by up to two keys. DuckDB groups by
+    /// position, as it leaves constants out of `GROUP BY ALL`.
+    fn aggregate(&mut self, duck: &str) -> (String, String) {
+        let (mut keys, mut aggregates, mut sql, mut scope) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..self.choices.below(3) {
+            let (value, name, ty) = self.item(1);
+            keys.push(format!("{} AS {name}", value.pipe));
+            sql.push(format!("{} AS {name}", value.duck));
+            scope.push((name, ty));
+        }
+        for _ in 0..=self.choices.below(2) {
+            let (argument, name, ty) = self.item(1);
+            let (function, out) = match self.choices.below(4) {
+                0 => ("count", Ty::Int),
+                1 if ty == Ty::Int => ("sum", Ty::Int),
+                _ => (*self.choices.pick(&["min", "max"]), ty),
+            };
+            aggregates.push(format!("{function}({}) AS {name}", argument.pipe));
+            // DuckDB's `sum` of integers is 128 bits: as 64, it overflows.
+            let call = format!("{function}({})", argument.duck);
+            sql.push(if function == "sum" {
+                format!("CAST({call} AS BIGINT) AS {name}")
+            } else {
+                format!("{call} AS {name}")
+            });
+            scope.push((name, out));
+        }
+        let positions: Vec<String> = (1..=keys.len()).map(|i| i.to_string()).collect();
+        let (by, group) = if keys.is_empty() {
+            (String::new(), String::new())
+        } else {
+            (
+                format!(" GROUP BY {}", keys.join(", ")),
+                format!(" GROUP BY {}", positions.join(", ")),
+            )
+        };
+        self.scope = scope;
+        (
+            format!("AGGREGATE {}{by}", aggregates.join(", ")),
+            format!("SELECT {} FROM {duck}{group}", sql.join(", ")),
+        )
+    }
+}
