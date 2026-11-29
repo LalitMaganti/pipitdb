@@ -384,9 +384,10 @@ impl Parser<'_> {
             if negative {
                 parser.advance()?;
             }
+            let null = !negative && parser.at_word("null");
             let token = parser.advance()?;
             let number = matches!(token.kind, TokenKind::Integer | TokenKind::Float);
-            if !number && (negative || token.kind != TokenKind::String) {
+            if !number && !null && (negative || token.kind != TokenKind::String) {
                 return Err(Error::new(ErrorCode::ExpectedExpression, token.span));
             }
             let item = leaf(token)?;
