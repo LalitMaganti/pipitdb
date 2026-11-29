@@ -37,7 +37,7 @@ static REGISTRY: Registry = Registry::new(&[
 ])
 .with_functions(&[
     pipit_pipesql::choices::CHOICES,
-    pipit_pipesql::string_functions::STRING_FUNCTIONS,
+    pipit_strings::STRING_FUNCTIONS,
     pipit_regex::REGEX_FUNCTIONS,
 ]);
 

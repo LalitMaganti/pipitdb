@@ -27,7 +27,7 @@ use pipit_kernel::session::Session;
 use pipit_pipesql::compile::compile;
 use pipit_pipesql::registry::Registry;
 
-/// Every stage and function PipeSQL has.
+/// Every stage and function PipeSQL has, and the string and math functions.
 static REGISTRY: Registry = Registry::new(&[
     pipit_pipesql::stages::RELATIONAL,
     pipit_pipesql::stages::AGGREGATION,
@@ -35,7 +35,9 @@ static REGISTRY: Registry = Registry::new(&[
 ])
 .with_functions(&[
     pipit_pipesql::choices::CHOICES,
-    pipit_pipesql::string_functions::STRING_FUNCTIONS,
+    pipit_strings::STRING_FUNCTIONS,
+    #[cfg(feature = "math")]
+    pipit_math::MATH_FUNCTIONS,
 ]);
 
 /// Why something failed.
@@ -244,6 +246,15 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    /// The string and math functions are there to call.
+    #[test]
+    fn computes_functions() {
+        let db = database();
+        let query = "FROM ids |> LIMIT 1 |> SELECT upper('é') AS s, floor(2.5) AS f";
+        let rows = db.query(query, 1 << 26).unwrap().rows;
+        assert_eq!(rows, [[Value::String("É".into()), Value::Float64(2.0)]]);
     }
 
     #[test]
