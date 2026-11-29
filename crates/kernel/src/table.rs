@@ -18,6 +18,26 @@ pub struct Table {
     names: Names,
     columns: SmallVec<(Name, DataType, Forms)>,
     row_groups: SmallVec<RowGroup>,
+    orders: SmallVec<&'static [(u32, bool)]>,
+}
+
+/// How many of a table's first columns can say its rows are sorted by them.
+const ORDERED_MAX: usize = 64;
+
+/// Each of the first `ORDERED_MAX` columns' ascending order, as `sorted_by`
+/// gives them.
+static ORDERS: [[(u32, bool); 1]; ORDERED_MAX] = orders();
+
+const fn orders() -> [[(u32, bool); 1]; ORDERED_MAX] {
+    let mut orders = [[(0, false)]; ORDERED_MAX];
+    let mut column = 0;
+    while column < ORDERED_MAX {
+        #[expect(clippy::cast_possible_truncation, reason = "below `ORDERED_MAX`")]
+        let id = column as u32;
+        orders[column] = [(id, false)];
+        column += 1;
+    }
+    orders
 }
 
 /// Rows stored together, at most a batch's: a column of each of the
@@ -55,7 +75,15 @@ impl Table {
             let stored = groups.iter().map(|group| at!(group.columns, i).forms());
             schema.push((names.add(name)?, data_type, stored.fold(Forms::FLAT, Forms::union)))?;
         }
-        Ok(Table { names, columns: schema, row_groups: groups })
+        let orders = SmallVec::new(env, ORDERED_MAX)?;
+        let mut table = Table { names, columns: schema, row_groups: groups, orders };
+        // Rows are in order of each column that's an id, which ascends.
+        for (column, order) in (0..table.column_count()).zip(&ORDERS) {
+            if table.column_key(column) == Key::Id {
+                table.orders.push(order)?;
+            }
+        }
+        Ok(table)
     }
 
     /// The column called `name`, if any.
@@ -122,6 +150,11 @@ impl Scannable for Table {
 
     fn forms(&self, column: u32) -> Forms {
         at!(self.columns, column as usize).2
+    }
+
+    /// By each of its first columns that's an id.
+    fn sorted_by(&self) -> &[&[(u32, bool)]] {
+        &self.orders
     }
 
     /// Its rows, which it knows. Not a column's bounds, which it would have
@@ -288,13 +321,15 @@ mod tests {
         let mut context = Context::new(Env::current(), None);
         let mut sequence = |first, rows| ColumnView::sequence(&mut context, first, rows).unwrap();
         let schema = [("id", DataType::Int64)];
+        // Its key, and whether its rows are said to be sorted by it.
         let key = |groups: &[&[ColumnView]]| {
-            Table::new(Env::current(), &schema, groups).unwrap().column_key(0)
+            let table = Table::new(Env::current(), &schema, groups).unwrap();
+            (table.column_key(0), table.sorted_by() == [&[(0, false)][..]])
         };
         let (first, next, gap) = (sequence(0, 4), sequence(4, 2), sequence(7, 2));
-        assert_eq!(key(&[core::slice::from_ref(&first), &[next]]), Key::Id);
-        assert_eq!(key(&[&[first], &[gap]]), Key::None);
-        assert_eq!(key(&[&[int64s(0..4)]]), Key::None);
+        assert_eq!(key(&[core::slice::from_ref(&first), &[next]]), (Key::Id, true));
+        assert_eq!(key(&[&[first], &[gap]]), (Key::None, false));
+        assert_eq!(key(&[&[int64s(0..4)]]), (Key::None, false));
     }
 
     #[test]
