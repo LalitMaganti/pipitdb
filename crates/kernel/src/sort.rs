@@ -179,6 +179,68 @@ mod tests {
         );
     }
 
+    /// Doubles and each one's row, in one batch.
+    struct Doubles(&'static [f64]);
+
+    impl Source for Doubles {
+        const NAME: &'static str = "Doubles";
+        type State = bool;
+
+        fn new_state(&self, _: &mut Context) -> Result<bool, Error> {
+            Ok(false)
+        }
+
+        fn next(
+            &self,
+            context: &mut Context,
+            done: &mut bool,
+            batch: &mut RowBatch,
+        ) -> Result<bool, Error> {
+            if core::mem::replace(done, true) {
+                return Ok(false);
+            }
+            let (env, n) = (context.env(), self.0.len());
+            batch.reset(u32::try_from(n).unwrap());
+            let mut doubles = Buffer::allocate(env, n * 8)?;
+            doubles.as_mut_slice::<f64>().copy_from_slice(self.0);
+            let mut rows = Buffer::allocate(env, n * 8)?;
+            for (row, out) in (0..).zip(rows.as_mut_slice::<i64>()) {
+                *out = row;
+            }
+            batch.push_column(env, ColumnView::new(context, DataType::Float64, doubles, None)?)?;
+            batch.push_column(env, ColumnView::new(context, DataType::Int64, rows, None)?)?;
+            Ok(true)
+        }
+    }
+
+    /// Found by fuzzing: doubles sort as filters compare them, every NaN
+    /// above every number, its sign aside, and -0 tied with 0, but stay as
+    /// they are.
+    #[test]
+    fn sorts_doubles_as_filters_compare_them() {
+        let env = Env::current();
+        let doubles = &[f64::NAN, -f64::NAN, -0.0, 1.0, -1.0, 0.0];
+        let input = Pipeline::new(
+            DynSource::new(env, Doubles(doubles)).unwrap(),
+            SmallVec::new(env, 1).unwrap(),
+        );
+        // By the double, then by row, descending, to break ties.
+        let (sinks, pipeline) = after_breaker(input, sort(by(&[(0, false), (1, true)])), []);
+        let mut execution = pipeline.start_with_sinks(env, None, &sinks, None).unwrap();
+        let mut batch = RowBatch::new();
+        let (mut rows, mut zero) = (Vec::new(), None);
+        while execution.next(&mut batch).unwrap() {
+            for (i, &row) in batch.column(1).int64s().iter().enumerate() {
+                rows.push(row);
+                if row == 2 {
+                    zero = Some(batch.column(0).float64s()[i].to_bits());
+                }
+            }
+        }
+        assert_eq!(rows, [4, 5, 2, 3, 1, 0]);
+        assert_eq!(zero, Some((-0.0_f64).to_bits()));
+    }
+
     #[test]
     fn fails_if_a_key_changes_type() {
         let env = Env::current();

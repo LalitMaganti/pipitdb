@@ -6,7 +6,7 @@
 use crate::allocator::AllocError;
 use crate::containers::SmallVec;
 use crate::env::Env;
-use crate::ordered::{key_value, ordered, ordered_if};
+use crate::ordered::{key_value, order_of};
 
 /// What a slot holds.
 #[derive(Clone, Copy)]
@@ -173,16 +173,15 @@ impl Encode for Word {
     const SIZE: usize = 8;
     /// As `f64`'s if a float, and `i64`'s if not.
     fn encode(self) -> u64 {
-        ordered_if(self.bits, self.float).encode()
+        order_of(self.bits, self.float).encode()
     }
 }
 
 impl Encode for f64 {
     const SIZE: usize = 8;
-    /// A negative float's bits but its sign are flipped too, so they order
-    /// backwards.
+    /// As `order_of`'s.
     fn encode(self) -> u64 {
-        ordered(self.to_bits().cast_signed()).encode()
+        order_of(self.to_bits().cast_signed(), true).encode()
     }
 }
 
@@ -252,8 +251,15 @@ mod tests {
             let get = |i: u32| bits(i).map(|bits| Word { bits, float });
             let mut rows = alloc::vec![0; stride * values.len()];
             RowLayout::write(layout.slot(0), 5, get, &mut rows);
+            // A double's key is of its canonical value: -0 is 0.
+            let canonical = |i: u32| {
+                let canonical =
+                    |bits: i64| crate::ordered::canonical(f64::from_bits(bits.cast_unsigned()));
+                bits(i)
+                    .map(|bits| if float { canonical(bits).to_bits().cast_signed() } else { bits })
+            };
             for (i, row) in (0..).zip(rows.chunks(stride)) {
-                assert_eq!(decode(layout.slot(0), row, float), bits(i), "{i}");
+                assert_eq!(decode(layout.slot(0), row, float), canonical(i), "{i}");
                 let (flag, value) = encode_nullable(layout.slot(0), get(i));
                 assert_eq!((row[0], &row[1..]), (flag, &value.to_be_bytes()[..]), "{i}");
             }
