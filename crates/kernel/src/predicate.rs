@@ -269,27 +269,24 @@ impl Predicate {
         selection: &mut Selection,
     ) -> Result<(), AllocError> {
         match *at!(self.nodes, node as usize) {
-            Node::Leaf(leaf) => leaf.narrow(inputs, node, None, want, selection)?,
+            Node::Leaf(leaf) => leaf.narrow(inputs, node, want, selection)?,
             Node::Not(child) => self.narrow(inputs, scratch, child, !want, selection)?,
             // True for both, or false for both: each narrows what the other left.
             Node::And(a, b) if want => self.both(inputs, scratch, a, b, true, selection)?,
             Node::Or(a, b) if !want => self.both(inputs, scratch, a, b, false, selection)?,
             // False for either, or true for either: the rows `a` is `want` for,
-            // and those `b` is among the rest.
+            // and those `b` is, tested among the rest only if `a` kept most.
             Node::And(a, b) | Node::Or(a, b) => {
-                let Some((rest, scratch)) = scratch.split_first_mut() else {
+                let Some((kept, scratch)) = scratch.split_first_mut() else {
                     failed!();
                 };
-                if let Node::Leaf(leaf) = *at!(self.nodes, a as usize) {
-                    // In one pass.
-                    leaf.narrow(inputs, a, Some(rest), want, selection)?;
-                } else {
-                    rest.clone_from(selection);
-                    self.narrow(inputs, scratch, a, want, selection)?;
-                    rest.subtract(selection);
+                kept.clone_from(selection);
+                self.narrow(inputs, scratch, a, want, kept)?;
+                if kept.len() > selection.len() / 2 {
+                    selection.subtract(kept);
                 }
-                self.narrow(inputs, scratch, b, want, rest)?;
-                selection.union(rest);
+                self.narrow(inputs, scratch, b, want, selection)?;
+                selection.union(kept);
             }
         }
         Ok(())
@@ -335,15 +332,13 @@ struct Inputs<'b> {
 }
 
 impl Leaf {
-    /// Narrows `selection` to the rows this, node `node`, is `want` for,
-    /// writing the rows it drops to `dropped`, if given. A dictionary
-    /// column's entries, given only to string comparisons, are each tested
-    /// once, and the rows kept by their entry's.
+    /// Narrows `selection` to the rows this, node `node`, is `want` for. A
+    /// dictionary column's entries, given only to string comparisons, are
+    /// each tested once, and the rows kept by their entry's.
     fn narrow(
         self,
         inputs: &mut Inputs<'_>,
         node: u32,
-        dropped: Option<&mut Selection>,
         want: bool,
         selection: &mut Selection,
     ) -> Result<(), AllocError> {
@@ -351,56 +346,56 @@ impl Leaf {
             Leaf::Compare { column, comparison, value } => {
                 let comparison = if want { comparison } else { comparison.negated() };
                 let column = at!(inputs.columns, column as usize);
-                filter::compare(column, comparison, value, selection, dropped);
+                filter::compare(column, comparison, value, selection);
             }
             Leaf::CompareString { column, comparison, string } => {
                 let comparison = if want { comparison } else { comparison.negated() };
                 let string = literal(inputs.literals, i64::from(string.raw_id()));
                 let column = at!(inputs.columns, column as usize);
                 if !matches!(column.form(), Form::Dictionary(_)) {
-                    filter::compare_string(column, comparison, string, selection, dropped);
+                    filter::compare_string(column, comparison, string, selection);
                     return Ok(());
                 }
                 let entries = at_mut!(inputs.entries, node as usize);
                 let entries = entries.find(inputs.env, column, want, &|values, bits| {
                     filter::compare_string_bits(values, comparison, string, bits);
                 })?;
-                filter::keep_entries(column, entries, selection, dropped);
+                filter::keep_entries(column, entries, selection);
             }
             Leaf::Like { column, pattern } => {
                 let pattern = literal(inputs.literals, i64::from(pattern.raw_id()));
                 let column = at!(inputs.columns, column as usize);
                 if !matches!(column.form(), Form::Dictionary(_)) {
-                    filter::like(column, pattern, want, selection, dropped);
+                    filter::like(column, pattern, want, selection);
                     return Ok(());
                 }
                 let entries = at_mut!(inputs.entries, node as usize);
                 let entries = entries.find(inputs.env, column, want, &|values, bits| {
                     filter::like_bits(values, pattern, want, bits);
                 })?;
-                filter::keep_entries(column, entries, selection, dropped);
+                filter::keep_entries(column, entries, selection);
             }
             Leaf::IsNull { column } => {
                 let column = at!(inputs.columns, column as usize);
                 if !matches!(column.form(), Form::Dictionary(_)) {
-                    filter::is_null(column, want, selection, dropped);
+                    filter::is_null(column, want, selection);
                     return Ok(());
                 }
                 let entries = at_mut!(inputs.entries, node as usize);
                 let entries = entries.find(inputs.env, column, want, &|values, bits| {
                     filter::null_bits(values, want, bits);
                 })?;
-                filter::keep_entries(column, entries, selection, dropped);
+                filter::keep_entries(column, entries, selection);
             }
             Leaf::In { column, start, len } => {
                 let values = at!(inputs.values, start as usize..(start + len) as usize);
                 let set = inputs.sets.get(node as usize).and_then(Option::as_ref);
                 let column = at!(inputs.columns, column as usize);
-                filter::is_in(column, values, set, want, selection, dropped);
+                filter::is_in(column, values, set, want, selection);
             }
             Leaf::InStrings { column, start, len } => {
                 let values = at!(inputs.values, start as usize..(start + len) as usize);
-                in_strings(inputs, node, column, values, dropped, want, selection)?;
+                in_strings(inputs, node, column, values, want, selection)?;
             }
         }
         Ok(())
@@ -414,7 +409,6 @@ fn in_strings(
     node: u32,
     column: u32,
     values: &[i64],
-    dropped: Option<&mut Selection>,
     want: bool,
     selection: &mut Selection,
 ) -> Result<(), AllocError> {
@@ -435,14 +429,14 @@ fn in_strings(
     };
     let column = at!(inputs.columns, column as usize);
     if !matches!(column.form(), Form::Dictionary(_)) {
-        filter::is_in_strings(column, listed, want, selection, dropped);
+        filter::is_in_strings(column, listed, want, selection);
         return Ok(());
     }
     let entries = at_mut!(inputs.entries, node as usize);
     let entries = entries.find(inputs.env, column, want, &|values, bits| {
         filter::in_strings_bits(values, listed, want, bits);
     })?;
-    filter::keep_entries(column, entries, selection, dropped);
+    filter::keep_entries(column, entries, selection);
     Ok(())
 }
 

@@ -247,48 +247,57 @@ impl Selection {
         self.len = count;
     }
 
-    /// Adds the rows `added` keeps, which must be none of these.
-    #[expect(clippy::cast_possible_truncation, reason = "at most `BATCH_ROWS_MAX` rows")]
+    /// Adds the rows `added` keeps, which may be among these too.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        reason = "at most `BATCH_ROWS_MAX` rows"
+    )]
     pub fn union(&mut self, added: &Selection) {
         check!(added.rows == self.rows);
-        let added = match added.kept() {
-            Kept::None => return,
-            // A prefix can only be added to none.
-            Kept::Prefix => {
-                check!(self.len == 0);
-                self.len = added.len;
-                self.prefix = true;
-                return;
-            }
-            Kept::Select(added) => added,
-        };
-        // Disjoint from a prefix's rows, `added` would be after them, and only
-        // added to none.
-        check!(!self.prefix || self.len == 0);
-        self.prefix = false;
+        let (mine, theirs) = (self.len as usize, added.len as usize);
+        if mine == 0 {
+            return self.clone_from(added);
+        }
+        if self.prefix && added.prefix {
+            self.len = self.len.max(added.len);
+            return;
+        }
         let indices = self.indices.as_mut_ptr().cast::<u16>();
-        let (mine, theirs) = (self.len as usize, added.len());
-        let total = mine + theirs;
+        let added_at = added.indices.as_ptr().cast::<u16>();
+        // The `i`th row of each, a prefix's its position, or -1 before the first.
+        let (my_prefix, their_prefix) = (self.prefix, added.prefix);
+        let at = |indices: *const u16, prefix: bool, i: usize| match i.checked_sub(1) {
+            None => -1,
+            Some(i) if prefix => i as i32,
+            // SAFETY: `i` is below the selection's `len`, and unless a
+            // prefix, its first `len` indices were written.
+            Some(i) => i32::from(unsafe { indices.add(i).read() }),
+        };
+        let mine_at = |i| at(indices, my_prefix, i);
+        let theirs_at = |j| at(added_at, their_prefix, j);
+        let (mut i, mut j, mut shared) = (mine, theirs, 0);
+        while i > 0 && j > 0 {
+            let (a, b) = (mine_at(i), theirs_at(j));
+            shared += usize::from(a == b);
+            i -= usize::from(a >= b);
+            j -= usize::from(b >= a);
+        }
+        let total = mine + theirs - shared;
         check!(total <= self.rows as usize);
-        // Merges from the back, so no index is overwritten before it's read:
-        // the next write is always past the next unread one of `self`.
+        // From the back, so no index is overwritten before it's read.
         let (mut i, mut j) = (mine, theirs);
         for out in (0..total).rev() {
-            // SAFETY: `i` and `out` are below `total`, within the indices, and
-            // the first `mine` were written; `j` is within `added`.
-            unsafe {
-                let take_mine =
-                    j == 0 || (i > 0 && indices.add(i - 1).read() > *added.get_unchecked(j - 1));
-                let row = if take_mine {
-                    i -= 1;
-                    indices.add(i).read()
-                } else {
-                    j -= 1;
-                    *added.get_unchecked(j)
-                };
-                indices.add(out).write(row);
-            }
+            let (a, b) = (mine_at(i), theirs_at(j));
+            let row = a.max(b);
+            i -= usize::from(a == row);
+            j -= usize::from(b == row);
+            // SAFETY: `out` is below `total`, within the indices, and `row` is
+            // one of theirs, so not -1.
+            unsafe { indices.add(out).write(row as u16) };
         }
+        self.prefix = false;
         self.len = total as u32;
     }
 
@@ -367,6 +376,21 @@ mod tests {
         assert_eq!(rows(&everything), [0, 2, 4, 6, 8]);
         everything.union(&odd);
         assert_eq!(rows(&everything), (0..10).collect::<alloc::vec::Vec<_>>());
+    }
+
+    #[test]
+    fn unites_rows_kept_by_both() {
+        let mut odd = Selection::all(10);
+        odd.retain(|row| row % 2 == 1);
+        let mut threes = Selection::all(10);
+        threes.retain(|row| row % 3 == 0);
+        threes.union(&odd);
+        assert_eq!(rows(&threes), [0, 1, 3, 5, 6, 7, 9]);
+        // A prefix's rows are its first.
+        let mut first = Selection::all(10);
+        first.keep_range(0, 4);
+        first.union(&threes);
+        assert_eq!(rows(&first), [0, 1, 2, 3, 5, 6, 7, 9]);
     }
 
     #[test]

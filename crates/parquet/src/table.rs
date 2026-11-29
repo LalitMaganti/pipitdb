@@ -135,13 +135,7 @@ impl<'a> Rows<'a> {
                     // `compare` doesn't do.
                     if cutoff.descending || !values.has_nulls() {
                         let by = if cutoff.descending { GreaterEqual } else { LessEqual };
-                        filter::compare(
-                            &values,
-                            by,
-                            Value::Int64(value),
-                            batch.selection_mut(),
-                            None,
-                        );
+                        filter::compare(&values, by, Value::Int64(value), batch.selection_mut());
                     }
                     Some((c, values))
                 }

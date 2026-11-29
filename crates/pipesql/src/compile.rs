@@ -1151,6 +1151,8 @@ mod tests {
         // A filter takes the sequence; everything else, flat values.
         assert_eq!(kept("FROM ids |> WHERE id > 10 |> SELECT v"), [2.0, 3.0]);
         assert_eq!(kept("FROM ids |> WHERE id = 11 OR id IS NULL |> SELECT id"), [11.0]);
+        // An `OR` whose first side keeps most, as a range of the sequence.
+        assert_eq!(kept("FROM ids |> WHERE id < 12 OR v = 3 |> SELECT id"), [10.0, 11.0, 12.0]);
         assert_eq!(kept("FROM ids |> SELECT id + 1 AS x"), [11.0, 12.0, 13.0]);
         assert_eq!(kept("FROM ids |> AGGREGATE sum(id)"), [33.0]);
     }
