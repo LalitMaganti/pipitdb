@@ -96,6 +96,12 @@ impl<'q, 'c> Compiler<'q, 'c> {
         self.ast.node(index)
     }
 
+    /// Child `i` of `node`.
+    #[inline(never)]
+    pub fn child(&self, node: Node, i: u32) -> Node {
+        self.ast.node(node.first_child() + i)
+    }
+
     /// The text of a name, such as a table's or a column's. Names are ASCII:
     /// the lexer allows no other bytes in them.
     pub fn text(&self, span: Span) -> &'q str {
@@ -254,8 +260,8 @@ impl<'q, 'c> Compiler<'q, 'c> {
         let named = self.named?;
         let text = self.text(span).as_bytes();
         (0..self.named_visible).find_map(|at| {
-            let named = self.node(named.first_child() + at);
-            let [query, name] = [0, 1].map(|i| self.node(named.first_child() + i));
+            let named = self.child(named, at);
+            let [query, name] = [0, 1].map(|i| self.child(named, i));
             same_word(self.text(name.span()).as_bytes(), text).then_some((at, query))
         })
     }
@@ -290,7 +296,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// Compiles each stage of `query`, a `Query`, by its rule.
     fn compile_query(&mut self, query: Node) -> Result<(), Error> {
         for i in 0..query.child_count() {
-            let stage = self.node(query.first_child() + i);
+            let stage = self.child(query, i);
             (self.registry.rule(stage.rule()).compile)(self, stage)?;
         }
         Ok(())
@@ -322,14 +328,27 @@ impl<'q, 'c> Compiler<'q, 'c> {
     pub fn integer(&self, node: Node) -> Result<u64, Error> {
         check!(node.tag() == Tag::Integer);
         // The lexer's integers are digits, so the only error is size.
-        let too_large = Error::new(ErrorCode::NumberTooLarge, node.span());
-        self.text(node.span()).parse::<u64>().map_err(|_| too_large)
+        let mut value = 0_u64;
+        for &digit in self.bytes(node.span()) {
+            let next = value.checked_mul(10).and_then(|v| v.checked_add(u64::from(digit - b'0')));
+            let Some(next) = next else {
+                return Err(Error::new(ErrorCode::NumberTooLarge, node.span()));
+            };
+            value = next;
+        }
+        Ok(value)
+    }
+
+    /// The kernel's `error`, about `node`.
+    #[inline(never)]
+    pub fn at(&self, error: pipit_kernel::error::Error, node: Node) -> Error {
+        Error::from(error).at(self.span(node))
     }
 
     /// Where `node` starts, for errors about it: its leftmost leaf.
     pub fn span(&self, mut node: Node) -> Span {
         while !node.is_leaf() {
-            node = self.node(node.first_child());
+            node = self.child(node, 0);
         }
         node.span()
     }
