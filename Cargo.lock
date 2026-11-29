@@ -352,6 +352,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
+name = "pipitdb"
+version = "0.0.0"
+dependencies = [
+ "pipitdb-kernel",
+ "pipitdb-parquet",
+ "pipitdb-parquet-full",
+ "pipitdb-pipesql",
+]
+
+[[package]]
 name = "pipitdb-bench"
 version = "0.0.0"
 dependencies = [
