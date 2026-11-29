@@ -231,6 +231,9 @@ enum Keyword {
     When,
     Then,
     Else,
+    Null,
+    True,
+    False,
     End,
 }
 
@@ -409,7 +412,7 @@ impl Parser<'_> {
             if !number && !null && (negative || token.kind != TokenKind::String) {
                 return Err(Error::new(ErrorCode::ExpectedExpression, token.span));
             }
-            let item = leaf(token)?;
+            let item = if null { Node::leaf(Tag::Word, token.span) } else { leaf(token)? };
             Ok(if negative {
                 parser.operation(Tag::Unary, Operator::Negate, &[item])
             } else {
@@ -474,12 +477,14 @@ impl Parser<'_> {
             return Err(Error::new(ErrorCode::ExpectedExpression, token.span));
         }
         stack.push(pending, min_power, token)?;
-        // A `CASE` without a subject starts with `WHEN`.
+        // A `CASE` without a subject starts with `WHEN`. Its subject is empty,
+        // where its first condition starts, so errors about it are there.
         if let Pending::Case = pending
             && self.at_keyword(Keyword::When)
         {
             let token = self.advance()?;
-            stack.push(Pending::CasePart(Node::empty(), Keyword::When), 0, token)?;
+            let subject = Node::leaf(Tag::Name, Span { start: self.current().span.start, len: 0 });
+            stack.push(Pending::CasePart(subject, Keyword::When), 0, token)?;
         }
         Ok(())
     }
@@ -599,6 +604,9 @@ impl Parser<'_> {
                     Step::Operand(leaf(Token { kind: token.kind, span })?)
                 }
                 Keyword::None | Keyword::Is | Keyword::In => Step::Operand(leaf(token)?),
+                Keyword::Null | Keyword::True | Keyword::False => {
+                    Step::Operand(Node::leaf(Tag::Word, token.span))
+                }
                 Keyword::Not => Step::Push(Pending::Unary(Operator::Not), NOT),
                 // Over all that follows, as in `count(DISTINCT a)`.
                 Keyword::Distinct => Step::Push(Pending::Unary(Operator::Distinct), 0),
@@ -647,9 +655,14 @@ impl Parser<'_> {
             (3, _) => (Keyword::Not, const { packed(b"not") }),
             (4, b'c') => (Keyword::Case, const { packed(b"case") }),
             (4, b'w') => (Keyword::When, const { packed(b"when") }),
-            (4, b't') => (Keyword::Then, const { packed(b"then") }),
+            (4, b't') if word >> 8 & 0xff == u64::from(b'h') => {
+                (Keyword::Then, const { packed(b"then") })
+            }
+            (4, b't') => (Keyword::True, const { packed(b"true") }),
+            (4, b'n') => (Keyword::Null, const { packed(b"null") }),
             (4, b'e') => (Keyword::Else, const { packed(b"else") }),
             (4, _) => (Keyword::Like, const { packed(b"like") }),
+            (5, _) => (Keyword::False, const { packed(b"false") }),
             (8, _) => (Keyword::Distinct, const { packed(b"distinct") }),
             _ => return Keyword::None,
         };

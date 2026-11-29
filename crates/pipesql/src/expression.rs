@@ -9,7 +9,6 @@ use pipit_kernel::query::{Binary, Expr, Unary, Value};
 use crate::ast::{Node, Operator, Tag};
 use crate::compile::Compiler;
 use crate::error::{Error, ErrorCode, Unsupported};
-use crate::keywords::same_word;
 use crate::parser::NESTING_MAX;
 use crate::stages::aggregate;
 
@@ -26,7 +25,7 @@ pub fn finish_expr(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Expr, 
 
 /// Whether `node` is the literal `NULL`.
 pub fn is_null(compiler: &Compiler<'_, '_>, node: Node) -> bool {
-    node.tag() == Tag::Name && same_word(compiler.text(node.span()).as_bytes(), b"null")
+    node.tag() == Tag::Word && *at!(compiler.bytes(node.span()), 0) | 0x20 == b'n'
 }
 
 /// `a IN (1, 2)`, `a IN (0.5, 2)` or `a IN ('x', 'y')`: a list of
@@ -82,7 +81,11 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
         return constant(compiler, literal);
     }
     let value = match node.tag() {
-        Tag::Name if is_null(compiler, node) => compiler.builder.null()?,
+        // `TRUE` and `FALSE` are 1 and 0, as comparisons make them.
+        Tag::Word => match *at!(compiler.bytes(node.span()), 0) | 0x20 {
+            b'n' => compiler.builder.null()?,
+            letter => compiler.builder.int(i64::from(letter == b't'))?,
+        },
         Tag::Name => {
             let column = compiler.find_column(node)?.column;
             compiler.builder.column_value(column)?

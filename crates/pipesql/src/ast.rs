@@ -29,6 +29,8 @@ pub enum Tag {
     String,
     /// `*`, as in `count(*)`. A leaf.
     Star,
+    /// `NULL`, `TRUE` or `FALSE`, a literal written as a word. A leaf.
+    Word,
     /// `operator` applied to the child at `first_child`.
     Unary,
     /// `operator` applied to the children at `first_child` and `first_child + 1`.
@@ -38,7 +40,7 @@ pub enum Tag {
     Call,
     /// `CASE`: `child_count` children from `first_child`: its subject, then
     /// each `WHEN`'s condition and `THEN`'s value, then its `ELSE`'s value.
-    /// A subject or `ELSE` it hasn't is an empty node.
+    /// A subject or `ELSE` it hasn't is a name of no letters.
     Case,
     /// `child_count` items from `first_child`, as in `SELECT a, b`.
     List,
@@ -155,7 +157,7 @@ impl Node {
     }
 
     /// A placeholder, for array slots not yet filled, and what a `Case` has
-    /// for a subject or `ELSE` it hasn't: a name of no letters.
+    /// for an `ELSE` it hasn't: a name of no letters.
     pub(crate) const fn empty() -> Node {
         Node { tag: 0, data: [0; 3], payload: 0 }
     }
