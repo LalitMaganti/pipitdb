@@ -751,7 +751,8 @@ impl Parser<'_> {
         for (i, item) in rule.items.iter().enumerate() {
             *at_mut!(children, i) = match *item {
                 Item::One(shared) => self.shared(shared)?,
-                Item::List(shared) => self.list_of(shared)?,
+                Item::ListUnless(word, _) if self.at_word(word) => self.list(Tag::List, &[]),
+                Item::List(shared) | Item::ListUnless(_, shared) => self.list_of(shared)?,
                 Item::Clause(words, shared) => self.clause(words, shared, false)?,
                 Item::After(words, shared) => self.clause(words, shared, true)?,
                 Item::Parenthesized(words, shared) => self.parenthesized(words, shared)?,

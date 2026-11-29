@@ -37,6 +37,9 @@ pub enum Item {
     One(Shared),
     /// One or more, separated by commas, under a `List` node.
     List(Shared),
+    /// As `List`, unless the query has this word next: then an empty `List`,
+    /// as AGGREGATE's before `GROUP BY`.
+    ListUnless(&'static str, Shared),
     /// If the query has these words next, a list of the rest after them, as
     /// `List` does; if not, an empty `List`. Words are matched ignoring case.
     Clause(&'static [&'static str], Shared),
