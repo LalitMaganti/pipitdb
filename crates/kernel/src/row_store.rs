@@ -153,12 +153,22 @@ impl RowStore {
 
     /// Stops holding column `column` of the rows appended from now on, which
     /// must be all of them: gathering it needs its values given.
-    pub(crate) fn drop_column(&mut self, context: &mut Context, column: u32) -> Result<(), Error> {
+    pub(crate) fn drop_column(
+        &mut self,
+        context: &mut Context,
+        column: u32,
+        data_type: DataType,
+    ) -> Result<(), Error> {
         check!(column < 63 && self.len() == 0 && self.dropped >> column & 1 == 0);
-        // Of any type, as it's never read.
+        // Never read, but of the column's type, which `scatter` decodes it as;
+        // one with bytes is never decoded.
+        let data_type = if data_type.has_bytes() { DataType::Int64 } else { data_type };
         let nothing = context.values_buffer(BATCH_ROWS_MAX as usize * 8)?;
-        self.placeholders.push(ColumnView::new(context, DataType::Int64, nothing, None)?)?;
+        self.placeholders.push(ColumnView::new(context, data_type, nothing, None)?)?;
         self.dropped |= 1 << column;
+        // In order of the columns, as `dropped` finds them, not as dropped.
+        let Some(k) = self.dropped(column as usize) else { failed!() };
+        at_mut!(self.placeholders, k..).rotate_right(1);
         Ok(())
     }
 
@@ -932,6 +942,48 @@ mod tests {
             (int, strings.string_values().get(r as usize).to_vec())
         };
         assert_eq!([row(1), row(3)], [int(8), int(4)]);
+    }
+
+    /// Found by fuzzing: columns dropped out of their order keep their
+    /// types when scattered, as a sort's keys can be.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri")]
+    fn scatters_dropped_columns_of_their_types() {
+        let env = Env::current();
+        let mut context = Context::new(env, None);
+        let mut store = RowStore::new(env).unwrap();
+        store.drop_column(&mut context, 3, DataType::Float64).unwrap();
+        store.drop_column(&mut context, 2, DataType::Int64).unwrap();
+        for b in 0..40 {
+            let mut batch = batch_without_nulls(&mut context, i64::from(b) * 10_000);
+            for data_type in [DataType::Int64, DataType::Float64] {
+                let values = context.values_buffer(BATCH_ROWS_MAX as usize * 8).unwrap();
+                let view = ColumnView::new(&mut context, data_type, values, None).unwrap();
+                batch.push_column(context.env(), view).ok().unwrap();
+            }
+            store.append(&mut context, &batch).unwrap();
+        }
+        let n = store.len();
+        let mut words: Vec<u64> = (0..u64::from(n)).rev().collect();
+        // Column 2 is each row's number, and column 3 half of it.
+        #[expect(clippy::cast_precision_loss, clippy::cast_possible_wrap, reason = "small rows")]
+        let decode = |c: usize, row: u64| match c {
+            2 => row as i64,
+            _ => (row as f64 / 2.0).to_bits().cast_signed(),
+        };
+        let row_of = |word: u64| (word & 0xff_ffff) as u32;
+        store.scatter(&mut context, &mut words, row_of, (true, Some(decode))).unwrap();
+        assert_eq!(store.scattered.count_ones(), 3);
+        let rows: Vec<u32> = (0..n).rev().collect();
+        let mut out = RowBatch::new();
+        let chunk = &rows[..BATCH_ROWS_MAX as usize];
+        store
+            .gather(&mut context, &mut out, (chunk, Kept::Prefix), 0, &mut |_, _| failed!())
+            .unwrap();
+        assert!(out.column(2).data_type() == DataType::Int64);
+        assert!(out.column(3).data_type() == DataType::Float64);
+        assert_eq!(out.column(2).int64s()[0], i64::from(n - 1));
+        assert_eq!(out.column(3).float64s()[0].to_bits(), (f64::from(n - 1) / 2.0).to_bits());
     }
 
     #[test]

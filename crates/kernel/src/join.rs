@@ -906,7 +906,7 @@ impl Sink for HashBuild {
             strings: None,
         };
         if let Some(at) = self.strings {
-            built.rows.drop_column(context, at)?;
+            built.rows.drop_column(context, at, DataType::String)?;
             let mut zeros = context.values_buffer(BATCH_ROWS_MAX as usize * 8)?;
             zeros.as_mut_slice::<i64>().fill(0);
             built.strings = Some(Strings {
