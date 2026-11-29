@@ -81,14 +81,11 @@ pub enum ErrorCode {
     ExpectedInteger = 29,
     /// A comparison of a number with a string.
     ExpectedOneKind = 30,
-    /// A comparison of an integer with a double, unless the integer is a
-    /// literal.
-    ExpectedOneType = 31,
     /// `LIKE` of a number.
     ExpectedString = 32,
     /// A call has more or fewer arguments than its function takes.
     ArgumentCount = 33,
-    /// Arguments of `coalesce` or `iif` of different types.
+    /// Arguments of `coalesce` or `iif` that mix strings and numbers.
     ChoicesOfOneType = 34,
     /// A string as `iif`'s condition.
     NumberCondition = 35,
@@ -159,7 +156,6 @@ impl From<pipit_kernel::error::Error> for Error {
                 TypeError::Numbers => ErrorCode::ExpectedNumber,
                 TypeError::Integers => ErrorCode::ExpectedInteger,
                 TypeError::Kinds => ErrorCode::ExpectedOneKind,
-                TypeError::Types => ErrorCode::ExpectedOneType,
                 TypeError::Strings => ErrorCode::ExpectedString,
                 TypeError::SomeRows => ErrorCode::ArithmeticOnSomeRows,
                 TypeError::Condition => ErrorCode::NumberCondition,

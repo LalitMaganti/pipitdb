@@ -39,9 +39,6 @@ pub enum TypeError {
     Integers,
     /// Values of one kind, numbers or strings, on both sides of a comparison.
     Kinds,
-    /// Values of one type on both sides of a comparison, unless one is an
-    /// integer literal compared with a double.
-    Types,
     /// An integer literal compared with a double which can hold it exactly.
     Inexact,
     /// A double in a list of integers, as `IN`'s.
@@ -54,7 +51,8 @@ pub enum TypeError {
     /// A number, not a string, as a condition of `CASE`, or an integer as
     /// an operand of `AND`, `OR` or `NOT`.
     Condition,
-    /// Arguments of `coalesce`, or values of `CASE`, of one type.
+    /// Arguments of `coalesce`, or values of `CASE`, that mix strings and
+    /// numbers.
     Choices,
     /// An argument of the type its function takes.
     Arguments,
