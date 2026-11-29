@@ -385,10 +385,12 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Error::from(error).at(self.span(node))
     }
 
-    /// Where `node` starts, for errors about it: its leftmost leaf.
+    /// Where `node` starts, for errors about it: its leftmost leaf, past an
+    /// empty one, as a `CASE` without a subject has.
     pub fn span(&self, mut node: Node) -> Span {
         while !node.is_leaf() {
-            node = self.child(node, 0);
+            let empty = self.child(node, 0).is_empty();
+            node = self.child(node, u32::from(empty));
         }
         node.span()
     }
@@ -1013,6 +1015,14 @@ mod tests {
         // Renames happen at once, and values are set from the scope before.
         assert_eq!(kept("FROM t |> RENAME a AS b, b AS a |> SELECT a"), [10.0, 20.0]);
         assert_eq!(kept("FROM t |> SET a = b, b = a |> SELECT b"), [1.0, 2.0]);
+    }
+
+    /// A `CASE` without a subject is placed at its first condition, not at
+    /// the query's start.
+    #[test]
+    fn places_errors_in_a_case() {
+        let case = "FROM t |> SELECT CASE WHEN a > 1 THEN 's' ELSE 1 END AS x";
+        assert_eq!(error(case), (ErrorCode::ChoicesOfOneType, 27));
     }
 
     /// A name in double quotes can hold spaces, be a keyword, or be one a
