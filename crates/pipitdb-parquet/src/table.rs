@@ -1,7 +1,7 @@
 //! `ParquetTable`: Parquet files with the same columns, scanned as one table.
 
 use pipit_kernel::allocator::AllocError;
-use pipit_kernel::bytes::ByteSource;
+use pipit_kernel::bytes::{ByteRange, ByteSource, Plan};
 use pipit_kernel::column::{Bounds, ColumnView, DataType, Forms};
 use pipit_kernel::condition::{Condition, Cutoff};
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
@@ -30,6 +30,9 @@ const KEPT_FEW: usize = 8;
 /// The most row groups a pruned scan reads, in all files.
 const ROW_GROUPS_MAX: usize = 1 << 24;
 
+/// The most chunks a scan's plan lists: more than a source reads ahead.
+const PLAN_RANGES_MAX: usize = 1 << 12;
+
 pub struct ParquetTable<'a> {
     files: SmallVec<File<'a>>,
     codecs: &'a dyn Codec,
@@ -38,6 +41,23 @@ pub struct ParquetTable<'a> {
 struct File<'a> {
     source: &'a dyn ByteSource,
     footer: ParquetFile,
+}
+
+impl File<'_> {
+    /// Adds `columns`' chunks of row group `group` to `ranges`, or fails
+    /// when there's no room.
+    fn chunks(
+        &self,
+        columns: &[(u32, Forms)],
+        group: usize,
+        ranges: &mut SmallVec<ByteRange>,
+    ) -> Result<(), AllocError> {
+        for &(column, _) in columns {
+            let chunk = self.footer.chunk(group, column as usize);
+            ranges.push(ByteRange { offset: chunk.start, len: chunk.len })?;
+        }
+        Ok(())
+    }
 }
 
 /// Where a scan is: the columns read, the next file and row group in it,
@@ -52,35 +72,43 @@ pub struct ScanState<'a> {
 /// Reads a row group a batch at a time, once started: a reader for each
 /// column read, which for a lazy column only counts its rows, how many rows
 /// are left, and which file and row group it is, for lazy columns' handles.
+/// Also the file's source, told what the scan reads and when it's done
+/// with it, and how many bytes the row groups started have.
 struct Rows<'a> {
     readers: SmallVec<ChunkReader<'a>>,
     started: bool,
     left: u64,
     file: u32,
     group: u32,
+    source: Option<&'a dyn ByteSource>,
+    before: u64,
 }
 
 impl<'a> Rows<'a> {
     fn new(env: &Env, columns: usize) -> Result<Rows<'a>, Error> {
         let readers = SmallVec::fixed(env, columns)?;
-        Ok(Rows { readers, started: false, left: 0, file: 0, group: 0 })
+        Ok(Rows { readers, started: false, left: 0, file: 0, group: 0, source: None, before: 0 })
     }
 
     /// Starts reading `columns` of row group `group` of file `file` of
-    /// `table`.
+    /// `table`, telling its source the scan then reads the row groups
+    /// `upcoming` of that file, in order.
     fn start(
         &mut self,
+        env: &Env,
         table: &ParquetTable<'a>,
         columns: &[(u32, Forms)],
-        file: usize,
-        group: usize,
+        (file, group): (usize, usize),
+        upcoming: &mut dyn Iterator<Item = usize>,
     ) -> Result<(), Error> {
         let (index, file) = (file, at!(table.files, file));
+        let mut bytes = 0;
         // Each column's reader from the last row group, if there was one,
         // keeps its buffers.
         for (i, &(column, _)) in columns.iter().enumerate() {
             let c = column as usize;
             let chunk = file.footer.chunk(group, c);
+            bytes += chunk.len;
             let column = *at!(file.footer.columns(), c);
             if let Some(reader) = self.readers.get_mut(i) {
                 reader.restart(file.source, table.codecs, column, chunk)?;
@@ -89,6 +117,21 @@ impl<'a> Rows<'a> {
                 self.readers.push(reader).map_err(|_| Error::OutOfMemory)?;
             }
         }
+        let mut ranges = SmallVec::new(env, PLAN_RANGES_MAX)?;
+        let _ = file.chunks(columns, group, &mut ranges);
+        let now = ranges.len();
+        for g in upcoming.take(PLAN_RANGES_MAX) {
+            if file.chunks(columns, g, &mut ranges).is_err() {
+                break;
+            }
+        }
+        if let Some(last) = self.source.replace(file.source)
+            && index != self.file as usize
+        {
+            last.done();
+        }
+        file.source.plan(env, Plan { ranges: &ranges, now, before: self.before });
+        self.before += bytes;
         (self.started, self.left) = (true, file.footer.group_rows(group));
         self.file = u32::try_from(index).map_err(|_| Error::Unsupported)?;
         self.group = u32::try_from(group).map_err(|_| Error::Unsupported)?;
@@ -171,6 +214,14 @@ impl<'a> Rows<'a> {
     }
 }
 
+impl Drop for Rows<'_> {
+    fn drop(&mut self) {
+        if let Some(source) = self.source {
+            source.done();
+        }
+    }
+}
+
 /// A scan of a `ParquetTable` that reads only `groups`, by file and row
 /// group in it: those whose statistics don't rule out the values kept.
 struct Pruned<'a> {
@@ -213,7 +264,10 @@ impl<'a> Source for Pruned<'a> {
                         continue;
                     }
                 }
-                rows.start(self.table, &self.columns, file, group)?;
+                let rest = at!(self.groups, *started..).iter();
+                let mut upcoming = rest.take_while(|&&(f, _)| f == file).map(|&(_, g)| g);
+                let env = context.env();
+                rows.start(env, self.table, &self.columns, (file, group), &mut upcoming)?;
             }
             let cutoff = self.cutoff.and_then(|cutoff| {
                 let c = self.columns.iter().position(|&(column, _)| column == cutoff.column)?;
@@ -493,7 +547,9 @@ impl<'a> Scannable for ParquetTable<'a> {
                     (state.file, state.group) = (state.file + 1, 0);
                     continue;
                 }
-                state.rows.start(self, state.columns, state.file, state.group)?;
+                let mut upcoming = state.group + 1..file.footer.row_groups();
+                let at = (state.file, state.group);
+                state.rows.start(context.env(), self, state.columns, at, &mut upcoming)?;
                 state.group += 1;
             }
             if state.rows.next(context, state.columns, None, batch)? {
@@ -545,6 +601,9 @@ mod tests {
     use std::string::{String, ToString};
     use std::vec::Vec;
 
+    use core::cell::RefCell;
+
+    use pipit_kernel::bytes::ReadError;
     use pipit_kernel::filter::float_key;
 
     use pipit_kernel::env::Env;
@@ -648,6 +707,53 @@ mod tests {
         assert_eq!((&ids[..5000], &ids[5000..]), (&expected[..], &expected[..]));
         // With no columns, only rows are counted.
         assert_eq!(scan(&table, &[]), (10_000, Vec::new()));
+    }
+
+    /// Each plan's ranges and how many are waited on, or `None` for done.
+    type Noted = Vec<Option<(Vec<ByteRange>, usize)>>;
+
+    /// A file in memory, noting what it's told.
+    struct Noting(&'static [u8], RefCell<Noted>);
+
+    impl ByteSource for Noting {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn read(&self, offset: u64, into: &mut [u8]) -> Result<(), ReadError> {
+            self.0.read(offset, into)
+        }
+
+        fn plan(&self, _: &Env, plan: Plan<'_>) {
+            self.1.borrow_mut().push(Some((plan.ranges.to_vec(), plan.now)));
+        }
+
+        fn done(&self) {
+            self.1.borrow_mut().push(None);
+        }
+    }
+
+    #[test]
+    fn tells_the_source_what_a_scan_reads() {
+        let env = Env::current();
+        let source = Noting(NULLS, RefCell::new(Vec::new()));
+        let table = ParquetTable::open(env, &Uncompressed, &[&source, &source]).unwrap();
+        let footer = &table.files[0].footer;
+        let tail = ByteRange { offset: NULLS.len() as u64 - 8, len: 8 };
+        let before = ByteRange { offset: tail.offset - (64 << 10), len: 64 << 10 };
+        let footers = [Some((std::vec![tail, before], 1)), None];
+        assert_eq!(source.1.take(), [footers.clone(), footers].concat());
+        let plain = ParquetTable::open(env, &Uncompressed, &[&NULLS, &NULLS]).unwrap();
+        assert_eq!(scan(&table, &[2, 0]), scan(&plain, &[2, 0]));
+        // Each row group's chunks, then the file's later ones, and done with
+        // each file.
+        let groups = footer.row_groups();
+        let chunks = |from| {
+            let chunks = (from..groups).flat_map(|g| [footer.chunk(g, 2), footer.chunk(g, 0)]);
+            chunks.map(|c| ByteRange { offset: c.start, len: c.len }).collect::<Vec<_>>()
+        };
+        let file = (0..groups).map(|g| Some((chunks(g), 2))).chain([None]).collect::<Vec<_>>();
+        assert_eq!(source.1.take(), [file.clone(), file].concat());
     }
 
     #[test]

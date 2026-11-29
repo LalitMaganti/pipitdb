@@ -2,6 +2,11 @@
 //! object storage. Readers, such as Parquet's, read through it, so where the
 //! bytes are is the source's business. Calls block, and readers own the
 //! memory read into.
+//!
+//! A reader tells its source what it will read, as a `Plan`, and each source
+//! fetches as suits it: a local file as it's read, a remote one ahead.
+
+use crate::env::Env;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ReadError;
@@ -20,15 +25,32 @@ pub trait ByteSource {
         self.len() == 0
     }
 
-    /// Says `ranges` will be read soon, so a source that's remote can fetch
-    /// them together. By default, nothing is done.
-    fn prefetch(&self, ranges: &[ByteRange]) {
-        let _ = ranges;
-    }
-
     /// Fills `into` with the bytes from `offset`, or fails if there aren't
     /// that many.
     fn read(&self, offset: u64, into: &mut [u8]) -> Result<(), ReadError>;
+
+    /// Hears what a reader will read next, in place of what it said before,
+    /// so the source can read it ahead into memory from `env`, the reader's,
+    /// and fill `read`s from there. By default nothing is read ahead, which
+    /// suits local files.
+    fn plan(&self, env: &Env, plan: Plan<'_>) {
+        let _ = (env, plan);
+    }
+
+    /// Hears that the reader is done with its plan, so the source frees what
+    /// it read ahead: a reader says so before its `env` is freed.
+    fn done(&self) {}
+}
+
+/// What a reader will read next.
+#[derive(Clone, Copy)]
+pub struct Plan<'p> {
+    /// The ranges, in the order it reads them.
+    pub ranges: &'p [ByteRange],
+    /// How many of the first ranges it waits on now.
+    pub now: usize,
+    /// How many bytes it read in a row before them.
+    pub before: u64,
 }
 
 impl ByteSource for &[u8] {
