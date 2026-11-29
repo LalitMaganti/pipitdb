@@ -444,23 +444,27 @@ impl JoinOp {
         conjuncts: &[Expr],
         tested: &mut SmallVec<Expr>,
     ) -> Option<Keys> {
-        let mut keys =
-            Keys { probe: [0; JOIN_KEYS_MAX], build: [0; JOIN_KEYS_MAX], count: 0, strings: 0 };
+        let mut keys = Keys {
+            probe: [0; JOIN_KEYS_MAX],
+            build: [0; JOIN_KEYS_MAX],
+            count: 0,
+            strings: 0,
+            floats: 0,
+        };
         for &conjunct in conjuncts {
             let key = equality(exprs.nodes(conjunct)).and_then(|[a, b]| {
                 let (p, q) = if probe.position_of(a).is_some() { (a, b) } else { (b, a) };
                 let (at, index) = (probe.position_of(p)?, build.position_of(q)?);
                 let data_type = probe.type_of(p);
-                let hashed = data_type == build.type_of(q) && data_type != DataType::Float64;
+                let hashed = data_type == build.type_of(q);
                 (hashed && keys.count < JOIN_KEYS_MAX).then_some((at, index, data_type))
             });
             let Some((at, index, data_type)) = key else {
                 tested.extend_within(core::iter::once(conjunct));
                 continue;
             };
-            if data_type == DataType::String {
-                keys.strings |= 1 << keys.count;
-            }
+            keys.strings |= u64::from(data_type == DataType::String) << keys.count;
+            keys.floats |= u64::from(data_type == DataType::Float64) << keys.count;
             *at_mut!(keys.probe, keys.count) = at;
             *at_mut!(keys.build, keys.count) = index;
             keys.count += 1;
@@ -495,6 +499,8 @@ struct Keys {
     count: usize,
     /// A bit for each key that's a string.
     strings: u64,
+    /// A bit for each key that's a double.
+    floats: u64,
 }
 
 /// Tests its condition on each input batch's rows paired with build rows,
@@ -747,7 +753,7 @@ fn selected(selection: &Selection) -> &[u16] {
 impl HashBuild {
     /// Whether it joins on one integer key.
     fn one_integer(&self) -> bool {
-        self.keys.as_ref().is_some_and(|keys| keys.count == 1 && keys.strings == 0)
+        self.keys.as_ref().is_some_and(|keys| keys.count == 1 && keys.strings | keys.floats == 0)
     }
 
     /// Finds the groups of `batch`'s keys, its rows numbered from `first`,

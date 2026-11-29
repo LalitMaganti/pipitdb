@@ -1062,6 +1062,8 @@ mod tests {
         let mut keys = kept("FROM t |> AGGREGATE count(*) GROUP BY a |> SELECT a");
         keys.sort_by(f64::total_cmp);
         assert_eq!(keys, [1.0, 2.0]);
+        let doubles = run("FROM t |> AGGREGATE count(*) GROUP BY f");
+        assert_eq!(doubles[0], (b"f".to_vec(), [0.5, 2.5].to_vec()));
         // A string key, shown as its length.
         let strings = run("FROM t |> AGGREGATE count(*) GROUP BY s");
         let s = (b"s".to_vec(), [4.0, 0.0].to_vec());
@@ -1211,7 +1213,6 @@ mod tests {
         assert_eq!(error("FROM t |> AGGREGATE median(a)"), (ErrorCode::UnknownFunction, 20));
         assert_eq!(error("FROM t |> ORDER BY a + 1"), (ErrorCode::Unsupported, 19));
         assert_eq!(error("FROM t |> AGGREGATE sum(s)"), (ErrorCode::Unsupported, 20));
-        assert_eq!(error("FROM t |> AGGREGATE count(*) GROUP BY f"), (ErrorCode::Unsupported, 38));
         assert_eq!(error("FROM t |> AGGREGATE count(DISTINCT *)"), (ErrorCode::Unsupported, 20));
         assert_eq!(error("FROM t |> AGGREGATE sum(a + 1)"), (ErrorCode::ExpectedName, 24));
         assert_eq!(

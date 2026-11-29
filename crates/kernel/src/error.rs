@@ -62,8 +62,6 @@ pub enum TypeError {
     Read,
     /// A double, not an integer, as the condition of a filter or a join.
     DoubleCondition,
-    /// A key rows are grouped by that isn't an integer or a string.
-    GroupKey,
     /// A column of a type an aggregate doesn't read.
     Aggregated,
 }
