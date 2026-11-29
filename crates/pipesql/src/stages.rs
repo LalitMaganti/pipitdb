@@ -493,6 +493,22 @@ fn value_of(
     Ok(Named { name, column: (column) })
 }
 
+/// The name of `value` given `alias`, or, unnamed, its text as written, as
+/// `sum(a)` is named. A column's name is kept.
+fn written_name(
+    compiler: &mut Compiler<'_, '_>,
+    value: Node,
+    alias: Option<Node>,
+) -> Result<Option<Name>, Error> {
+    if alias.is_some() || value.tag() == Tag::Name {
+        return name_of(compiler, alias);
+    }
+    match compiler.written(value) {
+        Some(text) => Ok(Some(compiler.builder.names_mut().add(text)?)),
+        None => Ok(None),
+    }
+}
+
 /// `ORDER BY a, b + 1 DESC`: the rows sorted by `a`, then `b + 1`
 /// descending, stably. A key that's an expression is computed first, as an
 /// `EXTEND` before the stage would, but isn't in scope after it. A bare
@@ -562,7 +578,7 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
     let mut extension = compiler.builder.extend(rows, keys + aggregates)?;
     for i in 0..by.child_count() {
         let (key, alias) = unalias(compiler, compiler.child(by, i));
-        let name = name_of(compiler, alias)?;
+        let name = written_name(compiler, key, alias)?;
         let column = value_of(compiler, key, name, &mut extension)?;
         let grouped = compiler.builder.group_by(&mut grouping, column.column);
         grouped.map_err(|e| compiler.at(e, key))?;
@@ -575,10 +591,10 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
         if item.tag() != Tag::Call || item.child_count() != 2 {
             return Err(unsupported);
         }
-        let name = compiler.child(item, 0).span();
-        let text = compiler.text(name);
+        let called = compiler.child(item, 0).span();
+        let text = compiler.text(called);
         let Some((function_name, function)) = aggregate(text.as_bytes()) else {
-            return Err(Error::new(ErrorCode::UnknownFunction, name));
+            return Err(Error::new(ErrorCode::UnknownFunction, called));
         };
         let mut argument = compiler.child(item, 1);
         let distinct = argument.tag() == Tag::Unary && argument.operator() == Operator::Distinct;
@@ -590,14 +606,27 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
         let (function, input) = match argument.tag() {
             Tag::Star if function == Function::Count && !distinct => (Function::CountStar, None),
             Tag::Star => return Err(unsupported),
-            _ => (function, Some(value_of(compiler, argument, name, &mut extension)?.column)),
+            _ => {
+                let argument_name = match name {
+                    Some(name) => Some(name),
+                    None => written_name(compiler, argument, None)?,
+                };
+                (
+                    function,
+                    Some(value_of(compiler, argument, argument_name, &mut extension)?.column),
+                )
+            }
         };
         let name = if let Some(name) = name {
             name
         } else {
-            // Unnamed, the argument is `*` or a column's name.
-            let argument = if input.is_some() { compiler.text(argument.span()) } else { "*" };
-            aggregate_name(compiler, function_name, distinct, argument)?
+            // Unnamed, it is named after its argument, as written.
+            // As it's written, its function's name as the registry spells it.
+            let Some(text) = compiler.written(item) else {
+                return Err(Error::new(ErrorCode::ExpectedName, span));
+            };
+            let call = at!(text, compiler.text(called).len()..);
+            compiler.builder.names_mut().add_parts(&[function_name, call])?
         };
         let column = compiler.builder.aggregate(&mut grouping, function, input, distinct);
         let column = column.map_err(|e| compiler.at(e, item))?;
@@ -609,17 +638,6 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
     compiler.scope = scope;
     compiler.clear_aliases();
     Ok(())
-}
-
-/// The name of an aggregate without an alias, such as `count(DISTINCT a)`.
-fn aggregate_name(
-    compiler: &mut Compiler<'_, '_>,
-    function: &str,
-    distinct: bool,
-    argument: &str,
-) -> Result<Name, Error> {
-    let distinct = if distinct { "DISTINCT " } else { "" };
-    Ok(compiler.builder.names_mut().add_parts(&[function, "(", distinct, argument, ")"])?)
 }
 
 #[cfg(test)]
