@@ -121,7 +121,9 @@ impl SortedRows {
             for (k, key) in keys.iter().enumerate() {
                 let data_type = at!(self.columns, k).data_type;
                 let decoded = self.decoded >> key.column.min(63) & 1 != 0;
-                if !data_type.has_bytes() && !decoded && key.column < 63 {
+                // Integers are decoded from their keys; a double's key is of
+                // its canonical value, so -0 is held to stay -0.
+                if data_type == DataType::Int64 && !decoded && key.column < 63 {
                     self.rows.drop_column(context, key.column, data_type)?;
                     self.decoded |= 1 << key.column;
                 }

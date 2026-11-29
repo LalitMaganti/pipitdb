@@ -769,6 +769,56 @@ mod tests {
         assert_eq!(run(none, spec(&[])).unwrap(), [alloc::vec![None, None]]);
     }
 
+    /// Found by fuzzing: `MIN` and `MAX` of doubles order them as filters
+    /// do, every NaN above every number, its sign aside.
+    #[test]
+    fn finds_the_least_and_greatest_doubles_as_filters_order_them() {
+        struct Doubles;
+        impl Source for Doubles {
+            const NAME: &'static str = "Doubles";
+            type State = bool;
+
+            fn new_state(&self, _: &mut Context) -> Result<bool, Error> {
+                Ok(false)
+            }
+
+            fn next(
+                &self,
+                context: &mut Context,
+                done: &mut bool,
+                batch: &mut RowBatch,
+            ) -> Result<bool, Error> {
+                if core::mem::replace(done, true) {
+                    return Ok(false);
+                }
+                let doubles = [-f64::NAN, 1.0, -0.0, -1.0, 0.0];
+                let mut values = Buffer::allocate(context.env(), 8 * doubles.len())?;
+                values.as_mut_slice::<f64>().copy_from_slice(&doubles);
+                batch.reset(5);
+                let column = ColumnView::new(context, DataType::Float64, values, None)?;
+                batch.push_column(context.env(), column)?;
+                Ok(true)
+            }
+        }
+        let env = Env::current();
+        let calls = [Function::Min, Function::Max].map(|function| AggregateCall {
+            function,
+            column: 0,
+            distinct: false,
+            input_type: DataType::Float64,
+        });
+        let spec = HashAggregateSpec {
+            key_columns: SmallVec::fixed(env, 0).unwrap(),
+            string_keys: 0,
+            nullable_keys: 0,
+            aggregates: SmallVec::fixed_from(env, calls.into_iter()).unwrap(),
+        };
+        let out = run(Doubles, spec).unwrap();
+        let [min, max] =
+            [out[0][0], out[0][1]].map(|bits| f64::from_bits(bits.unwrap().cast_unsigned()));
+        assert!(min.to_bits() == (-1.0_f64).to_bits() && max.is_nan());
+    }
+
     #[test]
     fn tables_sharing_a_pool_number_their_own_groups() {
         let env = Env::current();
