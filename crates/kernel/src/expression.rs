@@ -301,12 +301,11 @@ pub(crate) fn constant(
         return Ok(Some(ColumnView::repeated_string(context, rows, text, validity)?));
     }
     let mut values = context.values_buffer(rows * 8)?;
-    if step.data_type == DataType::Float64 {
-        values.as_mut_slice::<f64>().fill(step.double_value);
-    } else {
-        check!(step.data_type == DataType::Int64);
-        values.as_mut_slice::<i64>().fill(step.int_value);
-    }
+    let word = match step.data_type {
+        DataType::Float64 => step.double_value.to_bits().cast_signed(),
+        _ => step.int_value,
+    };
+    values.as_mut_slice::<i64>().fill(word);
     Ok(Some(ColumnView::new(context, step.data_type, values, validity)?))
 }
 
@@ -1104,7 +1103,9 @@ impl Typer<'_> {
         }
     }
 
-    /// Appends `step`, if building, and returns its register.
+    /// Appends `step`, if building, and returns its register. Out of line:
+    /// typing adds steps from many places.
+    #[inline(never)]
     fn add(&mut self, step: ExprStep) -> Result<u32, Error> {
         let Some((_, steps)) = &mut self.build else { return Ok(0) };
         steps.push(step)?;
@@ -1605,15 +1606,15 @@ impl<'c> Op<'c> for ComputeOp {
         Ok(())
     }
 
-    /// Its input's, with each item's column after them.
+    /// Its input's, with each item's column after them, of the type it was
+    /// built with.
     fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
         let input = c.input(0);
         let mut out = input.try_clone(c.env())?;
         let exprs = c.exprs();
         for item in self.items.iter() {
             let nodes = exprs.nodes(item.expr);
-            let data_type = check_expr_type(c.env(), nodes, &|column| input.type_of(column))
-                .map_err(|error| lower_error(error, item.output))?;
+            let data_type = c.column_of(item.output).data_type;
             let nullable = expr_can_be_null(nodes, &|column| input.nullable_of(column));
             out.push_column(Column { id: item.output, data_type, nullable })?;
         }
