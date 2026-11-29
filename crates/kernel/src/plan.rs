@@ -10,7 +10,6 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 
 use crate::allocator::AllocError;
-use crate::buffer::Buffer;
 use crate::column::{DataType, Forms};
 use crate::condition::{CONDITIONS_MAX, Condition, Cutoff};
 use crate::containers::{BitSlice, Bitmap, Box, ErasedBox, InlineVec, SMALL_VEC_MAX, SmallVec};
@@ -18,16 +17,14 @@ use crate::env::Env;
 use crate::erase::{value_mut_of, value_of};
 use crate::error::Error;
 use crate::estimate::{Estimate, RowEstimate};
-use crate::expression::{
-    EXPR_NODES_MAX, Expr, ExprOp, Exprs, columns_of, conjuncts, mark_expr_columns,
-};
+use crate::expression::{Expr, ExprOp, Exprs, columns_of, conjuncts, mark_expr_columns};
 use crate::function::DynFunction;
 use crate::join::JoinOp;
 use crate::lower::{LowerError, Lowering};
 use crate::names::Names;
 use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{ARRANGEMENT_KEYS_MAX, DeriveContext, InputNeeds, OutputProperties};
-use crate::predicate::{Filter, Predicate, tested_forms};
+use crate::predicate::{Filter, tested_forms};
 use crate::query::Named;
 use crate::scannable::{DynScannable, Key, Summary};
 use crate::statement::Statement;
@@ -819,29 +816,14 @@ impl<'c> Op<'c> for ScanOp<'c> {
             failed!();
         };
         let data_type = self.scannable.column_type(scanned.column);
-        let column = |_| (scanned.column, data_type);
-        // What the predicates read `IN` lists from.
-        let listed = exprs.values();
-        let mut values = None;
-        if !listed.is_empty() {
-            let buffer = values.insert(Buffer::allocate(env, size_of_val(listed))?);
-            buffer.as_mut_slice::<i64>().copy_from_slice(listed);
-        }
-        for conjunct in condition.iter() {
-            let mut computed = SmallVec::new(env, EXPR_NODES_MAX)?;
-            let predicate = Predicate::from_expr(
-                env,
-                exprs,
-                core::slice::from_ref(conjunct),
-                values.clone(),
-                &column,
-                0,
-                &mut computed,
-            )?;
-            if !computed.is_empty() {
+        for &conjunct in condition.iter() {
+            let nodes = exprs.nodes(conjunct);
+            let listed = exprs.values();
+            let Some(condition) =
+                Condition::new(scanned.column, data_type, nodes, conjunct.root, listed)
+            else {
                 continue;
-            }
-            let condition = Condition::new(scanned.column, &predicate);
+            };
             let conditions = match &mut self.conditions {
                 Some(conditions) => conditions,
                 None => self.conditions.insert(SmallVec::new(env, CONDITIONS_MAX)?),

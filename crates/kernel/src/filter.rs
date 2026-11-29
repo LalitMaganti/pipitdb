@@ -89,35 +89,17 @@ impl Comparison {
     }
 }
 
-/// A value to compare a column with, of the column's type.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Value {
-    Int64(i64),
-    Float64(f64),
-}
-
-/// Narrows `selection` to the rows where `column <comparison> value`.
-pub fn compare(
-    column: &ColumnView,
-    comparison: Comparison,
-    value: Value,
-    selection: &mut Selection,
-) {
+/// Narrows `selection` to the rows where `column <comparison> key`: an
+/// integer column's value, or a double column's `float_key`.
+pub fn compare(column: &ColumnView, comparison: Comparison, key: i64, selection: &mut Selection) {
     check_covers(column, selection);
-    let key = match value {
-        Value::Int64(value) => value,
-        Value::Float64(value) => float_key(value),
-    };
     let Some(range) = Range::of(comparison, key) else {
         return drop_all(selection);
     };
-    match value {
-        Value::Int64(_) => keep_within(column, range, selection),
-        Value::Float64(_) => {
-            check!(column.data_type() == DataType::Float64);
-            compare_form(column, column.values().float64s(), float_key, range, selection);
-        }
+    if column.data_type() == DataType::Float64 {
+        return compare_form(column, column.values().float64s(), float_key, range, selection);
     }
+    keep_within(column, range, selection);
 }
 
 /// Narrows `selection` to the rows of `column`, an integer column, within
@@ -666,7 +648,7 @@ mod tests {
     #[test]
     fn compares() {
         let column = int64s(&[]);
-        let rows = |comparison| kept(|s| compare(&column, comparison, Value::Int64(6), s));
+        let rows = |comparison| kept(|s| compare(&column, comparison, 6, s));
         assert_eq!(rows(Comparison::Equal), [6]);
         assert_eq!(rows(Comparison::NotEqual), [0, 1, 2, 3, 4, 5, 7, 8, 9]);
         assert_eq!(rows(Comparison::Less), [0, 1, 2, 3, 4, 5]);
@@ -688,12 +670,12 @@ mod tests {
             Comparison::Greater,
             Comparison::GreaterEqual,
         ] {
-            let rows = |column| kept(|s| compare(column, comparison, Value::Int64(6), s));
+            let rows = |column| kept(|s| compare(column, comparison, 6, s));
             assert_eq!(rows(&sequence), rows(&flat));
         }
         // Row 0 of a slice from row 3 of one from 100 is 103.
         let from = ColumnView::sequence(context, 100, 13).unwrap().slice(3, 10);
-        assert_eq!(kept(|s| compare(&from, Comparison::Less, Value::Int64(105), s)), [0, 1]);
+        assert_eq!(kept(|s| compare(&from, Comparison::Less, 105, s)), [0, 1]);
         assert!(kept(|s| is_null(&from, true, s)).is_empty());
         let mut flat = from.clone();
         flat.make_in(context, Forms::FLAT).unwrap();
@@ -722,7 +704,7 @@ mod tests {
         for (comparison, holds) in comparisons {
             for value in cells {
                 let mut selection = Selection::all(7);
-                compare(&column, comparison, Value::Int64(value), &mut selection);
+                compare(&column, comparison, value, &mut selection);
                 let rows: Vec<u16> = match selection.kept() {
                     Kept::Prefix => (0..7).collect(),
                     Kept::None => Vec::new(),
@@ -780,7 +762,7 @@ mod tests {
             for (comparison, holds) in comparisons {
                 for value in ends.into_iter().chain([cells[7], cells[500]]) {
                     let mut selection = Selection::all(rows);
-                    compare(&column, comparison, Value::Int64(value), &mut selection);
+                    compare(&column, comparison, value, &mut selection);
                     let kept: Vec<u16> = match selection.kept() {
                         Kept::Prefix => (0..u16::try_from(selection.len()).unwrap()).collect(),
                         Kept::None => Vec::new(),
@@ -809,7 +791,7 @@ mod tests {
             ColumnView::new(&mut Context::new(env, None), DataType::Float64, values, None).unwrap();
         let rows = |comparison, value| {
             let mut selection = Selection::all(6);
-            compare(&column, comparison, Value::Float64(value), &mut selection);
+            compare(&column, comparison, float_key(value), &mut selection);
             match selection.kept() {
                 Kept::Prefix => (0..6).collect(),
                 Kept::None => Vec::new(),
@@ -828,10 +810,7 @@ mod tests {
     #[test]
     fn never_keeps_nulls() {
         let column = int64s(&[2, 7]);
-        assert_eq!(
-            kept(|s| compare(&column, Comparison::NotEqual, Value::Int64(5), s)),
-            [0, 1, 3, 4, 6, 8, 9]
-        );
+        assert_eq!(kept(|s| compare(&column, Comparison::NotEqual, 5, s)), [0, 1, 3, 4, 6, 8, 9]);
         assert_eq!(kept(|s| is_null(&column, true, s)), [2, 7]);
         assert_eq!(kept(|s| is_null(&column, false, s)).len(), 8);
         assert_eq!(kept(|s| is_null(&int64s(&[]), true, s)), []);
@@ -841,8 +820,8 @@ mod tests {
     fn narrows_what_is_already_kept() {
         let column = int64s(&[]);
         let rows = kept(|s| {
-            compare(&column, Comparison::Greater, Value::Int64(2), s);
-            compare(&column, Comparison::NotEqual, Value::Int64(5), s);
+            compare(&column, Comparison::Greater, 2, s);
+            compare(&column, Comparison::NotEqual, 5, s);
         });
         assert_eq!(rows, [3, 4, 6, 7, 8, 9]);
     }
@@ -859,7 +838,7 @@ mod tests {
                 .unwrap();
         let compare_on = |column: &ColumnView, value| {
             let mut selection = Selection::all(column.row_count());
-            compare(column, Comparison::GreaterEqual, Value::Int64(value), &mut selection);
+            compare(column, Comparison::GreaterEqual, value, &mut selection);
             selection.len()
         };
         let twenties =

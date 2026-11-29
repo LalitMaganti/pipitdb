@@ -1,10 +1,10 @@
 //! `Condition`: what a plan's filters keep of one column, pushed down to
 //! the scan that makes it, which may apply it as it reads.
 
-use crate::column::Bounds;
+use crate::column::{Bounds, DataType};
 use crate::context::Context;
-use crate::filter::{Range, Value};
-use crate::predicate::{Leaf, Node, Predicate};
+use crate::expression::{ExprOp, ExprStep};
+use crate::filter::Range;
 
 /// The most conditions a scan has.
 pub const CONDITIONS_MAX: usize = 1 << 16;
@@ -22,13 +22,23 @@ pub struct Condition {
 }
 
 impl Condition {
-    /// The condition `predicate`, which reads only that column, sets on
-    /// `column`.
-    pub fn new(column: u32, predicate: &Predicate) -> Condition {
-        #[expect(clippy::cast_possible_truncation, reason = "a predicate's nodes fit `u32`")]
-        let root = predicate.nodes().len() as u32 - 1;
-        let (values, nulls) = kept(predicate.nodes(), predicate.values(), root);
-        Condition { column, values, nulls: nulls == Some(true) }
+    /// The condition node `root` of a plan's `nodes`, which reads only that
+    /// column, of type `data_type`, sets on `column`, its `IN` lists of
+    /// `listed`: none if it can't tell what that keeps.
+    pub(crate) fn new(
+        column: u32,
+        data_type: DataType,
+        nodes: &[ExprStep],
+        root: u32,
+        listed: &[i64],
+    ) -> Option<Condition> {
+        let (values, nulls) = kept(nodes, data_type, listed, root)?;
+        Some(Condition { column, values, nulls: nulls == Some(true) })
+    }
+
+    /// The condition `min <= column <= max` sets on `column`.
+    pub fn between(column: u32, min: i64, max: i64) -> Condition {
+        Condition { column, values: Values::Range(Range::between(min, max)), nulls: false }
     }
 
     pub fn column(&self) -> u32 {
@@ -145,32 +155,58 @@ impl Values {
     }
 }
 
-/// What node `node` of `nodes` keeps: the values that aren't null it's true
-/// for, and what it is for a null, in SQL's three-valued logic, `None` for
-/// null. An `IN` list's integers are in `listed`; it keeps no more than
-/// those from its least to its greatest.
-fn kept(nodes: &[Node], listed: &[i64], node: u32) -> (Values, Option<bool>) {
-    let kept = |node| kept(nodes, listed, node);
-    match *at!(nodes, node as usize) {
-        Node::Leaf(Leaf::Compare { comparison, value: Value::Int64(value), .. }) => {
-            (Range::of(comparison, value).map_or(Values::None, Values::Range), None)
+/// What node `node` of a plan's `nodes`, of a column of type `data_type`,
+/// keeps: the values that aren't null it's true for, and what it is for a
+/// null, in SQL's three-valued logic, `None` for null. An `IN` list's
+/// integers are in `listed`; it keeps no more than those from its least to
+/// its greatest. `None` if it can't tell, such as for what's computed.
+fn kept(
+    nodes: &[ExprStep],
+    data_type: DataType,
+    listed: &[i64],
+    node: u32,
+) -> Option<(Values, Option<bool>)> {
+    let kept = |node| kept(nodes, data_type, listed, node);
+    let step = at!(nodes, node as usize);
+    let op = |i: u32| at!(nodes, i as usize).op;
+    let integers = data_type == DataType::Int64;
+    Some(match step.op {
+        ExprOp::And => and(kept(step.a)?, kept(step.b)?),
+        // Not both false.
+        ExprOp::Or => not(and(not(kept(step.a)?), not(kept(step.b)?))),
+        ExprOp::Not => not(kept(step.a)?),
+        // No value that isn't null is null. Only a column's own nulls are
+        // known: `a / 0` is null where `a` isn't.
+        ExprOp::IsNull | ExprOp::IsNotNull if op(step.a) == ExprOp::Column => {
+            let null = (Values::None, Some(true));
+            if step.op == ExprOp::IsNull { null } else { not(null) }
         }
-        Node::Leaf(Leaf::In { start, len, .. }) => {
-            let list = at!(listed, start as usize..(start + len) as usize);
+        ExprOp::In if op(step.a) == ExprOp::Column && integers && step.data_type == data_type => {
+            let list = at!(listed, step.b as usize..(step.b + step.c) as usize);
             let (lo, hi) =
                 list.iter().fold((i64::MAX, i64::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
             let values =
                 if lo <= hi { Values::Within(Range::between(lo, hi)) } else { Values::None };
             (values, None)
         }
-        // No value that isn't null is null.
-        Node::Leaf(Leaf::IsNull { .. }) => (Values::None, Some(true)),
-        Node::Leaf(_) => (Values::Ranges, None),
-        Node::And(a, b) => and(kept(a), kept(b)),
-        // Not both false.
-        Node::Or(a, b) => not(and(not(kept(a)), not(kept(b)))),
-        Node::Not(a) => not(kept(a)),
-    }
+        ExprOp::In | ExprOp::Like if op(step.a) == ExprOp::Column => (Values::Ranges, None),
+        _ => {
+            let comparison = step.op.comparison()?;
+            // A constant on the left is as one on the right the other way.
+            let (constant, comparison) = match (op(step.a), op(step.b)) {
+                (ExprOp::Column, ExprOp::Constant) => (step.b, comparison),
+                (ExprOp::Constant, ExprOp::Column) => (step.a, comparison.flipped()),
+                _ => return None,
+            };
+            let constant = at!(nodes, constant as usize);
+            // An integer range only of integers: a double's bits aren't ordered.
+            if !integers || constant.data_type != DataType::Int64 {
+                return Some((Values::Ranges, None));
+            }
+            let range = Range::of(comparison, constant.int_value);
+            (range.map_or(Values::None, Values::Range), None)
+        }
+    })
 }
 
 /// What `a AND b` keeps, given what each does.
@@ -199,7 +235,6 @@ mod tests {
 
     use super::*;
 
-    use crate::containers::SmallVec;
     use crate::env::Env;
     use crate::filter::Comparison;
 
@@ -239,44 +274,93 @@ mod tests {
         }
     }
 
-    fn build(expr: &Expr, nodes: &mut SmallVec<Node>) -> u32 {
+    /// Adds `expr`'s nodes to `nodes`, as a plan holds them, returning its
+    /// root.
+    fn build(expr: &Expr, nodes: &mut StdVec<ExprStep>) -> u32 {
+        let mut push = |node: ExprStep| {
+            nodes.push(node);
+            u32::try_from(nodes.len() - 1).unwrap()
+        };
         let node = match expr {
             &Expr::Compare(comparison, value) => {
-                Node::Leaf(Leaf::Compare { column: 0, comparison, value: Value::Int64(value) })
+                let column = push(ExprStep::new(ExprOp::Column, 0, 0, 0));
+                let value = push(ExprStep::new(ExprOp::Constant, 0, 0, value));
+                ExprStep::new(ExprOp::from(comparison), column, value, 0)
             }
-            Expr::IsNull => Node::Leaf(Leaf::IsNull { column: 0 }),
-            Expr::And(a, b) => Node::And(build(a, nodes), build(b, nodes)),
-            Expr::Or(a, b) => Node::Or(build(a, nodes), build(b, nodes)),
-            Expr::Not(a) => Node::Not(build(a, nodes)),
+            Expr::IsNull => {
+                let column = push(ExprStep::new(ExprOp::Column, 0, 0, 0));
+                ExprStep::new(ExprOp::IsNull, column, 0, 0)
+            }
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                let (a, b) = (build(a, nodes), build(b, nodes));
+                let op = if matches!(expr, Expr::And(..)) { ExprOp::And } else { ExprOp::Or };
+                ExprStep::new(op, a, b, 0)
+            }
+            Expr::Not(a) => ExprStep::new(ExprOp::Not, build(a, nodes), 0, 0),
         };
-        assert!(nodes.push(node).is_ok());
+        nodes.push(node);
         u32::try_from(nodes.len() - 1).unwrap()
+    }
+
+    /// The condition `expr` sets on an integer column.
+    fn condition_of(expr: &Expr) -> Condition {
+        let mut nodes = StdVec::new();
+        let root = build(expr, &mut nodes);
+        Condition::new(0, DataType::Int64, &nodes, root, &[]).unwrap()
     }
 
     /// An `IN` list of integers keeps no more than its least to its greatest,
     /// and `NOT` of it may keep anything.
     #[test]
     fn keeps_an_in_lists_values() {
-        let env = Env::current();
         let listed = [9, 7, 12, -3];
-        let in_list = Node::Leaf(Leaf::In { column: 0, start: 1, len: 2 });
-        let condition = |nodes: &[Node]| {
-            let nodes = SmallVec::fixed_from(env, nodes.iter().copied()).unwrap();
-            Condition::new(0, &Predicate::with_values(env, nodes, &listed).unwrap())
+        let mut in_list = ExprStep::new(ExprOp::In, 0, 1, 0);
+        in_list.c = 2;
+        let condition = |not: bool| {
+            let mut nodes = StdVec::from([ExprStep::new(ExprOp::Column, 0, 0, 0), in_list]);
+            if not {
+                nodes.push(ExprStep::new(ExprOp::Not, 1, 0, 0));
+            }
+            let root = u32::try_from(nodes.len() - 1).unwrap();
+            Condition::new(0, DataType::Int64, &nodes, root, &listed).unwrap()
         };
         let keeps = |condition: &Condition, min, max| {
             condition.may_keep(Some(Bounds { min, max }), None, 10)
         };
-        let tested = condition(&[in_list]);
+        let tested = condition(false);
         assert!(keeps(&tested, 10, 20) && keeps(&tested, 0, 7));
         assert!(!keeps(&tested, 13, 20) && !keeps(&tested, -5, 6));
-        assert!(keeps(&condition(&[in_list, Node::Not(0)]), 8, 9));
+        assert!(keeps(&condition(true), 8, 9));
+    }
+
+    /// What's computed says nothing: `a / 0 IS NULL` is true where `a`
+    /// isn't null. Nor do a double's bits, which aren't ordered as it is.
+    #[test]
+    fn says_nothing_of_what_it_cant_tell() {
+        let step = |op, a, b, value| ExprStep::new(op, a, b, value);
+        let divided = [
+            step(ExprOp::Column, 0, 0, 0),
+            step(ExprOp::Constant, 0, 0, 0),
+            step(ExprOp::Div, 0, 1, 0),
+            step(ExprOp::IsNull, 2, 0, 0),
+        ];
+        assert!(Condition::new(0, DataType::Int64, &divided, 3, &[]).is_none());
+        let greater = [
+            step(ExprOp::Column, 0, 0, 0),
+            step(ExprOp::Constant, 0, 0, 2),
+            step(ExprOp::Gt, 0, 1, 0),
+        ];
+        let double = Condition::new(0, DataType::Float64, &greater, 2, &[]).unwrap();
+        // Bounds of a double column are its bits: -1.0's are below 2's.
+        let bits = (-1.0_f64).to_bits().cast_signed();
+        assert!(double.may_keep(Some(Bounds { min: bits, max: bits }), None, 10));
+        let integer = Condition::new(0, DataType::Int64, &greater, 2, &[]).unwrap();
+        assert!(!integer.may_keep(Some(Bounds { min: 0, max: 2 }), None, 10));
     }
 
     #[test]
     fn keeps_the_values_and_nulls_sql_does() {
         use alloc::boxed::Box;
-        let env = Env::current();
         let comparisons = [
             Comparison::Equal,
             Comparison::NotEqual,
@@ -309,9 +393,7 @@ mod tests {
         let values = (-2..=8).chain([i64::MIN, i64::MAX]);
         let mut said = 0;
         for expr in leaves.iter().chain(&first).chain(&second) {
-            let mut nodes = SmallVec::new(env, 64).unwrap();
-            build(expr, &mut nodes);
-            let condition = Condition::new(0, &Predicate::new(env, nodes).unwrap());
+            let condition = condition_of(expr);
             assert_eq!(condition.nulls, reference(expr, None) == Some(true));
             let within = |v: i64| match condition.values {
                 Values::None => Some(false),
@@ -326,25 +408,13 @@ mod tests {
             said += usize::from(!matches!(condition.values, Values::Ranges));
         }
         // Every comparison, and most of what's made of them, is one range.
-        assert!(leaves.iter().all(|leaf| {
-            let mut nodes = SmallVec::new(env, 64).unwrap();
-            build(leaf, &mut nodes);
-            !matches!(
-                Condition::new(0, &Predicate::new(env, nodes).unwrap()).values,
-                Values::Ranges
-            )
-        }));
+        assert!(leaves.iter().all(|leaf| !matches!(condition_of(leaf).values, Values::Ranges)));
         assert!(said * 2 > first.len() + second.len());
     }
 
     #[test]
     fn may_keep_rows_within_bounds_only_if_a_value_there_is_kept() {
-        let env = Env::current();
-        let condition = |expr: &Expr| {
-            let mut nodes = SmallVec::new(env, 8).unwrap();
-            build(expr, &mut nodes);
-            Condition::new(0, &Predicate::new(env, nodes).unwrap())
-        };
+        let condition = condition_of;
         let between = |min, max| Some(Bounds { min, max });
         let above_3 = condition(&Expr::Compare(Comparison::Greater, 3));
         assert!(!above_3.may_keep(between(0, 3), None, 10));
