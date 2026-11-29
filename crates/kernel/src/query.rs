@@ -289,6 +289,18 @@ impl<'e> Builder<'e> {
         self.push(ExprStep::new(ExprOp::Constant, 0, 0, value))
     }
 
+    /// The double `value`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    pub fn double(&mut self, value: f64) -> Result<Value, Error> {
+        let mut constant = ExprStep::new(ExprOp::Constant, 0, 0, 0);
+        constant.data_type = DataType::Float64;
+        constant.double_value = value;
+        self.push(constant)
+    }
+
     /// The string `value`.
     ///
     /// # Errors

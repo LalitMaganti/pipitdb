@@ -886,6 +886,14 @@ mod tests {
         assert_eq!(kept("FROM t |> WHERE a * 10 = b AND a > 1 |> SELECT a"), [2.0]);
         assert_eq!(kept("FROM n |> WHERE x = x |> SELECT x"), [1.0]);
         assert_eq!(error("FROM t |> WHERE s"), (ErrorCode::NumberCondition, 16));
+        // Decimals are read exactly, up to what a double holds exactly.
+        assert_eq!(kept("FROM t |> WHERE f > 1.5 |> SELECT f"), [2.5]);
+        assert_eq!(kept("FROM t |> WHERE f = 0.5 OR a = 2 |> SELECT f + 0.25 AS x"), [0.75, 2.75]);
+        assert_eq!(kept("FROM t |> SELECT -0.1 + a AS x"), [0.9, 1.9]);
+        assert_eq!(kept("FROM t |> WHERE a > 1.5 |> SELECT a"), [2.0]);
+        assert_eq!(kept("FROM t |> SELECT 0.1 + 0.2 AS x |> LIMIT 1"), [0.1 + 0.2]);
+        let precise = "FROM t |> SELECT 0.12345678901234567 AS x";
+        assert_eq!(error(precise), (ErrorCode::Unsupported, 17));
         // A double is true unless it's 0, as an integer is.
         assert_eq!(kept("FROM t |> WHERE f * 2 - 1 |> SELECT f"), [2.5]);
         assert_eq!(kept("FROM t |> WHERE NOT f * 2 - 1 |> SELECT f"), [0.5]);
@@ -1206,7 +1214,7 @@ mod tests {
         );
         assert_eq!(error("FROM t |> SELECT 'x' + 1 AS x"), (ErrorCode::ExpectedNumber, 17));
         assert_eq!(error("FROM t |> SELECT -'x' AS x"), (ErrorCode::ExpectedNumber, 18));
-        assert_eq!(error("FROM t |> SELECT 1.5 AS x"), (ErrorCode::Unsupported, 17));
+        assert_eq!(error("FROM t |> WHERE f IN (1.5, 2)"), (ErrorCode::Unsupported, 22));
         assert_eq!(
             error("FROM t |> SELECT 9223372036854775808 AS x"),
             (ErrorCode::NumberTooLarge, 17)
@@ -1221,7 +1229,6 @@ mod tests {
         assert_eq!(kept("FROM t |> WHERE a > b |> SELECT a"), []);
         assert_eq!(kept("FROM t |> WHERE a + 1 > 2 |> SELECT a"), [2.0]);
         assert_eq!(kept("FROM t |> WHERE a |> SELECT a"), [1.0, 2.0]);
-        assert_eq!(error("FROM t |> WHERE f > 1.5"), (ErrorCode::Unsupported, 20));
         assert_eq!(error("FROM t |> WHERE f > 9007199254740993"), (ErrorCode::Unsupported, 16));
         assert_eq!(
             error("FROM t |> WHERE a > 9223372036854775808"),

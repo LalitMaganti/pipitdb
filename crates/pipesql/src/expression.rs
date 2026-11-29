@@ -82,7 +82,8 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
             compiler.builder.int(value)?
         }
         Tag::Float => {
-            return Err(Error::unsupported(Unsupported::Decimal, node.span()));
+            let value = double(compiler, node, false)?;
+            compiler.builder.double(value)?
         }
         Tag::String => {
             let value = unquoted(compiler, node)?;
@@ -125,6 +126,10 @@ fn negate(compiler: &mut Compiler<'_, '_>, x: Node, depth: usize) -> Result<Valu
         // Read as negative, so the smallest integer can be written.
         let value = integer(compiler, x, true)?;
         return Ok(compiler.builder.int(value)?);
+    }
+    if x.tag() == Tag::Float {
+        let value = double(compiler, x, true)?;
+        return Ok(compiler.builder.double(value)?);
     }
     // As in SQLite, -x is x * -1: an integer overflows only at its smallest.
     let x = compile(compiler, x, depth + 1)?;
@@ -270,6 +275,33 @@ fn integer(compiler: &Compiler<'_, '_>, node: Node, negative: bool) -> Result<i6
     let magnitude = i128::from(compiler.integer(node)?);
     let value = if negative { -magnitude } else { magnitude };
     i64::try_from(value).map_err(|_| Error::new(ErrorCode::NumberTooLarge, node.span()))
+}
+
+/// The double `node`, a float literal, is, negated if `negative`. It's
+/// read exactly, as one division of two doubles that hold their values
+/// exactly, so only with digits that fit 53 bits and at most 22 after the
+/// point.
+fn double(compiler: &Compiler<'_, '_>, node: Node, negative: bool) -> Result<f64, Error> {
+    let mut digits = 0_u64;
+    let mut scale = None;
+    for &byte in compiler.text(node.span()).as_bytes() {
+        if byte == b'.' {
+            scale = Some(0_u32);
+            continue;
+        }
+        digits = digits * 10 + u64::from(byte - b'0');
+        scale = scale.map(|scale| scale + 1);
+        if digits >> f64::MANTISSA_DIGITS != 0 || scale > Some(22) {
+            return Err(Error::unsupported(Unsupported::Decimal, node.span()));
+        }
+    }
+    let mut divisor = 1.0;
+    for _ in 0..scale.unwrap_or(0) {
+        divisor *= 10.0;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "below 2^53, so exact")]
+    let value = digits as f64 / divisor;
+    Ok(if negative { -value } else { value })
 }
 
 /// The bytes of `node`, a string literal, a quote for each `''`.
