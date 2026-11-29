@@ -777,13 +777,7 @@ impl<'c> Op<'c> for ScanOp<'c> {
     /// Keeps the needed columns, and at least one: a batch with no columns
     /// has no rows.
     fn prune(&mut self, needed: &mut Needed) -> Pruned {
-        let any = self.columns.iter().any(|column| needed.is_needed(column.binding));
-        let mut i = 0;
-        self.columns.retain(|column| {
-            let keep = needed.is_needed(column.binding) || (!any && i == 0);
-            i += 1;
-            keep
-        });
+        self.columns.retain(|column| needed.is_needed(column.binding));
         Pruned::Keep
     }
 

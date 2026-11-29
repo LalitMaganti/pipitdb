@@ -54,8 +54,12 @@ fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<
         };
         added.map_err(|e| compiler.at(e, item))?;
     }
+    // NULL, whatever `operand` is, which is still read: a node nothing
+    // reads would be typed but not pruned for.
     if !values {
-        return Ok(compiler.builder.null()?);
+        let null = compiler.builder.null()?;
+        let tested = compiler.builder.unary(Unary::IsNull, operand)?;
+        return Ok(compiler.builder.case(&[(Some(tested), null)], null)?);
     }
     let tested = compiler.builder.listed(listed)?;
     if !nulls {
