@@ -737,11 +737,25 @@ pub struct ScanOp<'c> {
     /// Conditions the plan pushed down from filters above, if any, which the
     /// scannable may use to skip: the filters still test every row.
     conditions: Option<SmallVec<Condition>>,
+    /// Whether `columns` are in the order of their bindings, as a builder's
+    /// are.
+    sorted: bool,
 }
 
 impl<'c> ScanOp<'c> {
     pub fn new(scannable: &'c DynScannable<'c>, columns: SmallVec<ScanColumn>) -> ScanOp<'c> {
-        ScanOp { scannable, columns, conditions: None }
+        let sorted = columns.windows(2).all(|pair| at!(pair, 0).binding < at!(pair, 1).binding);
+        ScanOp { scannable, columns, conditions: None, sorted }
+    }
+
+    /// Where the column bound to `column` is among those it reads: by
+    /// halving, if they're in order.
+    fn find(&self, column: ColumnId) -> Option<usize> {
+        if self.sorted {
+            self.columns.binary_search_by_key(&column, |c| c.binding).ok()
+        } else {
+            self.columns.iter().position(|c| c.binding == column)
+        }
     }
 }
 
@@ -782,7 +796,7 @@ impl<'c> Op<'c> for ScanOp<'c> {
     fn reads(&self, _: &mut Needed) {}
 
     fn allow(&mut self, column: ColumnId, allowed: Forms) -> Forms {
-        let found = self.columns.iter_mut().find(|c| c.binding == column);
+        let found = self.find(column).map(|at| at_mut!(self.columns, at));
         // Chosen once: a column chosen already is loaded already.
         let Some(scanned) = found.filter(|scanned| scanned.forms == Forms::FLAT) else {
             return Forms::FLAT;
@@ -793,7 +807,7 @@ impl<'c> Op<'c> for ScanOp<'c> {
 
     /// Those on its columns.
     fn takes_condition(&self, column: ColumnId) -> bool {
-        self.columns.iter().any(|scanned| scanned.binding == column)
+        self.find(column).is_some()
     }
 
     fn take_condition(
@@ -803,7 +817,7 @@ impl<'c> Op<'c> for ScanOp<'c> {
         column: ColumnId,
         condition: Conjuncts,
     ) -> Result<(), AllocError> {
-        let Some(scanned) = self.columns.iter().find(|c| c.binding == column) else {
+        let Some(scanned) = self.find(column).map(|at| at!(self.columns, at)) else {
             failed!();
         };
         let data_type = self.scannable.column_type(scanned.column);
@@ -848,7 +862,7 @@ impl<'c> Op<'c> for ScanOp<'c> {
     /// Its scannable's.
     fn summary(&self, column: Option<ColumnId>) -> Option<Summary> {
         let scanned = match column {
-            Some(column) => Some(self.columns.iter().find(|c| c.binding == column)?.column),
+            Some(column) => Some(at!(self.columns, self.find(column)?).column),
             None => None,
         };
         self.scannable.summary(scanned)
@@ -909,9 +923,8 @@ impl<'c> Op<'c> for ScanOp<'c> {
         let read = self.columns.iter().map(|column| (column.column, column.forms));
         let conditions = self.conditions.as_deref().unwrap_or(&[]);
         let cutoff = lowering.query_cutoff(node).map(|(key, slot)| {
-            let Some(scanned) = self.columns.iter().find(|c| c.binding == key.column) else {
-                failed!()
-            };
+            let Some(at) = self.find(key.column) else { failed!() };
+            let scanned = at!(self.columns, at);
             Cutoff { slot, column: scanned.column, descending: key.descending }
         });
         let source = self.scannable.scan(lowering.env(), read, conditions, cutoff)?;
