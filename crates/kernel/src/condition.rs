@@ -27,7 +27,7 @@ impl Condition {
     pub fn new(column: u32, predicate: &Predicate) -> Condition {
         #[expect(clippy::cast_possible_truncation, reason = "a predicate's nodes fit `u32`")]
         let root = predicate.nodes().len() as u32 - 1;
-        let (values, nulls) = kept(predicate.nodes(), root);
+        let (values, nulls) = kept(predicate.nodes(), predicate.values(), root);
         Condition { column, values, nulls: nulls == Some(true) }
     }
 
@@ -71,12 +71,14 @@ impl Cutoff {
     }
 }
 
-/// Values: no integers, one wrapping range of them, as filters test, or
-/// what one range doesn't say, such as two, or strings.
+/// Values: no integers, one wrapping range of them, as filters test, some
+/// within one, as an `IN` list's, or what one range doesn't say, such as
+/// two, or strings.
 #[derive(Clone, Copy)]
 enum Values {
     None,
     Range(Range),
+    Within(Range),
     Ranges,
 }
 
@@ -91,16 +93,27 @@ impl Values {
                 lo: lo.wrapping_add_unsigned(span).wrapping_add(1),
                 span: u64::MAX - span - 1,
             }),
-            Values::Ranges => Values::Ranges,
+            // What isn't some of a range could be any.
+            Values::Within(_) | Values::Ranges => Values::Ranges,
         }
     }
 
     /// Those in both.
     fn and(self, other: Values) -> Values {
+        let within = |values| match values {
+            Values::Range(range) => Values::Within(range),
+            values => values,
+        };
+        match (self, other) {
+            (Values::Within(a), b) => return within(Values::Range(a).and(b)),
+            (a, Values::Within(b)) => return within(a.and(Values::Range(b))),
+            _ => {}
+        }
         let (a, b) = match (self, other) {
             (Values::None, _) | (_, Values::None) => return Values::None,
             (Values::Ranges, _) | (_, Values::Ranges) => return Values::Ranges,
             (Values::Range(a), Values::Range(b)) => (a, b),
+            (Values::Within(_), _) | (_, Values::Within(_)) => failed!(),
         };
         if b.span == u64::MAX {
             return Values::Range(a);
@@ -129,19 +142,30 @@ impl Values {
 
 /// What node `node` of `nodes` keeps: the values that aren't null it's true
 /// for, and what it is for a null, in SQL's three-valued logic, `None` for
-/// null.
-fn kept(nodes: &[Node], node: u32) -> (Values, Option<bool>) {
+/// null. An `IN` list's integers are in `listed`; it keeps no more than
+/// those from its least to its greatest.
+fn kept(nodes: &[Node], listed: &[i64], node: u32) -> (Values, Option<bool>) {
+    let kept = |node| kept(nodes, listed, node);
     match *at!(nodes, node as usize) {
         Node::Leaf(Leaf::Compare { comparison, value: Value::Int64(value), .. }) => {
             (Range::of(comparison, value).map_or(Values::None, Values::Range), None)
         }
+        Node::Leaf(Leaf::In { start, len, .. }) => {
+            let list = at!(listed, start as usize..(start + len) as usize);
+            let (lo, hi) = (list.iter().min(), list.iter().max());
+            let values = match (lo, hi) {
+                (Some(&lo), Some(&hi)) => Values::Within(Range::between(lo, hi)),
+                _ => Values::None,
+            };
+            (values, None)
+        }
         // No value that isn't null is null.
         Node::Leaf(Leaf::IsNull { .. }) => (Values::None, Some(true)),
         Node::Leaf(_) => (Values::Ranges, None),
-        Node::And(a, b) => and(kept(nodes, a), kept(nodes, b)),
+        Node::And(a, b) => and(kept(a), kept(b)),
         // Not both false.
-        Node::Or(a, b) => not(and(not(kept(nodes, a)), not(kept(nodes, b)))),
-        Node::Not(a) => not(kept(nodes, a)),
+        Node::Or(a, b) => not(and(not(kept(a)), not(kept(b)))),
+        Node::Not(a) => not(kept(a)),
     }
 }
 
@@ -225,6 +249,24 @@ mod tests {
         u32::try_from(nodes.len() - 1).unwrap()
     }
 
+    /// An `IN` list of integers keeps no more than its least to its greatest,
+    /// and `NOT` of it may keep anything.
+    #[test]
+    fn keeps_an_in_lists_values() {
+        let env = Env::current();
+        let listed = [9, 7, 12, -3];
+        let in_list = Node::Leaf(Leaf::In { column: 0, start: 1, len: 2 });
+        let condition = |nodes: &[Node]| {
+            let nodes = SmallVec::fixed_from(env, nodes.iter().copied()).unwrap();
+            Condition::new(0, &Predicate::with_values(env, nodes, &listed).unwrap())
+        };
+        let bounds = |min, max| Bounds { min, max };
+        let tested = condition(&[in_list]);
+        assert!(tested.may_keep(bounds(10, 20)) && tested.may_keep(bounds(0, 7)));
+        assert!(!tested.may_keep(bounds(13, 20)) && !tested.may_keep(bounds(-5, 6)));
+        assert!(condition(&[in_list, Node::Not(0)]).may_keep(bounds(8, 9)));
+    }
+
     #[test]
     fn keeps_the_values_and_nulls_sql_does() {
         use alloc::boxed::Box;
@@ -268,7 +310,7 @@ mod tests {
             let within = |v: i64| match condition.values {
                 Values::None => Some(false),
                 Values::Range(range) => Some(range.contains(v)),
-                Values::Ranges => None,
+                Values::Within(_) | Values::Ranges => None,
             };
             for v in values.clone() {
                 if let Some(within) = within(v) {
