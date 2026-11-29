@@ -2,7 +2,7 @@
 //! footer, held in memory, which queries can scan.
 
 use crate::allocator::AllocError;
-use crate::column::{ColumnView, DataType, Form, Forms};
+use crate::column::{Bounds, ColumnView, DataType, Form, Forms};
 use crate::containers::SmallVec;
 use crate::context::Context;
 use crate::error::Error;
@@ -157,11 +157,19 @@ impl Scannable for Table {
         &self.orders
     }
 
-    /// Its rows, which it knows. Not a column's bounds, which it would have
-    /// to read every value for.
+    /// Its rows, which it knows, and an id's bounds, from its first and
+    /// last; not another column's, which it would have to read every value
+    /// for.
     fn summary(&self, column: Option<u32>) -> Option<Summary> {
-        let rows = self.row_groups.iter().map(|group| i64::from(group.row_count)).sum();
-        column.is_none().then_some(Summary { rows, bounds: None })
+        let rows: i64 = self.row_groups.iter().map(|group| i64::from(group.row_count)).sum();
+        let Some(column) = column else { return Some(Summary { rows, bounds: None }) };
+        if rows == 0 || self.column_key(column) != Key::Id {
+            return None;
+        }
+        let Some(group) = self.row_groups.first() else { failed!() };
+        let Form::Sequence(first) = at!(group.columns, column as usize).form() else { failed!() };
+        let bounds = Bounds { min: first, max: first.checked_add(rows - 1)? };
+        Some(Summary { rows, bounds: Some(bounds) })
     }
 
     /// An id, if every row group stores the column as a sequence, each
@@ -330,6 +338,11 @@ mod tests {
         assert_eq!(key(&[core::slice::from_ref(&first), &[next]]), (Key::Id, true));
         assert_eq!(key(&[&[first], &[gap]]), (Key::None, false));
         assert_eq!(key(&[&[int64s(0..4)]]), (Key::None, false));
+        // An id's bounds are its first and last.
+        let groups: [&[ColumnView]; 2] = [&[sequence(3, 4)], &[sequence(7, 2)]];
+        let table = Table::new(Env::current(), &schema, &groups).unwrap();
+        let bounds = table.summary(Some(0)).and_then(|summary| summary.bounds);
+        assert_eq!(bounds.map(|bounds| (bounds.min, bounds.max)), Some((3, 8)));
     }
 
     #[test]
