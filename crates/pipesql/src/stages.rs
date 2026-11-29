@@ -74,7 +74,10 @@ pub const LIMIT: Rule = Rule {
 pub const AGGREGATE: Rule = Rule {
     keyword: "aggregate",
     point: Point::Stage,
-    items: &[Item::List(Shared::Aliased), Item::Clause(&["group", "by"], Shared::Aliased)],
+    items: &[
+        Item::ListUnless("group", Shared::Aliased),
+        Item::Clause(&["group", "by"], Shared::Aliased),
+    ],
     compile: compile_aggregate,
 };
 

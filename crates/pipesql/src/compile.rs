@@ -1178,6 +1178,11 @@ mod tests {
         );
         let doubles = run("FROM t |> AGGREGATE count(*) GROUP BY f");
         assert_eq!(doubles[0], (b"f".to_vec(), [0.5, 2.5].to_vec()));
+        // Only keys, which leaves each key's distinct values.
+        assert_eq!(
+            kept("FROM t |> CROSS JOIN (FROM t |> SELECT a AS x) |> AGGREGATE GROUP BY a"),
+            [1.0, 2.0]
+        );
         // A computed key or argument is named as it's written.
         let computed = run("FROM t |> AGGREGATE sum(a + 1) GROUP BY b * 2");
         assert_eq!(computed[0], (b"b * 2".to_vec(), [20.0, 40.0].to_vec()));
