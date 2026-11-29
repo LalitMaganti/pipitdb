@@ -130,15 +130,16 @@ fn load_input<'a>(
     input: &'a Flat,
     rows: usize,
 ) -> Result<AggregateInput<'a>, Error> {
-    let (column, select) = (input.column(call.column), input.select());
+    // `COUNT(*)` reads no column, and its batches may have none.
+    let (column, select) = (|| input.column(call.column), input.select());
     match distinct {
         Some(Distinct { interned, .. }) if call.input_type == DataType::String => {
-            buffers.load_strings(context, interned, column, select, rows)
+            buffers.load_strings(context, interned, column(), select, rows)
         }
         None if call.function == Function::Count => {
-            buffers.load_valid(context, column, select, rows)
+            buffers.load_valid(context, column(), select, rows)
         }
-        _ if reads => buffers.load(context, column, select, rows),
+        _ if reads => buffers.load(context, column(), select, rows),
         _ => Ok(AggregateInput { values: &[], valid: None, rows }),
     }
 }
