@@ -123,9 +123,10 @@ fn valid_rows(
     words.as_mut_slice::<u64>().fill(0);
     let out = BitSlice::of_mut(words.as_mut_slice::<u64>());
     let row_of = |i: usize| if select.is_empty() { i } else { usize::from(*at!(select, i)) };
-    match (column.form(), column.validity()) {
+    match column.form() {
         // A flat column's bits are read as they are, as most are.
-        (Form::Flat, Some(validity)) => {
+        Form::Flat => {
+            let Some(validity) = column.validity() else { failed!() };
             for i in 0..rows {
                 out.set_if(i, is_valid(validity, row_of(i)));
             }
@@ -895,4 +896,28 @@ pub(crate) fn gathered<'a>(
         *out = *at!(column, usize::from(row));
     }
     Ok(copy.as_slice())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Found by fuzzing: `COUNT(x)` of a dictionary with a null entry, as
+    /// Parquet's are, asked a flat column's validity of it, and failed.
+    #[test]
+    fn counts_the_values_of_a_dictionary_with_nulls() {
+        let env = Env::current();
+        let mut context = Context::new(env, None);
+        let mut entries = Buffer::allocate(env, 16).unwrap();
+        entries.as_mut_slice::<i64>().copy_from_slice(&[7, 8]);
+        let mut validity = Buffer::allocate(env, 1).unwrap();
+        validity.as_mut_slice::<u8>()[0] = 0b01;
+        let entries =
+            ColumnView::new(&mut context, DataType::Int64, entries, Some(validity)).unwrap();
+        let mut indices = Buffer::allocate(env, 12).unwrap();
+        indices.as_mut_slice::<u32>().copy_from_slice(&[1, 0, 0]);
+        let column = ColumnView::dictionary(&mut context, &entries, indices).unwrap();
+        let valid = valid_rows(&mut context, &column, &[], 3).unwrap().unwrap();
+        assert_eq!(valid.as_slice::<u64>()[0], 0b110);
+    }
 }
