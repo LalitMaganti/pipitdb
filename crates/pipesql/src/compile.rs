@@ -1016,6 +1016,13 @@ mod tests {
         assert_eq!(kept("FROM t |> SET a = b, b = a |> SELECT b"), [1.0, 2.0]);
     }
 
+    /// `TRUE` and `FALSE` are 1 and 0, as comparisons make them.
+    #[test]
+    fn takes_true_and_false() {
+        assert_eq!(kept("FROM t |> WHERE (a > 1) = TRUE |> SELECT a"), [2.0]);
+        assert_eq!(kept("FROM t |> SELECT iif(FALSE, a, b) AS x"), [10.0, 20.0]);
+    }
+
     #[test]
     fn computes_columns() {
         assert_eq!(kept("FROM t |> SELECT a + b AS c"), [11.0, 22.0]);

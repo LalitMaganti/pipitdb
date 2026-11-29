@@ -11,7 +11,7 @@ use pipit_kernel::query::{Binary, Expr, SMALL_VEC_MAX};
 use crate::ast::{Node, Operator, Tag};
 use crate::compile::{Compiler, Named};
 use crate::error::{Error, ErrorCode, Unsupported};
-use crate::expression::{compile_expr, finish_expr, is_null};
+use crate::expression::{compile_expr, finish_expr};
 use crate::keywords::same_word;
 use crate::registry::{Item, Point, Rule, Shared};
 
@@ -484,7 +484,7 @@ fn value_of(
     name: Option<Name>,
     extension: &mut Extension,
 ) -> Result<Named, Error> {
-    if value.tag() == Tag::Name && !is_null(compiler, value) {
+    if value.tag() == Tag::Name {
         let column = compiler.find_column(value)?;
         return Ok(Named { name: name.unwrap_or(column.name), column: column.column });
     }
