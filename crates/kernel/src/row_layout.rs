@@ -6,7 +6,7 @@
 use crate::allocator::AllocError;
 use crate::containers::SmallVec;
 use crate::env::Env;
-use crate::ordered::{key_value, order_of};
+use crate::ordered::{float_key, key_if, key_value};
 
 /// What a slot holds.
 #[derive(Clone, Copy)]
@@ -108,9 +108,9 @@ pub(crate) fn encode_nullable<T: Encode>(slot: Slot, value: Option<T>) -> (u8, u
     (flag, value.map_or(0, |value| value.encode() ^ invert))
 }
 
-/// The word `write` laid out in `slot` of `row`, an integer or, if `float`,
-/// a float's bits; `None` if it has none.
-pub(crate) fn decode(slot: Slot, row: &[u8], float: bool) -> Option<i64> {
+/// The integer `write` laid out in `slot` of `row`; `None` if it has none.
+/// A double's isn't decoded: its key is of its canonical value.
+pub(crate) fn decode(slot: Slot, row: &[u8]) -> Option<i64> {
     let invert = if slot.descending { u64::MAX } else { 0 };
     let mut at = usize::from(slot.offset);
     if slot.nullable {
@@ -121,17 +121,17 @@ pub(crate) fn decode(slot: Slot, row: &[u8], float: bool) -> Option<i64> {
         }
         at += 1;
     }
-    Some(decode_value(slot, at!(row, at..at + 8), float))
+    Some(decode_value(slot, at!(row, at..at + 8)))
 }
 
 /// The word `write` laid out in `slot` of a row from its value's `bytes`,
 /// after any flag.
 #[inline]
-pub(crate) fn decode_value(slot: Slot, bytes: &[u8], float: bool) -> i64 {
+pub(crate) fn decode_value(slot: Slot, bytes: &[u8]) -> i64 {
     let invert = if slot.descending { u64::MAX } else { 0 };
     let mut be = [0; 8];
     be.copy_from_slice(bytes);
-    key_value(u64::from_be_bytes(be), invert, float)
+    key_value(u64::from_be_bytes(be), invert)
 }
 
 fn value_size(data_type: Type) -> u32 {
@@ -173,15 +173,15 @@ impl Encode for Word {
     const SIZE: usize = 8;
     /// As `f64`'s if a float, and `i64`'s if not.
     fn encode(self) -> u64 {
-        order_of(self.bits, self.float).encode()
+        key_if(self.bits, self.float).encode()
     }
 }
 
 impl Encode for f64 {
     const SIZE: usize = 8;
-    /// As `order_of`'s.
+    /// As `float_key`'s.
     fn encode(self) -> u64 {
-        order_of(self.to_bits().cast_signed(), true).encode()
+        float_key(self).encode()
     }
 }
 
@@ -237,29 +237,16 @@ mod tests {
     #[test]
     fn decodes_what_it_lays_out() {
         let env = Env::current();
-        let values = [Some(-3.5_f64), None, Some(0.0), Some(f64::MAX), Some(-0.0)];
-        for (descending, float) in [(false, true), (true, true), (false, false), (true, false)] {
-            let data_type = if float { Type::Float64 } else { Type::Int64 };
-            let column = Column { data_type, nullable: true, descending };
+        let values = [Some(-3), None, Some(0), Some(i64::MAX), Some(i64::MIN)];
+        for descending in [false, true] {
+            let column = Column { data_type: Type::Int64, nullable: true, descending };
             let layout = RowLayout::new(env, &[column]).unwrap();
             let stride = layout.stride() as usize;
-            #[expect(clippy::cast_possible_truncation, reason = "whole numbers, or floats' bits")]
-            let bits = |i: u32| {
-                values[i as usize]
-                    .map(|v: f64| if float { v.to_bits().cast_signed() } else { v as i64 })
-            };
-            let get = |i: u32| bits(i).map(|bits| Word { bits, float });
+            let get = |i: u32| values[i as usize].map(|bits| Word { bits, float: false });
             let mut rows = alloc::vec![0; stride * values.len()];
             RowLayout::write(layout.slot(0), 5, get, &mut rows);
-            // A double's key is of its canonical value: -0 is 0.
-            let canonical = |i: u32| {
-                let canonical =
-                    |bits: i64| crate::ordered::canonical(f64::from_bits(bits.cast_unsigned()));
-                bits(i)
-                    .map(|bits| if float { canonical(bits).to_bits().cast_signed() } else { bits })
-            };
             for (i, row) in (0..).zip(rows.chunks(stride)) {
-                assert_eq!(decode(layout.slot(0), row, float), canonical(i), "{i}");
+                assert_eq!(decode(layout.slot(0), row), values[i as usize], "{i}");
                 let (flag, value) = encode_nullable(layout.slot(0), get(i));
                 assert_eq!((row[0], &row[1..]), (flag, &value.to_be_bytes()[..]), "{i}");
             }

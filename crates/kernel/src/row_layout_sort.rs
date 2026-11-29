@@ -252,13 +252,13 @@ impl Sorted {
         }
     }
 
-    /// The words, and how to read `slot`, of 8-byte values of floats if
-    /// `float`, from them, if they hold every key.
-    pub(crate) fn slot_in_words(&self, slot: Slot, float: bool) -> Option<(&[u64], SlotInWords)> {
+    /// The words, and how to read `slot`, of 8-byte integers, from them, if
+    /// they hold every key.
+    pub(crate) fn slot_in_words(&self, slot: Slot) -> Option<(&[u64], SlotInWords)> {
         let Sorted::Words { words, packing, varying, fixed: Some(fixed) } = self else {
             return None;
         };
-        Some((words, SlotInWords::new(*packing, varying, fixed, slot, float)))
+        Some((words, SlotInWords::new(*packing, varying, fixed, slot)))
     }
 }
 
@@ -270,8 +270,6 @@ pub(crate) struct SlotInWords {
     packing: Words,
     /// The slot it reads.
     slot: Slot,
-    /// Whether the slot holds a float.
-    float: bool,
     /// The value's bytes, big-endian, where the key doesn't hold them.
     value: u64,
     /// The flag's byte, where the key doesn't hold it.
@@ -288,13 +286,7 @@ pub(crate) struct SlotInWords {
 }
 
 impl SlotInWords {
-    pub(crate) fn new(
-        packing: Words,
-        varying: &[u32],
-        fixed: &[u8],
-        slot: Slot,
-        float: bool,
-    ) -> SlotInWords {
+    pub(crate) fn new(packing: Words, varying: &[u32], fixed: &[u8], slot: Slot) -> SlotInWords {
         let flag_at = usize::from(slot.offset);
         let start = flag_at + usize::from(slot.nullable);
         let mut bytes = [0; 8];
@@ -303,17 +295,8 @@ impl SlotInWords {
             (u64::from_be_bytes(bytes), if slot.nullable { *at!(fixed, flag_at) } else { 0 });
         let runs = [(0, 0, 0); 8];
         let (flag_shift, flag_mask) = (0, 0);
-        let mut in_words = SlotInWords {
-            packing,
-            slot,
-            float,
-            value: 0,
-            flag,
-            flag_shift,
-            flag_mask,
-            runs,
-            len: 0,
-        };
+        let mut in_words =
+            SlotInWords { packing, slot, value: 0, flag, flag_shift, flag_mask, runs, len: 0 };
         #[expect(clippy::cast_possible_truncation, reason = "at most 8 bytes")]
         let count = varying.len() as u32;
         for (v, &b) in (0_u32..).zip(varying) {
@@ -352,10 +335,10 @@ impl SlotInWords {
         if self.flag_mask != 0 || !present || self.len != 1 {
             return false;
         }
-        let ((from, to, mask), float) = (*at!(self.runs, 0), self.float);
+        let (from, to, mask) = *at!(self.runs, 0);
         for (out, &word) in out.iter_mut().zip(words) {
             let value = self.value | (self.packing.key(word) >> from & mask) << to;
-            *out = key_value(value, invert, float);
+            *out = key_value(value, invert);
         }
         true
     }
@@ -381,7 +364,7 @@ impl SlotInWords {
         if self.slot.nullable && flag ^ invert as u8 == 0 {
             return None;
         }
-        Some(key_value(value, invert, self.float))
+        Some(key_value(value, invert))
     }
 }
 

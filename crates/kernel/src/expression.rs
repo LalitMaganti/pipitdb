@@ -37,6 +37,9 @@ pub enum ExprOp {
     Null,
     /// Int64 to Float64.
     ToDouble,
+    /// Float64 to the Int64 `float_key` gives it, which doubles are
+    /// compared and tested by.
+    Key,
     /// `a + b`.
     Add,
     /// `a - b`.
@@ -71,7 +74,8 @@ pub enum ExprOp {
     /// expression's values, as 0 or 1: null if `a` is. They're integers,
     /// the keys `float_key` gives doubles, or for a string `a`, ids of
     /// strings in the statement's literals; in an `Expr`, its type says
-    /// which, and in a program, `int_value` is 1 for doubles.
+    /// which. In a program, a double `a` is its `Key`, and `int_value` is 1
+    /// if integers are listed, to be taken as doubles' keys.
     In,
     /// `a AND b`, of integers true where they aren't 0, as 0 or 1: null
     /// only where it's unknown, as SQL's is: `NULL AND 0` is 0.
@@ -191,14 +195,8 @@ enum Prepared {
     Constant(ColumnView),
     /// An `In` or `Like` step's test, as a predicate of one leaf on its
     /// operand, as a filter tests it, the sets and entries selecting with it
-    /// uses, and whether its operand is a double, tested by the integer
-    /// filters order doubles by, as its list's integers are.
-    Test {
-        predicate: Predicate,
-        sets: SmallVec<Option<Set>>,
-        entries: SmallVec<Entries>,
-        keyed: bool,
-    },
+    /// uses.
+    Test { predicate: Predicate, sets: SmallVec<Option<Set>>, entries: SmallVec<Entries> },
 }
 
 impl Transform for Compute {
@@ -249,12 +247,11 @@ fn prepare(
     let (column, start, len) = (0, step.b, step.c);
     let operand = || at!(program.steps, step.a as usize).data_type;
     let env = context.env();
-    let keyed = step.op == ExprOp::In && operand() == DataType::Float64;
     let mut values = program.values.clone();
     let leaf = match step.op {
         ExprOp::Like => Leaf::Like { column, pattern: Id::raw(step.b) },
         ExprOp::In if operand() == DataType::String => Leaf::InStrings { column, start, len },
-        ExprOp::In if keyed && step.int_value == 0 => {
+        ExprOp::In if step.int_value != 0 => {
             // Each integer listed as the key of the double it equals.
             let Some(all) = &program.values else { failed!() };
             let mut keys = Buffer::allocate(env, len as usize * 8)?;
@@ -273,7 +270,7 @@ fn prepare(
     let predicate = Predicate::of_leaf(env, leaf, values)?;
     let sets = predicate.new_sets(env, context.literals())?;
     let entries = predicate.new_entries(env)?;
-    Ok(Prepared::Test { predicate, sets, entries, keyed })
+    Ok(Prepared::Test { predicate, sets, entries })
 }
 
 /// `step`'s value at every row a batch can have, if it's a constant.
@@ -335,16 +332,23 @@ fn run(
                 constant.slice(0, rows)
             }
             ExprOp::In | ExprOp::Like => test(context, at_mut!(prepared, i), step, registers)?,
-            ExprOp::ToDouble => {
+            ExprOp::ToDouble | ExprOp::Key => {
                 let a = register(registers, step.a);
                 let mut values = context.values_buffer(rows as usize * 8)?;
-                for (o, &x) in values.as_mut_slice::<f64>().iter_mut().zip(a.int64s()) {
-                    #[expect(clippy::cast_precision_loss, reason = "as SQLite converts")]
-                    let x = x as f64;
-                    *o = x;
+                let out = values.as_mut_slice::<i64>();
+                if step.op == ExprOp::Key {
+                    for (o, &x) in out.iter_mut().zip(a.float64s()) {
+                        *o = float_key(x);
+                    }
+                } else {
+                    for (o, &x) in out.iter_mut().zip(a.int64s()) {
+                        #[expect(clippy::cast_precision_loss, reason = "as SQLite converts")]
+                        let x = x as f64;
+                        *o = x.to_bits().cast_signed();
+                    }
                 }
                 let validity = validity(context, a, None, None)?;
-                ColumnView::new(context, DataType::Float64, values, validity)?
+                ColumnView::new(context, step.data_type, values, validity)?
             }
             ExprOp::Add | ExprOp::Sub | ExprOp::Mul | ExprOp::Div | ExprOp::Mod => {
                 arithmetic(context, step, registers, batch.selection())?
@@ -497,22 +501,11 @@ fn compare(
     let validity = validity(context, a, Some(b), None)?;
     let mut values = context.values_buffer(rows * 8)?;
     let o = values.as_mut_slice::<i64>();
-    match a.data_type() {
-        DataType::Int64 => compare_numbers(op, a.int64s(), b.int64s(), o),
-        DataType::Float64 => {
-            // As the integers that order as the doubles do, `float_key`'s.
-            let (mut left, mut right) =
-                (context.values_buffer(rows * 8)?, context.values_buffer(rows * 8)?);
-            let keys = |into: &mut Buffer, from: &[f64]| {
-                for (key, &value) in into.as_mut_slice::<i64>().iter_mut().zip(from) {
-                    *key = float_key(value);
-                }
-            };
-            keys(&mut left, a.float64s());
-            keys(&mut right, b.float64s());
-            compare_numbers(op, left.as_slice(), right.as_slice(), o);
-        }
-        DataType::String => compare_strings(op, a, b, o),
+    // Doubles are compared by their `Key`s.
+    if a.data_type() == DataType::String {
+        compare_strings(op, a, b, o);
+    } else {
+        compare_numbers(op, a.int64s(), b.int64s(), o);
     }
     ColumnView::new(context, DataType::Int64, values, validity)
 }
@@ -582,21 +575,9 @@ fn test(
     step: &ExprStep,
     registers: &[Option<ColumnView>],
 ) -> Result<ColumnView, AllocError> {
-    let Prepared::Test { predicate, sets, entries, keyed } = test else { failed!() };
+    let Prepared::Test { predicate, sets, entries } = test else { failed!() };
     let a = register(registers, step.a);
     let rows = a.row_count();
-    let validity = validity(context, a, None, None)?;
-    let keys;
-    let a = if *keyed {
-        let mut words = context.values_buffer(rows as usize * 8)?;
-        for (word, &value) in words.as_mut_slice::<i64>().iter_mut().zip(a.float64s()) {
-            *word = float_key(value);
-        }
-        keys = ColumnView::new(context, DataType::Int64, words, validity.clone())?;
-        &keys
-    } else {
-        a
-    };
     let mut values = context.values_buffer(rows as usize * 8)?;
     let out = values.as_mut_slice::<i64>();
     out.fill(0);
@@ -608,6 +589,7 @@ fn test(
     for i in 0..listed.len() {
         *at_mut!(out, listed.kept().row(i) as usize) = 1;
     }
+    let validity = validity(context, a, None, None)?;
     ColumnView::new(context, DataType::Int64, values, validity)
 }
 
@@ -1150,7 +1132,7 @@ impl Typer<'_> {
             // Its `Case` types a `When`.
             ExprOp::Null | ExprOp::When => Ok((None, 0)),
             ExprOp::Argument | ExprOp::Call => self.type_call(node),
-            ExprOp::ToDouble => failed!(),
+            ExprOp::ToDouble | ExprOp::Key => failed!(),
             ExprOp::Eq | ExprOp::Ne | ExprOp::Lt | ExprOp::Le | ExprOp::Gt | ExprOp::Ge => {
                 self.type_comparison(nodes, node)
             }
@@ -1225,22 +1207,23 @@ impl Typer<'_> {
     }
 
     /// Types `node`, an `In`, whose operand must be of its list's kind:
-    /// integers, or strings.
+    /// numbers, or strings. A double is tested by its key, and integers met
+    /// with a double are widened, as a comparison widens them.
     fn type_in(&mut self, node: &ExprStep) -> Result<(Option<DataType>, u32), Error> {
-        let (a_type, a, _) = *at!(self.nodes, node.a as usize);
-        let doubles = node.data_type == DataType::Float64;
-        let a = match a_type {
-            // `NULL IN (...)` is NULL.
-            None => return Ok((None, 0)),
-            Some(data_type) if data_type == node.data_type => a,
-            // A double is tested against integers as a comparison widens them,
-            // and an integer against doubles as one.
-            Some(DataType::Float64) if node.data_type == DataType::Int64 => a,
-            Some(DataType::Int64) if doubles => self.materialize(node.a, DataType::Float64)?,
-            Some(_) => return Err(Error::WrongType(TypeError::Kinds)),
-        };
+        let (a_type, mut a, _) = *at!(self.nodes, node.a as usize);
+        // `NULL IN (...)` is NULL.
+        let Some(a_type) = a_type else { return Ok((None, 0)) };
+        let string = |data_type| data_type == DataType::String;
+        if string(a_type) != string(node.data_type) {
+            return Err(Error::WrongType(TypeError::Kinds));
+        }
+        let keyed = a_type == DataType::Float64 || node.data_type == DataType::Float64;
+        if keyed {
+            let double = self.materialize(node.a, DataType::Float64)?;
+            a = self.add(step(ExprOp::Key, DataType::Int64, double, 0))?;
+        }
         let mut test = step(ExprOp::In, DataType::Int64, a, node.b);
-        (test.c, test.int_value) = (node.c, i64::from(doubles));
+        (test.c, test.int_value) = (node.c, i64::from(keyed && node.data_type == DataType::Int64));
         Ok((Some(DataType::Int64), self.add(test)?))
     }
 
@@ -1313,8 +1296,10 @@ impl Typer<'_> {
         if data_type != Some(DataType::Float64) {
             return self.materialize(i, DataType::Int64);
         }
-        let zero = self.add(step(ExprOp::Constant, DataType::Float64, 0, 0))?;
-        self.add(step(ExprOp::Ne, DataType::Int64, register, zero))
+        // 0's key is 0.
+        let key = self.add(step(ExprOp::Key, DataType::Int64, register, 0))?;
+        let zero = self.add(step(ExprOp::Constant, DataType::Int64, 0, 0))?;
+        self.add(step(ExprOp::Ne, DataType::Int64, key, zero))
     }
 
     /// Types the comparison `node`, one of `nodes`, which is an Int64.
@@ -1331,30 +1316,39 @@ impl Typer<'_> {
         }
         // A comparison with NULL is NULL.
         let (Some(a_type), Some(b_type)) = (a_type, b_type) else { return Ok((None, 0)) };
-        let mut a = at!(self.nodes, node.a as usize).1;
-        let mut b = at!(self.nodes, node.b as usize).1;
-        if a_type != b_type {
-            // The integer is taken as a double, as arithmetic takes it: a
-            // literal as that double, as a filter compares it.
-            let (side, i) =
-                if a_type == DataType::Int64 { (&mut a, node.a) } else { (&mut b, node.b) };
-            let literal = at!(nodes, i as usize);
-            *side = if literal.op == ExprOp::Constant && literal.data_type == DataType::Int64 {
-                let value = literal.int_value;
-                #[expect(clippy::cast_precision_loss, reason = "checked to be exact")]
-                let double = value as f64;
-                #[expect(clippy::cast_possible_truncation, reason = "a check, not a use")]
-                if double as i128 != i128::from(value) {
-                    return Err(Error::WrongType(TypeError::Inexact));
-                }
-                let mut constant = step(ExprOp::Constant, DataType::Float64, 0, 0);
-                constant.double_value = double;
-                self.add(constant)?
-            } else {
-                self.materialize(i, DataType::Float64)?
-            };
+        let (mut a, mut b) =
+            (at!(self.nodes, node.a as usize).1, at!(self.nodes, node.b as usize).1);
+        if a_type == DataType::Float64 || b_type == DataType::Float64 {
+            // Doubles are compared by their keys, an integer taken as a double,
+            // as arithmetic takes it.
+            (a, b) = (self.key(nodes, node.a)?, self.key(nodes, node.b)?);
         }
         Ok((Some(DataType::Int64), self.add(step(node.op, DataType::Int64, a, b))?))
+    }
+
+    /// The register holding the key `float_key` gives node `i`, one of
+    /// `nodes`, a number, as a double: a literal's found now, as a filter
+    /// compares it, and an integer's an error if it isn't exact.
+    fn key(&mut self, nodes: &[ExprStep], i: u32) -> Result<u32, Error> {
+        let literal = at!(nodes, i as usize);
+        if literal.op != ExprOp::Constant {
+            let double = self.materialize(i, DataType::Float64)?;
+            return self.add(step(ExprOp::Key, DataType::Int64, double, 0));
+        }
+        let mut double = literal.double_value;
+        if literal.data_type == DataType::Int64 {
+            let value = literal.int_value;
+            #[expect(clippy::cast_precision_loss, reason = "checked to be exact")]
+            let widened = value as f64;
+            #[expect(clippy::cast_possible_truncation, reason = "a check, not a use")]
+            if widened as i128 != i128::from(value) {
+                return Err(Error::WrongType(TypeError::Inexact));
+            }
+            double = widened;
+        }
+        let mut constant = step(ExprOp::Constant, DataType::Int64, 0, 0);
+        constant.int_value = float_key(double);
+        self.add(constant)
     }
 }
 
@@ -1453,6 +1447,7 @@ impl ExprStep {
         match self.op {
             ExprOp::Column | ExprOp::Constant | ExprOp::Null => [none, none],
             ExprOp::ToDouble
+            | ExprOp::Key
             | ExprOp::Like
             | ExprOp::IsNull
             | ExprOp::IsNotNull
@@ -1819,8 +1814,8 @@ mod tests {
         assert_eq!(doubles(run(z, batch(&[column(&U)]))), [None; 5]);
     }
 
-    /// Doubles compare as filters compare them: NaN equals NaN and is above
-    /// every other number, and -0 is 0.
+    /// Doubles compare by their keys as filters compare them: NaN equals NaN
+    /// and is above every other number, and -0 is 0.
     #[test]
     fn doubles_compare_as_filters_do() {
         let (float, nan, inf) = (DataType::Float64, f64::NAN, f64::INFINITY);
@@ -1837,7 +1832,9 @@ mod tests {
             let (one, x_value) = (b.push(ExprOp::ToDouble, float, one, 0), b.double(x));
             let x_column = b.push(ExprOp::Mul, float, one, x_value);
             let y_value = b.double(y);
-            b.push(op, float, x_column, y_value);
+            let (x_key, y_key) =
+                (b.push(ExprOp::Key, INT, x_column, 0), b.push(ExprOp::Key, INT, y_value, 0));
+            b.push(op, INT, x_key, y_key);
             assert_eq!(run(b, batch(&[column(&[Some(1)])])), [Some(expected)], "{x} {op:?} {y}");
         }
     }
