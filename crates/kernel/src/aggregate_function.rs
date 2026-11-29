@@ -600,6 +600,37 @@ pub(crate) struct StringExtreme {
 /// Marks a `StringExtreme` state that holds a row of the batch being read.
 const BATCH_ROW: i64 = 1 << 32;
 
+/// Writes to `firsts` the first of the `rows` rows `select` keeps, all if
+/// it's empty, that holds each entry `indices` reads from `entries`, and
+/// returns how many there are.
+fn first_rows(
+    context: &mut Context,
+    indices: &[u32],
+    entries: usize,
+    select: &[u16],
+    rows: usize,
+    firsts: &mut [u32],
+) -> Result<usize, AllocError> {
+    let mut seen = context.small_buffer(entries.div_ceil(8))?;
+    let seen = seen.as_mut_slice::<u8>();
+    seen.fill(0);
+    let mut count = 0;
+    for i in 0..rows {
+        let row = if select.is_empty() { i } else { usize::from(*at!(select, i)) };
+        let entry = *at!(indices, row) as usize;
+        let bit = 1 << (entry % 8);
+        let byte = at_mut!(seen, entry / 8);
+        if *byte & bit == 0 {
+            *byte |= bit;
+            #[expect(clippy::cast_possible_truncation, reason = "a batch's row")]
+            let row = row as u32;
+            *at_mut!(firsts, count) = row;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 impl StringExtreme {
     /// How many words of state each group keeps.
     pub(crate) const STATE_WORDS: usize = 1;
@@ -630,6 +661,18 @@ impl StringExtreme {
             #[expect(clippy::cast_possible_truncation, reason = "a batch's value")]
             (!values.is_null(value as u32)).then(|| strings.get(value))
         };
+        // Of one group, only a dictionary's first row of each entry need be
+        // compared, if it has no more entries than rows.
+        let mut firsts = None;
+        let rows = match form {
+            Form::Dictionary(indices) if groups.is_none() && values.len() as usize <= rows => {
+                let entries = values.len() as usize;
+                let buffer = firsts.insert(context.indices_buffer(rows * 4)?);
+                first_rows(context, indices, entries, select, rows, buffer.as_mut_slice())?
+            }
+            _ => rows,
+        };
+        let firsts = firsts.as_ref().map(Buffer::as_slice::<u32>);
         let wanted = if self.max { Ordering::Greater } else { Ordering::Less };
         let mut touched = context.indices_buffer(rows * 4)?;
         let touched = touched.as_mut_slice::<u32>();
@@ -637,7 +680,11 @@ impl StringExtreme {
         let env = context.env();
         let pool = context.string_pool()?;
         for i in 0..rows {
-            let row = if select.is_empty() { i } else { usize::from(*at!(select, i)) };
+            let row = match firsts {
+                Some(firsts) => *at!(firsts, i) as usize,
+                None if select.is_empty() => i,
+                None => usize::from(*at!(select, i)),
+            };
             let Some(candidate) = string(row) else { continue };
             let group = groups.map_or(0, |groups| *at!(groups, i));
             let state = *states.word_mut(group);
