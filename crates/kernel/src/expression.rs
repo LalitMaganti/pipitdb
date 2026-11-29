@@ -189,8 +189,14 @@ enum Prepared {
     Constant(ColumnView),
     /// An `In` or `Like` step's test, as a predicate of one leaf on its
     /// operand, as a filter tests it, the sets and entries selecting with it
-    /// uses.
-    Test { predicate: Predicate, sets: SmallVec<Option<Set>>, entries: SmallVec<Entries> },
+    /// uses, and whether its operand is a double, tested by the integer
+    /// filters order doubles by, as its list's integers are.
+    Test {
+        predicate: Predicate,
+        sets: SmallVec<Option<Set>>,
+        entries: SmallVec<Entries>,
+        keyed: bool,
+    },
 }
 
 impl Transform for Compute {
@@ -239,18 +245,33 @@ fn prepare(
     step: &ExprStep,
 ) -> Result<Prepared, AllocError> {
     let (column, start, len) = (0, step.b, step.c);
-    let strings = || at!(program.steps, step.a as usize).data_type == DataType::String;
+    let operand = || at!(program.steps, step.a as usize).data_type;
+    let env = context.env();
+    let keyed = step.op == ExprOp::In && operand() == DataType::Float64;
+    let mut values = program.values.clone();
     let leaf = match step.op {
         ExprOp::Like => Leaf::Like { column, pattern: Id::raw(step.b) },
-        ExprOp::In if strings() => Leaf::InStrings { column, start, len },
+        ExprOp::In if operand() == DataType::String => Leaf::InStrings { column, start, len },
+        ExprOp::In if keyed => {
+            // Each integer listed as the key of the double it equals.
+            let Some(all) = &program.values else { failed!() };
+            let mut keys = Buffer::allocate(env, len as usize * 8)?;
+            let listed = at!(all.as_slice::<i64>(), start as usize..(start + len) as usize);
+            for (key, &value) in keys.as_mut_slice::<i64>().iter_mut().zip(listed) {
+                #[expect(clippy::cast_precision_loss, reason = "as a comparison widens it")]
+                let double = value as f64;
+                *key = float_key(double);
+            }
+            values = Some(keys);
+            Leaf::In { column, start: 0, len }
+        }
         ExprOp::In => Leaf::In { column, start, len },
         _ => return Ok(constant(context, step)?.map_or(Prepared::None, Prepared::Constant)),
     };
-    let env = context.env();
-    let predicate = Predicate::of_leaf(env, leaf, program.values.clone())?;
+    let predicate = Predicate::of_leaf(env, leaf, values)?;
     let sets = predicate.new_sets(env, context.literals())?;
     let entries = predicate.new_entries(env)?;
-    Ok(Prepared::Test { predicate, sets, entries })
+    Ok(Prepared::Test { predicate, sets, entries, keyed })
 }
 
 /// `step`'s value at every row a batch can have, if it's a constant.
@@ -559,9 +580,21 @@ fn test(
     step: &ExprStep,
     registers: &[Option<ColumnView>],
 ) -> Result<ColumnView, AllocError> {
-    let Prepared::Test { predicate, sets, entries } = test else { failed!() };
+    let Prepared::Test { predicate, sets, entries, keyed } = test else { failed!() };
     let a = register(registers, step.a);
     let rows = a.row_count();
+    let validity = validity(context, a, None, None)?;
+    let keys;
+    let a = if *keyed {
+        let mut words = context.values_buffer(rows as usize * 8)?;
+        for (word, &value) in words.as_mut_slice::<i64>().iter_mut().zip(a.float64s()) {
+            *word = float_key(value);
+        }
+        keys = ColumnView::new(context, DataType::Int64, words, validity.clone())?;
+        &keys
+    } else {
+        a
+    };
     let mut values = context.values_buffer(rows as usize * 8)?;
     let out = values.as_mut_slice::<i64>();
     out.fill(0);
@@ -573,7 +606,6 @@ fn test(
     for i in 0..listed.len() {
         *at_mut!(out, listed.kept().row(i) as usize) = 1;
     }
-    let validity = validity(context, a, None, None)?;
     ColumnView::new(context, DataType::Int64, values, validity)
 }
 
@@ -1191,13 +1223,14 @@ impl Typer<'_> {
         match a_type {
             // `NULL IN (...)` is NULL.
             None => Ok((None, 0)),
-            Some(data_type) if data_type == node.data_type => {
+            // A double is tested against integers as a comparison widens them.
+            Some(data_type)
+                if data_type == node.data_type
+                    || (data_type == DataType::Float64 && node.data_type == DataType::Int64) =>
+            {
                 let mut test = step(ExprOp::In, DataType::Int64, a, node.b);
                 test.c = node.c;
                 Ok((Some(DataType::Int64), self.add(test)?))
-            }
-            Some(DataType::Float64) if node.data_type == DataType::Int64 => {
-                Err(Error::WrongType(TypeError::DoubleIn))
             }
             Some(_) => Err(Error::WrongType(TypeError::Kinds)),
         }

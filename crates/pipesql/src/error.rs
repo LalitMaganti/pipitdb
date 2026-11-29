@@ -162,7 +162,7 @@ impl From<pipit_kernel::error::Error> for Error {
                 TypeError::Choices => ErrorCode::ChoicesOfOneType,
                 TypeError::Arguments => ErrorCode::ArgumentType,
                 TypeError::Inexact => return Error::unsupported(Unsupported::NumberType, UNPLACED),
-                TypeError::DoubleIn | TypeError::Read => {
+                TypeError::Read => {
                     return Error::unsupported(Unsupported::SelectExpression, UNPLACED);
                 }
                 TypeError::DoubleCondition => {

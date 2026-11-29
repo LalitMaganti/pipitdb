@@ -984,6 +984,9 @@ mod tests {
         assert_eq!(kept("FROM n |> SELECT coalesce(x, NULL, 3) AS y"), [1.0, 3.0]);
         assert_eq!(kept("FROM n |> SELECT ifnull(x, 0) AS y"), [1.0, 0.0]);
         assert_eq!(kept("FROM t |> SELECT coalesce(a * 2, 0) AS x"), [2.0, 4.0]);
+        // A double tested against a list of integers.
+        assert_eq!(kept("FROM t |> EXTEND f * 2 AS d |> WHERE d IN (1, 3) |> SELECT a"), [1.0]);
+        assert_eq!(kept("FROM t |> SELECT f * 2 IN (5) AS x"), [0.0, 1.0]);
         // An integer met with a double is taken as a double, as arithmetic
         // takes it.
         assert_eq!(kept("FROM t |> SELECT coalesce(f, 0) AS x"), [0.5, 2.5]);
@@ -1221,7 +1224,6 @@ mod tests {
         let terms = (crate::parser::NESTING_MAX - 1).min(room);
         let wide = (0..terms).map(|i| format!("a = {i}")).collect::<StdVec<_>>().join(" OR ");
         assert_eq!(kept(&format!("FROM t |> WHERE {wide} |> SELECT a")), [1.0, 2.0]);
-        assert_eq!(error("FROM t |> WHERE f IN (1)"), (ErrorCode::Unsupported, 16));
         // As `a = 'a'` is.
         assert_eq!(error("FROM t |> WHERE s IN ('a', 1)"), (ErrorCode::ExpectedOneKind, 27));
         assert_eq!(error("FROM t |> WHERE a IN ('a')"), (ErrorCode::ExpectedOneKind, 16));

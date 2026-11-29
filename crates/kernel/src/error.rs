@@ -41,8 +41,6 @@ pub enum TypeError {
     Kinds,
     /// An integer literal compared with a double which can hold it exactly.
     Inexact,
-    /// A double in a list of integers, as `IN`'s.
-    DoubleIn,
     /// A string, not a number, on the left of `LIKE`.
     Strings,
     /// Integer arithmetic in an argument of `coalesce`, or a branch of
