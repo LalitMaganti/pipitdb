@@ -19,6 +19,10 @@ impl Codec for Codecs {
             _ => Err(Error::Unsupported),
         }
     }
+
+    fn has(&self, codec: u8) -> bool {
+        codec == SNAPPY
+    }
 }
 
 /// Decompresses Snappy's `input` into all of `output`, or says it couldn't.

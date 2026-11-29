@@ -64,6 +64,10 @@ impl Codec for Counting {
         self.bytes.set(self.bytes.get() + output.len() as u64);
         Codecs.decompress(codec, input, output)
     }
+
+    fn has(&self, codec: u8) -> bool {
+        Codecs.has(codec)
+    }
 }
 
 /// The tables, by name.

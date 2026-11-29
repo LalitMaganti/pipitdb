@@ -45,6 +45,9 @@ pub enum Error {
     Query(pipit_pipesql::error::Error),
     /// Opening a table, or preparing or running the query, failed.
     Run(pipit_kernel::error::Error),
+    /// File `file`, by index, of a table being added is compressed with
+    /// `codec`, a codec this build can't decompress.
+    Codec { file: usize, codec: &'static str },
 }
 
 impl From<pipit_kernel::error::Error> for Error {
@@ -102,6 +105,9 @@ impl<'e> Database<'e> {
     ) -> Result<(), Error> {
         let codecs = &pipit_parquet_full::Codecs;
         let table = pipit_parquet::table::ParquetTable::open(self.env, codecs, files)?;
+        if let Some((file, codec)) = table.missing_codec() {
+            return Err(Error::Codec { file, codec: pipit_parquet::footer::codec_name(codec) });
+        }
         self.add(name, table)
     }
 
@@ -196,6 +202,17 @@ mod tests {
             output.rows,
             [[x(), Value::Int64(10), Value::Int64(1)], [x(), Value::Int64(10), Value::Int64(1)]]
         );
+    }
+
+    /// A file compressed with a codec this build lacks, the second here,
+    /// fails as it's added, saying which and with what.
+    #[test]
+    #[cfg(feature = "parquet")]
+    fn names_a_file_of_a_codec_it_lacks() {
+        let small: &[u8] = include_bytes!("../../parquet/tests/data/small.parquet");
+        let zstd: &[u8] = include_bytes!("../../parquet/tests/data/zstd.parquet");
+        let added = database().add_parquet("t", &[&small, &zstd]);
+        assert_eq!(added.err(), Some(Error::Codec { file: 1, codec: "ZSTD" }));
     }
 
     #[test]
