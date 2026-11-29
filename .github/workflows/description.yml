@@ -1,0 +1,25 @@
+name: Description
+
+# Again when the description is edited, as it holds what's checked.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+jobs:
+  # Fails unless the description gives the numbers this change's files do,
+  # as crates/bench/numbers.py writes them.
+  numbers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      # Through the environment, so the description is never run as shell.
+      - env:
+          DESCRIPTION: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          printf '%s' "$DESCRIPTION" > "$RUNNER_TEMP/description.md"
+          crates/bench/numbers.py "$BASE" "$HEAD" --check "$RUNNER_TEMP/description.md" | tee -a "$GITHUB_STEP_SUMMARY"
