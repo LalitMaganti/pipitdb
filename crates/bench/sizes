@@ -1,4 +1,4 @@
-aarch64-apple-darwin 259460
-aarch64-unknown-linux-gnu 258910
-x86_64-unknown-linux-gnu 287133
-wasm32-unknown-unknown 304979
+aarch64-apple-darwin 259528
+aarch64-unknown-linux-gnu 259126
+x86_64-unknown-linux-gnu 287949
+wasm32-unknown-unknown 305434

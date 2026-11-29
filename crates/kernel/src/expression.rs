@@ -85,8 +85,7 @@ pub enum ExprOp {
     /// value `b`. Computes nothing itself.
     When,
     /// For each row, the value of the first of the `b` `When`s from step `a`
-    /// whose condition isn't null or zero, else `c`. Every step runs for
-    /// every row, so what only some rows use mustn't be able to fail.
+    /// whose condition isn't null or zero, else `c`.
     Case,
     /// An argument of the `Call` after it: its value `a`, of the type the
     /// function takes. Computes nothing itself.
@@ -158,7 +157,8 @@ pub struct ExprStep {
 ///
 /// Any null operand gives null. Division or remainder by zero gives null, as
 /// in SQLite. An integer overflow, which SQLite would answer with a double,
-/// fails the run.
+/// fails the run, but only in a row whose result reads it: not in a branch
+/// of a `Case` the row doesn't take.
 pub struct ExprProgram {
     /// Its steps, each reading only steps before it.
     pub steps: SmallVec<ExprStep>,
@@ -321,6 +321,7 @@ fn run(
     batch: &RowBatch,
 ) -> Result<ColumnView, Error> {
     let rows = batch.row_count();
+    let mut overflowed = false;
     for (i, step) in program.steps.iter().enumerate() {
         let value = match step.op {
             ExprOp::Column => {
@@ -346,7 +347,7 @@ fn run(
                 ColumnView::new(context, DataType::Float64, values, validity)?
             }
             ExprOp::Add | ExprOp::Sub | ExprOp::Mul | ExprOp::Div | ExprOp::Mod => {
-                arithmetic(context, step, registers, batch.selection())?
+                arithmetic(context, step, registers, &mut overflowed)?
             }
             ExprOp::Eq | ExprOp::Ne | ExprOp::Lt | ExprOp::Le | ExprOp::Gt | ExprOp::Ge => {
                 compare(context, step, registers)?
@@ -369,6 +370,9 @@ fn run(
             ExprOp::Call => call(context, program, step, registers, rows)?,
         };
         *at_mut!(registers, i) = Some(value);
+    }
+    if overflowed && kept_row_fails(context.env(), program, registers, batch.selection())? {
+        return Err(Error::Overflow);
     }
     let Some(Some(result)) =
         registers.get_mut(program.steps.len().wrapping_sub(1)).map(Option::take)
@@ -407,14 +411,14 @@ fn register(registers: &[Option<ColumnView>], index: u32) -> &ColumnView {
     register
 }
 
-/// Computes `step`, which reads two registers. Fails if an integer result
-/// doesn't fit at a row the batch keeps.
+/// Computes `step`, which reads two registers, setting `overflowed` if an
+/// integer result doesn't fit at some row.
 fn arithmetic(
     context: &mut Context,
     step: &ExprStep,
     registers: &[Option<ColumnView>],
-    selection: &Selection,
-) -> Result<ColumnView, Error> {
+    overflowed: &mut bool,
+) -> Result<ColumnView, AllocError> {
     let (a, b) = (register(registers, step.a), register(registers, step.b));
     let rows = a.row_count() as usize;
     let doubles = step.data_type == DataType::Float64;
@@ -424,15 +428,10 @@ fn arithmetic(
     let mut values = context.values_buffer(rows * 8)?;
     if doubles {
         double_arithmetic(step.op, a.float64s(), b.float64s(), values.as_mut_slice());
-        return Ok(ColumnView::new(context, step.data_type, values, validity)?);
+        return ColumnView::new(context, step.data_type, values, validity);
     }
-    let (x, y) = (a.int64s(), b.int64s());
-    let all_fit = int_arithmetic(step.op, x, y, values.as_mut_slice());
-    let out = ColumnView::new(context, step.data_type, values, validity)?;
-    if !all_fit && kept_row_fails(step.op, x, y, &out, selection) {
-        return Err(Error::Overflow);
-    }
-    Ok(out)
+    *overflowed |= !int_arithmetic(step.op, a.int64s(), b.int64s(), values.as_mut_slice());
+    ColumnView::new(context, step.data_type, values, validity)
 }
 
 /// Computes `op` for every row, returning whether each result fit.
@@ -789,23 +788,68 @@ fn each<T: Copy, F: Copy + Default + BitOr<Output = F>>(
     overflows
 }
 
-/// Whether `op` overflows at some row `selection` keeps where `out` isn't
-/// null. The loops compute every row, so this only runs once one of them
-/// has overflowed somewhere.
+/// Whether the result of `program`, whose steps are in `registers`, reads
+/// an integer overflow at some row `selection` keeps. The loops compute every
+/// row, so this only runs once one of them has overflowed somewhere. Going
+/// through the steps for each row, a step reads one if it overflows where
+/// its result isn't null, or if an operand it reads for the row does: a
+/// `Case` reads only the conditions it tests and the value it takes.
 #[inline(never)]
 fn kept_row_fails(
-    op: ExprOp,
-    x: &[i64],
-    y: &[i64],
-    out: &ColumnView,
+    env: &Env,
+    program: &ExprProgram,
+    registers: &[Option<ColumnView>],
     selection: &Selection,
-) -> bool {
+) -> Result<bool, AllocError> {
+    let steps = &program.steps;
+    let mut reads = SmallVec::fixed_from(env, steps.iter().map(|_| false))?;
     let kept = selection.kept();
-    (0..selection.len()).any(|i| {
+    for i in 0..selection.len() {
         let row = kept.row(i);
-        let one = row as usize..=row as usize;
-        !out.is_null(row) && !int_arithmetic(op, at!(x, one.clone()), at!(y, one), &mut [0])
-    })
+        let at = row as usize;
+        for (k, (step, out)) in steps.iter().zip(registers).enumerate() {
+            let read = |index: u32| *at!(reads, index as usize);
+            let overflows = match step.op {
+                ExprOp::Case => {
+                    let whens = at!(steps, step.a as usize..(step.a + step.b) as usize);
+                    let mut taken = step.c;
+                    for when in whens {
+                        let present = when.a == PRESENT;
+                        let test = if present { when.b } else { when.a };
+                        let column = register(registers, test);
+                        if read(test) {
+                            taken = test;
+                            break;
+                        }
+                        if !column.is_null(row) && (present || *at!(column.int64s(), at) != 0) {
+                            taken = when.b;
+                            break;
+                        }
+                    }
+                    read(taken)
+                }
+                // Its `Case` reads what it does.
+                ExprOp::When => false,
+                ExprOp::Add | ExprOp::Sub | ExprOp::Mul | ExprOp::Div | ExprOp::Mod
+                    if step.data_type == DataType::Int64 =>
+                {
+                    let (x, y) = (register(registers, step.a), register(registers, step.b));
+                    let one = at..=at;
+                    let (x, y) = (at!(x.int64s(), one.clone()), at!(y.int64s(), one));
+                    read(step.a)
+                        || read(step.b)
+                        || out.as_ref().is_some_and(|out| !out.is_null(row))
+                            && !int_arithmetic(step.op, x, y, &mut [0])
+                }
+                _ => step.operands().into_iter().any(|(start, len)| (start..start + len).any(read)),
+            };
+            *at_mut!(reads, k) = overflows;
+        }
+        if *at!(reads, steps.len() - 1) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Which rows of a step reading `a`, and `b` if any, aren't null: those where
@@ -1082,15 +1126,14 @@ struct Typer<'t> {
     type_of: &'t dyn Fn(ColumnId) -> DataType,
     /// The rows the program reads, and its steps so far, if building one.
     build: Option<(&'t OutputProperties, &'t mut SmallVec<ExprStep>)>,
-    /// By node, its type, the register holding it, and whether computing it
-    /// can fail. A bare NULL has no type of its own: it takes the type of
-    /// whatever it meets. Until a node is typed, its flag says whether the
-    /// root reads it.
+    /// By node, its type, the register holding it, and whether the root
+    /// reads it. A bare NULL has no type of its own: it takes the type of
+    /// whatever it meets.
     nodes: &'t mut [Typed],
 }
 
-/// A node's type, the register holding it, and whether computing it can
-/// fail, as `Typer` finds them.
+/// A node's type, the register holding it, and whether the root reads it,
+/// as `Typer` finds them.
 type Typed = (Option<DataType>, u32, bool);
 
 impl Typer<'_> {
@@ -1103,8 +1146,7 @@ impl Typer<'_> {
         for (i, node) in nodes.iter().enumerate() {
             if at!(self.nodes, i).2 {
                 let (data_type, register) = self.type_node(nodes, node)?;
-                let fails = self.can_fail(nodes, node, data_type);
-                *at_mut!(self.nodes, i) = (data_type, register, fails);
+                *at_mut!(self.nodes, i) = (data_type, register, true);
             }
         }
         Ok(at!(self.nodes, nodes.len() - 1).0)
@@ -1245,33 +1287,9 @@ impl Typer<'_> {
         Ok((Some(DataType::Int64), self.add(test)?))
     }
 
-    /// Whether computing `node`, one of `nodes`, of type `data_type`, can
-    /// fail: only integer arithmetic can, or what reads it.
-    fn can_fail(&self, nodes: &[ExprStep], node: &ExprStep, data_type: Option<DataType>) -> bool {
-        let fails = |i: u32| at!(self.nodes, i as usize).2;
-        match node.op {
-            ExprOp::Add | ExprOp::Sub | ExprOp::Mul | ExprOp::Div | ExprOp::Mod
-                if data_type == Some(DataType::Int64) =>
-            {
-                true
-            }
-            // Only its first condition is computed for every row: a `PRESENT`
-            // one tests its value.
-            ExprOp::Case => {
-                let first = at!(nodes, node.a as usize);
-                fails(if first.a == PRESENT { first.b } else { first.a })
-            }
-            // Its `Case` reads what it does.
-            ExprOp::When => false,
-            _ => node.operands().into_iter().any(|(start, len)| (start..start + len).any(fails)),
-        }
-    }
-
     /// Types `node`, a `Case` of the `When`s from node `a`, one of `nodes`:
     /// its values and `ELSE` of one type, `NULL` going with any, and its
-    /// conditions numbers. Every step runs for every row, so only its first
-    /// condition, which every row is tested by, can fail: a `PRESENT` one
-    /// tests its value, as `coalesce`'s first argument.
+    /// conditions numbers.
     fn type_case(
         &mut self,
         nodes: &[ExprStep],
@@ -1280,17 +1298,10 @@ impl Typer<'_> {
         let whens = at!(nodes, node.a as usize..(node.a + node.b) as usize);
         check!(!whens.is_empty() && whens.iter().all(|when| when.op == ExprOp::When));
         let at = |i: u32| *at!(self.nodes, i as usize);
-        for (k, when) in whens.iter().enumerate() {
-            let tested = if when.a == PRESENT { when.b } else { when.a };
-            if (k > 0 && at(tested).2) || (tested != when.b && at(when.b).2) {
-                return Err(Error::WrongType(TypeError::SomeRows));
-            }
+        for when in whens {
             if when.a != PRESENT && at(when.a).0 == Some(DataType::String) {
                 return Err(Error::WrongType(TypeError::Condition));
             }
-        }
-        if at(node.c).2 {
-            return Err(Error::WrongType(TypeError::SomeRows));
         }
         let types = whens.iter().map(|when| at(when.b).0).chain([at(node.c).0]);
         let Some(data_type) = one_type(types)? else { return Ok((None, 0)) };

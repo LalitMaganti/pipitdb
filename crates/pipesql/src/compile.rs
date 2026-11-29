@@ -1029,13 +1029,35 @@ mod tests {
         assert_eq!(kept("FROM t |> SELECT '' AS x"), [0.0, 0.0]);
         let grouped = "FROM t |> EXTEND 'ab' AS k |> WHERE k = 'ab' |> AGGREGATE count(*) AS c GROUP BY k |> SELECT c";
         assert_eq!(kept(grouped), [2.0]);
-        // An integer overflow fails the query.
-        let catalog = catalog();
-        let query = b"FROM t |> SELECT -(-9223372036854775808) AS x";
-        let mut session = Session::new(Env::current());
-        let prepared = prepare(&session, &catalog, query);
-        let overflow = prepared.run(&mut session).unwrap().next().err();
-        assert_eq!(overflow, Some(pipit_kernel::error::Error::Overflow));
+    }
+
+    #[test]
+    fn overflows_only_where_read() {
+        // An integer overflow fails the query, but only in a row that reads
+        // it: a branch's value where it's picked, and its condition where no
+        // earlier one is.
+        let fails = |query: &str| {
+            let catalog = catalog();
+            let mut session = Session::new(Env::current());
+            let prepared = prepare(&session, &catalog, query.as_bytes());
+            prepared.run(&mut session).unwrap().next().err()
+        };
+        let overflow = Some(pipit_kernel::error::Error::Overflow);
+        assert_eq!(fails("FROM t |> SELECT -(-9223372036854775808) AS x"), overflow);
+        let max = 9_223_372_036_854_775_807.0;
+        assert_eq!(kept("FROM t |> SELECT iif(a > 1, b * 2, 0) AS y"), [0.0, 40.0]);
+        assert_eq!(
+            kept("FROM t |> SELECT iif(a < 2, a * 9223372036854775807, 0) AS y"),
+            [max, 0.0]
+        );
+        assert_eq!(fails("FROM t |> SELECT iif(a > 1, a * 9223372036854775807, 0) AS y"), overflow);
+        let second = "FROM t |> SELECT CASE WHEN a = 2 THEN 0 WHEN a * 9223372036854775807 > 0 THEN 1 END AS y";
+        assert_eq!(kept(second), [1.0, 0.0]);
+        // The inner `iif` reads `b * ...` where `b` is 20, which the outer
+        // `CASE` doesn't.
+        let nested = "FROM t |> SELECT CASE WHEN a = 1 THEN iif(b < 15, 0, b * 9223372036854775807) END AS y";
+        assert_eq!(kept(nested), [0.0, f64::NEG_INFINITY]);
+        assert_eq!(kept("FROM t |> SELECT coalesce(a, a * 9223372036854775807) AS y"), [1.0, 2.0]);
     }
 
     /// Found by fuzzing: three keys and no aggregate read leave records with
@@ -1164,8 +1186,6 @@ mod tests {
         assert_eq!(error("FROM t |> SELECT iif(a, 1) AS y"), (ErrorCode::ArgumentCount, 17));
         assert_eq!(error("FROM t |> SELECT coalesce(a) AS y"), (ErrorCode::ArgumentCount, 17));
         assert_eq!(error("FROM t |> SELECT iif(s, 1, 0) AS y"), (ErrorCode::NumberCondition, 17));
-        let overflows = "FROM t |> SELECT iif(a > 1, b * 2, 0) AS y";
-        assert_eq!(error(overflows), (ErrorCode::ArithmeticOnSomeRows, 17));
         assert_eq!(error("FROM t |> SELECT upper(s) AS y"), (ErrorCode::UnknownFunction, 17));
         assert_eq!(error("FROM t |> SELECT half(s) AS y"), (ErrorCode::ArgumentType, 17));
         assert_eq!(error("FROM t |> SELECT half(a, b) AS y"), (ErrorCode::ArgumentCount, 17));
