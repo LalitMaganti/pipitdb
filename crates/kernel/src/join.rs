@@ -316,12 +316,11 @@ impl<'c> Op<'c> for JoinOp {
         Some(out)
     }
 
-    /// The probe side's columns it outputs, as they are. The build side's it
-    /// outputs are copies, and a column of neither side's it doesn't output.
+    /// The probe side's columns, as they are, even those pruned: its batches
+    /// still hold them. The build side's it outputs are copies, and a column
+    /// of neither side's it doesn't output.
     fn passes_through(&self, column: ColumnId) -> bool {
-        let probe = self.probe() as usize;
-        let at = at!(self.columns, probe).iter().position(|&c| c == column);
-        at.is_some_and(|i| at!(self.outputs, probe).get(i))
+        at!(self.columns, self.probe() as usize).contains(&column)
     }
 
     /// Nothing of its own. A condition above only drops rows it would
@@ -1411,10 +1410,11 @@ mod tests {
     }
 
     /// Found by fuzzing: a column of neither side, which a side's maker
-    /// made but nothing kept, or one pruned, isn't passed through, or a load
-    /// of it goes above the join, which doesn't output it.
+    /// made but nothing kept, isn't passed through, or a load of it goes
+    /// above the join, which doesn't output it. A probe column pruned is,
+    /// as its batches still hold it, so what holds them all must load it.
     #[test]
-    fn passes_through_only_the_probe_columns_it_outputs() {
+    fn passes_through_its_probe_columns_only() {
         let env = Env::current();
         let one = |column| SmallVec::fixed_from(env, [column].into_iter()).unwrap();
         let none = SmallVec::fixed(env, 0).unwrap();
@@ -1424,7 +1424,7 @@ mod tests {
         let mut needed = Needed::none(env, 3, &exprs).unwrap();
         needed.need(2);
         join.prune(&mut needed);
-        assert!(!join.passes_through(1));
+        assert!(join.passes_through(1));
     }
 
     #[test]
