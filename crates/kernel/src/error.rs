@@ -19,8 +19,6 @@ pub enum Error {
     Overflow,
     /// A query was run in a session other than the one it was prepared in.
     WrongSession,
-    /// A query needs more columns than a plan can have.
-    TooManyColumns,
     /// A query's values aren't of the types they're used as.
     WrongType(TypeError),
     /// A query nests deeper than a plan can.
@@ -80,7 +78,6 @@ impl From<LowerError> for Error {
     fn from(error: LowerError) -> Error {
         match error {
             LowerError::OutOfMemory => Error::OutOfMemory,
-            LowerError::TooManyColumns => Error::TooManyColumns,
             LowerError::WrongType(_) => Error::WrongType(TypeError::Read),
             LowerError::TooDeep => Error::TooDeep,
         }

@@ -5,13 +5,12 @@
 
 use crate::allocator::AllocError;
 use crate::column::DataType;
-use crate::containers::SmallVec;
+use crate::containers::{SMALL_VEC_MAX, SmallVec};
 use crate::context::CUTOFFS_MAX;
 use crate::env::Env;
 use crate::expression::Exprs;
 use crate::lower::LowerError;
 use crate::plan::{ColumnId, LogicalPlan, PlanNodeId, SortKey};
-use crate::row_batch::BATCH_COLUMNS_MAX;
 
 /// A layout known to hold for rows: grouped by the columns of its first
 /// `grouped` keys, none meaning one group, and each group sorted by the
@@ -118,12 +117,9 @@ fn is_permutation(a: &[ColumnId], b: &[ColumnId]) -> bool {
 /// What is known about the batches a node outputs: their columns and types,
 /// and how the rows are arranged. Planning compares it with what each node
 /// needs.
-#[derive(Clone, Copy)]
 pub struct OutputProperties {
-    /// The columns of a batch, in order: the first `column_count` of these.
-    columns: [Column; BATCH_COLUMNS_MAX as usize],
-    /// How many of `columns` there are.
-    column_count: u32,
+    /// The columns of a batch, in order.
+    columns: SmallVec<Column>,
     /// Every layout known to hold.
     pub arrangements: Arrangements,
     /// Set while a sort can still be undone.
@@ -136,34 +132,35 @@ pub struct OutputProperties {
 
 impl OutputProperties {
     /// No columns, and nothing known.
-    pub const NONE: OutputProperties = OutputProperties {
-        // Unused, and all zero, so copies are cheap.
-        columns: [Column { id: 0, data_type: DataType::Int64, nullable: false };
-            BATCH_COLUMNS_MAX as usize],
-        column_count: 0,
-        arrangements: Arrangements::NONE,
-        open_sort: None,
-        scan: None,
-    };
+    pub fn none(env: &Env) -> OutputProperties {
+        let Ok(columns) = SmallVec::new(env, SMALL_VEC_MAX) else { failed!() };
+        OutputProperties { columns, arrangements: Arrangements::NONE, open_sort: None, scan: None }
+    }
 
-    /// Adds `column` at the next position in batches, which fail to hold
-    /// more than `BATCH_COLUMNS_MAX`.
+    /// A copy, its columns in memory from `env`.
+    pub fn try_clone(&self, env: &Env) -> Result<OutputProperties, AllocError> {
+        let mut columns = SmallVec::new(env, SMALL_VEC_MAX)?;
+        columns.extend_from_slice(&self.columns)?;
+        Ok(OutputProperties {
+            columns,
+            arrangements: self.arrangements,
+            open_sort: self.open_sort,
+            scan: self.scan,
+        })
+    }
+
+    /// Adds `column` at the next position in batches.
     pub fn push_column(&mut self, column: Column) -> Result<(), LowerError> {
-        let Some(slot) = self.columns.get_mut(self.column_count as usize) else {
-            return Err(LowerError::TooManyColumns);
-        };
-        *slot = column;
-        self.column_count += 1;
-        Ok(())
+        Ok(self.columns.push(column)?)
     }
 
     fn columns(&self) -> &[Column] {
-        at!(self.columns, ..self.column_count as usize)
+        &self.columns
     }
 
     /// Makes every column one that can hold a null.
     pub(crate) fn make_nullable(&mut self) {
-        for column in at_mut!(self.columns, ..self.column_count as usize) {
+        for column in self.columns.iter_mut() {
             column.nullable = true;
         }
     }
@@ -175,25 +172,27 @@ impl OutputProperties {
 
     /// How many columns a batch has.
     pub fn column_count(&self) -> u32 {
-        self.column_count
+        #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
+        let count = self.columns().len() as u32;
+        count
     }
 
     /// The position of `column` in a batch, if it has one.
     pub fn position_of(&self, column: ColumnId) -> Option<u32> {
-        #[expect(clippy::cast_possible_truncation, reason = "at most `BATCH_COLUMNS_MAX`")]
+        #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
         self.columns().iter().position(|c| c.id == column).map(|position| position as u32)
     }
 
     /// The type of `column`, which the batches must have.
     pub fn type_of(&self, column: ColumnId) -> DataType {
         let Some(position) = self.position_of(column) else { failed!() };
-        at!(self.columns, position as usize).data_type
+        at!(self.columns(), position as usize).data_type
     }
 
     /// Whether `column` can hold a null.
     pub fn nullable_of(&self, column: ColumnId) -> bool {
         let Some(position) = self.position_of(column) else { failed!() };
-        at!(self.columns, position as usize).nullable
+        at!(self.columns(), position as usize).nullable
     }
 
     /// Whether the rows are grouped by `keys`, and each group sorted by
@@ -271,37 +270,17 @@ pub struct Arranged<'a> {
     pub sorted_by: &'a [SortKey],
 }
 
-/// Columns to hold types: the first `len` of these. Each is a column of the
-/// input, needed as one type, so there are at most as many as a batch has
-/// columns.
-#[derive(Clone, Copy)]
-pub struct Types {
-    list: [Type; BATCH_COLUMNS_MAX as usize],
-    len: usize,
-}
-
-impl Types {
-    pub const NONE: Types = Types {
-        list: [Type { column: 0, data_type: DataType::Int64 }; BATCH_COLUMNS_MAX as usize],
-        len: 0,
-    };
-
-    fn known(&self) -> &[Type] {
-        at!(self.list, ..self.len)
-    }
-}
-
 /// What a node needs of the rows of one of its inputs. All of it is
 /// optional, and it is met in the order of these fields.
 #[derive(Clone, Copy)]
 pub struct InputNeeds<'a> {
     pub arranged: Option<Arranged<'a>>,
-    pub types_then: Types,
+    pub types_then: &'a [Type],
 }
 
 impl InputNeeds<'_> {
     /// Nothing.
-    pub const NONE: InputNeeds<'static> = InputNeeds { arranged: None, types_then: Types::NONE };
+    pub const NONE: InputNeeds<'static> = InputNeeds { arranged: None, types_then: &[] };
 }
 
 /// What it takes for an input to meet a node's needs, each step run in order
@@ -435,7 +414,7 @@ impl InputPlanner<'_> {
         if let Some(arranged) = needs.arranged {
             self.arrange(planned, arranged.grouped_by, arranged.sorted_by)?;
         }
-        self.types(needs.types_then.known())
+        self.types(needs.types_then)
     }
 
     fn types(&self, types: &[Type]) -> Result<(), LowerError> {
@@ -525,14 +504,14 @@ fn plan_node_inputs(
     let mut inputs = SmallVec::fixed(env, node.children.len())?;
     for &child in node.children.iter() {
         check!(child < id);
-        let rows = at!(planned, child as usize).output;
+        let rows = at!(planned, child as usize).output.try_clone(env)?;
         inputs.push(PlannedInput { step: None, rows })?;
     }
     for (i, out) in (0..).zip(inputs.iter_mut()) {
         let mut input = InputPlanner { env, node: id, input: i, out };
         input.meet(planned, &node.op.needs(i))?;
     }
-    planned.push(PlannedNode { inputs, output: OutputProperties::NONE, cutoff: None })?;
+    planned.push(PlannedNode { inputs, output: OutputProperties::none(env), cutoff: None })?;
     let mut derive = DeriveContext { env, plan, planned, self_: id };
     let output = node.op.derive(&mut derive)?;
     at_mut!(planned, id as usize).output = output;
@@ -547,7 +526,7 @@ mod tests {
 
     #[test]
     fn keeps_the_start_of_sorts_too_long_to_hold() {
-        let mut rows = OutputProperties::NONE;
+        let mut rows = OutputProperties::none(Env::current());
         let key = |column| SortKey { column, descending: false };
         let sorted_by: Vec<SortKey> = (0..10).map(key).collect();
         rows.arrangements.push(&[10], &sorted_by);
@@ -561,7 +540,7 @@ mod tests {
 
     #[test]
     fn groups_only_by_the_keys_asked_for() {
-        let mut rows = OutputProperties::NONE;
+        let mut rows = OutputProperties::none(Env::current());
         let key = |column| SortKey { column, descending: false };
         // Two keys on one column group by it once, not by two columns.
         rows.arrangements.push(&[], &[key(0), key(0)]);

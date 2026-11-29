@@ -9,13 +9,13 @@ use crate::aggregate_function::{
 };
 use crate::buffer::Buffer;
 use crate::column::{ColumnView, DataType, Forms};
-use crate::containers::SmallVec;
+use crate::containers::{SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::error::Error;
 use crate::flat_hash_map::{FlatHashMap, Key};
 use crate::group_table::{GroupTable, KEYS_MAX};
 use crate::murmur_hash;
-use crate::row_batch::{BATCH_COLUMNS_MAX, BATCH_ROWS_MAX, RowBatch};
+use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::selection::Kept;
 use crate::step::Breaker;
 use crate::string_pool::CACHED_SLOTS;
@@ -180,8 +180,7 @@ impl<'b, 'r> Flat<'b, 'r> {
         batch: &'b RowBatch<'r>,
         read: impl Iterator<Item = u32>,
     ) -> Result<Flat<'b, 'r>, Error> {
-        let mut flat =
-            Flat { batch, copies: SmallVec::new(context.env(), BATCH_COLUMNS_MAX as usize)? };
+        let mut flat = Flat { batch, copies: SmallVec::new(context.env(), SMALL_VEC_MAX)? };
         for position in read {
             let column = batch.column(position);
             let forms = if column.data_type() == DataType::String {
@@ -337,7 +336,7 @@ impl Breaker for HashAggregate {
         output.reset(count as u32);
         for k in 0..self.spec.key_columns.len() {
             let column = state.groups.write_keys(context, k, first..first + count)?;
-            let Ok(()) = output.push_column(column) else { failed!() };
+            output.push_column(context.env(), column)?;
         }
         let mut numbers = context.indices_buffer(count * 4)?;
         let numbers = numbers.as_mut_slice::<u32>();
@@ -354,7 +353,7 @@ impl Breaker for HashAggregate {
                 let states = Self::states(base, offset, None);
                 offset += StringExtreme::STATE_WORDS;
                 let column = StringExtreme::finalize(context, &states, numbers)?;
-                let Ok(()) = output.push_column(column) else { failed!() };
+                output.push_column(context.env(), column)?;
                 continue;
             }
             let function = make_aggregate_function(call.function, call.input_type);
@@ -369,7 +368,7 @@ impl Breaker for HashAggregate {
             offset += function.state_words();
             let output_type = call.function.output_type(call.input_type);
             let column = finalize_to_buffer(context, function, output_type, states, numbers)?;
-            let Ok(()) = output.push_column(column) else { failed!() };
+            output.push_column(context.env(), column)?;
         }
         state.emitted += count;
         Ok(state.emitted < groups)
@@ -423,8 +422,8 @@ mod tests {
             batch.reset(u32::try_from(rows.len()).unwrap());
             let keys: Vec<_> = rows.iter().map(|row| row.0).collect();
             let values: Vec<_> = rows.iter().map(|row| row.1).collect();
-            assert!(batch.push_column(column(&keys)).is_ok());
-            assert!(batch.push_column(column(&values)).is_ok());
+            assert!(batch.push_column(Env::current(), column(&keys)).is_ok());
+            assert!(batch.push_column(Env::current(), column(&values)).is_ok());
             batch.selection_mut().retain(|row| !self.dropped.contains(&row));
             Ok(true)
         }

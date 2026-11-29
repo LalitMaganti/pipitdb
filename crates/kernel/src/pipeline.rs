@@ -34,7 +34,7 @@ use crate::erase::{drop_state, write_state};
 use crate::erase::{state_of, value_of};
 use crate::error::Error;
 use crate::plan::PLAN_NODES_MAX;
-use crate::row_batch::RowBatch;
+use crate::row_batch::{PlacedBatch, RowBatch};
 use crate::statement::Statement;
 use crate::step::{Breaker, DynSink, DynSource, Progress, Sink, Source, Step};
 #[cfg(test)]
@@ -115,7 +115,8 @@ impl<'a> Pipeline<'a> {
         let mut batch = None;
         if output {
             let offset;
-            (layout, offset) = layout.extend(Layout::new::<RowBatch>()).map_err(|_| AllocError)?;
+            (layout, offset) =
+                layout.extend(Layout::new::<PlacedBatch>()).map_err(|_| AllocError)?;
             batch = Some(offset);
         }
         check!(layout.align() <= BUFFER_ALIGNMENT_BYTES);
@@ -407,7 +408,7 @@ struct Slot<'p> {
     /// Where the step's state is in the run's memory.
     state: usize,
     /// For operators: their input.
-    input: RowBatch<'p>,
+    input: PlacedBatch<'p>,
 }
 
 /// What a segment did when run.
@@ -508,8 +509,8 @@ impl<'p> Execution<'p> {
         // SAFETY: the run's layout has a batch at `offset`, which `Run::new`
         // made, and which nothing else borrows: the run reaches its memory
         // only through its slots and states.
-        let output = unsafe { self.run.memory.add(offset).cast::<RowBatch<'p>>().as_mut() };
-        if self.run.next(&mut self.context, output)? { Ok(Some(output)) } else { Ok(None) }
+        let output = unsafe { self.run.memory.add(offset).cast::<PlacedBatch<'p>>().as_mut() };
+        if self.run.next(&mut self.context, output)? { Ok(Some(&**output)) } else { Ok(None) }
     }
 }
 
@@ -542,7 +543,7 @@ impl<'p> Run<'p> {
         if let Some(offset) = output {
             // SAFETY: the layout has room for a batch at `offset`, built in
             // place as it's too big to build and then copy.
-            unsafe { RowBatch::init(memory.add(offset).cast().as_ptr()) };
+            unsafe { PlacedBatch::init(memory.add(offset).cast().as_ptr()) };
         }
         let failed = Cell::new(None);
         let (source_state, made) = (0, 0);
@@ -569,7 +570,7 @@ impl<'p> Run<'p> {
                     // Built in place: a batch is too big to build and then copy.
                     let slot = memory.add(slots).cast::<Slot>().add(i).as_ptr();
                     (&raw mut (*slot).state).write(state);
-                    RowBatch::init(&raw mut (*slot).input);
+                    PlacedBatch::init(&raw mut (*slot).input);
                 }
             }
             run.made += 1;
@@ -659,7 +660,7 @@ impl<'p> Run<'p> {
             output
         } else {
             // SAFETY: the next operator's slot, which nothing else borrows.
-            unsafe { &mut (*self.slot(end)).input }
+            unsafe { &mut *(*self.slot(end)).input }
         };
         let (made, first) = if k == 0 {
             (self.read_source(context, batch), 0)
@@ -725,7 +726,7 @@ impl<'p> Run<'p> {
             failed!();
         };
         // SAFETY: the operator's slot, which nothing else borrows.
-        let input = unsafe { &(*self.slot(op)).input };
+        let input = unsafe { &*(*self.slot(op)).input };
         let state = self.state(Some(op));
         // SAFETY: the operator's state was made by `Run::new`.
         let progress = unsafe {
@@ -779,7 +780,7 @@ impl Drop for Run<'_> {
     fn drop(&mut self) {
         if let Some(offset) = self.output {
             // SAFETY: made by `Run::new`, and dropped once.
-            unsafe { self.memory.add(offset).cast::<RowBatch>().drop_in_place() };
+            unsafe { self.memory.add(offset).cast::<PlacedBatch>().drop_in_place() };
         }
         let pipeline = self.pipeline;
         if self.made == 0 {
@@ -861,8 +862,8 @@ pub(crate) mod tests {
             }
             batch.reset(2);
             let first = *i * 2;
-            assert!(batch.push_column(int64s(&[first, first + 1])).is_ok());
-            assert!(batch.push_column(int64s(&[-first, -first - 1])).is_ok());
+            assert!(batch.push_column(Env::current(), int64s(&[first, first + 1])).is_ok());
+            assert!(batch.push_column(Env::current(), int64s(&[-first, -first - 1])).is_ok());
             *i += 1;
             Ok(true)
         }
@@ -910,7 +911,7 @@ pub(crate) mod tests {
             batch: &mut RowBatch,
         ) -> Result<(), Error> {
             let column = int64s(&alloc::vec![*position; batch.row_count() as usize]);
-            assert!(batch.push_column(column).is_ok());
+            assert!(batch.push_column(Env::current(), column).is_ok());
             *position += 1;
             Ok(())
         }
@@ -1005,7 +1006,7 @@ pub(crate) mod tests {
             let column =
                 ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, None)
                     .unwrap();
-            assert!(batch.push_column(column).is_ok());
+            assert!(batch.push_column(env, column).is_ok());
             Ok(true)
         }
     }
@@ -1066,7 +1067,9 @@ pub(crate) mod tests {
         ) -> Result<Progress, Error> {
             output.reset(1);
             for column in 0..input.column_count() {
-                assert!(output.push_column(input.column(column).slice(*row, 1)).is_ok());
+                assert!(
+                    output.push_column(Env::current(), input.column(column).slice(*row, 1)).is_ok()
+                );
             }
             *row += 1;
             if *row < input.row_count() {
@@ -1116,7 +1119,7 @@ pub(crate) mod tests {
             output: &mut RowBatch,
         ) -> Result<Progress, Error> {
             output.reset(1);
-            assert!(output.push_column(int64s(&[*sum])).is_ok());
+            assert!(output.push_column(Env::current(), int64s(&[*sum])).is_ok());
             Ok(Progress::NeedInput)
         }
     }
@@ -1145,7 +1148,7 @@ pub(crate) mod tests {
             batch: &mut RowBatch,
         ) -> Result<(), Error> {
             let column = int64s(&alloc::vec![**number; batch.row_count() as usize]);
-            assert!(batch.push_column(column).is_ok());
+            assert!(batch.push_column(Env::current(), column).is_ok());
             Ok(())
         }
     }
@@ -1193,7 +1196,7 @@ pub(crate) mod tests {
         ) -> Result<bool, Error> {
             let n = values.len().min(2);
             output.reset(u32::try_from(n).unwrap());
-            assert!(output.push_column(int64s(&values[..n])).is_ok());
+            assert!(output.push_column(Env::current(), int64s(&values[..n])).is_ok());
             values.drain(..n);
             Ok(!values.is_empty())
         }
@@ -1275,9 +1278,9 @@ pub(crate) mod tests {
             output: &mut RowBatch,
         ) -> Result<Progress, Error> {
             let total = with_built(context, self.total, |_, _, total| *total)?;
-            output.copy_from(input);
+            output.copy_from(context.env(), input)?;
             let column = int64s(&alloc::vec![total; input.row_count() as usize]);
-            assert!(output.push_column(column).is_ok());
+            assert!(output.push_column(context.env(), column).is_ok());
             Ok(Progress::NeedInput)
         }
 

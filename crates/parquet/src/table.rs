@@ -4,14 +4,14 @@ use pipit_kernel::allocator::AllocError;
 use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::column::{Bounds, ColumnView, DataType, Forms};
 use pipit_kernel::condition::{Condition, Cutoff};
-use pipit_kernel::containers::SmallVec;
+use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::context::Context;
 use pipit_kernel::filter::{
     self,
     Comparison::{GreaterEqual, LessEqual},
     Value,
 };
-use pipit_kernel::row_batch::{BATCH_COLUMNS_MAX, BATCH_ROWS_MAX, RowBatch};
+use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use pipit_kernel::scannable::{Scannable, Summary};
 use pipit_kernel::selection::{Kept, Selection};
 use pipit_kernel::step::{DynSource, Source};
@@ -171,9 +171,7 @@ impl<'a> Rows<'a> {
                     }
                     None => reader.read(context, rows as usize, forms)?,
                 };
-                let Ok(()) = batch.push_column(view) else {
-                    pipit_kernel::failed!();
-                };
+                batch.push_column(context.env(), view)?;
             }
             return Ok(true);
         }
@@ -395,7 +393,7 @@ impl<'a> Scannable for ParquetTable<'a> {
     }
 
     fn new_loader(&self, context: &mut Context) -> Result<Loader<'a>, Error> {
-        Ok(Loader { readers: SmallVec::new(context.env(), BATCH_COLUMNS_MAX as usize)? })
+        Ok(Loader { readers: SmallVec::new(context.env(), SMALL_VEC_MAX)? })
     }
 
     /// Reads the rows of `lazy` `selection` keeps, keeping a reader for each
@@ -455,7 +453,6 @@ impl<'a> Scannable for ParquetTable<'a> {
         context: &mut Context,
         columns: &'s [(u32, Forms)],
     ) -> Result<ScanState<'s>, Error> {
-        check!(columns.len() <= BATCH_COLUMNS_MAX as usize);
         check!(columns.iter().all(|&(column, _)| column < self.column_count()));
         let rows = Rows::new(context.env(), columns.len())?;
         Ok(ScanState { columns, file: 0, group: 0, rows })

@@ -11,7 +11,7 @@
 use crate::allocator::AllocError;
 use crate::buffer::Buffer;
 use crate::column::{self, ColumnView, DataType, Form, Forms};
-use crate::containers::{Array, BitSlice, Bitmap, SmallVec};
+use crate::containers::{Array, BitSlice, Bitmap, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::error::Error;
 use crate::estimate::Estimate;
@@ -25,7 +25,7 @@ use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{Arrangements, Column, DeriveContext, OutputProperties};
 use crate::plan::{ColumnId, Conjuncts, Given, Op, PlanNode, Scope};
-use crate::row_batch::{BATCH_COLUMNS_MAX, BATCH_ROWS_MAX, RowBatch};
+use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 
 use crate::env::Env;
 use crate::pipeline::{SinkId, with_built};
@@ -37,9 +37,6 @@ use crate::step::{DynOperator, Operator, Progress, Sink, Step, Transform};
 mod direct;
 
 use direct::{Direct, Sequence, consecutive};
-
-/// The most columns a batch has.
-const COLUMNS: usize = BATCH_COLUMNS_MAX as usize;
 
 /// Which probe rows a join outputs, and with what.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -127,19 +124,16 @@ impl JoinOp {
         self.kind == JoinKind::Left && self.build == 0
     }
 
-    /// The build side's columns it outputs, and how many: no more than a
-    /// batch holds.
-    fn build_columns(&self) -> Result<([ColumnId; COLUMNS], usize), LowerError> {
+    /// The build side's columns it outputs.
+    fn build_columns(&self, env: &Env) -> Result<SmallVec<ColumnId>, LowerError> {
         let outputs = at!(self.outputs, self.build as usize);
-        let mut out = [0; COLUMNS];
-        let mut count = 0;
+        let mut out = SmallVec::new(env, SMALL_VEC_MAX)?;
         for (i, &column) in at!(self.columns, self.build as usize).iter().enumerate() {
             if outputs.get(i) {
-                *out.get_mut(count).ok_or(LowerError::TooManyColumns)? = column;
-                count += 1;
+                out.push(column)?;
             }
         }
-        Ok((out, count))
+        Ok(out)
     }
 
     fn is_build_column(&self, column: ColumnId) -> bool {
@@ -164,41 +158,41 @@ impl JoinOp {
     }
 
     /// The build columns, then if `tested`, the other columns of `build` the
-    /// condition reads: what it holds of each build row, and how many.
+    /// condition reads: what it holds of each build row.
     fn held(
         &self,
+        env: &Env,
         exprs: &Exprs,
         build: &OutputProperties,
         tested: &[Expr],
-    ) -> Result<([ColumnId; COLUMNS], usize), LowerError> {
-        let mut held = [0; COLUMNS];
-        let mut count = 0;
+    ) -> Result<SmallVec<ColumnId>, LowerError> {
+        let mut held = SmallVec::new(env, SMALL_VEC_MAX)?;
+        let mut failed = Ok(());
         let mut add = |column| {
-            let new = build.position_of(column).is_some()
-                && !at!(held, ..count).iter().any(|&c| c == column);
-            if new && count < COLUMNS {
-                *at_mut!(held, count) = column;
-                count += 1;
+            let new = build.position_of(column).is_some() && !held.contains(&column);
+            if new && failed.is_ok() {
+                failed = held.push(column);
             }
         };
-        let (outputs, output_count) = self.build_columns()?;
-        for &column in at!(outputs, ..output_count) {
+        for &column in self.build_columns(env)?.iter() {
             add(column);
         }
         for &condition in tested {
             columns_of(exprs.nodes(condition), condition.root, &mut add);
         }
-        Ok((held, count))
+        failed?;
+        Ok(held)
     }
 
     /// `probe`'s columns, then the `held` columns of `build`: a pair's.
     fn pairs(
         &self,
+        env: &Env,
         probe: &OutputProperties,
         build: &OutputProperties,
         held: &[ColumnId],
     ) -> Result<OutputProperties, LowerError> {
-        let mut pairs = *probe;
+        let mut pairs = probe.try_clone(env)?;
         for &id in held {
             let nullable = self.keeps_probe() || build.nullable_of(id);
             pairs.push_column(Column { id, data_type: build.type_of(id), nullable })?;
@@ -351,8 +345,8 @@ impl<'c> Op<'c> for JoinOp {
     /// an inner or left join, whose rows come out by build row, in no order.
     fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
         let (probe, build) = (self.probe(), self.build);
-        let (held, count) = self.held(c.exprs(), c.input(build), &self.conjuncts)?;
-        let pairs = self.pairs(c.input(probe), c.input(build), at!(held, ..count))?;
+        let held = self.held(c.env(), c.exprs(), c.input(build), &self.conjuncts)?;
+        let pairs = self.pairs(c.env(), c.input(probe), c.input(build), &held)?;
         for &condition in self.conjuncts.iter() {
             let nodes = c.exprs().nodes(condition);
             let data_type = check_expr_type(c.env(), nodes, &|column| pairs.type_of(column));
@@ -362,12 +356,12 @@ impl<'c> Op<'c> for JoinOp {
                 return Err(LowerError::WrongType(column.map_or(0, |node| node.a)));
             }
         }
-        let mut out = *c.input(probe);
+        let mut out = c.input(probe).try_clone(c.env())?;
         if self.keeps_build() {
             out.make_nullable();
         }
-        let (outputs, count) = self.build_columns()?;
-        let mut out = self.pairs(&out, c.input(build), at!(outputs, ..count))?;
+        let outputs = self.build_columns(c.env())?;
+        let mut out = self.pairs(c.env(), &out, c.input(build), &outputs)?;
         out.arrangements = Arrangements::NONE;
         out.drop_rows();
         out.scan = None;
@@ -389,10 +383,10 @@ impl<'c> Op<'c> for JoinOp {
         // equal; the rest are computed, a column each, and tested.
         let mut tested = SmallVec::fixed(env, self.conjuncts.len())?;
         let keys = Self::keys(exprs, probe, rows, &self.conjuncts, &mut tested);
+        let held = self.held(env, exprs, rows, &tested)?;
         let mut condition = None;
         if !tested.is_empty() {
-            let (held, count) = self.held(exprs, rows, &tested)?;
-            let pairs = self.pairs(probe, rows, at!(held, ..count))?;
+            let pairs = self.pairs(env, probe, rows, &held)?;
             let mut programs = SmallVec::fixed(env, tested.len())?;
             for &conjunct in tested.iter() {
                 let (nodes, values) = (exprs.nodes(conjunct), lowering.expr_values());
@@ -401,29 +395,21 @@ impl<'c> Op<'c> for JoinOp {
             }
             condition = Some(Compute { programs });
         }
-        let (held, count) = self.held(exprs, rows, &tested)?;
-        let held = at!(held, ..count);
         let position = |&column: &ColumnId| {
             let Some(position) = rows.position_of(column) else { failed!() };
             position
         };
-        let mut build_columns = [0; BATCH_COLUMNS_MAX as usize];
-        for (at, column) in build_columns.iter_mut().zip(held) {
-            *at = position(column);
-        }
-        let mut build_types = [DataType::Int64; BATCH_COLUMNS_MAX as usize];
-        let (outputs, count) = self.build_columns()?;
+        let build_columns = SmallVec::fixed_from(env, held.iter().map(position))?;
+        let outputs = self.build_columns(env)?;
+        let build_types = SmallVec::fixed_from(env, outputs.iter().map(|&c| rows.type_of(c)))?;
         let mut strings = None;
-        for (at, (data_type, &column)) in
-            (0..).zip(build_types.iter_mut().zip(at!(outputs, ..count)))
-        {
-            *data_type = rows.type_of(column);
-            let string = *data_type == DataType::String;
-            if string && self.dictionaries >> at & 1 != 0 && strings.is_none() {
+        for (at, &data_type) in (0..).zip(build_types.iter()) {
+            let string = data_type == DataType::String;
+            if string && at < 63 && self.dictionaries >> at & 1 != 0 && strings.is_none() {
                 strings = Some(at);
             }
         }
-        let (held, outputs) = (held.len(), count);
+        let (held, outputs) = (held.len(), outputs.len());
         let mut probe_types = SmallVec::fixed(env, probe.column_count() as usize)?;
         if self.keeps_build() {
             probe_types.extend_within(probe.types());
@@ -523,7 +509,7 @@ struct Join {
     /// How many build columns it holds.
     held: usize,
     /// The types of the build columns it holds.
-    build_types: [DataType; BATCH_COLUMNS_MAX as usize],
+    build_types: SmallVec<DataType>,
     /// How many of the build columns it holds it outputs.
     outputs: usize,
     /// Computes the condition, as a column after a pair's.
@@ -542,7 +528,7 @@ struct Join {
 struct HashBuild {
     /// Where the first `held` build columns are in the build side's
     /// batches: those the join outputs, then those only its condition reads.
-    build_columns: [u32; BATCH_COLUMNS_MAX as usize],
+    build_columns: SmallVec<u32>,
     /// How many build columns it holds.
     held: usize,
     /// The keys it hashes by, if any.
@@ -679,6 +665,8 @@ struct Probing {
     /// When it keeps the build rows, a null column of each probe column's
     /// type, a batch long.
     probe_nulls: SmallVec<ColumnView>,
+    /// The build columns gathered for a round's rows.
+    gathered: RowBatch<'static>,
 }
 
 /// Writes to `groups` the group in `table` of the keys at `positions` of
@@ -973,13 +961,13 @@ impl Sink for HashBuild {
         let flat = |c| matches!(column(c).form(), Form::Flat);
         let borrowed = |(i, &c): (usize, &u32)| i == at || batch.is_borrowed(c);
         if build_columns.iter().enumerate().all(|c| flat(c) && borrowed(c)) {
-            columns.push_borrowed(build_columns.iter().enumerate().map(column));
+            columns.push_borrowed(context.env(), build_columns.iter().enumerate().map(column))?;
         } else {
             // A row store holds flat columns, and keys can come as sequences.
             for c in build_columns.iter().enumerate() {
                 let mut column = column(c).clone();
                 column.make_in(context, Forms::FLAT)?;
-                let Ok(()) = columns.push_column(column) else { failed!() };
+                columns.push_column(context.env(), column)?;
             }
         }
         columns.selection_mut().clone_from(selection);
@@ -1161,11 +1149,12 @@ impl Join {
         let outputs = pairs.column_count() + self.outputs as u32;
         if self.held > 0 {
             let paired = at!(probing.paired, ..pairs.row_count() as usize);
-            let mut gathered = RowBatch::new();
-            built.gather(context, &mut gathered, paired, pairs.selection())?;
+            let gathered = &mut probing.gathered;
+            built.gather(context, gathered, paired, pairs.selection())?;
             for c in 0..gathered.column_count() {
-                let Ok(()) = pairs.push_column(gathered.column(c).clone()) else { failed!() };
+                pairs.push_column(context.env(), gathered.column(c).clone())?;
             }
+            gathered.reset(0);
         }
         if let (Some(condition), Some(state)) = (&self.condition, &mut probing.condition) {
             let first = pairs.column_count() as usize;
@@ -1184,16 +1173,23 @@ impl Join {
 
     /// Outputs the input's rows of this kind once every round is done: a
     /// left join's unmatched rows, and an inner join's none.
-    fn finish_input(&self, probing: &mut Probing, input: &RowBatch, output: &mut RowBatch) {
+    fn finish_input(
+        &self,
+        env: &Env,
+        probing: &mut Probing,
+        input: &RowBatch,
+        output: &mut RowBatch,
+    ) -> Result<(), Error> {
         probing.started = false;
-        output.copy_from(input);
+        output.copy_from(env, input)?;
         let matched = &probing.matched;
         let left = self.keeps_probe();
         output.selection_mut().retain(|row| left && !is_matched(matched, row));
         for null in probing.nulls.iter() {
             let null = null.slice(0, input.row_count());
-            let Ok(()) = output.push_column(null) else { failed!() };
+            output.push_column(env, null)?;
         }
+        Ok(())
     }
 }
 
@@ -1244,6 +1240,7 @@ impl Operator for Join {
             build_matched: Bitmap::new(env, 0)?,
             unmatched: 0,
             probe_nulls,
+            gathered: RowBatch::new(),
         })
     }
 
@@ -1294,7 +1291,7 @@ impl Join {
             self.start(context, built, probing, input)?;
         }
         loop {
-            output.copy_from(input);
+            output.copy_from(context.env(), input)?;
             let Some(more) = self.next_round(context, built, probing, output)? else { break };
             self.pair(context, built, probing, output)?;
             let selection = output.selection();
@@ -1318,7 +1315,7 @@ impl Join {
             }
             return Ok(Progress::MoreOutput);
         }
-        self.finish_input(probing, input, output);
+        self.finish_input(context.env(), probing, input, output)?;
         Ok(Progress::NeedInput)
     }
 
@@ -1344,16 +1341,17 @@ impl Join {
         }
         output.reset(count);
         for null in probing.probe_nulls.iter() {
-            let Ok(()) = output.push_column(null.slice(0, count)) else { failed!() };
+            output.push_column(context.env(), null.slice(0, count))?;
         }
-        let mut gathered = RowBatch::new();
+        let gathered = &mut probing.gathered;
         let paired = at!(probing.paired, ..count as usize);
-        built.gather(context, &mut gathered, paired, &Selection::all(count))?;
+        built.gather(context, gathered, paired, &Selection::all(count))?;
         for c in 0..self.outputs {
             #[expect(clippy::cast_possible_truncation, reason = "at most a batch's columns")]
             let column = gathered.column(c as u32).clone();
-            let Ok(()) = output.push_column(column) else { failed!() };
+            output.push_column(context.env(), column)?;
         }
+        gathered.reset(0);
         let more = probing.unmatched < built.count;
         Ok(if more { Progress::MoreOutput } else { Progress::NeedInput })
     }

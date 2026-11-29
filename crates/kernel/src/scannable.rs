@@ -20,7 +20,7 @@ use crate::context::Context;
 use crate::env::Env;
 use crate::erase::{drop_state, state_of, value_of, write_state};
 use crate::error::Error;
-use crate::row_batch::{BATCH_COLUMNS_MAX, RowBatch};
+use crate::row_batch::RowBatch;
 use crate::selection::Selection;
 use crate::step::{DynSource, DynTransform, Name, SourceNext, StepFunctions, TransformProcess};
 
@@ -349,7 +349,6 @@ impl<'a> DynScannable<'a> {
         cutoff: Option<Cutoff>,
     ) -> Result<DynSource<'_>, AllocError> {
         let columns = SmallVec::fixed_from(env, columns)?;
-        check!(columns.len() <= BATCH_COLUMNS_MAX as usize);
         let column_count = self.column_count();
         // Each set holds flat, which every scannable can write, so checked
         // here, once, not for every column of every batch.
@@ -508,6 +507,7 @@ mod tests {
                 assert!(
                     batch
                         .push_column(
+                            env,
                             ColumnView::new(
                                 &mut Context::new(env, None),
                                 DataType::Int64,
@@ -597,7 +597,7 @@ mod tests {
             assert!(columns[0].1.contains(Forms::LAZY));
             batch.reset(4);
             let column = ColumnView::lazy(context, DataType::Int64, &[*batches], 4).unwrap();
-            assert!(batch.push_column(column).is_ok());
+            assert!(batch.push_column(context.env(), column).is_ok());
             *batches += 1;
             Ok(true)
         }

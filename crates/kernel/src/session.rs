@@ -87,7 +87,7 @@ impl<'e> Session<'e> {
     /// # Errors
     ///
     /// [`Error::NotInScope`] if an operation reads a column the rows it
-    /// reads don't have; [`Error::TooManyColumns`], [`Error::WrongType`] or
+    /// reads don't have; [`Error::WrongType`] or
     /// [`Error::TooDeep`] if the query can't be computed as built, and [`Error::OutOfMemory`]
     /// if preparing it takes more memory than the session's `Env` has left.
     pub fn prepare(&self, mut query: Query<'e>) -> Result<Prepared<'e>, Error> {

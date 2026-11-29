@@ -6,7 +6,7 @@ use crate::column::{ColumnView, DataType, Form, Forms};
 use crate::containers::SmallVec;
 use crate::context::Context;
 use crate::error::Error;
-use crate::row_batch::{BATCH_COLUMNS_MAX, BATCH_ROWS_MAX, RowBatch};
+use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::scannable::{Key, Scannable, Summary};
 
 use crate::env::Env;
@@ -152,7 +152,6 @@ impl Scannable for Table {
         _: &mut Context,
         columns: &'s [(u32, Forms)],
     ) -> Result<ScanState<'s>, Error> {
-        check!(columns.len() <= BATCH_COLUMNS_MAX as usize);
         check!(columns.iter().all(|&(column, _)| column < self.column_count()));
         let lend = columns.iter().all(|&(column, forms)| forms.contains(self.forms(column)));
         Ok(ScanState { columns, lend, row_group: 0 })
@@ -175,21 +174,22 @@ impl Scannable for Table {
             if at.lend {
                 // Borrowed: the table outlives the batch.
                 let views: &[ColumnView] = &row_group.columns;
-                batch.push_borrowed(at.columns.iter().map(|&(i, _)| at!(views, i as usize)));
+                batch.push_borrowed(
+                    context.env(),
+                    at.columns.iter().map(|&(i, _)| at!(views, i as usize)),
+                )?;
                 return Ok(true);
             }
             for &(i, forms) in at.columns {
                 let view = at!(row_group.columns, i as usize);
                 if view.is_in(forms) {
                     // Borrowed: the table outlives the batch.
-                    batch.push_borrowed([view]);
+                    batch.push_borrowed(context.env(), [view])?;
                 } else {
                     // A form `forms` rules out: a flat copy instead.
                     let mut flat = view.clone();
                     flat.make_in(context, forms)?;
-                    let Ok(()) = batch.push_column(flat) else {
-                        crate::failed!();
-                    };
+                    batch.push_column(context.env(), flat)?;
                 }
             }
             return Ok(true);

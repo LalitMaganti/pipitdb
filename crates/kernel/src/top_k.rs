@@ -7,6 +7,7 @@ use core::cmp::Ordering;
 use crate::column::{DataType, Values};
 use crate::containers::SmallVec;
 use crate::context::Context;
+use crate::env::Env;
 use crate::error::Error;
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::row_layout::{Encode, RowLayout, Word, decode, encode_nullable};
@@ -33,12 +34,13 @@ pub struct TopK {
     publish: Option<u32>,
 }
 
-/// The rows held, the cutoff once there is one, and the keys of a batch's
-/// rows laid out.
+/// The rows held, the cutoff once there is one, the keys of a batch's rows
+/// laid out, and those of its rows before the cutoff.
 pub struct Kept {
     rows: SortedRows,
     cutoff: Option<Cutoff>,
     keys: SmallVec<u8>,
+    passed: RowBatch<'static>,
 }
 
 /// The last row kept: its keys laid out, and by key, where the strings of its
@@ -76,7 +78,8 @@ impl Breaker for TopK {
         let env = context.env();
         let rows = SortedRows::new(env)?;
         let keys = SmallVec::new(env, 1 << 31)?;
-        Ok(Kept { rows, cutoff: None, keys })
+        let passed = RowBatch::new();
+        Ok(Kept { rows, cutoff: None, keys, passed })
     }
 
     fn consume(
@@ -94,8 +97,9 @@ impl Breaker for TopK {
             return Ok(());
         }
         if kept.cutoff.is_some() {
-            let passed = self.before_cutoff(kept, input)?;
-            kept.rows.append_laid_out(context, &passed, &self.keys, &kept.keys)?;
+            self.before_cutoff(context.env(), kept, input)?;
+            kept.rows.append_laid_out(context, &kept.passed, &self.keys, &kept.keys)?;
+            kept.passed.reset(0);
         } else {
             kept.rows.append(context, input, &self.keys)?;
         }
@@ -123,17 +127,11 @@ impl Breaker for TopK {
 }
 
 impl TopK {
-    /// The rows of `input` which come before the cutoff, their keys laid out
-    /// at the start of `kept.keys`. A row equal to the cutoff comes after it,
-    /// having arrived later.
-    fn before_cutoff<'b>(
-        &self,
-        kept: &mut Kept,
-        input: &RowBatch<'b>,
-    ) -> Result<RowBatch<'b>, Error> {
-        let (Some(cutoff), keys, held) = (&kept.cutoff, &mut kept.keys, &kept.rows) else {
-            failed!()
-        };
+    /// Makes `kept.passed` the rows of `input` which come before the cutoff,
+    /// their keys laid out at the start of `kept.keys`. A row equal to the
+    /// cutoff comes after it, having arrived later.
+    fn before_cutoff(&self, env: &Env, kept: &mut Kept, input: &RowBatch) -> Result<(), Error> {
+        let Kept { cutoff: Some(cutoff), keys, rows: held, passed } = kept else { failed!() };
         let (layout, columns) = (held.layout(), held.key_columns());
         check!(!columns.is_empty());
         let stride = layout.stride() as usize;
@@ -156,8 +154,7 @@ impl TopK {
         let theirs = (*at!(cutoff.keys, at), u64::from_be_bytes(bits));
         let only = columns.len() == 1;
         let (mut i, mut passing) = (0, 0);
-        let mut passed = RowBatch::new();
-        passed.copy_from(input);
+        passed.copy_from(env, input)?;
         passed.selection_mut().retain(|row| {
             let from = i;
             i += 1;
@@ -177,7 +174,7 @@ impl TopK {
             passing += usize::from(before);
             before
         });
-        Ok(passed)
+        Ok(())
     }
 
     /// Keeps only the first `count` rows held, in order, and makes the last

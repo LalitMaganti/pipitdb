@@ -24,8 +24,6 @@ use crate::top_k::top_k;
 pub enum LowerError {
     /// An allocation failed.
     OutOfMemory,
-    /// A batch would need more than `BATCH_COLUMNS_MAX` columns.
-    TooManyColumns,
     /// An op reads a column of a type it doesn't take.
     WrongType(ColumnId),
     /// The plan is deeper than `PLAN_DEPTH_MAX`.
@@ -424,6 +422,7 @@ mod tests {
                 assert!(
                     batch
                         .push_column(
+                            env,
                             ColumnView::new(
                                 &mut Context::new(env, None),
                                 DataType::Int64,
@@ -485,7 +484,7 @@ mod tests {
 
     impl<'c> Op<'c> for Knows<'_> {
         fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
-            let out = *c.input(0);
+            let out = c.input(0).try_clone(c.env())?;
             for &(keys, sorted_by) in self.asks {
                 let sorted_by: StdVec<SortKey> = sorted_by
                     .iter()
@@ -788,7 +787,7 @@ mod tests {
                     Some(validity),
                 )
                 .unwrap();
-                assert!(batch.push_column(column).is_ok());
+                assert!(batch.push_column(env, column).is_ok());
             }
             *done = true;
             Ok(true)
@@ -877,32 +876,20 @@ mod tests {
     }
 
     #[test]
-    fn fails_to_lower_batches_too_wide() {
+    fn lowers_wide_batches() {
         let env = Env::current();
-        let table = DynScannable::new(env, Wide(70)).unwrap();
-        let plan = |output: usize| {
-            let mut plan = LogicalPlan::new(env).unwrap();
-            let mut columns = SmallVec::fixed(env, 70).unwrap();
-            for column in 0..70 {
-                let binding = plan.add_column("c", DataType::Int64, true).unwrap();
-                assert!(
-                    columns
-                        .push(ScanColumn { column, binding: binding.column.0, forms: Forms::FLAT })
-                        .is_ok()
-                );
-                if (column as usize) < output {
-                    assert!(plan.output.push(binding).is_ok());
-                }
-            }
-            let scan = DynOp::new(env, ScanOp::new(&table, columns)).unwrap();
-            plan.add_node(scan, &[]).unwrap();
-            plan
-        };
-        assert_eq!(lower_planned(&mut plan(70)).err(), Some(LowerError::TooManyColumns));
-        // Pruned to the two in the output, it fits.
-        let mut narrow = plan(2);
-        crate::optimize::optimize(env, &mut narrow).unwrap();
-        assert!(lower_planned(&mut narrow).is_ok());
+        let table = DynScannable::new(env, Wide(100)).unwrap();
+        let mut plan = LogicalPlan::new(env).unwrap();
+        let mut columns = SmallVec::fixed(env, 100).unwrap();
+        for column in 0..100 {
+            let binding = plan.add_column("c", DataType::Int64, true).unwrap();
+            let scanned = ScanColumn { column, binding: binding.column.0, forms: Forms::FLAT };
+            assert!(columns.push(scanned).is_ok());
+            assert!(plan.output.push(binding).is_ok());
+        }
+        let scan = DynOp::new(env, ScanOp::new(&table, columns)).unwrap();
+        plan.add_node(scan, &[]).unwrap();
+        assert!(lower_planned(&mut plan).is_ok());
     }
 
     /// Three batches of four rows of `a`, `b` and `c`: row `r` of batch `n`
@@ -966,7 +953,7 @@ mod tests {
                     }
                     ColumnView::new(context, DataType::Int64, values, None).unwrap()
                 };
-                assert!(batch.push_column(column).is_ok());
+                assert!(batch.push_column(context.env(), column).is_ok());
             }
             *batches += 1;
             Ok(true)
@@ -1260,7 +1247,7 @@ mod tests {
                 *value = row;
             }
             let column = ColumnView::new(context, DataType::Int64, values, None).unwrap();
-            assert!(batch.push_column(column).is_ok());
+            assert!(batch.push_column(context.env(), column).is_ok());
             *batches += 1;
             Ok(true)
         }
