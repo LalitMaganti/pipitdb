@@ -1125,6 +1125,9 @@ mod tests {
         assert_eq!(kept("FROM t |> ORDER BY a DESC |> SELECT b"), [20.0, 10.0]);
         assert_eq!(kept("FROM t |> ORDER BY f |> SELECT s"), [4.0, 0.0]);
         assert_eq!(kept("FROM t |> ORDER BY s |> SELECT a"), [2.0, 1.0]);
+        // `ids` is in order of `id`, which needs no sort, but still can be.
+        assert_eq!(kept("FROM ids |> ORDER BY id |> SELECT id"), [10.0, 11.0, 12.0]);
+        assert_eq!(kept("FROM ids |> ORDER BY id DESC |> LIMIT 2 |> SELECT id"), [12.0, 11.0]);
         let top = "FROM t |> AGGREGATE count(*) AS n GROUP BY b |> ORDER BY b DESC |> LIMIT 1";
         assert_eq!(run(top)[0].1, [20.0]);
     }
