@@ -64,7 +64,10 @@ pub fn check(bytes: &[u8]) -> bool {
     };
     let theirs = match theirs {
         Ok(rows) => rows,
-        Err(e) if e.contains("Out of Range") || e.contains("overflow") => return false,
+        // As an overflow, or a `sum` too big to cast to 64 bits.
+        Err(e) if e.to_lowercase().contains("out of range") || e.contains("overflow") => {
+            return false;
+        }
         Err(e) => panic!("the harness wrote SQL DuckDB rejects: {e}"),
     };
     run::compare(&ours, &theirs);
