@@ -199,6 +199,11 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
                 _ => c.skip(kind)?,
             }
         }
+        // One chunk for each column, as a footer without or with two lists
+        // of them wouldn't have.
+        if chunks.len() != (group_rows.len() + 1) * columns.len() {
+            return None;
+        }
         if group_rows.push(u64::try_from(rows?).ok()?).is_err() {
             return Some(Err(Error::OutOfMemory));
         }
@@ -451,6 +456,31 @@ mod tests {
             }
         }
         assert!(failed);
+    }
+
+    /// Found by fuzzing: a row group whose list of chunks is another field,
+    /// so it has none, is corrupt, not one whose chunks are another's.
+    #[test]
+    fn rejects_a_row_group_without_its_chunks() {
+        let env = Env::current();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/mixed.parquet");
+        let bytes = std::fs::read(path).unwrap();
+        let footer_len =
+            u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap());
+        let footer = bytes.len() - 8 - footer_len as usize;
+        // Each list that's field 1 of its struct, as a row group's chunks are,
+        // made field 2.
+        for at in (footer..bytes.len() - 8).filter(|&at| bytes[at] == 0x19) {
+            let mut changed = bytes.clone();
+            changed[at] = 0x29;
+            if let Ok(file) = ParquetFile::open(env, &changed.as_slice()) {
+                for group in 0..file.row_groups() {
+                    for column in 0..file.columns().len() {
+                        let _ = file.chunk(group, column);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
