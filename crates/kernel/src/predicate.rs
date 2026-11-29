@@ -161,7 +161,7 @@ impl Predicate {
     }
 
     /// The values of its `IN` lists.
-    fn values(&self) -> &[i64] {
+    pub(crate) fn values(&self) -> &[i64] {
         self.values.as_ref().map_or(&[], Buffer::as_slice)
     }
 

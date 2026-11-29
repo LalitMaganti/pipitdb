@@ -10,6 +10,7 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 
 use crate::allocator::AllocError;
+use crate::buffer::Buffer;
 use crate::column::{DataType, Forms};
 use crate::condition::{CONDITIONS_MAX, Condition, Cutoff};
 use crate::containers::{BitSlice, Bitmap, Box, ErasedBox, InlineVec, SMALL_VEC_MAX, SmallVec};
@@ -820,18 +821,20 @@ impl<'c> Op<'c> for ScanOp<'c> {
         };
         let data_type = self.scannable.column_type(scanned.column);
         let column = |_| (scanned.column, data_type);
+        // What the predicates read `IN` lists from.
+        let listed = exprs.values();
+        let mut values = None;
+        if !listed.is_empty() {
+            let buffer = values.insert(Buffer::allocate(env, size_of_val(listed))?);
+            buffer.as_mut_slice::<i64>().copy_from_slice(listed);
+        }
         for conjunct in condition.iter() {
-            // Only what a predicate tests as leaves says which values it
-            // keeps, and an `IN` list doesn't say.
-            if exprs.nodes(*conjunct).iter().any(|node| node.op == ExprOp::In) {
-                continue;
-            }
             let mut computed = SmallVec::new(env, EXPR_NODES_MAX)?;
             let predicate = Predicate::from_expr(
                 env,
                 exprs,
                 core::slice::from_ref(conjunct),
-                None,
+                values.clone(),
                 &column,
                 0,
                 &mut computed,
