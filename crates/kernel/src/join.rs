@@ -15,7 +15,9 @@ use crate::containers::{Array, BitSlice, Bitmap, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::error::Error;
 use crate::estimate::Estimate;
-use crate::expression::{Expr, ExprOp, ExprStep, Exprs, columns_of, constant, mark_expr_columns};
+use crate::expression::{
+    ComputeState, Expr, ExprOp, ExprStep, Exprs, columns_of, constant, mark_expr_columns,
+};
 use crate::group_table::{GroupTable, NONE};
 use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
@@ -25,7 +27,7 @@ use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 
 use crate::env::Env;
 use crate::pipeline::{SinkId, with_built};
-use crate::predicate::{Filter, FilterState};
+use crate::predicate::Filter;
 use crate::row_store::RowStore;
 use crate::scannable::Key;
 use crate::selection::{Kept, Selection};
@@ -643,7 +645,7 @@ struct Probing {
     /// build row's number, as every row is gathered.
     paired: Array<u32>,
     /// What testing the condition keeps.
-    condition: Option<FilterState>,
+    condition: Option<ComputeState>,
     /// When it keeps the build rows, a bit for each, set once a probe row
     /// matched it.
     build_matched: Bitmap,

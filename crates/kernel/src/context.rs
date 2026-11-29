@@ -175,10 +175,15 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
-    /// The scratch selections, for a step to use while it runs. They hold
-    /// whatever the last step left in them.
-    pub fn selections(&mut self) -> &mut [Selection] {
-        self.selections.as_deref_mut().unwrap_or_default()
+    /// Takes the scratch selections, for a step to use while it runs and
+    /// then give back. They hold whatever the last step left in them.
+    pub fn take_selections(&mut self) -> Option<SmallVec<Selection>> {
+        self.selections.take()
+    }
+
+    /// Gives back the scratch selections `take_selections` took.
+    pub fn give_selections(&mut self, selections: Option<SmallVec<Selection>>) {
+        self.selections = selections;
     }
 
     /// Makes sure there is a cutoff in `slot`, below `CUTOFFS_MAX`, for a
@@ -236,10 +241,10 @@ mod tests {
     fn shares_scratch_between_steps() {
         let env = Env::current();
         let mut context = Context::new(env, None);
-        assert!(context.selections().is_empty());
+        assert!(context.take_selections().is_none());
         // As many as the most reserved, not the sum.
         assert!(context.reserve_selections(2).is_ok() && context.reserve_selections(1).is_ok());
-        assert_eq!(context.selections().len(), 2);
+        assert_eq!(context.take_selections().map(|s| s.len()), Some(2));
         assert_eq!(context.reserve_selections(SCRATCH_SELECTIONS_MAX + 1), Err(AllocError));
     }
 }

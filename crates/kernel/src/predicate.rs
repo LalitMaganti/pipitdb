@@ -1,9 +1,11 @@
-//! `Predicate`: a condition on a batch's rows, such as `WHERE`'s, which
+//! `Filter`: a condition on a batch's rows, such as `WHERE`'s, which
 //! narrows its selection to the rows the condition is true for.
 //!
-//! Each node can narrow a selection to the rows it's true for, or to those
-//! it's false for. A null row is neither, as in SQL, so `NOT` swaps the two
-//! and every node keeps SQL's three-valued logic without building booleans.
+//! A condition is a typed program, as an expression is. Each test in it can
+//! narrow a selection to the rows it's true for, or to those it's false for.
+//! A null row is neither, as in SQL, so `NOT` swaps the two and every test
+//! keeps SQL's three-valued logic without building booleans. What isn't a
+//! test is computed, only once narrowing reaches it.
 
 use crate::allocator::AllocError;
 use crate::buffer::Buffer;
@@ -14,9 +16,10 @@ use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
 use crate::expression::{
-    Compute, ComputeState, EXPR_NODES_MAX, Expr, ExprOp, ExprStep, Exprs, type_expr,
+    ComputeState, EXPR_NODES_MAX, Expr, ExprOp, ExprProgram, ExprStep, Exprs, Prepared, listed,
+    prepare, run, type_conjuncts,
 };
-use crate::filter::{self, Comparison, Entries, EntryTest, Value};
+use crate::filter::{self, Comparison, EntryTest};
 use crate::flat_hash_map::FlatHashMap;
 use crate::lower::LowerError;
 use crate::murmur_hash;
@@ -30,49 +33,8 @@ use crate::string_pool::{Id, StringPool};
 /// The most nodes a predicate can have.
 pub const PREDICATE_NODES_MAX: usize = EXPR_NODES_MAX;
 
-/// How many nodes' depths finding a predicate's depth holds in place.
-const DEPTHS_INLINE: usize = 256;
-
-/// A node of a predicate. Children come before their parents.
-#[derive(Clone, Copy, Debug)]
-pub enum Node {
-    Leaf(Leaf),
-    And(u32, u32),
-    Or(u32, u32),
-    Not(u32),
-}
-
-/// A condition on one column, which a filter tests.
-#[derive(Clone, Copy, Debug)]
-pub enum Leaf {
-    /// The column at `column` in a batch, compared with `value`.
-    Compare { column: u32, comparison: Comparison, value: Value },
-    /// The string column at `column` in a batch, compared byte by byte with
-    /// `string`, one of the statement's literals.
-    CompareString { column: u32, comparison: Comparison, string: Id },
-    /// The string column at `column` in a batch, matched with the `LIKE`
-    /// pattern `pattern`, one of the statement's literals.
-    Like { column: u32, pattern: Id },
-    /// The column at `column` in a batch, null.
-    IsNull { column: u32 },
-    /// The integer column at `column` in a batch, one of values
-    /// `start..start + len` of the predicate's values.
-    In { column: u32, start: u32, len: u32 },
-    /// The string column at `column` in a batch, one of the strings whose
-    /// ids in the statement's literals are values `start..start + len` of the
-    /// predicate's values.
-    InStrings { column: u32, start: u32, len: u32 },
-}
-
-/// Its root is its last node.
-pub struct Predicate {
-    /// Its leaves, and the `And`, `Or` and `Not` nodes over them.
-    nodes: SmallVec<Node>,
-    /// The values of its `IN` lists, if it has any: shared by its copies.
-    values: Option<Buffer>,
-    /// How many scratch selections testing it holds at once, at most.
-    depth: u32,
-}
+/// How many steps' roles and depths a filter finds in place.
+const STEPS_INLINE: usize = 16;
 
 /// An `IN` list of more than `filter::IN_SCAN_MAX` values, kept in a hash
 /// map, as Perfetto keeps one, and made once for each run of a query, as
@@ -80,335 +42,359 @@ pub struct Predicate {
 /// code is compiled once.
 pub type Set = FlatHashMap<filter::Listed, ()>;
 
-impl Predicate {
-    /// A predicate of `nodes`, the last of which is its root.
-    pub fn new(env: &Env, nodes: SmallVec<Node>) -> Result<Predicate, AllocError> {
-        Predicate::checked(env, nodes, None)
-    }
+/// Narrows each batch's selection to the rows its condition is true for.
+pub struct Filter {
+    /// The condition, its root the last step, reading columns by their
+    /// position in batches.
+    pub program: ExprProgram,
+}
 
-    /// A predicate of `nodes`, whose `IN` lists are of `values`.
-    pub fn with_values(
+impl Filter {
+    /// The filter of `conjuncts`, of `exprs`, all true, of rows `rows`.
+    pub fn new(
         env: &Env,
-        nodes: SmallVec<Node>,
-        values: &[i64],
-    ) -> Result<Predicate, AllocError> {
-        let mut buffer = None;
-        if !values.is_empty() {
-            let mut held = Buffer::allocate(env, size_of_val(values))?;
-            held.as_mut_slice::<i64>().copy_from_slice(values);
-            buffer = Some(held);
+        exprs: &Exprs,
+        values: Option<&Buffer>,
+        rows: &OutputProperties,
+        conjuncts: &[Expr],
+    ) -> Result<Filter, LowerError> {
+        // Typed when the query was built.
+        match type_conjuncts(env, rows, exprs, conjuncts, values.cloned()) {
+            Ok(program) => Ok(Filter { program }),
+            Err(Error::OutOfMemory) => Err(LowerError::OutOfMemory),
+            Err(_) => failed!(),
         }
-        Predicate::checked(env, nodes, buffer)
     }
+}
 
-    /// A predicate of one leaf, whose `IN` lists are of `values`.
-    pub(crate) fn of_leaf(
-        env: &Env,
-        leaf: Leaf,
-        values: Option<Buffer>,
-    ) -> Result<Predicate, AllocError> {
-        let nodes = SmallVec::fixed_from(env, [Node::Leaf(leaf)].into_iter())?;
-        Predicate::checked(env, nodes, values)
-    }
+/// A step narrowing reaches, as a test or an `AND`, `OR` or `NOT`.
+const NARROWED: u8 = 1;
+/// A step narrowing computes, as a test reads it, or what it reads does.
+const COMPUTED: u8 = 2;
 
-    /// For each node, the set of its `IN` list's values if it has more than
-    /// `filter::IN_SCAN_MAX` of them, for `select`: none if no list does.
-    /// String lists' values are ids in `literals`.
-    pub fn new_sets(
-        &self,
-        env: &Env,
-        literals: Option<&StringPool>,
-    ) -> Result<SmallVec<Option<Set>>, AllocError> {
-        let long = |node: &Node| match *node {
-            Node::Leaf(Leaf::In { len, .. } | Leaf::InStrings { len, .. }) => {
-                len as usize > filter::IN_SCAN_MAX
-            }
-            _ => false,
-        };
-        if !self.nodes.iter().any(long) {
-            return SmallVec::fixed(env, 0);
-        }
-        let mut sets = SmallVec::fixed(env, self.nodes.len())?;
-        for &node in self.nodes.iter() {
-            sets.push(self.set_of(env, literals, node)?)?;
-        }
-        Ok(sets)
-    }
+impl Transform for Filter {
+    const NAME: &'static str = "Filter";
+    type State = ComputeState;
 
-    /// The set of node `node`'s values, if it's an `IN` list of more than
-    /// `filter::IN_SCAN_MAX` of them.
-    fn set_of(
-        &self,
-        env: &Env,
-        literals: Option<&StringPool>,
-        node: Node,
-    ) -> Result<Option<Set>, AllocError> {
-        let (strings, start, len) = match node {
-            Node::Leaf(Leaf::In { start, len, .. }) => (false, start, len),
-            Node::Leaf(Leaf::InStrings { start, len, .. }) => (true, start, len),
-            _ => return Ok(None),
-        };
-        if len as usize <= filter::IN_SCAN_MAX {
-            return Ok(None);
-        }
-        let mut set = FlatHashMap::for_len(env, len as usize)?;
-        // A value listed twice is put in twice, which is harmless.
-        for &value in at!(self.values(), start as usize..(start + len) as usize) {
-            let hash = if strings {
-                murmur_hash::bytes(literal(literals, value))
-            } else {
-                murmur_hash::mix(value.cast_unsigned())
-            };
-            set.insert(env, filter::Listed { hash, value }, ())?;
-        }
-        Ok(Some(set))
-    }
-
-    /// The values of its `IN` lists.
-    pub(crate) fn values(&self) -> &[i64] {
-        self.values.as_ref().map_or(&[], Buffer::as_slice)
-    }
-
-    /// A predicate of `nodes`, checked to be one, and of `values`.
-    fn checked(
-        env: &Env,
-        nodes: SmallVec<Node>,
-        values: Option<Buffer>,
-    ) -> Result<Predicate, AllocError> {
-        check!(!nodes.is_empty() && nodes.len() <= PREDICATE_NODES_MAX);
-        let value_count =
-            values.as_ref().map_or(0, |values| values.size_bytes() / size_of::<i64>());
-        // Each string's id is checked to be one of the literals where it's read.
-        check!(nodes.iter().all(|node| match *node {
-            Node::Leaf(Leaf::In { start, len, .. } | Leaf::InStrings { start, len, .. }) => {
-                len != 0
-                    && (start as usize)
-                        .checked_add(len as usize)
-                        .is_some_and(|end| end <= value_count)
-            }
-            _ => true,
-        }));
-        // Each node's depth, wanted true and wanted false: how many
-        // selections `narrow` holds at once for it, at most. An `And` wanted
+    fn new_state(&self, context: &mut Context) -> Result<ComputeState, Error> {
+        let (env, steps) = (context.env(), &self.program.steps);
+        // Each step's depth, wanted true and wanted false: how many
+        // selections narrowing holds at once for it, at most. An `And` wanted
         // true, or an `Or` wanted false, narrows in place; the other way, it
-        // holds one while its children run, for the rows left.
-        let len = nodes.len();
-        let mut held =
-            SpillVec::<[u32; 2], DEPTHS_INLINE>::filled(env, PREDICATE_NODES_MAX, len, [0; 2])?;
-        let depths: &mut [[u32; 2]] = &mut held;
-        for (i, node) in (0..).zip(nodes.iter()) {
-            let depth = |child: u32| *at!(depths, child as usize);
-            *at_mut!(depths, i as usize) = match *node {
-                Node::Leaf(_) => [0, 0],
-                Node::And(a, b) | Node::Or(a, b) => {
-                    check!(a < i && b < i);
-                    let [a, b] = [depth(a), depth(b)];
-                    // Its children are narrowed for what it's wanted for.
+        // holds one while its operands run, for the rows left.
+        let mut held = SpillVec::<([u32; 2], u8), STEPS_INLINE>::filled(
+            env,
+            4 * EXPR_NODES_MAX,
+            steps.len(),
+            ([0; 2], 0),
+        )?;
+        let found: &mut [([u32; 2], u8)] = &mut held;
+        for (i, step) in steps.iter().enumerate() {
+            let depth = |operand: u32| at!(found, operand as usize).0;
+            at_mut!(found, i).0 = match step.op {
+                ExprOp::And | ExprOp::Or => {
+                    let [a, b] = [depth(step.a), depth(step.b)];
                     let [wanted_true, wanted_false] = [a[0].max(b[0]), a[1].max(b[1])];
-                    if matches!(node, Node::And(..)) {
+                    if step.op == ExprOp::And {
                         [wanted_true, wanted_false + 1]
                     } else {
                         [wanted_true + 1, wanted_false]
                     }
                 }
-                Node::Not(a) => {
-                    check!(a < i);
-                    let [true_, false_] = depth(a);
+                ExprOp::Not => {
+                    let [true_, false_] = depth(step.a);
                     [false_, true_]
                 }
+                _ => [0, 0],
             };
         }
-        let depth = at!(depths, nodes.len() - 1)[0];
-        Ok(Predicate { nodes, values, depth })
+        let Some(&([depth, _], _)) = found.last() else { failed!() };
+        context.reserve_selections(depth as usize)?;
+        let eager = mark_roles(steps, found);
+        let mut prepared = SmallVec::fixed(env, steps.len())?;
+        for (i, (step, &(_, role))) in steps.iter().zip(found.iter()).enumerate() {
+            let mut made = prepare(context, &self.program, step, role & COMPUTED != 0)?;
+            #[expect(clippy::cast_possible_truncation, reason = "at most `4 * EXPR_NODES_MAX`")]
+            if role & NARROWED != 0 {
+                made.tests = tested(steps, i as u32);
+            }
+            prepared.push(made)?;
+        }
+        // Registers only if it computes any.
+        let computes = found.iter().any(|&(_, role)| role & COMPUTED != 0);
+        let registers =
+            SmallVec::fixed_from(env, (0..steps.len() * usize::from(computes)).map(|_| None))?;
+        Ok(ComputeState { prepared, registers, eager })
     }
 
-    /// Its nodes, the last its root.
-    pub(crate) fn nodes(&self) -> &[Node] {
-        &self.nodes
-    }
-
-    /// How many scratch selections `select` needs.
-    pub fn depth(&self) -> u32 {
-        self.depth
-    }
-
-    /// Where each node keeps the dictionary entries it found, for `select`.
-    pub fn new_entries(&self, env: &Env) -> Result<SmallVec<Entries>, AllocError> {
-        SmallVec::fixed_from(env, (0..self.nodes.len()).map(|_| Entries::default()))
-    }
-
-    /// Narrows `batch`'s selection to the rows this is true for, working in
-    /// `scratch`, which holds at least `depth` selections. Its strings are
-    /// ids in `literals`, and its long `IN` lists in `sets`, made by
-    /// `new_sets`. Its leaves keep the entries of dictionary columns they find
-    /// in `entries`, made by `new_entries`, allocating from `env`.
-    #[expect(clippy::cast_possible_truncation, reason = "at most `PREDICATE_NODES_MAX` nodes")]
-    #[inline]
-    pub fn select(
+    fn process(
         &self,
-        env: &Env,
-        literals: Option<&StringPool>,
-        sets: &[Option<Set>],
-        scratch: &mut [Selection],
-        entries: &mut [Entries],
+        context: &mut Context,
+        state: &mut ComputeState,
         batch: &mut RowBatch,
-    ) -> Result<(), AllocError> {
-        check!(scratch.len() >= self.depth as usize && entries.len() == self.nodes.len());
+    ) -> Result<(), Error> {
         let (columns, selection) = batch.columns_and_selection();
-        let values = self.values();
-        let mut inputs = Inputs { columns, literals, values, sets, entries, env };
-        let root = self.nodes.len() as u32 - 1;
-        self.narrow(&mut inputs, scratch, root, true, selection)
+        let program = &self.program;
+        let computed = state.eager;
+        if computed > 0 {
+            let (prepared, registers) = (&mut state.prepared, &mut state.registers);
+            run(context, program, prepared, registers, columns, selection, 0..computed)?;
+        }
+        let mut scratch = context.take_selections();
+        let mut narrowing = Narrowing { context, program, state, columns, computed };
+        #[expect(clippy::cast_possible_truncation, reason = "at most `4 * EXPR_NODES_MAX`")]
+        let root = program.steps.len() as u32 - 1;
+        let held = scratch.as_deref_mut().unwrap_or_default();
+        let narrowed = narrowing.narrow(held, root, true, selection);
+        context.give_selections(scratch);
+        narrowed
     }
+}
 
-    /// Narrows `selection` to the rows node `node` is `want` for. A node that
-    /// needs a selection takes the first of `scratch`, and its children work
+/// Marks each step of `found` with its role, from the root, as its users
+/// come after it, and gives how many steps to compute before narrowing.
+fn mark_roles(steps: &[ExprStep], found: &mut [([u32; 2], u8)]) -> usize {
+    at_mut!(found, steps.len() - 1).1 = NARROWED;
+    let mut eager = 0;
+    for (i, step) in steps.iter().enumerate().rev() {
+        #[expect(clippy::cast_possible_truncation, reason = "at most `4 * EXPR_NODES_MAX`")]
+        let i = i as u32;
+        let mut mark = |found: &mut [([u32; 2], u8)], operand: u32, role: u8| {
+            let had = &mut at_mut!(found, operand as usize).1;
+            if role & *had & COMPUTED != 0 {
+                eager = eager.max(operand as usize + 1);
+            }
+            *had |= role;
+        };
+        let logic = matches!(step.op, ExprOp::And | ExprOp::Or | ExprOp::Not);
+        if at!(found, i as usize).1 & NARROWED != 0 {
+            let read = tested(steps, i).unwrap_or(i);
+            if logic {
+                mark(found, step.a, NARROWED);
+                if step.op != ExprOp::Not {
+                    mark(found, step.b, NARROWED);
+                }
+            } else if at!(steps, read as usize).op != ExprOp::Column {
+                // A batch's column is tested as it is.
+                mark(found, read, COMPUTED);
+            }
+        }
+        if at!(found, i as usize).1 & COMPUTED != 0 {
+            for (first, count) in step.operands() {
+                for operand in first..first + count {
+                    mark(found, operand, COMPUTED);
+                }
+            }
+        }
+    }
+    eager
+}
+
+/// The step test `step` of `steps` reads, if it's one narrowing makes rather
+/// than computes: an `IN`, a `LIKE` or a null test of a step, or a
+/// comparison of a step with a constant. A double compared by its key is
+/// its column, compared by its keys.
+fn tested(steps: &[ExprStep], step: u32) -> Option<u32> {
+    let test = at!(steps, step as usize);
+    let constant = |i: u32| at!(steps, i as usize).op == ExprOp::Constant;
+    let comparison = test.op.comparison().is_some();
+    let read = match test.op {
+        ExprOp::In | ExprOp::Like | ExprOp::IsNull | ExprOp::IsNotNull => test.a,
+        _ if comparison && constant(test.b) => test.a,
+        _ if comparison && constant(test.a) => test.b,
+        _ => return None,
+    };
+    let operand = at!(steps, read as usize);
+    let keyed = operand.op == ExprOp::Key && at!(steps, operand.a as usize).op == ExprOp::Column;
+    Some(if comparison && keyed { operand.a } else { read })
+}
+
+/// What a filter narrows a batch's selection with.
+struct Narrowing<'b, 'c> {
+    /// What computing allocates from, and the statement's literals.
+    context: &'b mut Context<'c>,
+    /// The condition.
+    program: &'b ExprProgram,
+    /// What each step keeps, and computed for this batch.
+    state: &'b mut ComputeState,
+    /// The batch's columns.
+    columns: &'b [ColumnView],
+    /// How many of the steps it has computed for this batch.
+    computed: usize,
+}
+
+impl Narrowing<'_, '_> {
+    /// Narrows `selection` to the rows step `step` is `want` for. A step that
+    /// needs a selection takes the first of `scratch`, and its operands work
     /// in the rest.
     fn narrow(
-        &self,
-        inputs: &mut Inputs<'_>,
+        &mut self,
         scratch: &mut [Selection],
-        node: u32,
+        step: u32,
         want: bool,
         selection: &mut Selection,
-    ) -> Result<(), AllocError> {
-        match *at!(self.nodes, node as usize) {
-            Node::Leaf(leaf) => leaf.narrow(inputs, node, want, selection)?,
-            Node::Not(child) => self.narrow(inputs, scratch, child, !want, selection)?,
+    ) -> Result<(), Error> {
+        let test = *at!(self.program.steps, step as usize);
+        match test.op {
+            ExprOp::Not => self.narrow(scratch, test.a, !want, selection)?,
             // True for both, or false for both: each narrows what the other left.
-            Node::And(a, b) if want => self.both(inputs, scratch, a, b, true, selection)?,
-            Node::Or(a, b) if !want => self.both(inputs, scratch, a, b, false, selection)?,
+            ExprOp::And if want => self.both(scratch, test.a, test.b, true, selection)?,
+            ExprOp::Or if !want => self.both(scratch, test.a, test.b, false, selection)?,
             // False for either, or true for either: the rows `a` is `want` for,
             // and those `b` is, tested among the rest only if `a` kept most.
-            Node::And(a, b) | Node::Or(a, b) => {
+            ExprOp::And | ExprOp::Or => {
                 let Some((kept, scratch)) = scratch.split_first_mut() else {
                     failed!();
                 };
                 kept.clone_from(selection);
-                self.narrow(inputs, scratch, a, want, kept)?;
+                self.narrow(scratch, test.a, want, kept)?;
                 if kept.len() > selection.len() / 2 {
                     selection.subtract(kept);
                 }
-                self.narrow(inputs, scratch, b, want, selection)?;
+                self.narrow(scratch, test.b, want, selection)?;
                 selection.union(kept);
             }
+            _ => self.leaf(step, want, selection)?,
         }
         Ok(())
     }
 
     fn both(
-        &self,
-        inputs: &mut Inputs<'_>,
+        &mut self,
         scratch: &mut [Selection],
         a: u32,
         b: u32,
         want: bool,
         selection: &mut Selection,
-    ) -> Result<(), AllocError> {
+    ) -> Result<(), Error> {
         let (mut a, mut b) = (a, b);
         loop {
-            self.narrow(inputs, scratch, a, want, selection)?;
+            self.narrow(scratch, a, want, selection)?;
             // The rest of a chain, such as a filter's conjuncts, in a loop
             // rather than recursing.
-            match *at!(self.nodes, b as usize) {
-                Node::And(next, rest) if want => (a, b) = (next, rest),
-                Node::Or(next, rest) if !want => (a, b) = (next, rest),
-                _ => return self.narrow(inputs, scratch, b, want, selection),
+            let next = at!(self.program.steps, b as usize);
+            match next.op {
+                ExprOp::And if want => (a, b) = (next.a, next.b),
+                ExprOp::Or if !want => (a, b) = (next.a, next.b),
+                _ => return self.narrow(scratch, b, want, selection),
             }
         }
     }
-}
 
-/// What a predicate's nodes narrow a batch's selection with.
-struct Inputs<'b> {
-    /// The batch's columns.
-    columns: &'b [ColumnView],
-    /// The statement's literals, which its strings are ids in.
-    literals: Option<&'b StringPool>,
-    /// The values of its `IN` lists.
-    values: &'b [i64],
-    /// For each node, the set of its `IN` list's values, if it's long.
-    sets: &'b [Option<Set>],
-    /// Where each node keeps the dictionary entries it found.
-    entries: &'b mut [Entries],
-    /// What the entries' bits are allocated from.
-    env: &'b Env,
-}
-
-impl Leaf {
-    /// Narrows `selection` to the rows this, node `node`, is `want` for. A
-    /// dictionary column's entries, given only to string comparisons, are
-    /// each tested once, and the rows kept by their entry's.
-    fn narrow(
-        self,
-        inputs: &mut Inputs<'_>,
-        node: u32,
-        want: bool,
-        selection: &mut Selection,
-    ) -> Result<(), AllocError> {
-        match self {
-            Leaf::Compare { column, comparison, value } => {
-                let comparison = if want { comparison } else { comparison.negated() };
-                let column = at!(inputs.columns, column as usize);
-                filter::compare(column, comparison, value, selection);
+    /// Narrows `selection` to the rows step `step`, which isn't an `AND`,
+    /// `OR` or `NOT`, is `want` for: by its test if it's one, else where its
+    /// value isn't null or 0, as SQL takes a condition. A step it reads that
+    /// isn't a batch's column is computed first, for every row.
+    fn leaf(&mut self, step: u32, want: bool, selection: &mut Selection) -> Result<(), Error> {
+        let program = self.program;
+        let test = at!(self.state.prepared, step as usize).tests;
+        let read = test.unwrap_or(step) as usize;
+        let operand = at!(program.steps, read);
+        let column = if operand.op == ExprOp::Column {
+            at!(self.columns, operand.a as usize)
+        } else {
+            if read >= self.computed {
+                let (prepared, registers) = (&mut self.state.prepared, &mut self.state.registers);
+                let steps = self.computed..read + 1;
+                run(self.context, program, prepared, registers, self.columns, selection, steps)?;
+                self.computed = read + 1;
             }
-            Leaf::CompareString { column, comparison, string } => {
-                let comparison = if want { comparison } else { comparison.negated() };
-                let string = literal(inputs.literals, i64::from(string.raw_id()));
-                let column = at!(inputs.columns, column as usize);
-                if !matches!(column.form(), Form::Dictionary(_)) {
-                    filter::compare_string(column, comparison, string, selection);
-                    return Ok(());
-                }
-                let test = EntryTest::Compare(comparison, string);
-                keep_entries(inputs, node, column, want, test, selection)?;
-            }
-            Leaf::Like { column, pattern } => {
-                let pattern = literal(inputs.literals, i64::from(pattern.raw_id()));
-                let column = at!(inputs.columns, column as usize);
-                if let Some(needle) = crate::like::contained(pattern) {
-                    let bytes = column.values().strings().bytes();
-                    let contains = crate::like::Contains::new(bytes, needle);
-                    let holds = |cell: &[u8]| contains.within(cell) == want;
-                    return strings(inputs, node, column, want, &holds, selection);
-                }
-                let holds = |cell: &[u8]| crate::like::like(cell, pattern) == want;
-                strings(inputs, node, column, want, &holds, selection)?;
-            }
-            Leaf::IsNull { column } => {
-                let column = at!(inputs.columns, column as usize);
-                if !matches!(column.form(), Form::Dictionary(_)) {
-                    filter::is_null(column, want, selection);
-                    return Ok(());
-                }
-                keep_entries(inputs, node, column, want, EntryTest::Null, selection)?;
-            }
-            Leaf::In { column, start, len } => {
-                let values = at!(inputs.values, start as usize..(start + len) as usize);
-                let set = inputs.sets.get(node as usize).and_then(Option::as_ref);
-                let column = at!(inputs.columns, column as usize);
-                filter::is_in(column, values, set, want, selection);
-            }
-            Leaf::InStrings { column, start, len } => {
-                let values = at!(inputs.values, start as usize..(start + len) as usize);
-                in_strings(inputs, node, column, values, want, selection)?;
-            }
+            let Some(register) = at!(self.state.registers, read) else { failed!() };
+            register
+        };
+        if test.is_none() {
+            let comparison = if want { Comparison::NotEqual } else { Comparison::Equal };
+            filter::compare(column, comparison, 0, selection);
+            return Ok(());
         }
-        Ok(())
+        let prepared = at_mut!(self.state.prepared, step as usize);
+        let test = at!(program.steps, step as usize);
+        Ok(self::test(self.context, program, prepared, test, column, want, selection)?)
     }
 }
 
-/// Narrows `selection` to the rows node `node`, `column IN (...)` of the
-/// strings whose ids are `values`, is `want` for, as `Leaf::narrow` does.
-fn in_strings(
-    inputs: &mut Inputs<'_>,
-    node: u32,
-    column: u32,
-    values: &[i64],
+/// Narrows `selection` to the rows of `column` that `step`, a test of
+/// `program`, is `want` for: an `IN`, a `LIKE`, a null test, or a comparison
+/// with a constant. A dictionary's entries are each tested once, and the
+/// rows kept by their entry's; `prepared` keeps them, and the list's set.
+pub(crate) fn test(
+    context: &Context,
+    program: &ExprProgram,
+    prepared: &mut Prepared,
+    step: &ExprStep,
+    column: &ColumnView,
     want: bool,
     selection: &mut Selection,
 ) -> Result<(), AllocError> {
-    let literals = inputs.literals;
+    let (env, literals) = (context.env(), context.literals());
+    let dictionary = || matches!(column.form(), Form::Dictionary(_));
+    match step.op {
+        ExprOp::IsNull | ExprOp::IsNotNull => {
+            let nulls = want == (step.op == ExprOp::IsNull);
+            if !dictionary() {
+                filter::is_null(column, nulls, selection);
+                return Ok(());
+            }
+            keep_entries(env, prepared, column, nulls, EntryTest::Null, selection)
+        }
+        ExprOp::Like => {
+            let pattern = literal(literals, i64::from(step.b));
+            if let Some(needle) = crate::like::contained(pattern) {
+                let bytes = column.values().strings().bytes();
+                let contains = crate::like::Contains::new(bytes, needle);
+                let holds = |cell: &[u8]| contains.within(cell) == want;
+                return strings(env, prepared, column, want, &holds, selection);
+            }
+            let holds = |cell: &[u8]| crate::like::like(cell, pattern) == want;
+            strings(env, prepared, column, want, &holds, selection)
+        }
+        ExprOp::In if column.data_type() == DataType::String => {
+            in_strings(env, literals, program, prepared, step, column, want, selection)
+        }
+        ExprOp::In => {
+            let values = listed(program, prepared.keys.as_ref(), step);
+            filter::is_in(column, values, prepared.set.as_ref(), want, selection);
+            Ok(())
+        }
+        _ => {
+            let Some(comparison) = step.op.comparison() else { failed!() };
+            // A constant on the left is as one on the right the other way.
+            let right = at!(program.steps, step.b as usize);
+            let (comparison, constant) = if right.op == ExprOp::Constant {
+                (comparison, right)
+            } else {
+                (comparison.flipped(), at!(program.steps, step.a as usize))
+            };
+            let comparison = if want { comparison } else { comparison.negated() };
+            if constant.data_type != DataType::String {
+                filter::compare(column, comparison, constant.int_value, selection);
+                return Ok(());
+            }
+            let string = literal(literals, i64::from(constant.a));
+            if !dictionary() {
+                filter::compare_string(column, comparison, string, selection);
+                return Ok(());
+            }
+            let test = EntryTest::Compare(comparison, string);
+            keep_entries(env, prepared, column, want, test, selection)
+        }
+    }
+}
+
+/// Narrows `selection` to the rows `step`, `column IN (...)` of the strings
+/// whose ids are its values, is `want` for, as `test` does.
+#[expect(clippy::too_many_arguments, reason = "`test`'s, passed on")]
+fn in_strings(
+    env: &Env,
+    literals: Option<&StringPool>,
+    program: &ExprProgram,
+    prepared: &mut Prepared,
+    step: &ExprStep,
+    column: &ColumnView,
+    want: bool,
+    selection: &mut Selection,
+) -> Result<(), AllocError> {
+    let values = listed(program, None, step);
     let string = move |id: i64| literal(literals, id);
     let scanned = |cell: &[u8]| values.iter().any(|&packed| string(packed) == cell);
     let found = |set: &Set, cell: &[u8]| {
@@ -416,23 +402,28 @@ fn in_strings(
         set.find_by(murmur_hash::bytes(cell), equal).is_some()
     };
     let looked_up;
-    let listed: &dyn Fn(&[u8]) -> bool = match inputs.sets.get(node as usize) {
-        Some(Some(set)) => {
+    let listed: &dyn Fn(&[u8]) -> bool = match &prepared.set {
+        Some(set) => {
             looked_up = move |cell: &[u8]| found(set, cell);
             &looked_up
         }
-        _ => &scanned,
+        None => &scanned,
     };
     let holds = |cell: &[u8]| listed(cell) == want;
-    let column = at!(inputs.columns, column as usize);
-    strings(inputs, node, column, want, &holds, selection)
+    if !matches!(column.form(), Form::Dictionary(_)) {
+        filter::keep_strings(column, &holds, selection);
+        return Ok(());
+    }
+    let entries = prepared.entries.find(env, column, want, EntryTest::String(&holds))?;
+    filter::keep_entries(column, entries, selection);
+    Ok(())
 }
 
 /// Narrows `selection` to the rows of `column`, a string column, whose string
-/// `holds` is true for, as node `node` wanted `want`.
+/// `holds` is true for, as a test wanted `want`.
 fn strings(
-    inputs: &mut Inputs<'_>,
-    node: u32,
+    env: &Env,
+    prepared: &mut Prepared,
     column: &ColumnView,
     want: bool,
     holds: &dyn Fn(&[u8]) -> bool,
@@ -442,27 +433,26 @@ fn strings(
         filter::keep_strings(column, holds, selection);
         return Ok(());
     }
-    keep_entries(inputs, node, column, want, EntryTest::String(holds), selection)
+    keep_entries(env, prepared, column, want, EntryTest::String(holds), selection)
 }
 
 /// Narrows `selection` to the rows of `column`, a dictionary, whose entry
-/// passes node `node`'s test, wanted `want`, as `Entries::find` tests it.
+/// passes a test, wanted `want`, as `Entries::find` tests it.
 fn keep_entries(
-    inputs: &mut Inputs<'_>,
-    node: u32,
+    env: &Env,
+    prepared: &mut Prepared,
     column: &ColumnView,
     want: bool,
     test: EntryTest<'_>,
     selection: &mut Selection,
 ) -> Result<(), AllocError> {
-    let entries = at_mut!(inputs.entries, node as usize);
-    let entries = entries.find(inputs.env, column, want, test)?;
+    let entries = prepared.entries.find(env, column, want, test)?;
     filter::keep_entries(column, entries, selection);
     Ok(())
 }
 
 /// The literal whose id in `literals` is `id`, which must be one.
-fn literal(literals: Option<&StringPool>, id: i64) -> &[u8] {
+pub(crate) fn literal(literals: Option<&StringPool>, id: i64) -> &[u8] {
     let Ok(id) = u32::try_from(id) else { failed!() };
     let Some(string) = literals.and_then(|literals| literals.get(Id::raw(id))) else { failed!() };
     string
@@ -527,257 +517,6 @@ pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Form
     }
 }
 
-impl Predicate {
-    /// The predicate a filter of `conjuncts`, all true, tests, reading each
-    /// column `c` at `column(c)`, its position and type, and its `IN` lists
-    /// from `values`. A node it can't test as a leaf, such as `a < b`, it
-    /// reads as a column from position `computed_at` on, and adds to
-    /// `computed`: the filter computes those first, as 0, 1 or null, and
-    /// keeps the rows where they aren't 0, as SQL does.
-    pub fn from_expr(
-        env: &Env,
-        exprs: &Exprs,
-        conjuncts: &[Expr],
-        values: Option<Buffer>,
-        column: &dyn Fn(ColumnId) -> (u32, DataType),
-        computed_at: u32,
-        computed: &mut SmallVec<Expr>,
-    ) -> Result<Predicate, AllocError> {
-        let mut nodes = SmallVec::new(env, PREDICATE_NODES_MAX)?;
-        let mut root = None;
-        // From the last, joined from the right, so `narrow` tests them in
-        // order in a loop.
-        for &conjunct in conjuncts.iter().rev() {
-            let start = conjunct.start;
-            let expr = exprs.nodes(conjunct);
-            let mut from =
-                FromExpr { expr, start, column, computed_at, computed, nodes: &mut nodes };
-            let added = from.add(conjunct.root)?;
-            root = Some(match root {
-                Some(root) => push(&mut nodes, Node::And(added, root))?,
-                None => added,
-            });
-        }
-        check!(root.is_some());
-        Predicate::checked(env, nodes, values)
-    }
-}
-
-/// Turns an expression's nodes, from `start` of its plan's, into a
-/// predicate's, as `Predicate::from_expr`.
-struct FromExpr<'e> {
-    expr: &'e [ExprStep],
-    start: u32,
-    column: &'e dyn Fn(ColumnId) -> (u32, DataType),
-    computed_at: u32,
-    computed: &'e mut SmallVec<Expr>,
-    nodes: &'e mut SmallVec<Node>,
-}
-
-impl FromExpr<'_> {
-    /// Adds node `node`'s predicate nodes, and returns its own.
-    fn add(&mut self, node: u32) -> Result<u32, AllocError> {
-        let step = *at!(self.expr, node as usize);
-        let added = match step.op {
-            ExprOp::And | ExprOp::Or => {
-                let (a, b) = (self.add(step.a)?, self.add(step.b)?);
-                if step.op == ExprOp::And { Node::And(a, b) } else { Node::Or(a, b) }
-            }
-            ExprOp::Not => Node::Not(self.add(step.a)?),
-            _ => {
-                if let Some(leaf) = self.leaf(&step) {
-                    // `IS NOT NULL` is `NOT` of its leaf, `IS NULL`.
-                    if step.op != ExprOp::IsNotNull {
-                        return push(self.nodes, Node::Leaf(leaf));
-                    }
-                    Node::Not(push(self.nodes, Node::Leaf(leaf))?)
-                } else {
-                    #[expect(clippy::cast_possible_truncation, reason = "at most `EXPR_NODES_MAX`")]
-                    let at = self.computed_at + self.computed.len() as u32;
-                    self.computed.push(Expr { start: self.start, root: node })?;
-                    let (comparison, value) = (Comparison::NotEqual, Value::Int64(0));
-                    Node::Leaf(Leaf::Compare { column: at, comparison, value })
-                }
-            }
-        };
-        push(self.nodes, added)
-    }
-
-    /// The leaf testing `step`, if a predicate can: an integer column itself,
-    /// a column compared with a constant, or `LIKE`, `IS NULL`, `IS NOT
-    /// NULL`'s null test or `IN` of a column.
-    fn leaf(&self, step: &ExprStep) -> Option<Leaf> {
-        let node = |i: u32| *at!(self.expr, i as usize);
-        let column = |i: u32| {
-            let read = node(i);
-            (read.op == ExprOp::Column).then(|| (self.column)(read.a))
-        };
-        match step.op {
-            ExprOp::Column => {
-                let (column, data_type) = (self.column)(step.a);
-                let value = Value::Int64(0);
-                (data_type == DataType::Int64).then_some(Leaf::Compare {
-                    column,
-                    comparison: Comparison::NotEqual,
-                    value,
-                })
-            }
-            ExprOp::Like => {
-                let (column, _) = column(step.a)?;
-                Some(Leaf::Like { column, pattern: Id::raw(step.b) })
-            }
-            ExprOp::IsNull | ExprOp::IsNotNull => Some(Leaf::IsNull { column: column(step.a)?.0 }),
-            ExprOp::In => {
-                let (column, data_type) = column(step.a)?;
-                let (start, len) = (step.b, step.c);
-                match data_type {
-                    _ if data_type != step.data_type => None,
-                    DataType::Int64 => Some(Leaf::In { column, start, len }),
-                    DataType::String => Some(Leaf::InStrings { column, start, len }),
-                    DataType::Float64 => None,
-                }
-            }
-            ExprOp::Eq | ExprOp::Ne | ExprOp::Lt | ExprOp::Le | ExprOp::Gt | ExprOp::Ge => {
-                let Some(comparison) = step.op.comparison() else { failed!() };
-                // A constant on the left is as one on the right the other way.
-                let ((column, data_type), constant, comparison) =
-                    match (column(step.a), column(step.b)) {
-                        (Some(read), None) => (read, node(step.b), comparison),
-                        (None, Some(read)) => (read, node(step.a), comparison.flipped()),
-                        _ => return None,
-                    };
-                if constant.op != ExprOp::Constant {
-                    return None;
-                }
-                #[expect(clippy::cast_precision_loss, reason = "typing checked it's exact")]
-                let value = match (data_type, constant.data_type) {
-                    (DataType::String, DataType::String) => {
-                        let string = Id::raw(constant.a);
-                        return Some(Leaf::CompareString { column, comparison, string });
-                    }
-                    (DataType::Int64, DataType::Int64) => Value::Int64(constant.int_value),
-                    (DataType::Float64, DataType::Int64) => {
-                        Value::Float64(constant.int_value as f64)
-                    }
-                    _ => return None,
-                };
-                Some(Leaf::Compare { column, comparison, value })
-            }
-            _ => None,
-        }
-    }
-}
-
-/// Adds `node` to `nodes`, returning where it is.
-fn push(nodes: &mut SmallVec<Node>, node: Node) -> Result<u32, AllocError> {
-    #[expect(clippy::cast_possible_truncation, reason = "at most `PREDICATE_NODES_MAX`")]
-    let at = nodes.len() as u32;
-    nodes.push(node)?;
-    Ok(at)
-}
-
-/// Narrows each batch's selection to the rows `predicate` is true for. The
-/// predicate reads columns by their position in batches.
-pub struct Filter {
-    /// Computes what `predicate` reads after a batch's own columns, which
-    /// are dropped once it's tested.
-    pub compute: Option<Compute>,
-    /// What a row must be true for to be kept.
-    pub predicate: Predicate,
-}
-
-/// What a run of a `Filter` keeps between batches.
-pub struct FilterState {
-    /// The sets of its predicate's long `IN` lists.
-    sets: SmallVec<Option<Set>>,
-    /// Where each node keeps the dictionary entries it found.
-    entries: SmallVec<Entries>,
-    /// What computing keeps.
-    compute: Option<ComputeState>,
-}
-
-impl Filter {
-    /// The filter of `conjuncts`, of `exprs`, all true, of rows `rows`, which
-    /// tests what it can of them itself, first computing the rest.
-    pub fn new(
-        env: &Env,
-        exprs: &Exprs,
-        values: Option<&Buffer>,
-        rows: &OutputProperties,
-        conjuncts: &[Expr],
-    ) -> Result<Filter, LowerError> {
-        let column = |column| {
-            let Some(position) = rows.position_of(column) else { failed!() };
-            (position, rows.type_of(column))
-        };
-        let mut computed = SmallVec::new(env, EXPR_NODES_MAX)?;
-        let at = rows.column_count();
-        let predicate = Predicate::from_expr(
-            env,
-            exprs,
-            conjuncts,
-            values.cloned(),
-            &column,
-            at,
-            &mut computed,
-        )?;
-        if computed.is_empty() {
-            return Ok(Filter { compute: None, predicate });
-        }
-        let mut programs = SmallVec::fixed(env, computed.len())?;
-        for &part in computed.iter() {
-            let nodes = exprs.nodes(part);
-            // Typed when the query was built.
-            let program = match type_expr(env, rows, nodes, values.cloned(), true) {
-                Ok(program) => program,
-                Err(Error::OutOfMemory) => return Err(LowerError::OutOfMemory),
-                Err(_) => failed!(),
-            };
-            programs.push(program)?;
-        }
-        Ok(Filter { compute: Some(Compute { programs }), predicate })
-    }
-}
-
-impl Transform for Filter {
-    const NAME: &'static str = "Filter";
-    type State = FilterState;
-
-    fn new_state(&self, context: &mut Context) -> Result<FilterState, Error> {
-        context.reserve_selections(self.predicate.depth() as usize)?;
-        let env = context.env();
-        let sets = self.predicate.new_sets(env, context.literals())?;
-        let entries = self.predicate.new_entries(env)?;
-        let compute = match &self.compute {
-            Some(compute) => Some(compute.new_state(context)?),
-            None => None,
-        };
-        Ok(FilterState { sets, entries, compute })
-    }
-
-    fn process(
-        &self,
-        context: &mut Context,
-        state: &mut FilterState,
-        batch: &mut RowBatch,
-    ) -> Result<(), Error> {
-        let FilterState { sets, entries, compute } = state;
-        let computed = match (&self.compute, compute) {
-            (Some(compute), Some(state)) => {
-                compute.process(context, state, batch)?;
-                compute.programs.len()
-            }
-            _ => 0,
-        };
-        let (env, literals) = (context.env(), context.literals());
-        self.predicate.select(env, literals, sets, context.selections(), entries, batch)?;
-        for _ in 0..computed {
-            batch.pop_column();
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec as StdVec;
@@ -788,223 +527,369 @@ mod tests {
     use crate::column::{DataType, Forms};
     use crate::context::Context;
     use crate::expression::ExprBuilder;
+    use crate::output_properties::Column;
     use crate::selection::Kept;
+    use crate::statement::Statement;
 
     /// `a` and `b`, with `None` for null.
     const A: [Option<i64>; 6] = [Some(1), None, Some(3), None, Some(5), Some(3)];
     const B: [Option<i64>; 6] = [None, Some(2), None, Some(4), Some(5), Some(1)];
 
-    fn column(cells: [Option<i64>; 6]) -> ColumnView {
-        ColumnView::from_int64s(&mut Context::new(Env::current(), None), cells.into_iter()).unwrap()
+    fn column_of(cells: &[Option<i64>]) -> ColumnView {
+        let context = &mut Context::new(Env::current(), None);
+        ColumnView::from_int64s(context, cells.iter().copied()).unwrap()
     }
 
-    /// A predicate to evaluate both ways: by `Predicate`, and by hand.
-    enum Expr {
+    /// A condition's nodes, as a plan holds them, added one at a time: each
+    /// call returns where its node is.
+    struct Plan(ExprBuilder);
+
+    impl Plan {
+        fn new() -> Plan {
+            Plan(ExprBuilder::new(Env::current()).unwrap())
+        }
+
+        fn push(&mut self, op: ExprOp, data_type: DataType, a: u32, b: u32) -> u32 {
+            let node = ExprStep { op, data_type, a, b, c: 0, int_value: 0, double_value: 0.0 };
+            self.0.push(node).unwrap()
+        }
+
+        fn column(&mut self, column: u32) -> u32 {
+            self.push(ExprOp::Column, DataType::Int64, column, 0)
+        }
+
+        fn int(&mut self, value: i64) -> u32 {
+            ExprBuilder::push(&mut self.0, ExprStep::new(ExprOp::Constant, 0, 0, value)).unwrap()
+        }
+
+        fn double(&mut self, value: f64) -> u32 {
+            let mut node = ExprStep::new(ExprOp::Constant, 0, 0, 0);
+            (node.data_type, node.double_value) = (DataType::Float64, value);
+            self.0.push(node).unwrap()
+        }
+
+        /// The `c` values from value `b` of the plan's, listed.
+        fn listed(&mut self, operand: u32, kind: DataType, start: u32, len: u32) -> u32 {
+            let mut node = ExprStep::new(ExprOp::In, operand, start, 0);
+            (node.data_type, node.c) = (kind, len);
+            self.0.push(node).unwrap()
+        }
+    }
+
+    /// The rows of each of `batches` a filter of `conjuncts`, each a plan's
+    /// nodes, keeps, one filter's state kept between them. Column `i` is
+    /// each batch's `i`th, and the plan's `IN` lists are of `values`.
+    fn kept_batches(
+        conjuncts: &[&Plan],
+        values: &[i64],
+        statement: Option<&Statement>,
+        batches: &[&[ColumnView]],
+    ) -> StdVec<StdVec<u16>> {
+        let mut exprs = Exprs::new(Env::current()).unwrap();
+        let conjuncts: StdVec<Expr> =
+            conjuncts.iter().map(|plan| exprs.add(plan.0.nodes()).unwrap()).collect();
+        for &value in values {
+            exprs.add_value(value).unwrap();
+        }
+        run(&exprs, &conjuncts, statement, batches)
+    }
+
+    /// As `kept_batches`, for `conjuncts` of `exprs`.
+    fn run(
+        exprs: &Exprs,
+        conjuncts: &[Expr],
+        statement: Option<&Statement>,
+        batches: &[&[ColumnView]],
+    ) -> StdVec<StdVec<u16>> {
+        let (env, values) = (Env::current(), exprs.values());
+        let mut rows = OutputProperties::none(env);
+        for (id, column) in (0..).zip(batches[0].iter()) {
+            let data_type = column.data_type();
+            rows.push_column(Column { id, data_type, nullable: true }).unwrap();
+        }
+        let mut listed = None;
+        if !values.is_empty() {
+            let buffer = listed.insert(Buffer::allocate(env, values.len() * 8).unwrap());
+            buffer.as_mut_slice::<i64>().copy_from_slice(values);
+        }
+        let filter = Filter::new(env, exprs, listed.as_ref(), &rows, conjuncts).unwrap();
+        let mut context = Context::new(env, statement);
+        let mut state = filter.new_state(&mut context).unwrap();
+        let mut kept = StdVec::new();
+        for columns in batches {
+            let mut batch = RowBatch::new();
+            batch.reset(columns[0].row_count());
+            for column in *columns {
+                assert!(batch.push_column(env, column.clone()).is_ok());
+            }
+            filter.process(&mut context, &mut state, &mut batch).unwrap();
+            let selection = batch.selection();
+            kept.push(match selection.kept() {
+                Kept::Prefix => (0..u16::try_from(selection.len()).unwrap()).collect(),
+                Kept::None => StdVec::new(),
+                Kept::Select(rows) => rows.to_vec(),
+            });
+        }
+        kept
+    }
+
+    /// The rows of `a` and `b` a filter of `conjuncts` keeps.
+    fn kept(conjuncts: &[&Plan]) -> StdVec<u16> {
+        kept_batches(conjuncts, &[], None, &[&[column_of(&A), column_of(&B)]]).remove(0)
+    }
+
+    /// A condition to evaluate both ways: by a filter, and by hand.
+    enum Condition {
         Greater(u32, i64),
         IsNull(u32),
-        And(&'static Expr, &'static Expr),
-        Or(&'static Expr, &'static Expr),
-        Not(&'static Expr),
+        And(&'static Condition, &'static Condition),
+        Or(&'static Condition, &'static Condition),
+        Not(&'static Condition),
     }
 
     /// SQL's three-valued logic, row by row: `None` is null.
-    fn reference(expr: &Expr, row: usize) -> Option<bool> {
+    fn reference(condition: &Condition, row: usize) -> Option<bool> {
         let cell = |column: u32| if column == 0 { A[row] } else { B[row] };
-        match *expr {
-            Expr::Greater(column, value) => cell(column).map(|cell| cell > value),
-            Expr::IsNull(column) => Some(cell(column).is_none()),
-            Expr::And(a, b) => match (reference(a, row), reference(b, row)) {
+        match *condition {
+            Condition::Greater(column, value) => cell(column).map(|cell| cell > value),
+            Condition::IsNull(column) => Some(cell(column).is_none()),
+            Condition::And(a, b) => match (reference(a, row), reference(b, row)) {
                 (Some(false), _) | (_, Some(false)) => Some(false),
                 (Some(true), Some(true)) => Some(true),
                 _ => None,
             },
-            Expr::Or(a, b) => match (reference(a, row), reference(b, row)) {
+            Condition::Or(a, b) => match (reference(a, row), reference(b, row)) {
                 (Some(true), _) | (_, Some(true)) => Some(true),
                 (Some(false), Some(false)) => Some(false),
                 _ => None,
             },
-            Expr::Not(a) => reference(a, row).map(|value| !value),
+            Condition::Not(a) => reference(a, row).map(|value| !value),
         }
     }
 
-    /// Adds `expr`'s nodes to `nodes`, children first, returning its own.
-    fn build(expr: &Expr, nodes: &mut SmallVec<Node>) -> u32 {
-        let node = match *expr {
-            Expr::Greater(column, value) => Node::Leaf(Leaf::Compare {
-                column,
-                comparison: Comparison::Greater,
-                value: Value::Int64(value),
-            }),
-            Expr::IsNull(column) => Node::Leaf(Leaf::IsNull { column }),
-            Expr::And(a, b) => Node::And(build(a, nodes), build(b, nodes)),
-            Expr::Or(a, b) => Node::Or(build(a, nodes), build(b, nodes)),
-            Expr::Not(a) => Node::Not(build(a, nodes)),
-        };
-        assert!(nodes.push(node).is_ok());
-        u32::try_from(nodes.len() - 1).unwrap()
-    }
-
-    /// The rows `expr` keeps of `a` and `b`.
-    fn predicate_of(expr: &Expr) -> Predicate {
-        let env = Env::current();
-        let mut nodes = SmallVec::new(env, PREDICATE_NODES_MAX).unwrap();
-        build(expr, &mut nodes);
-        Predicate::new(env, nodes).unwrap()
-    }
-
-    fn kept(expr: &Expr) -> StdVec<usize> {
-        kept_by(&predicate_of(expr))
-    }
-
-    /// The rows of `a` and `b` `predicate` keeps.
-    fn kept_by(predicate: &Predicate) -> StdVec<usize> {
-        let env = Env::current();
-        let mut scratch: StdVec<Selection> =
-            (0..predicate.depth()).map(|_| Selection::all(0)).collect();
-        let mut entries = predicate.new_entries(env).unwrap();
-        let sets = predicate.new_sets(env, None).unwrap();
-        let mut batch = RowBatch::new();
-        batch.reset(6);
-        assert!(
-            batch.push_column(env, column(A)).is_ok() && batch.push_column(env, column(B)).is_ok()
-        );
-        predicate.select(env, None, &sets, &mut scratch, &mut entries, &mut batch).unwrap();
-        match batch.selection().kept() {
-            Kept::Prefix => (0..6).collect(),
-            Kept::None => StdVec::new(),
-            Kept::Select(rows) => rows.iter().map(|&row| usize::from(row)).collect(),
-        }
-    }
-
-    /// `expr` as a kernel expression, added to `exprs`, as a plan holds a
-    /// condition.
-    fn kernel(exprs: &mut Exprs, expr: &Expr) -> crate::expression::Expr {
-        fn add(expr: &Expr, nodes: &mut ExprBuilder) -> u32 {
-            let mut push = |op, a, b, value| nodes.push(ExprStep::new(op, a, b, value)).unwrap();
-            match *expr {
-                Expr::Greater(column, value) => {
-                    let column = push(ExprOp::Column, column, 0, 0);
-                    let value = push(ExprOp::Constant, 0, 0, value);
-                    push(ExprOp::Gt, column, value, 0)
-                }
-                Expr::IsNull(column) => {
-                    let column = push(ExprOp::Column, column, 0, 0);
-                    push(ExprOp::IsNull, column, 0, 0)
-                }
-                Expr::And(a, b) | Expr::Or(a, b) => {
-                    let (a, b) = (add(a, nodes), add(b, nodes));
-                    let op = if matches!(expr, Expr::And(..)) { ExprOp::And } else { ExprOp::Or };
-                    nodes.push(ExprStep::new(op, a, b, 0)).unwrap()
-                }
-                Expr::Not(a) => {
-                    let a = add(a, nodes);
-                    nodes.push(ExprStep::new(ExprOp::Not, a, 0, 0)).unwrap()
-                }
+    /// `condition`'s nodes, added to `plan`, returning its root.
+    fn add(plan: &mut Plan, condition: &Condition) -> u32 {
+        let int = DataType::Int64;
+        match *condition {
+            Condition::Greater(column, value) => {
+                let (column, value) = (plan.column(column), plan.int(value));
+                plan.push(ExprOp::Gt, int, column, value)
+            }
+            Condition::IsNull(column) => {
+                let column = plan.column(column);
+                plan.push(ExprOp::IsNull, int, column, 0)
+            }
+            Condition::And(a, b) | Condition::Or(a, b) => {
+                let (a, b) = (add(plan, a), add(plan, b));
+                let op =
+                    if matches!(condition, Condition::And(..)) { ExprOp::And } else { ExprOp::Or };
+                plan.push(op, int, a, b)
+            }
+            Condition::Not(a) => {
+                let a = add(plan, a);
+                plan.push(ExprOp::Not, int, a, 0)
             }
         }
-        let mut nodes = ExprBuilder::new(Env::current()).unwrap();
-        add(expr, &mut nodes);
-        exprs.add(nodes.nodes()).unwrap()
     }
 
-    /// The predicate testing `conjuncts`, of `exprs`, of columns at their
-    /// ids' positions.
-    fn from_kernel(exprs: &Exprs, conjuncts: &[crate::expression::Expr]) -> Predicate {
-        let env = Env::current();
-        let mut computed = SmallVec::new(env, 1).unwrap();
-        let column = |column| (column, DataType::Int64);
-        let predicate =
-            Predicate::from_expr(env, exprs, conjuncts, None, &column, 2, &mut computed).unwrap();
-        assert!(computed.is_empty());
-        predicate
+    fn plan_of(condition: &Condition) -> Plan {
+        let mut plan = Plan::new();
+        add(&mut plan, condition);
+        plan
+    }
+
+    #[test]
+    fn keeps_what_sql_does_with_nulls() {
+        const A2: Condition = Condition::Greater(0, 2);
+        const B2: Condition = Condition::Greater(1, 2);
+        const BOTH: Condition = Condition::And(&A2, &B2);
+        const EITHER: Condition = Condition::Or(&A2, &B2);
+        const NULL_OR_B: Condition = Condition::Or(&Condition::IsNull(0), &B2);
+        let conditions: [&Condition; 9] = [
+            &A2,
+            &Condition::Not(&A2),
+            &BOTH,
+            &EITHER,
+            &Condition::Not(&BOTH),
+            &Condition::Not(&EITHER),
+            &NULL_OR_B,
+            &Condition::Not(&NULL_OR_B),
+            &Condition::Not(&Condition::Not(&Condition::And(&EITHER, &Condition::Not(&BOTH)))),
+        ];
+        // A scratch selection for each `OR` wanted true, or `AND` wanted
+        // false, nested in another: an `AND` wanted true narrows in place.
+        let depth = |condition: &Condition| {
+            let env = Env::current();
+            let mut exprs = Exprs::new(env).unwrap();
+            let conjunct = exprs.add(plan_of(condition).0.nodes()).unwrap();
+            let mut rows = OutputProperties::none(env);
+            for id in 0..2 {
+                let int = DataType::Int64;
+                rows.push_column(Column { id, data_type: int, nullable: true }).unwrap();
+            }
+            let filter = Filter::new(env, &exprs, None, &rows, &[conjunct]).unwrap();
+            let mut context = Context::new(env, None);
+            filter.new_state(&mut context).unwrap();
+            context.take_selections().map_or(0, |selections| selections.len())
+        };
+        assert_eq!([&A2, &BOTH, &EITHER, conditions[4], conditions[8]].map(depth), [0, 0, 1, 1, 1]);
+        for condition in conditions {
+            let expected: StdVec<u16> =
+                (0..6).filter(|&row| reference(condition, row.into()) == Some(true)).collect();
+            assert_eq!(kept(&[&plan_of(condition)]), expected);
+        }
+        // Conjuncts, each true.
+        let (a2, null_or_b) = (plan_of(&A2), plan_of(&NULL_OR_B));
+        assert_eq!(kept(&[&a2, &null_or_b]), [4]);
     }
 
     #[test]
     fn tests_what_a_filter_gives_a_column() {
         use crate::plan::{FilterOp, Given, Op};
-        const A2: Expr = Expr::Greater(0, 2);
-        const A4_OR_NULL: Expr = Expr::Or(&Expr::Greater(0, 4), &Expr::IsNull(0));
-        const EITHER: Expr = Expr::Or(&A2, &Expr::Greater(1, 2));
+        const A2: Condition = Condition::Greater(0, 2);
+        const A4_OR_NULL: Condition =
+            Condition::Or(&Condition::Greater(0, 4), &Condition::IsNull(0));
+        const EITHER: Condition = Condition::Or(&A2, &Condition::Greater(1, 2));
         // `(a > 2 AND b IS NULL) AND (a > 4 OR a IS NULL) AND (a > 2 OR b > 2)`.
-        const ALL: Expr =
-            Expr::And(&Expr::And(&Expr::And(&A2, &Expr::IsNull(1)), &A4_OR_NULL), &EITHER);
+        const ALL: Condition = Condition::And(
+            &Condition::And(&Condition::And(&A2, &Condition::IsNull(1)), &A4_OR_NULL),
+            &EITHER,
+        );
         let env = Env::current();
         let mut exprs = Exprs::new(env).unwrap();
-        let all = kernel(&mut exprs, &ALL);
-        assert_eq!(kept_by(&from_kernel(&exprs, &[all])), kept(&ALL));
-        let mut given = |expr: &Expr, column| {
-            let condition = kernel(&mut exprs, expr);
+        let mut given = |condition: &Condition, column| {
+            let condition = exprs.add(plan_of(condition).0.nodes()).unwrap();
             let mut filter = FilterOp::new(env, &exprs, condition).unwrap();
             let given = filter.give_condition(&exprs, env, column).unwrap();
             let Given::Passed(condition) = given else {
                 panic!("a filter passes on its child's rows")
             };
-            condition.map(|condition| kept_by(&from_kernel(&exprs, &condition)))
+            let batch: &[ColumnView] = &[column_of(&A), column_of(&B)];
+            condition.map(|condition| run(&exprs, &condition, None, &[batch]).remove(0))
         };
-        assert_eq!(given(&ALL, 0), Some(kept(&Expr::And(&A2, &A4_OR_NULL))));
+        assert_eq!(given(&ALL, 0), Some(kept(&[&plan_of(&Condition::And(&A2, &A4_OR_NULL))])));
         // None reads only a column it doesn't read.
         assert_eq!(given(&ALL, 2), None);
         // One conjunct on the column is all of it.
-        assert_eq!(given(&A4_OR_NULL, 0), Some(kept(&A4_OR_NULL)));
+        assert_eq!(given(&A4_OR_NULL, 0), Some(kept(&[&plan_of(&A4_OR_NULL)])));
+    }
+
+    /// Found by review: a computed step two tests read is computed for every
+    /// row the filter's given, so the second never reads a value that
+    /// wrapped. Here `m = b * 2^62` is first computed for the rows
+    /// where `a = 3`, which don't overflow, then read where `b` is 2, where
+    /// `m` wraps to the least integer.
+    #[test]
+    #[should_panic(expected = "Overflow")]
+    fn never_reads_a_computed_value_that_wrapped() {
+        let int = DataType::Int64;
+        let mut plan = Plan::new();
+        let (a, b, big) = (plan.column(0), plan.column(1), plan.int(1 << 62));
+        let m = plan.push(ExprOp::Mul, int, b, big);
+        let three = plan.int(3);
+        let is_three = plan.push(ExprOp::Eq, int, a, three);
+        let five = plan.int(5);
+        let above = plan.push(ExprOp::Gt, int, m, five);
+        let both = plan.push(ExprOp::And, int, is_three, above);
+        let zero = plan.int(0);
+        let below = plan.push(ExprOp::Lt, int, m, zero);
+        plan.push(ExprOp::Or, int, both, below);
+        kept(&[&plan]);
     }
 
     #[test]
-    fn keeps_what_sql_does_with_nulls() {
-        const A2: Expr = Expr::Greater(0, 2);
-        const B2: Expr = Expr::Greater(1, 2);
-        const BOTH: Expr = Expr::And(&A2, &B2);
-        const EITHER: Expr = Expr::Or(&A2, &B2);
-        const NULL_OR_B: Expr = Expr::Or(&Expr::IsNull(0), &B2);
-        let exprs: [&Expr; 9] = [
-            &A2,
-            &Expr::Not(&A2),
-            &BOTH,
-            &EITHER,
-            &Expr::Not(&BOTH),
-            &Expr::Not(&EITHER),
-            &NULL_OR_B,
-            &Expr::Not(&NULL_OR_B),
-            &Expr::Not(&Expr::Not(&Expr::And(&EITHER, &Expr::Not(&BOTH)))),
-        ];
-        // A scratch selection for each `OR` wanted true, or `AND` wanted
-        // false, nested in another: an `AND` wanted true narrows in place.
-        let depth = |expr: &Expr| {
-            let env = Env::current();
-            let mut nodes = SmallVec::new(env, PREDICATE_NODES_MAX).unwrap();
-            build(expr, &mut nodes);
-            Predicate::new(env, nodes).unwrap().depth()
+    fn computes_what_it_cannot_test() {
+        let int = DataType::Int64;
+        // `a + b > 5`, `(a + b) IS NULL`, `b < a`, `a` and `NOT a - 3`.
+        let mut sum = Plan::new();
+        let (a, b) = (sum.column(0), sum.column(1));
+        let added = sum.push(ExprOp::Add, int, a, b);
+        let mut null = Plan::new();
+        let (a, b) = (null.column(0), null.column(1));
+        let added_null = null.push(ExprOp::Add, int, a, b);
+        null.push(ExprOp::IsNull, int, added_null, 0);
+        let five = sum.int(5);
+        sum.push(ExprOp::Gt, int, added, five);
+        let mut less = Plan::new();
+        let (a, b) = (less.column(0), less.column(1));
+        less.push(ExprOp::Lt, int, b, a);
+        let mut bare = Plan::new();
+        bare.column(0);
+        let mut not = Plan::new();
+        let (a, three) = (not.column(0), not.int(3));
+        let minus = not.push(ExprOp::Sub, int, a, three);
+        not.push(ExprOp::Not, int, minus, 0);
+        assert_eq!(kept(&[&sum]), [4]);
+        assert_eq!(kept(&[&null]), [0, 1, 2, 3]);
+        assert_eq!(kept(&[&less]), [5]);
+        assert_eq!(kept(&[&bare]), [0, 2, 4, 5]);
+        assert_eq!(kept(&[&not]), [2, 5]);
+        // A test, then what it computes for the rows left.
+        assert_eq!(kept(&[&plan_of(&Condition::Greater(1, 1)), &null]), [1, 3]);
+    }
+
+    /// Doubles are compared by their keys: below zero, -0 equal to 0, and NaN
+    /// above every number.
+    #[test]
+    fn compares_doubles_by_their_keys() {
+        let env = Env::current();
+        let cells = [-3.0, -1.5, -0.0, 0.5, f64::NAN, f64::INFINITY];
+        let mut values = Buffer::allocate(env, 48).unwrap();
+        values.as_mut_slice::<f64>().copy_from_slice(&cells);
+        let double = DataType::Float64;
+        let doubles = ColumnView::new(&mut Context::new(env, None), double, values, None).unwrap();
+        let kept = |op: ExprOp, constant: &dyn Fn(&mut Plan) -> u32, left: bool| {
+            let mut plan = Plan::new();
+            let (d, constant) = (plan.column(0), constant(&mut plan));
+            let (a, b) = if left { (constant, d) } else { (d, constant) };
+            plan.push(op, DataType::Int64, a, b);
+            kept_batches(&[&plan], &[], None, &[core::slice::from_ref(&doubles)]).remove(0)
         };
-        assert_eq!([&A2, &BOTH, &EITHER, exprs[4], exprs[8]].map(depth), [0, 0, 1, 1, 1]);
-        for expr in exprs {
-            let expected: StdVec<usize> =
-                (0..6).filter(|&row| reference(expr, row) == Some(true)).collect();
-            assert_eq!(kept(expr), expected);
-        }
+        assert_eq!(kept(ExprOp::Gt, &|plan| plan.double(-2.0), false), [1, 2, 3, 4, 5]);
+        assert_eq!(kept(ExprOp::Lt, &|plan| plan.int(0), false), [0, 1]);
+        assert_eq!(kept(ExprOp::Eq, &|plan| plan.int(0), false), [2]);
+        assert_eq!(kept(ExprOp::Lt, &|plan| plan.double(-1.5), true), [2, 3, 4, 5]);
+        assert_eq!(kept(ExprOp::Ge, &|plan| plan.double(f64::INFINITY), false), [4, 5]);
+        // A double's `IN` list, of integers taken as doubles.
+        let mut listed = Plan::new();
+        let d = listed.column(0);
+        listed.listed(d, DataType::Int64, 0, 2);
+        let kept = kept_batches(&[&listed], &[-3, 0], None, &[core::slice::from_ref(&doubles)]);
+        assert_eq!(kept, [[0, 2]]);
     }
 
     #[test]
     fn keeps_rows_in_a_list() {
-        let env = Env::current();
         // `a IN (3, 5)`, `b IN (2)`, and either.
-        let a_in = Leaf::In { column: 0, start: 0, len: 2 };
-        let b_in = Leaf::In { column: 1, start: 2, len: 1 };
-        let kept = |nodes: &[Node]| {
-            // Then 100 to 119, for a list long enough for a set.
-            let values: StdVec<i64> = [3, 5, 2, 7, 9, 11].into_iter().chain(100..120).collect();
-            let nodes = SmallVec::fixed_from(env, nodes.iter().copied()).unwrap();
-            kept_by(&Predicate::with_values(env, nodes, &values).unwrap())
+        let values: StdVec<i64> = [3, 5, 2, 7, 9, 11].into_iter().chain(100..120).collect();
+        let int = DataType::Int64;
+        let kept = |first: (u32, u32, u32), second: Option<(u32, u32, u32)>, not: bool| {
+            let mut plan = Plan::new();
+            let mut add = |(column, start, len): (u32, u32, u32)| {
+                let column = plan.column(column);
+                plan.listed(column, int, start, len)
+            };
+            let first = add(first);
+            let second = second.map(add);
+            let root = match second {
+                Some(second) => plan.push(ExprOp::Or, int, first, second),
+                None => first,
+            };
+            if not {
+                plan.push(ExprOp::Not, int, root, 0);
+            }
+            let batch: &[ColumnView] = &[column_of(&A), column_of(&B)];
+            kept_batches(&[&plan], &values, None, &[batch]).remove(0)
         };
-        assert_eq!(kept(&[Node::Leaf(a_in)]), [2, 4, 5]);
+        assert_eq!(kept((0, 0, 2), None, false), [2, 4, 5]);
         // A list of more than four values.
-        let long = Leaf::In { column: 0, start: 0, len: 6 };
-        assert_eq!(kept(&[Node::Leaf(long), Node::Not(0)]), [0]);
+        assert_eq!(kept((0, 0, 6), None, true), [0]);
         // One of more than `IN_SCAN_MAX` values, looked up in a set.
-        let set = Leaf::In { column: 0, start: 0, len: 26 };
-        assert_eq!(kept(&[Node::Leaf(set)]), [2, 4, 5]);
-        assert_eq!(kept(&[Node::Leaf(set), Node::Not(0)]), [0]);
+        assert_eq!(kept((0, 0, 26), None, false), [2, 4, 5]);
+        assert_eq!(kept((0, 0, 26), None, true), [0]);
         // A null is in no list, and not out of one either.
-        assert_eq!(kept(&[Node::Leaf(a_in), Node::Not(0)]), [0]);
-        assert_eq!(kept(&[Node::Leaf(a_in), Node::Leaf(b_in), Node::Or(0, 1)]), [1, 2, 4, 5]);
+        assert_eq!(kept((0, 0, 2), None, true), [0]);
+        assert_eq!(kept((0, 0, 2), Some((1, 2, 1)), false), [1, 2, 4, 5]);
     }
 
     /// `values` as a string column, `None` null.
@@ -1022,60 +907,31 @@ mod tests {
         ColumnView::dictionary(&mut Context::new(env, None), values, buffer).unwrap()
     }
 
-    /// A statement's literals, holding `strings`.
-    fn literals(strings: &[&[u8]]) -> StringPool {
-        let env = Env::current();
-        let mut literals = StringPool::new(env).unwrap();
-        for &string in strings {
-            literals.intern_string(env, Some(string)).unwrap();
+    /// `x <op> 'b'`, or `NOT` that, of column 0, `b` being literal `b`.
+    fn compare_b(op: ExprOp, b: Id, not: bool) -> Plan {
+        let mut plan = Plan::new();
+        let x = plan.column(0);
+        let string = plan.push(ExprOp::Constant, DataType::String, b.raw_id(), 0);
+        let compared = plan.push(op, DataType::Int64, x, string);
+        if not {
+            plan.push(ExprOp::Not, DataType::Int64, compared, 0);
         }
-        literals
-    }
-
-    /// The id of `string`, one of `literals`.
-    fn id(literals: &mut StringPool, string: &[u8]) -> Id {
-        let env = Env::current();
-        literals.intern_string(env, Some(string)).unwrap()
-    }
-
-    /// `x <comparison> 'b'`, or `NOT` that, over the first column, and its
-    /// literals.
-    fn compare_b(comparison: Comparison, not: bool) -> (Predicate, StringPool) {
-        let env = Env::current();
-        let mut literals = literals(&[]);
-        let string = id(&mut literals, b"b");
-        let leaf = Leaf::CompareString { column: 0, comparison, string };
-        let nodes = [Node::Leaf(leaf), Node::Not(0)];
-        let nodes = SmallVec::fixed_from(env, nodes[..=usize::from(not)].iter().copied());
-        (Predicate::new(env, nodes.unwrap()).unwrap(), literals)
-    }
-
-    /// The rows `predicate`, with `literals`, keeps of a batch of `column`,
-    /// its entries kept in `entries` between batches.
-    fn kept_of(
-        (predicate, literals): (&Predicate, &StringPool),
-        entries: &mut [Entries],
-        column: &ColumnView,
-    ) -> StdVec<u16> {
-        let env = Env::current();
-        let mut scratch: StdVec<Selection> =
-            (0..predicate.depth()).map(|_| Selection::all(0)).collect();
-        let sets = predicate.new_sets(env, Some(literals)).unwrap();
-        let mut batch = RowBatch::new();
-        batch.reset(column.row_count());
-        assert!(batch.push_column(env, column.clone()).is_ok());
-        let literals = Some(literals);
-        predicate.select(env, literals, &sets, &mut scratch, entries, &mut batch).unwrap();
-        match batch.selection().kept() {
-            Kept::Prefix => (0..u16::try_from(column.row_count()).unwrap()).collect(),
-            Kept::None => StdVec::new(),
-            Kept::Select(rows) => rows.to_vec(),
-        }
+        plan
     }
 
     #[test]
     fn filters_string_dictionaries_as_their_strings() {
         let env = Env::current();
+        let mut statement = Statement::default();
+        let mut literal = |string: &[u8]| statement.add_literal(env, string).unwrap();
+        let (b, underscore) = (literal(b"b"), literal(b"_"));
+        // `'b'` and `'c'` then 20 strings of two bytes, and `'b'` again.
+        let listed: StdVec<i64> = [b"b".to_vec(), b"c".to_vec()]
+            .into_iter()
+            .chain((0..20).map(|i| [b'x', i].to_vec()))
+            .chain([b"b".to_vec()])
+            .map(|string| i64::from(literal(&string).raw_id()))
+            .collect();
         // Entries out of order, one null, used in any order.
         let entries = strings(&[Some("c"), None, Some("a"), Some("b"), Some("")]);
         // Three groups of eight rows, and three after them.
@@ -1084,101 +940,75 @@ mod tests {
         let dictionary = indexed(&entries, &indices);
         let mut flat = dictionary.clone();
         flat.make_in(&mut Context::new(env, None), Forms::FLAT).unwrap();
-        for comparison in [
-            Comparison::Equal,
-            Comparison::NotEqual,
-            Comparison::Less,
-            Comparison::LessEqual,
-            Comparison::Greater,
-            Comparison::GreaterEqual,
-        ] {
+        let both = |plan: &Plan| {
+            let batches: [&[ColumnView]; 2] =
+                [core::slice::from_ref(&flat), core::slice::from_ref(&dictionary)];
+            let mut kept = kept_batches(&[plan], &listed, Some(&statement), &batches);
+            assert_eq!(kept[0], kept[1]);
+            kept.remove(0)
+        };
+        for op in [ExprOp::Eq, ExprOp::Ne, ExprOp::Lt, ExprOp::Le, ExprOp::Gt, ExprOp::Ge] {
             for not in [false, true] {
-                let (predicate, literals) = compare_b(comparison, not);
-                let mut entries = predicate.new_entries(env).unwrap();
-                let expected = kept_of((&predicate, &literals), &mut entries, &flat);
-                assert_eq!(kept_of((&predicate, &literals), &mut entries, &dictionary), expected);
+                both(&compare_b(op, b, not));
             }
         }
-        // `x LIKE '_'` keeps entries 0, 2 and 3, and `NOT x LIKE '_'` entry 4:
-        // neither keeps the null, entry 1.
         let rows_of = |kept: &[u32]| -> StdVec<u16> {
             (0..).zip(&indices).filter(|(_, e)| kept.contains(e)).map(|(row, _)| row).collect()
         };
-        for (not, expected) in [(false, rows_of(&[0, 2, 3])), (true, rows_of(&[4]))] {
-            let mut literals = literals(&[]);
-            let pattern = id(&mut literals, b"_");
-            let nodes = [Node::Leaf(Leaf::Like { column: 0, pattern }), Node::Not(0)];
-            let nodes = SmallVec::fixed_from(env, nodes[..=usize::from(not)].iter().copied());
-            let predicate = Predicate::new(env, nodes.unwrap()).unwrap();
-            let mut entries = predicate.new_entries(env).unwrap();
-            assert_eq!(kept_of((&predicate, &literals), &mut entries, &flat), expected);
-            assert_eq!(kept_of((&predicate, &literals), &mut entries, &dictionary), expected);
-        }
-        // `x IS NULL` keeps entry 1, and `x IS NOT NULL` the others.
-        for (not, expected) in [(false, rows_of(&[1])), (true, rows_of(&[0, 2, 3, 4]))] {
-            let nodes = [Node::Leaf(Leaf::IsNull { column: 0 }), Node::Not(0)];
-            let nodes = SmallVec::fixed_from(env, nodes[..=usize::from(not)].iter().copied());
-            let predicate = Predicate::new(env, nodes.unwrap()).unwrap();
-            let (mut entries, literals) = (predicate.new_entries(env).unwrap(), literals(&[]));
-            assert_eq!(kept_of((&predicate, &literals), &mut entries, &flat), expected);
-            assert_eq!(kept_of((&predicate, &literals), &mut entries, &dictionary), expected);
-        }
-        // `x IN ('b', 'c')` keeps entries 0 and 3, and `NOT` that entries 2 and
-        // 4, whether the list is scanned, or long enough for a set: 'b' and
-        // 'c' then 20 strings of two bytes, and 'b' again.
-        let mut literals = literals(&[]);
-        let strings: StdVec<StdVec<u8>> = [b"b".to_vec(), b"c".to_vec()]
-            .into_iter()
-            .chain((0..20).map(|i| [b'x', i].to_vec()))
-            .chain([b"b".to_vec()])
-            .collect();
-        let ids: StdVec<i64> =
-            strings.iter().map(|string| i64::from(id(&mut literals, string).raw_id())).collect();
-        for (len, not, expected) in [
-            (2, false, rows_of(&[0, 3])),
-            (2, true, rows_of(&[2, 4])),
-            (23, false, rows_of(&[0, 3])),
-            (23, true, rows_of(&[2, 4])),
-        ] {
-            let nodes = [Node::Leaf(Leaf::InStrings { column: 0, start: 0, len }), Node::Not(0)];
-            let nodes = SmallVec::fixed_from(env, nodes[..=usize::from(not)].iter().copied());
-            let predicate = Predicate::with_values(env, nodes.unwrap(), &ids).unwrap();
-            let mut entries = predicate.new_entries(env).unwrap();
-            assert_eq!(kept_of((&predicate, &literals), &mut entries, &flat), expected);
-            assert_eq!(kept_of((&predicate, &literals), &mut entries, &dictionary), expected);
-        }
-    }
-
-    #[test]
-    fn keeps_all_or_none_when_every_entry_or_none_matches() {
-        let env = Env::current();
-        let dictionary = indexed(&strings(&[Some("a"), Some("c")]), &[1, 0, 1]);
-        let kept = |comparison| {
-            let (predicate, literals) = compare_b(comparison, false);
-            let mut entries = predicate.new_entries(env).unwrap();
-            kept_of((&predicate, &literals), &mut entries, &dictionary)
+        let int = DataType::Int64;
+        let test = |op: ExprOp, b: u32, c: u32, not: bool| {
+            let mut plan = Plan::new();
+            let x = plan.column(0);
+            let mut node = ExprStep::new(op, x, b, 0);
+            (node.data_type, node.c) = (DataType::String, c);
+            let tested = plan.0.push(node).unwrap();
+            if not {
+                plan.push(ExprOp::Not, int, tested, 0);
+            }
+            both(&plan)
         };
-        assert_eq!(kept(Comparison::Equal), []);
-        assert_eq!(kept(Comparison::NotEqual), [0, 1, 2]);
+        // `x LIKE '_'` keeps entries 0, 2 and 3, and `NOT x LIKE '_'` entry 4:
+        // neither keeps the null, entry 1.
+        assert_eq!(test(ExprOp::Like, underscore.raw_id(), 0, false), rows_of(&[0, 2, 3]));
+        assert_eq!(test(ExprOp::Like, underscore.raw_id(), 0, true), rows_of(&[4]));
+        // `x IS NULL` keeps entry 1, and `x IS NOT NULL` the others.
+        assert_eq!(test(ExprOp::IsNull, 0, 0, false), rows_of(&[1]));
+        assert_eq!(test(ExprOp::IsNotNull, 0, 0, false), rows_of(&[0, 2, 3, 4]));
+        // `x IN ('b', 'c')` keeps entries 0 and 3, and `NOT` that entries 2 and
+        // 4, whether the list is scanned, or long enough for a set.
+        for len in [2, 23] {
+            assert_eq!(test(ExprOp::In, 0, len, false), rows_of(&[0, 3]));
+            assert_eq!(test(ExprOp::In, 0, len, true), rows_of(&[2, 4]));
+        }
     }
 
     #[test]
     fn keeps_a_dictionarys_entries_while_batches_share_it() {
         let env = Env::current();
-        let (predicate, literals) = compare_b(Comparison::Greater, false);
-        let predicate = (&predicate, &literals);
-        let mut entries = predicate.0.new_entries(env).unwrap();
+        let mut statement = Statement::default();
+        let b = statement.add_literal(env, b"b").unwrap();
         let values = strings(&[Some("a"), Some("c"), None, Some("d")]);
         let first = indexed(&values, &[0, 1, 2, 3]);
         let second = indexed(&values, &[3, 3, 0, 1]);
         // Another chunk's batch: its dictionary is its own.
         let other = indexed(&strings(&[Some("z"), Some("b")]), &[1, 0, 0, 1]);
         assert!(first.shares_values(&second) && !first.shares_values(&other));
-        assert_eq!(kept_of(predicate, &mut entries, &first), [1, 3]);
-        // The second batch reuses the first's entries' bits.
-        assert_eq!(kept_of(predicate, &mut entries, &second), [0, 1, 3]);
-        assert_eq!(kept_of(predicate, &mut entries, &other), [1, 2]);
-        assert_eq!(kept_of(predicate, &mut entries, &first), [1, 3]);
+        let batches = [&first, &second, &other, &first].map(core::slice::from_ref);
+        let plan = compare_b(ExprOp::Gt, b, false);
+        let kept = kept_batches(&[&plan], &[], Some(&statement), &batches);
+        assert_eq!(kept, [&[1, 3][..], &[0, 1, 3], &[1, 2], &[1, 3]]);
+        // When no entry or every entry matches, rows needn't be read.
+        let all = indexed(&strings(&[Some("a"), Some("c")]), &[1, 0, 1]);
+        let kept = |op| {
+            kept_batches(
+                &[&compare_b(op, b, false)],
+                &[],
+                Some(&statement),
+                &[core::slice::from_ref(&all)],
+            )
+        };
+        assert_eq!(kept(ExprOp::Eq), [[0_u16; 0]]);
+        assert_eq!(kept(ExprOp::Ne), [[0, 1, 2]]);
     }
 
     #[test]

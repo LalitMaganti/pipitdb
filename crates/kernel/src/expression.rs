@@ -13,13 +13,15 @@ use crate::context::Context;
 use crate::env::Env;
 use crate::error::{Error, TypeError};
 use crate::estimate::Estimate;
-use crate::filter::{Comparison, Entries};
+use crate::filter::{Comparison, Entries, IN_SCAN_MAX, Listed};
+use crate::flat_hash_map::FlatHashMap;
 use crate::lower::{LowerError, Lowering};
+use crate::murmur_hash;
 use crate::optimize::{Needed, Pruned};
 use crate::ordered::float_key;
 use crate::output_properties::{Column, DeriveContext, OutputProperties};
 use crate::plan::{ColumnId, Op, PlanNode, Scope};
-use crate::predicate::{Leaf, Predicate, Set};
+use crate::predicate::{Set, literal};
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::selection::Selection;
 use crate::step::{DynTransform, Step, Transform};
@@ -178,25 +180,35 @@ pub struct Compute {
     pub programs: SmallVec<ExprProgram>,
 }
 
-/// What a run of a `Compute` keeps between batches.
+/// What a run of a `Compute`, or of a `Filter`, keeps between batches.
 pub struct ComputeState {
     /// By program, then step, what's made for the step once per run, all
     /// in one list.
-    prepared: SmallVec<Prepared>,
+    pub(crate) prepared: SmallVec<Prepared>,
     /// By step, what each computed for the program last run.
-    registers: SmallVec<Option<ColumnView>>,
+    pub(crate) registers: SmallVec<Option<ColumnView>>,
+    /// How many of a filter's steps it computes for every row before
+    /// narrowing: up to the last that two tests read, so neither reads a
+    /// value computed for rows it wasn't checked at.
+    pub(crate) eager: usize,
 }
 
 /// What a run makes for a step once, rather than for each batch.
-enum Prepared {
-    /// Nothing.
-    None,
-    /// A constant step's value at every row a batch can have.
-    Constant(ColumnView),
-    /// An `In` or `Like` step's test, as a predicate of one leaf on its
-    /// operand, as a filter tests it, the sets and entries selecting with it
-    /// uses.
-    Test { predicate: Predicate, sets: SmallVec<Option<Set>>, entries: SmallVec<Entries> },
+#[derive(Default)]
+pub(crate) struct Prepared {
+    /// Whether the run computes it, rather than a filter testing it.
+    pub(crate) computes: bool,
+    /// The step a filter's test of it reads, if a filter tests it.
+    pub(crate) tests: Option<u32>,
+    /// A computed constant step's value at every row a batch can have.
+    constant: Option<ColumnView>,
+    /// An `In` step's integers, as the keys of the doubles they equal, if
+    /// it tests a double.
+    pub(crate) keys: Option<Buffer>,
+    /// An `In` step's values, if more than `IN_SCAN_MAX`, in a set.
+    pub(crate) set: Option<Set>,
+    /// The entries of a dictionary its test found.
+    pub(crate) entries: Entries,
 }
 
 impl Transform for Compute {
@@ -213,11 +225,11 @@ impl Transform for Compute {
         let mut prepared = SmallVec::fixed(env, steps)?;
         for program in self.programs.iter() {
             for step in program.steps.iter() {
-                prepared.push(prepare(context, program, step)?)?;
+                prepared.push(prepare(context, program, step, true)?)?;
             }
         }
         let registers = SmallVec::fixed_from(env, (0..steps_max).map(|_| None))?;
-        Ok(ComputeState { prepared, registers })
+        Ok(ComputeState { prepared, registers, eager: 0 })
     }
 
     fn process(
@@ -228,49 +240,79 @@ impl Transform for Compute {
     ) -> Result<(), Error> {
         let mut start = 0;
         for program in self.programs.iter() {
-            let end = start + program.steps.len();
-            let prepared = at_mut!(state.prepared, start..end);
-            let result = run(context, program, prepared, &mut state.registers, batch)?;
-            start = end;
+            let len = program.steps.len();
+            let prepared = at_mut!(state.prepared, start..start + len);
+            let (columns, selection) = batch.columns_and_selection();
+            let registers = &mut state.registers;
+            run(context, program, prepared, registers, columns, selection, 0..len)?;
+            let Some(Some(result)) = registers.get_mut(len.wrapping_sub(1)).map(Option::take)
+            else {
+                failed!()
+            };
+            start += len;
             batch.push_column(context.env(), result)?;
         }
         Ok(())
     }
 }
 
-/// What a run makes for `step`, one of `program`'s, once.
-fn prepare(
+/// What a run makes for `step`, one of `program`'s, once: its constant if
+/// it `computes` it, and its `In` list's set and keys.
+pub(crate) fn prepare(
     context: &mut Context,
     program: &ExprProgram,
     step: &ExprStep,
+    computes: bool,
 ) -> Result<Prepared, AllocError> {
-    let (column, start, len) = (0, step.b, step.c);
-    let operand = || at!(program.steps, step.a as usize).data_type;
+    let mut prepared = Prepared { computes, ..Prepared::default() };
+    if computes {
+        prepared.constant = constant(context, step)?;
+    }
+    if step.op != ExprOp::In {
+        return Ok(prepared);
+    }
     let env = context.env();
-    let mut values = program.values.clone();
-    let leaf = match step.op {
-        ExprOp::Like => Leaf::Like { column, pattern: Id::raw(step.b) },
-        ExprOp::In if operand() == DataType::String => Leaf::InStrings { column, start, len },
-        ExprOp::In if step.int_value != 0 => {
-            // Each integer listed as the key of the double it equals.
-            let Some(all) = &program.values else { failed!() };
-            let mut keys = Buffer::allocate(env, len as usize * 8)?;
-            let listed = at!(all.as_slice::<i64>(), start as usize..(start + len) as usize);
-            for (key, &value) in keys.as_mut_slice::<i64>().iter_mut().zip(listed) {
-                #[expect(clippy::cast_precision_loss, reason = "as a comparison widens it")]
-                let double = value as f64;
-                *key = float_key(double);
-            }
-            values = Some(keys);
-            Leaf::In { column, start: 0, len }
+    let len = step.c as usize;
+    if step.int_value != 0 {
+        // Each integer listed as the key of the double it equals.
+        let mut keys = Buffer::allocate(env, len * 8)?;
+        for (key, &value) in
+            keys.as_mut_slice::<i64>().iter_mut().zip(listed(program, prepared.keys.as_ref(), step))
+        {
+            #[expect(clippy::cast_precision_loss, reason = "as a comparison widens it")]
+            let double = value as f64;
+            *key = float_key(double);
         }
-        ExprOp::In => Leaf::In { column, start, len },
-        _ => return Ok(constant(context, step)?.map_or(Prepared::None, Prepared::Constant)),
-    };
-    let predicate = Predicate::of_leaf(env, leaf, values)?;
-    let sets = predicate.new_sets(env, context.literals())?;
-    let entries = predicate.new_entries(env)?;
-    Ok(Prepared::Test { predicate, sets, entries })
+        prepared.keys = Some(keys);
+    }
+    if len > IN_SCAN_MAX {
+        let strings = at!(program.steps, step.a as usize).data_type == DataType::String;
+        let mut set = FlatHashMap::for_len(env, len)?;
+        // A value listed twice is put in twice, which is harmless.
+        for &value in listed(program, prepared.keys.as_ref(), step) {
+            let hash = if strings {
+                murmur_hash::bytes(literal(context.literals(), value))
+            } else {
+                murmur_hash::mix(value.cast_unsigned())
+            };
+            set.insert(env, Listed { hash, value }, ())?;
+        }
+        prepared.set = Some(set);
+    }
+    Ok(prepared)
+}
+
+/// The values of `step`'s `IN` list, one of `program`'s, or its `keys`.
+pub(crate) fn listed<'p>(
+    program: &'p ExprProgram,
+    keys: Option<&'p Buffer>,
+    step: &ExprStep,
+) -> &'p [i64] {
+    if let Some(keys) = keys {
+        return keys.as_slice();
+    }
+    let Some(values) = &program.values else { failed!() };
+    at!(values.as_slice::<i64>(), step.b as usize..(step.b + step.c) as usize)
 }
 
 /// `step`'s value at every row a batch can have, if it's a constant.
@@ -309,28 +351,39 @@ pub(crate) fn constant(
     Ok(Some(ColumnView::new(context, step.data_type, values, validity)?))
 }
 
-/// Computes each of `program`'s steps for `batch`, returning the last.
-fn run(
+/// Computes `program`'s steps `steps` that `prepared` says it computes,
+/// into `registers`, for a batch of `columns`, of which `selection` keeps
+/// the rows that can fail. Out of line, as filters run it too.
+#[inline(never)]
+pub(crate) fn run(
     context: &mut Context,
     program: &ExprProgram,
     prepared: &mut [Prepared],
     registers: &mut [Option<ColumnView>],
-    batch: &RowBatch,
-) -> Result<ColumnView, Error> {
-    let rows = batch.row_count();
-    for (i, step) in program.steps.iter().enumerate() {
+    columns: &[ColumnView],
+    selection: &Selection,
+    steps: core::ops::Range<usize>,
+) -> Result<(), Error> {
+    let rows = selection.rows();
+    for i in steps {
+        let step = at!(program.steps, i);
+        if !at!(prepared, i).computes {
+            continue;
+        }
         let value = match step.op {
             ExprOp::Column => {
-                let mut column = batch.column(step.a).clone();
+                let mut column = at!(columns, step.a as usize).clone();
                 check!(column.data_type() == step.data_type);
                 column.make_in(context, Forms::FLAT)?;
                 column
             }
             ExprOp::Constant | ExprOp::Null => {
-                let Prepared::Constant(constant) = at!(prepared, i) else { failed!() };
+                let Some(constant) = &at!(prepared, i).constant else { failed!() };
                 constant.slice(0, rows)
             }
-            ExprOp::In | ExprOp::Like => test(context, at_mut!(prepared, i), step, registers)?,
+            ExprOp::In | ExprOp::Like => {
+                test(context, program, at_mut!(prepared, i), step, registers)?
+            }
             ExprOp::ToDouble | ExprOp::Key => {
                 let a = register(registers, step.a);
                 let mut values = context.values_buffer(rows as usize * 8)?;
@@ -350,7 +403,7 @@ fn run(
                 ColumnView::new(context, step.data_type, values, validity)?
             }
             ExprOp::Add | ExprOp::Sub | ExprOp::Mul | ExprOp::Div | ExprOp::Mod => {
-                arithmetic(context, step, registers, batch.selection())?
+                arithmetic(context, step, registers, selection)?
             }
             ExprOp::Eq | ExprOp::Ne | ExprOp::Lt | ExprOp::Le | ExprOp::Gt | ExprOp::Ge => {
                 compare(context, step, registers)?
@@ -374,12 +427,7 @@ fn run(
         };
         *at_mut!(registers, i) = Some(value);
     }
-    let Some(Some(result)) =
-        registers.get_mut(program.steps.len().wrapping_sub(1)).map(Option::take)
-    else {
-        failed!()
-    };
-    Ok(result)
+    Ok(())
 }
 
 /// How many arguments a call holds in place: more than most functions take.
@@ -565,26 +613,22 @@ fn null_test(
 }
 
 /// Whether `step`'s test, `IN` or `LIKE`, is true of its operand at every
-/// row, as 0 or 1: null where the operand is. Tested as a filter tests it,
-/// by its predicate.
+/// row, as 0 or 1: null where the operand is. Tested as a filter tests it.
 #[inline(never)]
 fn test(
     context: &mut Context,
-    test: &mut Prepared,
+    program: &ExprProgram,
+    prepared: &mut Prepared,
     step: &ExprStep,
     registers: &[Option<ColumnView>],
 ) -> Result<ColumnView, AllocError> {
-    let Prepared::Test { predicate, sets, entries } = test else { failed!() };
     let a = register(registers, step.a);
     let rows = a.row_count();
+    let mut listed = Selection::all(rows);
+    crate::predicate::test(context, program, prepared, step, a, true, &mut listed)?;
     let mut values = context.values_buffer(rows as usize * 8)?;
     let out = values.as_mut_slice::<i64>();
     out.fill(0);
-    let mut operand = RowBatch::new();
-    operand.reset(rows);
-    operand.push_borrowed(context.env(), [a])?;
-    predicate.select(context.env(), context.literals(), sets, &mut [], entries, &mut operand)?;
-    let listed = operand.selection();
     for i in 0..listed.len() {
         *at_mut!(out, listed.kept().row(i) as usize) = 1;
     }
@@ -893,7 +937,7 @@ pub const EXPR_NODES_MAX: usize = 1 << 16;
 
 /// How many nodes typing an expression holds in place, so typing most needs
 /// only the stack.
-const EXPR_NODES_INLINE: usize = 1 << 8;
+const EXPR_NODES_INLINE: usize = 1 << 5;
 
 /// A scalar expression over the columns of a row, as a plan holds it: column
 /// references, literals, NULL and arithmetic. Its nodes are in its plan's
@@ -1542,6 +1586,38 @@ pub fn type_expr(
     check!(register as usize == steps.len() - 1);
     Ok(ExprProgram { steps, values })
 }
+
+/// The program testing `conjuncts`, of `exprs`, all true, with columns at
+/// their positions in `rows`, and its `IN` lists of `values`: each as a
+/// condition, in order, then `And`s joining them from the right, so a filter
+/// narrows by them in order.
+pub fn type_conjuncts(
+    env: &Env,
+    rows: &OutputProperties,
+    exprs: &Exprs,
+    conjuncts: &[Expr],
+    values: Option<Buffer>,
+) -> Result<ExprProgram, Error> {
+    let mut steps = SmallVec::new(env, 4 * EXPR_NODES_MAX)?;
+    let mut roots = SpillVec::<u32, CONJUNCTS_INLINE>::new(env, EXPR_NODES_MAX);
+    let type_of = |column| rows.type_of(column);
+    for &conjunct in conjuncts {
+        let build = Some((rows, &mut steps));
+        roots.push(type_nodes(env, &type_of, build, exprs.nodes(conjunct), true)?.1)?;
+    }
+    let Some((&last, rest)) = roots.split_last() else { failed!() };
+    let mut root = last;
+    for &conjunct in rest.iter().rev() {
+        steps.push(step(ExprOp::And, DataType::Int64, conjunct, root))?;
+        #[expect(clippy::cast_possible_truncation, reason = "at most `4 * EXPR_NODES_MAX`")]
+        let at = steps.len() as u32 - 1;
+        root = at;
+    }
+    Ok(ExprProgram { steps, values })
+}
+
+/// How many conjuncts typing them holds in place.
+const CONJUNCTS_INLINE: usize = 32;
 
 /// A column a `ComputeOp` adds.
 pub struct ComputeItem {

@@ -9,7 +9,6 @@ use pipit_kernel::context::Context;
 use pipit_kernel::filter::{
     self,
     Comparison::{GreaterEqual, LessEqual},
-    Value,
 };
 use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use pipit_kernel::scannable::{Scannable, Summary};
@@ -135,7 +134,7 @@ impl<'a> Rows<'a> {
                     // `compare` doesn't do.
                     if cutoff.descending || !values.has_nulls() {
                         let by = if cutoff.descending { GreaterEqual } else { LessEqual };
-                        filter::compare(&values, by, Value::Int64(value), batch.selection_mut());
+                        filter::compare(&values, by, value, batch.selection_mut());
                     }
                     Some((c, values))
                 }
@@ -532,8 +531,6 @@ mod tests {
     use std::vec::Vec;
 
     use pipit_kernel::env::Env;
-    use pipit_kernel::filter::{Comparison, Value};
-    use pipit_kernel::predicate::{Leaf, Node, Predicate};
 
     use super::*;
     use crate::Uncompressed;
@@ -718,20 +715,6 @@ mod tests {
         assert_eq!(opened.err(), Some(Error::Unsupported));
     }
 
-    /// `min <= column 0 AND column 0 <= max`.
-    fn between(min: i64, max: i64) -> Predicate {
-        let env = Env::current();
-        let compare = |comparison, value| {
-            Node::Leaf(Leaf::Compare { column: 0, comparison, value: Value::Int64(value) })
-        };
-        let nodes = [
-            compare(Comparison::GreaterEqual, min),
-            compare(Comparison::LessEqual, max),
-            Node::And(0, 1),
-        ];
-        Predicate::new(env, SmallVec::fixed_from(env, nodes.into_iter()).unwrap()).unwrap()
-    }
-
     /// The `id`s `pruned` keeps, as the first column it reads. After each
     /// batch, `after` is given the context and how many rows were read.
     fn kept(pruned: &Pruned<'_>, mut after: impl FnMut(&mut Context, usize)) -> Vec<i64> {
@@ -756,7 +739,7 @@ mod tests {
         // to 4999.
         let ids = |min, max| {
             // Not exact: it only skips.
-            let conditions = [Condition::new(0, &between(min, max))];
+            let conditions = [Condition::between(0, min, max)];
             let pruned = table.pruned(env, &[(0, Forms::FLAT)], &conditions, None, Ok).unwrap();
             pruned.map(|pruned| kept(&pruned, |_, _| {}))
         };
