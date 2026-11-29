@@ -23,7 +23,7 @@ pub(crate) fn canonical(bits: i64) -> i64 {
 /// is above every other number: what filters, comparisons, `IN`, sorts and
 /// extremes order doubles by. `ordered` undoes it, to the canonical double.
 #[inline]
-pub(crate) fn float_key(value: f64) -> i64 {
+pub fn float_key(value: f64) -> i64 {
     ordered(canonical(value.to_bits().cast_signed()))
 }
 

@@ -6,10 +6,11 @@ use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::column::DataType;
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::env::Env;
+use pipit_kernel::filter::float_key;
 use pipit_kernel::names::{Name, Names};
 
 use crate::Error;
-use crate::thrift::{Cursor, STRUCT, Value};
+use crate::thrift::{Cursor, LIST, STRUCT, Value};
 
 /// How values are stored, as Parquet names them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,9 +77,11 @@ pub struct Chunk {
     pub codec: u8,
     /// How many values it has, nulls included.
     pub values: u64,
-    /// The smallest value, for integer columns that record it.
+    /// The smallest value, for integer columns that record it, or for a
+    /// double column, the smallest `float_key`.
     pub min: Option<i64>,
-    /// The largest value, likewise.
+    /// The largest value, likewise, or for a double column that may hold
+    /// NaN, which statistics leave out, `i64::MAX`.
     pub max: Option<i64>,
     /// How many of its values are null, if recorded.
     pub nulls: Option<u64>,
@@ -95,6 +98,8 @@ pub struct ParquetFile {
     group_rows: SmallVec<u64>,
     /// Row group by row group, a chunk for each column.
     chunks: SmallVec<Chunk>,
+    /// Whether its doubles' statistics are ordered as their keys are.
+    ordered: bool,
 }
 
 /// The magic bytes at the start and end of every Parquet file.
@@ -129,6 +134,10 @@ impl ParquetFile {
         self.group_rows.len()
     }
 
+    pub fn ordered(&self) -> bool {
+        self.ordered
+    }
+
     pub fn group_rows(&self, group: usize) -> u64 {
         *at!(self.group_rows, group)
     }
@@ -155,7 +164,7 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
     let mut c = Cursor::new(footer);
     // `FileMetaData`: its schema, then its row groups, each read where it
     // is, so no byte is passed over more than once. What comes after them
-    // isn't read at all.
+    // is read only for its column orders.
     let mut last = 0;
     loop {
         match c.field(&mut last)?? {
@@ -208,7 +217,35 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
             return Some(Err(Error::OutOfMemory));
         }
     }
-    Some(Ok(ParquetFile { names, columns, group_rows, chunks }))
+    let ordered = ordered(c, last, kept.len()) == Some(true);
+    Some(Ok(ParquetFile { names, columns, group_rows, chunks, ordered }))
+}
+
+/// Whether the rest of the `FileMetaData` at `c`, after field `last`, says
+/// in field 7, a `ColumnOrder` for each of its `leaves`, that every column's
+/// statistics are in its type's order or IEEE 754's total order: Parquet
+/// leaves what a double's mean in another, or none, undefined. Those two
+/// differ only on -0, whose key is 0's, and NaN, which bounds leave out.
+fn ordered(mut c: Cursor<'_>, mut last: i16, leaves: usize) -> Option<bool> {
+    while let Some((id, kind)) = c.field(&mut last)? {
+        if (id, kind) != (7, LIST) {
+            c.skip(kind)?;
+            continue;
+        }
+        if c.list()?.1 != leaves {
+            return Some(false);
+        }
+        // A union, of `TypeDefinedOrder` and `IEEE754TotalOrder` so far.
+        let mut order = [Value::Missing; 2];
+        for _ in 0..leaves {
+            c.fields(&[1, 2], &mut order)?;
+            if order == [Value::Missing; 2] {
+                return Some(false);
+            }
+        }
+        return Some(true);
+    }
+    Some(false)
 }
 
 /// Reads the schema at `c` into `names` and `columns`, and whether each of
@@ -332,17 +369,22 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
                 // `Statistics`: the current max and min are fields 5 and 6,
                 // ordered as the column's values are. 1 and 2 are older and
                 // always ordered as signed, so are only right for signed
-                // integers. 3 counts nulls. 7 and 8 say whether max and min
-                // are exact: writers don't truncate integers, so they are
-                // unless they say not.
-                let mut stats = [Value::Missing; 7];
-                c.fields(&[5, 6, 1, 2, 3, 7, 8], &mut stats)?;
+                // integers. 3 counts nulls, and 9 NaNs. 7 and 8 say whether
+                // max and min are exact: writers don't truncate integers, so
+                // they are unless they say not.
+                let mut stats = [Value::Missing; 8];
+                c.fields(&[5, 6, 1, 2, 3, 7, 8, 9], &mut stats)?;
                 nulls = unsigned(stats[4].int());
+                let nan = stats[7].int() != Some(0);
                 exact = stats[5].int() != Some(0) && stats[6].int() != Some(0);
                 let integer = |value: Value<'_>| integer(value.bytes()?, column);
+                let double = |value: Value<'_>| double(value.bytes()?, column);
                 let signed = column.logical == Logical::Plain;
-                max = integer(stats[0]).or_else(|| integer(stats[2]).filter(|_| signed));
-                min = integer(stats[1]).or_else(|| integer(stats[3]).filter(|_| signed));
+                let top = |max| if nan { i64::MAX } else { max };
+                max = integer(stats[0]).or_else(|| double(stats[0]).map(top));
+                max = max.or_else(|| integer(stats[2]).filter(|_| signed));
+                min = integer(stats[1]).or_else(|| double(stats[1]));
+                min = min.or_else(|| integer(stats[3]).filter(|_| signed));
                 continue;
             }
             _ => {
@@ -364,6 +406,19 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
         nulls,
         exact,
     })
+}
+
+/// A statistic of `column`, a double column, as its `float_key`, unless it's
+/// NaN, which Parquet's spec says to ignore.
+#[inline(never)]
+fn double(bytes: &[u8], column: Column) -> Option<i64> {
+    column.data_type().filter(|&data_type| data_type == DataType::Float64)?;
+    let value = match column.physical {
+        Physical::Double => f64::from_le_bytes(bytes.try_into().ok()?),
+        Physical::Float => f64::from(f32::from_le_bytes(bytes.try_into().ok()?)),
+        _ => return None,
+    };
+    (!value.is_nan()).then(|| float_key(value))
 }
 
 /// A statistic of `column`, an integer column it can read, as its value.
@@ -425,8 +480,11 @@ mod tests {
             ids,
             [(Some(0), Some(2047)), (Some(2048), Some(4095)), (Some(4096), Some(4999))]
         );
-        // Only integer columns' statistics are kept.
-        assert_eq!((file.chunk(0, 1).min, file.chunk(0, 2).max), (None, None));
+        // A double's are its keys, with no upper bound as it doesn't count
+        // NaNs, and strings' aren't kept.
+        let half = (file.chunk(0, 1).min, file.chunk(0, 1).max);
+        assert_eq!(half, (Some(float_key(0.0)), Some(i64::MAX)));
+        assert_eq!(file.chunk(0, 2).max, None);
         assert_eq!((file.chunk(0, 0).start, file.chunk(1, 0).start), (4, 54277));
     }
 

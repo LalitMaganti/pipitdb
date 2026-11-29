@@ -433,4 +433,31 @@ mod tests {
         let query = "FROM t |> WHERE id > 10 |> ORDER BY quarter, id |> SELECT name |> LIMIT 3";
         assert_eq!(plan_and_run(catalog, query), 3);
     }
+
+    /// A double `x` holding NaN, -0 and 0, written by DuckDB and by Arrow.
+    static DOUBLES: &[u8] = include_bytes!("../../parquet/tests/data/doubles.parquet");
+    static DOUBLES_ARROW: &[u8] = include_bytes!("../../parquet/tests/data/doubles_arrow.parquet");
+
+    /// Row groups skipped by their statistics lose no rows: NaN is above
+    /// every number, and -0 is 0. DuckDB gets 3074 for `x > 2.5`: it skips
+    /// Arrow's group of 2 and NaN, whose max is 2.
+    #[test]
+    #[cfg_attr(miri, ignore = "leaks its table, as `plan_and_run` takes a `'static` catalog")]
+    fn finds_doubles_in_row_groups_their_statistics_keep() {
+        let sources: &'static [&dyn ByteSource] =
+            Box::leak(Box::new([&DOUBLES as &dyn ByteSource, &DOUBLES_ARROW]));
+        let table = ParquetTable::open(env(), &Uncompressed, sources).unwrap();
+        let catalog = Box::leak(Box::new(Lazy(DynScannable::new(env(), table).unwrap())));
+        let count = |condition| plan_and_run(catalog, &format!("FROM t |> WHERE {condition}"));
+        assert_eq!(count("x > 2.5"), 3075);
+        assert_eq!(count("x = -0.0"), 2050);
+        assert_eq!(count("x < 0"), 1025);
+        assert_eq!(count("x >= -0.5 AND x <= 1"), 3075);
+        assert_eq!(count("x > 1.5 AND x < 2.5"), 1025);
+        assert_eq!(count("x IN (0.0, 3.0)"), 4100);
+        assert_eq!(count("x IN (2, 3)"), 3075);
+        // Long enough to be kept in a set.
+        let long: Vec<String> = (3..30).map(|i| format!("{i}.0")).collect();
+        assert_eq!(count(&format!("x IN (-0.0, {})", long.join(", "))), 4100);
+    }
 }

@@ -4,7 +4,7 @@
 use crate::column::{Bounds, DataType};
 use crate::context::Context;
 use crate::expression::{ExprOp, ExprStep};
-use crate::filter::Range;
+use crate::filter::{Range, float_key};
 
 /// The most conditions a scan has.
 pub const CONDITIONS_MAX: usize = 1 << 16;
@@ -15,7 +15,7 @@ pub const CONDITIONS_MAX: usize = 1 << 16;
 pub struct Condition {
     /// Which of the scannable's columns.
     column: u32,
-    /// The values it keeps that aren't null.
+    /// The values it keeps that aren't null, a double's by its `float_key`.
     values: Values,
     /// Whether it keeps nulls, as `IS NULL` does.
     nulls: bool,
@@ -45,8 +45,9 @@ impl Condition {
         self.column
     }
 
-    /// Whether one of `rows` rows, whose values are within `bounds` and of
-    /// which `nulls` are null, each if known, could be kept.
+    /// Whether one of `rows` rows, whose values, or doubles' `float_key`s,
+    /// are within `bounds` and of which `nulls` are null, each if known,
+    /// could be kept.
     pub fn may_keep(&self, bounds: Option<Bounds>, nulls: Option<u64>, rows: u64) -> bool {
         let values = match bounds {
             Some(bounds) => self.values.and(Values::Range(Range::between(bounds.min, bounds.max))),
@@ -157,9 +158,10 @@ impl Values {
 
 /// What node `node` of a plan's `nodes`, of a column of type `data_type`,
 /// keeps: the values that aren't null it's true for, and what it is for a
-/// null, in SQL's three-valued logic, `None` for null. An `IN` list's
-/// integers are in `listed`; it keeps no more than those from its least to
-/// its greatest. `None` if it can't tell, such as for what's computed.
+/// null, in SQL's three-valued logic, `None` for null: a double's by its
+/// `float_key`, as filters compare it. An `IN` list's values are in
+/// `listed`; it keeps no more than those from its least to its greatest.
+/// `None` if it can't tell, such as for what's computed.
 fn kept(
     nodes: &[ExprStep],
     data_type: DataType,
@@ -169,7 +171,14 @@ fn kept(
     let kept = |node| kept(nodes, data_type, listed, node);
     let step = at!(nodes, node as usize);
     let op = |i: u32| at!(nodes, i as usize).op;
-    let integers = data_type == DataType::Int64;
+    // Whether a filter compares a number of type `of` with the column.
+    let compared = |of| {
+        matches!(
+            (data_type, of),
+            (DataType::Int64, DataType::Int64)
+                | (DataType::Float64, DataType::Int64 | DataType::Float64)
+        )
+    };
     Some(match step.op {
         ExprOp::And => and(kept(step.a)?, kept(step.b)?),
         // Not both false.
@@ -181,10 +190,14 @@ fn kept(
             let null = (Values::None, Some(true));
             if step.op == ExprOp::IsNull { null } else { not(null) }
         }
-        ExprOp::In if op(step.a) == ExprOp::Column && integers && step.data_type == data_type => {
+        ExprOp::In if op(step.a) == ExprOp::Column && compared(step.data_type) => {
             let list = at!(listed, step.b as usize..(step.b + step.c) as usize);
-            let (lo, hi) =
-                list.iter().fold((i64::MAX, i64::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            // A list of doubles is of their keys already.
+            let doubles = step.data_type == DataType::Float64;
+            let (lo, hi) = list.iter().fold((i64::MAX, i64::MIN), |(lo, hi), &v| {
+                let v = if doubles { v } else { key(data_type, DataType::Int64, v, 0.0) };
+                (lo.min(v), hi.max(v))
+            });
             let values =
                 if lo <= hi { Values::Within(Range::between(lo, hi)) } else { Values::None };
             (values, None)
@@ -199,14 +212,25 @@ fn kept(
                 _ => return None,
             };
             let constant = at!(nodes, constant as usize);
-            // An integer range only of integers: a double's bits aren't ordered.
-            if !integers || constant.data_type != DataType::Int64 {
+            if !compared(constant.data_type) {
                 return Some((Values::Ranges, None));
             }
-            let range = Range::of(comparison, constant.int_value);
+            let key = key(data_type, constant.data_type, constant.int_value, constant.double_value);
+            let range = Range::of(comparison, key);
             (range.map_or(Values::None, Values::Range), None)
         }
     })
+}
+
+/// What a filter compares a column of type `data_type` by, for a number of
+/// type `of`, `int` or `double`: its value, or a double's `float_key`.
+/// Integers met with a double are widened.
+fn key(data_type: DataType, of: DataType, int: i64, double: f64) -> i64 {
+    #[expect(clippy::cast_precision_loss, reason = "as filters widen it")]
+    match data_type {
+        DataType::Int64 => int,
+        _ => float_key(if of == DataType::Int64 { int as f64 } else { double }),
+    }
 }
 
 /// What `a AND b` keeps, given what each does.
@@ -334,9 +358,9 @@ mod tests {
     }
 
     /// What's computed says nothing: `a / 0 IS NULL` is true where `a`
-    /// isn't null. Nor do a double's bits, which aren't ordered as it is.
+    /// isn't null.
     #[test]
-    fn says_nothing_of_what_it_cant_tell() {
+    fn says_nothing_of_what_is_computed() {
         let step = |op, a, b, value| ExprStep::new(op, a, b, value);
         let divided = [
             step(ExprOp::Column, 0, 0, 0),
@@ -345,17 +369,29 @@ mod tests {
             step(ExprOp::IsNull, 2, 0, 0),
         ];
         assert!(Condition::new(0, DataType::Int64, &divided, 3, &[]).is_none());
+    }
+
+    /// A double is kept by its key, as filters compare it, where -0 is 0 and
+    /// NaN is above every number. An integer it's compared with is widened.
+    #[test]
+    fn keeps_doubles_by_their_keys() {
+        let keys = |min: f64, max: f64| Some(Bounds { min: float_key(min), max: float_key(max) });
         let greater = [
-            step(ExprOp::Column, 0, 0, 0),
-            step(ExprOp::Constant, 0, 0, 2),
-            step(ExprOp::Gt, 0, 1, 0),
+            ExprStep::new(ExprOp::Column, 0, 0, 0),
+            ExprStep::new(ExprOp::Constant, 0, 0, 2),
+            ExprStep::new(ExprOp::Gt, 0, 1, 0),
         ];
-        let double = Condition::new(0, DataType::Float64, &greater, 2, &[]).unwrap();
-        // Bounds of a double column are its bits: -1.0's are below 2's.
-        let bits = (-1.0_f64).to_bits().cast_signed();
-        assert!(double.may_keep(Some(Bounds { min: bits, max: bits }), None, 10));
-        let integer = Condition::new(0, DataType::Int64, &greater, 2, &[]).unwrap();
-        assert!(!integer.may_keep(Some(Bounds { min: 0, max: 2 }), None, 10));
+        let above_2 = Condition::new(0, DataType::Float64, &greater, 2, &[]).unwrap();
+        assert!(!above_2.may_keep(keys(-1.0, 2.0), None, 10));
+        assert!(above_2.may_keep(keys(f64::NAN, f64::NAN), None, 10));
+        let mut in_list = ExprStep::new(ExprOp::In, 0, 0, 0);
+        (in_list.c, in_list.data_type) = (2, DataType::Float64);
+        let nodes = [ExprStep::new(ExprOp::Column, 0, 0, 0), in_list];
+        let listed = [float_key(0.5), float_key(-0.0)];
+        let listed = Condition::new(0, DataType::Float64, &nodes, 1, &listed).unwrap();
+        assert!(listed.may_keep(keys(0.0, 0.0), None, 10));
+        assert!(!listed.may_keep(keys(1.0, f64::NAN), None, 10));
+        assert!(!listed.may_keep(keys(-1.0, -0.5), None, 10));
     }
 
     #[test]
