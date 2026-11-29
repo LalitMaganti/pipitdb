@@ -491,10 +491,11 @@ impl<'a> Scannable for ParquetTable<'a> {
     /// From the footers: the rows' count, and a column's least and greatest
     /// values, if every row group's statistics hold them exactly.
     fn summary(&self, column: Option<u32>) -> Option<Summary> {
-        let (mut rows, mut bounds) = (0, None::<Bounds>);
+        let (mut rows, mut bounds) = (0_i64, None::<Bounds>);
         for file in self.files.iter() {
             for group in 0..file.footer.row_groups() {
-                rows += i64::try_from(file.footer.group_rows(group)).ok()?;
+                // A damaged footer's counts can overflow: then they're unknown.
+                rows = rows.checked_add(i64::try_from(file.footer.group_rows(group)).ok()?)?;
                 let Some(c) = column else { continue };
                 let chunk = file.footer.chunk(group, c as usize);
                 if !chunk.exact || chunk.min.is_none() || chunk.max.is_none() {
@@ -658,6 +659,29 @@ mod tests {
 
     /// Ten decimals, stored as 32-bit integers.
     const DECIMAL: &[u8] = include_bytes!("../tests/data/decimal.parquet");
+
+    /// Found by fuzzing: a footer damaged anywhere, here with the varint of
+    /// `i64::MAX` written over it at each byte in turn, either fails to open
+    /// or opens with a summary, as the planner asks for, that doesn't
+    /// overflow.
+    #[test]
+    fn summarizes_damaged_footers_without_overflowing() {
+        let env = Env::current();
+        let tail = SMALL.len() - 8;
+        let footer = tail - u32::from_le_bytes(SMALL[tail..tail + 4].try_into().unwrap()) as usize;
+        let most = [0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        for at in footer..tail - most.len() {
+            let mut damaged = SMALL.to_vec();
+            damaged[at..at + most.len()].copy_from_slice(&most);
+            let bytes = damaged.as_slice();
+            let Ok(table) = ParquetTable::open(env, &Uncompressed, &[&bytes, &bytes]) else {
+                continue;
+            };
+            for column in [None, Some(0)] {
+                let _ = table.summary(column);
+            }
+        }
+    }
 
     #[test]
     fn bounds_columns_by_their_row_groups_statistics() {
