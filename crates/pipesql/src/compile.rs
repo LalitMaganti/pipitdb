@@ -1016,6 +1016,15 @@ mod tests {
         assert_eq!(kept("FROM t |> SET a = b, b = a |> SELECT b"), [1.0, 2.0]);
     }
 
+    /// A column of an alias, named in DROP, RENAME and SET as in expressions.
+    #[test]
+    fn takes_an_aliass_column_in_lists() {
+        assert_eq!(kept("FROM t AS x |> DROP x.a |> SELECT b"), [10.0, 20.0]);
+        assert_eq!(kept("FROM t AS x |> RENAME x.a AS z |> SELECT z"), [1.0, 2.0]);
+        assert_eq!(kept("FROM t AS x |> SET x.a = a * 3 |> SELECT a"), [3.0, 6.0]);
+        assert_eq!(error("FROM t AS x |> DROP a |> SET x.a = 1"), (ErrorCode::UnknownColumn, 29));
+    }
+
     /// `TRUE` and `FALSE` are 1 and 0, as comparisons make them.
     #[test]
     fn takes_true_and_false() {
