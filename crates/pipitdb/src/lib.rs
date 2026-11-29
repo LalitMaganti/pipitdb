@@ -224,6 +224,28 @@ mod tests {
         assert_eq!(output.unwrap().rows, [[Value::Int64(9)]]);
     }
 
+    /// A table's name, or its alias, can be quoted wherever it's written,
+    /// with any bytes but a quote, dots too, as qualified names' halves.
+    #[test]
+    fn reads_tables_by_quoted_names() {
+        let mut db = database();
+        let id = ColumnView::sequence(&mut Context::new(Env::current(), None), 10, 3).unwrap();
+        let table = Table::new(Env::current(), &[("id", DataType::Int64)], &[&[id]]).unwrap();
+        db.add("my-table.v2", table).unwrap();
+        for query in [
+            r#"FROM "my-table.v2" |> SELECT "my-table.v2".id"#,
+            r#"FROM "my-table.v2" AS "my t" |> SELECT "my t"."id""#,
+            r#"FROM ids |> JOIN "my-table.v2" AS "b b" ON ids.id = "b b".id |> SELECT "b b".id"#,
+        ] {
+            let rows = db.query(query, 1 << 20).unwrap().rows;
+            assert_eq!(
+                rows,
+                [[Value::Int64(10)], [Value::Int64(11)], [Value::Int64(12)]],
+                "{query}"
+            );
+        }
+    }
+
     #[test]
     fn runs_queries() {
         let db = database();

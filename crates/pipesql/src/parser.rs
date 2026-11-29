@@ -576,11 +576,10 @@ impl Parser<'_> {
     /// What `token`, in operand position, does.
     fn prefix(&mut self, token: Token) -> Result<Step, Error> {
         Ok(match token.kind {
-            TokenKind::Integer
-            | TokenKind::Float
-            | TokenKind::String
-            | TokenKind::Star
-            | TokenKind::Quoted => Step::Operand(leaf(token)?),
+            TokenKind::Integer | TokenKind::Float | TokenKind::String | TokenKind::Star => {
+                Step::Operand(leaf(token)?)
+            }
+            TokenKind::Quoted => Step::Operand(self.qualified(token)?),
             TokenKind::Minus => Step::Push(Pending::Unary(Operator::Negate), NEGATE),
             TokenKind::LeftParen => Step::Push(Pending::Parenthesis, 0),
             TokenKind::Identifier => match self.keyword(token) {
@@ -597,13 +596,8 @@ impl Parser<'_> {
                         Step::Push(Pending::Call(name), 0)
                     }
                 }
-                // `t.x`, a column of alias `t`, as one name.
                 Keyword::None if self.current().kind == TokenKind::Dot => {
-                    self.advance()?;
-                    let column = self.name()?;
-                    let len = column.span.start + column.span.len - token.span.start;
-                    let span = Span { start: token.span.start, len };
-                    Step::Operand(leaf(Token { kind: token.kind, span })?)
+                    Step::Operand(self.qualified(token)?)
                 }
                 Keyword::None | Keyword::Is | Keyword::In => Step::Operand(leaf(token)?),
                 Keyword::Null | Keyword::True | Keyword::False => {
@@ -791,13 +785,7 @@ impl Parser<'_> {
             }
             Shared::Column => {
                 let token = self.name()?;
-                let mut span = token.span;
-                if self.current().kind == TokenKind::Dot {
-                    self.advance()?;
-                    let column = self.name()?;
-                    span.len = column.span.start + column.span.len - span.start;
-                }
-                Ok(Node::leaf(Tag::Name, span))
+                self.qualified(token)
             }
             Shared::Source if self.current().kind == TokenKind::LeftParen => self.subquery(),
             Shared::Source => self.shared(Shared::Name),
@@ -829,7 +817,9 @@ impl Parser<'_> {
             let start = current.span.start - u32::from(current.kind == TokenKind::Quoted);
             let expression = self.shared(if aliased { Shared::Expr } else { Shared::Column })?;
             if !self.at_word("as") {
-                if shared == Shared::Written && expression.tag() != Tag::Name {
+                if shared == Shared::Written
+                    && !matches!(expression.tag(), Tag::Name | Tag::Qualified)
+                {
                     let end = self.lexer.previous_end();
                     let written = at!(self.source, start as usize..end as usize);
                     // A string or comment in it can hold any bytes.
@@ -897,6 +887,18 @@ impl Parser<'_> {
     fn at_word(&self, word: &str) -> bool {
         let current = self.current();
         current.kind == TokenKind::Identifier && same_word(self.text(current), word.as_bytes())
+    }
+
+    /// The name `first`, or `first.x`, column `x` of alias `first`, as a
+    /// `Qualified`.
+    fn qualified(&mut self, first: Token) -> Result<Node, Error> {
+        let name = leaf(first)?;
+        if self.current().kind != TokenKind::Dot {
+            return Ok(name);
+        }
+        self.advance()?;
+        let column = leaf(self.name()?)?;
+        Ok(Node::list(Tag::Qualified, 2, self.write(&[name, column])))
     }
 
     /// A name, written plainly or in double quotes.

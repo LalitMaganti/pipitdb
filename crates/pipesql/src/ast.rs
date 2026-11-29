@@ -59,6 +59,9 @@ pub enum Tag {
     /// `first_child`, a `List` of `Named`s, each a `Query` and its name, then
     /// the `Query` that can read them by name.
     With,
+    /// `t.x`, a column of alias `t`: two `Name`s from `first_child`, the
+    /// alias's and the column's, either of which can be quoted.
+    Qualified,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -187,7 +190,7 @@ impl Node {
     }
 
     pub fn tag(self) -> Tag {
-        check!(self.tag <= Tag::With as u8);
+        check!(self.tag <= Tag::Qualified as u8);
         // SAFETY: `Tag` is a `u8` and the value is in range, checked above.
         unsafe { core::mem::transmute::<u8, Tag>(self.tag) }
     }
