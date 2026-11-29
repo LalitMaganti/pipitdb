@@ -15,6 +15,7 @@ use crate::error::Error;
 use crate::flat_hash_map::{FlatHashMap, Key};
 use crate::group_table::{GroupTable, KEYS_MAX};
 use crate::murmur_hash;
+use crate::ordered::canonical;
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::selection::Kept;
 use crate::step::Breaker;
@@ -133,12 +134,15 @@ const SLOT_AHEAD: usize = 16;
 
 /// The values of `input`'s rows that aren't null and that their group, in
 /// `groups`, all 0 if `None`, hadn't had before, adding them to `set`; and
-/// each one's group, and how many there are.
+/// each one's group, and how many there are. If `float`, the values are
+/// doubles' bits, which are made `canonical` first, so -0 is 0 and every NaN
+/// is one value.
 fn first_values(
     context: &mut Context,
     set: &mut FlatHashMap<GroupValue, ()>,
     input: &AggregateInput,
     groups: Option<&[u32]>,
+    float: bool,
 ) -> Result<(Buffer, Buffer, usize), Error> {
     // A set too big for the cache misses it a row, so each row's slot is
     // fetched ahead. `prefetch` does nothing on other targets, so they don't.
@@ -146,7 +150,15 @@ fn first_values(
     let mut values = context.values_buffer(input.rows * 8)?;
     let mut firsts = context.indices_buffer(input.rows * 4)?;
     let (kept_values, kept_groups) = (values.as_mut_slice::<i64>(), firsts.as_mut_slice::<u32>());
-    let all = at!(input.values, ..input.rows);
+    let mut all = at!(input.values, ..input.rows);
+    let mut canonicals = None;
+    if float {
+        let words = canonicals.insert(context.values_buffer(input.rows * 8)?);
+        for (word, &value) in words.as_mut_slice::<i64>().iter_mut().zip(all) {
+            *word = canonical(f64::from_bits(value.cast_unsigned())).to_bits().cast_signed();
+        }
+        all = at!(words.as_slice::<i64>(), ..input.rows);
+    }
     let group_of = |row: usize| groups.map_or(0, |groups| *at!(groups, row));
     let mut kept = 0;
     for (row, &value) in all.iter().enumerate() {
@@ -300,7 +312,8 @@ impl Breaker for HashAggregate {
             if let Some(set) = at_mut!(distinct, a) {
                 // Only the rows with values their group hasn't had, as if the
                 // batch were only those.
-                let (values, firsts, rows) = first_values(context, set, &loaded, numbers)?;
+                let float = call.input_type == DataType::Float64;
+                let (values, firsts, rows) = first_values(context, set, &loaded, numbers, float)?;
                 let kept = at!(values.as_slice::<i64>(), ..rows);
                 let values = AggregateInput { values: kept, valid: None, rows };
                 let firsts = at!(firsts.as_slice::<u32>(), ..rows);
@@ -867,6 +880,29 @@ mod tests {
                 alloc::vec![Some(2), Some(0), None, Some(1), None],
             ]
         );
+    }
+
+    /// `COUNT(DISTINCT x)` of doubles counts -0 as 0, and every NaN as one.
+    #[test]
+    fn counts_distinct_doubles_as_filters_compare_them() {
+        let env = Env::current();
+        let call = AggregateCall {
+            function: Function::Count,
+            column: 1,
+            distinct: true,
+            input_type: DataType::Float64,
+        };
+        let spec = HashAggregateSpec {
+            key_columns: SmallVec::fixed(env, 0).unwrap(),
+            string_keys: 0,
+            nullable_keys: u64::MAX,
+            aggregates: SmallVec::fixed_from(env, [call].into_iter()).unwrap(),
+        };
+        let other_nan = f64::from_bits(f64::NAN.to_bits() | 1);
+        let values = [0.0, -0.0, f64::NAN, other_nan, -f64::NAN, 1.5];
+        let row = |value: f64| (Some(1), Some(value.to_bits().cast_signed()));
+        let rows = Rows { batches: alloc::vec![values.map(row).to_vec()], dropped: Vec::new() };
+        assert_eq!(run(rows, spec).unwrap(), [alloc::vec![Some(3)]]);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::estimate::Estimate;
 use crate::filter::{Comparison, Entries};
 use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
+use crate::ordered::float_key;
 use crate::output_properties::{Column, DeriveContext, OutputProperties};
 use crate::plan::{ColumnId, Op, PlanNode, Scope};
 use crate::predicate::{Leaf, Predicate, Set};
@@ -475,14 +476,26 @@ fn compare(
     let o = values.as_mut_slice::<i64>();
     match a.data_type() {
         DataType::Int64 => compare_numbers(op, a.int64s(), b.int64s(), o),
-        DataType::Float64 => compare_numbers(op, a.float64s(), b.float64s(), o),
+        DataType::Float64 => {
+            // As the integers that order as the doubles do, `float_key`'s.
+            let (mut left, mut right) =
+                (context.values_buffer(rows * 8)?, context.values_buffer(rows * 8)?);
+            let keys = |into: &mut Buffer, from: &[f64]| {
+                for (key, &value) in into.as_mut_slice::<i64>().iter_mut().zip(from) {
+                    *key = float_key(value);
+                }
+            };
+            keys(&mut left, a.float64s());
+            keys(&mut right, b.float64s());
+            compare_numbers(op, left.as_slice(), right.as_slice(), o);
+        }
         DataType::String => compare_strings(op, a, b, o),
     }
     ColumnView::new(context, DataType::Int64, values, validity)
 }
 
 /// `x op y` at every row, as 0 or 1, for `op` `Eq`, `Ne`, `Lt` or `Le`.
-fn compare_numbers<T: PartialOrd + Copy>(op: ExprOp, x: &[T], y: &[T], o: &mut [i64]) {
+fn compare_numbers(op: ExprOp, x: &[i64], y: &[i64], o: &mut [i64]) {
     match op {
         ExprOp::Eq => compare_each(x, y, o, |a, b| a == b),
         ExprOp::Ne => compare_each(x, y, o, |a, b| a != b),
@@ -1790,6 +1803,29 @@ mod tests {
         let (u, zero) = (z.push(ExprOp::ToDouble, float, u, 0), z.double(-0.0));
         z.push(ExprOp::Div, float, u, zero);
         assert_eq!(doubles(run(z, batch(&[column(&U)]))), [None; 5]);
+    }
+
+    /// Doubles compare as filters compare them: NaN equals NaN and is above
+    /// every other number, and -0 is 0.
+    #[test]
+    fn doubles_compare_as_filters_do() {
+        let (float, nan, inf) = (DataType::Float64, f64::NAN, f64::INFINITY);
+        let cases = [
+            (ExprOp::Eq, nan, nan, 1),
+            (ExprOp::Lt, inf, nan, 1),
+            (ExprOp::Lt, nan, inf, 0),
+            (ExprOp::Eq, -0.0, 0.0, 1),
+            (ExprOp::Lt, -0.0, 0.0, 0),
+        ];
+        for (op, x, y, expected) in cases {
+            let mut b = Builder(StdVec::new());
+            let one = b.push(ExprOp::Column, INT, 0, 0);
+            let (one, x_value) = (b.push(ExprOp::ToDouble, float, one, 0), b.double(x));
+            let x_column = b.push(ExprOp::Mul, float, one, x_value);
+            let y_value = b.double(y);
+            b.push(op, float, x_column, y_value);
+            assert_eq!(run(b, batch(&[column(&[Some(1)])])), [Some(expected)], "{x} {op:?} {y}");
+        }
     }
 
     /// Every row is computed, but only the rows kept can fail, and are

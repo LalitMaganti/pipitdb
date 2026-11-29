@@ -17,7 +17,7 @@ use crate::eight;
 use crate::env::Env;
 use crate::flat_hash_map::{FlatHashMap, Key};
 use crate::murmur_hash;
-use crate::ordered::ordered;
+use crate::ordered::float_key;
 use crate::selection::Selection;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -634,17 +634,6 @@ fn compare_cells<T: Copy>(
     // `cells` are.
     let at = move |row: u16| key(unsafe { cell(cells, row) });
     retain_valid(column, selection, dropped, move |row| range.contains(at(row)));
-}
-
-/// A float's place in the order SQL engines like DuckDB compare floats in:
-/// NaN equals NaN and is above every other number, and -0 equals 0. The
-/// bits of a negative float are flipped so integers order as floats do.
-fn float_key(value: f64) -> i64 {
-    if value.is_nan() {
-        return i64::MAX;
-    }
-    // Adding 0 turns -0 into 0.
-    ordered((value + 0.0).to_bits().cast_signed())
 }
 
 /// As `retain`, but first drops the null rows of `column`, in one loop
