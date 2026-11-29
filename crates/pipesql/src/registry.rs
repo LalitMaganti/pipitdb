@@ -68,6 +68,9 @@ pub enum Shared {
     /// An expression, then maybe `AS` and its name: a `Named` if there is
     /// one.
     Aliased,
+    /// As `Aliased`, but an expression other than a name, without `AS`, is
+    /// named as it's written, as `sum(a + 1)`.
+    Written,
     /// A column's name, `AS`, and a new name for it, as a `Named`.
     Renamed,
     /// A name, `=`, and an expression for it, as a `Named`.

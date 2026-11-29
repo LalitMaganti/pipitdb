@@ -134,6 +134,7 @@ fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
 pub struct Lexer<'a> {
     source: &'a [u8],
     position: u32,
+    previous_end: u32,
 }
 
 impl<'a> Lexer<'a> {
@@ -141,11 +142,12 @@ impl<'a> Lexer<'a> {
         if u32::try_from(source.len()).is_err() {
             return Err(Error::new(ErrorCode::QueryTooLarge, Span { start: 0, len: 1 }));
         }
-        Ok(Lexer { source, position: 0 })
+        Ok(Lexer { source, position: 0, previous_end: 0 })
     }
 
     /// Returns `TokenKind::End` once the source is used up.
     pub fn next_token(&mut self) -> Result<Token, Error> {
+        self.previous_end = self.position;
         self.skip_whitespace_and_comments();
         let start = self.position;
         let Some(byte) = self.peek(0) else {
@@ -176,6 +178,11 @@ impl<'a> Lexer<'a> {
             _ => return Err(self.error(ErrorCode::UnexpectedCharacter, start)),
         };
         Ok(self.token(kind, start))
+    }
+
+    /// Where the token before the one last returned ends, past any quote.
+    pub fn previous_end(&self) -> u32 {
+        self.previous_end
     }
 
     fn token(&self, kind: TokenKind, start: u32) -> Token {

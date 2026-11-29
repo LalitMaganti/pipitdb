@@ -802,7 +802,9 @@ impl Parser<'_> {
             Shared::Source if self.current().kind == TokenKind::LeftParen => self.subquery(),
             Shared::Source => self.shared(Shared::Name),
             Shared::Expr => self.expression(),
-            Shared::Aliased | Shared::Renamed | Shared::Assigned => self.named(shared),
+            Shared::Aliased | Shared::Written | Shared::Renamed | Shared::Assigned => {
+                self.named(shared)
+            }
             Shared::Ordered => {
                 let expression = self.expression()?;
                 let descending = self.at_word("desc");
@@ -822,10 +824,22 @@ impl Parser<'_> {
             self.expect(TokenKind::Equal)?;
             (self.expression()?, name)
         } else {
-            let first = if shared == Shared::Aliased { Shared::Expr } else { Shared::Column };
-            let expression = self.shared(first)?;
+            let aliased = matches!(shared, Shared::Aliased | Shared::Written);
+            let current = self.current();
+            let start = current.span.start - u32::from(current.kind == TokenKind::Quoted);
+            let expression = self.shared(if aliased { Shared::Expr } else { Shared::Column })?;
             if !self.at_word("as") {
-                if shared == Shared::Aliased {
+                if shared == Shared::Written && expression.tag() != Tag::Name {
+                    let end = self.lexer.previous_end();
+                    let written = at!(self.source, start as usize..end as usize);
+                    // A string or comment in it can hold any bytes.
+                    if core::str::from_utf8(written).is_ok() {
+                        let span = Span { start, len: end - start };
+                        let name = leaf(Token { kind: TokenKind::Identifier, span })?;
+                        return Ok(Node::list(Tag::Named, 2, self.write(&[expression, name])));
+                    }
+                }
+                if aliased {
                     return Ok(expression);
                 }
                 return Err(Error::new(ErrorCode::ExpectedAs, self.current().span));
