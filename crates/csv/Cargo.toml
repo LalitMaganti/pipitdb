@@ -1,0 +1,25 @@
+[package]
+name = "pipitdb-csv"
+description = "A CSV reader for pipitdb that sniffs dialect, header and types."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pipit_csv"
+
+[dependencies]
+pipitdb-kernel = { path = "../kernel" }
+
+[dev-dependencies]
+# Tests compare our parser with csv-core's.
+csv-core = { version = "0.1.13", default-features = false }
+# Tests and examples use each thread's `Global`.
+pipitdb-kernel = { path = "../kernel", features = ["std"] }
+pipitdb-file = { path = "../file" }
+pipitdb-pipesql = { path = "../pipesql" }
+
+[lints]
+workspace = true

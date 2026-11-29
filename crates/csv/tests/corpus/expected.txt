@@ -1,0 +1,100 @@
+duckdb/14512.csv: delim=',' quote='"' escape='"' comment=- skip=0 header=true kinds=string,string rows=1
+duckdb/all_quotes.csv: delim=',' quote='"' escape='"' comment=- skip=0 header=true kinds=int,string,string,int rows=5
+duckdb/auto_backslash_escape.csv: delim='|' quote='"' escape='\\' comment=- skip=0 header=false kinds=int,string,string rows=3
+duckdb/auto_date_date_example_2.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=date rows=3
+duckdb/auto_duplicate_header_columns.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,string,string,null,null,null,null,null,null,null,null,null,string rows=2
+duckdb/auto_empty_header.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,string,string rows=2
+duckdb/auto_leading_space_numerics.csv: delim=',' quote='"' escape='"' comment=- skip=0 header=false kinds=int,string,string rows=3
+duckdb/auto_missing_header_col.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,string,string rows=2
+duckdb/auto_multiple_skip_row.csv: delim=',' quote=- escape=- comment=- skip=2 header=true kinds=float,string,date rows=1
+duckdb/auto_no_header.csv: delim=',' quote=- escape=- comment=- skip=0 header=false kinds=float,string,date rows=2
+duckdb/auto_quote_escape.csv: delim='|' quote='"' escape='"' comment=- skip=0 header=false kinds=int,string,string rows=3
+duckdb/auto_semicolon_delim.csv: delim=';' quote=- escape=- comment=- skip=0 header=false kinds=int,string,string rows=3
+duckdb/bad_escape.csv: delim=',' quote='"' escape='\\' comment=- skip=0 header=true kinds=int,string rows=2
+duckdb/blank_line.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int rows=11
+duckdb/bool.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=bool rows=2
+duckdb/comma_decimal_null.csv: delim=',' quote='"' escape='"' comment=- skip=0 header=true kinds=string,string,null,int,string,int,string,null,string,string,string,string,string,string,string,string,string,string,string,string,string,string,int,int,int,int,float,float rows=8
+duckdb/comments_mid_line.csv: delim=';' quote=- escape=- comment='#' skip=0 header=false kinds=int,int rows=2
+duckdb/comments_mid_line_header.csv: delim=';' quote=- escape=- comment='#' skip=0 header=true kinds=int,int rows=2
+duckdb/comments_simple.csv: delim=';' quote=- escape=- comment='#' skip=0 header=true kinds=int,int rows=2
+duckdb/csv_quoted_newline_odd.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string error=Corrupt Some((3, 3, None, TooManyFields { expected: 1, found: 2 }))
+duckdb/custom_date.csv: delim=',' quote='"' escape='"' comment=- skip=0 header=true kinds=int,string rows=2
+duckdb/dates.csv: delim=',' quote='"' escape='"' comment=- skip=0 header=true kinds=string,date rows=1
+duckdb/decimal_separators_decimal_separators.csv: delim=';' quote=- escape=- comment=- skip=0 header=true kinds=string,float rows=5
+duckdb/double_quoted_header.csv: delim=',' quote='"' escape='"' comment=- skip=0 header=true kinds=int,string rows=2
+duckdb/empty.csv: error=Empty
+duckdb/empty_first_line.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string rows=2
+duckdb/encodings_latin1.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string,int error=Corrupt Some((2, 2, Some(0), NotUtf8))
+duckdb/error.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string,string error=Corrupt Some((3, 3, None, TooManyFields { expected: 2, found: 3 }))
+duckdb/evil_nullpadding.csv: delim=';' quote='"' escape='"' comment=- skip=0 header=true kinds=string,string rows=2
+duckdb/extra_delimiters.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,int,int error=Corrupt Some((4, 4, None, TooManyFields { expected: 3, found: 5 }))
+duckdb/header_left_space.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int rows=3
+duckdb/header_only.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=null rows=0
+duckdb/headers_all_varchar.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string rows=1
+duckdb/headers_borked_type.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string rows=2
+duckdb/headers_integer.csv: delim=',' quote=- escape=- comment=- skip=0 header=false kinds=int rows=1
+duckdb/headers_single_line.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=null,null rows=0
+duckdb/inconsistencies_inconsistent_columns_3.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,int,int,int rows=5
+duckdb/issue2471.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string,int rows=2300
+duckdb/leading_zeros.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string,int,int,int,int,int,int,int rows=6
+duckdb/lineitem-carriage.csv: delim='|' quote=- escape=- comment=- skip=0 header=true kinds=int,int,int,int,int,float,float,float,string,string,date,date,date,string,string,string rows=10
+duckdb/locations_header_trailing_comma.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,string,int,int rows=1
+duckdb/locations_row_trailing_comma.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,string,int,int,string rows=1
+duckdb/lone_cr_header.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,int rows=1
+duckdb/mixed_dates.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,string rows=5
+duckdb/mixed_decimal.csv: delim=';' quote=- escape=- comment=- skip=0 header=true kinds=int,string rows=5
+duckdb/mixed_new_line.csv: delim=',' quote=- escape=- comment=- skip=0 header=false kinds=int,int,int rows=3
+duckdb/multi_quote.csv: delim=',' quote='"' escape='"' comment=- skip=0 header=true kinds=date,string rows=7
+duckdb/no_quote.csv: delim='|' quote=- escape=- comment=- skip=0 header=true kinds=string,string rows=3
+duckdb/null_multiple_nulls.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string,string,string rows=3
+duckdb/null_string.csv: delim=',' quote='"' escape='"' comment=- skip=0 header=true kinds=string,string rows=2
+duckdb/nullpadding.csv: delim=',' quote=- escape=- comment=- skip=0 header=false kinds=int,int,int,int,int error=Corrupt Some((1, 1, None, TooFewFields { expected: 5, found: 3 }))
+duckdb/one_r_two.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string rows=1
+duckdb/people.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string,string rows=4
+duckdb/phonenumbers.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=float rows=3
+duckdb/pipe_delim.csv: delim='|' quote=- escape=- comment=- skip=0 header=true kinds=int,int,int,int rows=1
+duckdb/quoted_newline.csv: delim=',' quote='"' escape='"' comment=- skip=0 header=true kinds=string rows=1
+duckdb/real_ontime_sample.csv: delim=',' quote='"' escape='"' comment=- skip=0 header=true kinds=int,int,int,int,int,date,string,int,string,null,int,int,int,int,string,string,string,int,string,int,int,int,int,string,string,string,string,string,int,string,string,float,float,float,int,string,null,null,null,null,int,int,float,float,float,int,string,float,null,float,float,float,null,float,float,int,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null rows=9
+duckdb/real_web_page.csv: delim='|' quote=- escape=- comment=- skip=0 header=false kinds=int,string,date,date,int,int,string,int,string,string,int,int,int,int rows=60
+duckdb/single_quote.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string rows=1
+duckdb/skip_header.csv: delim=',' quote='"' escape='"' comment=- skip=0 header=true kinds=int,int,int rows=3
+duckdb/small_bad.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string,string rows=3
+duckdb/thijs_unquoted.csv: delim='|' quote='"' escape='"' comment=- skip=0 header=false kinds=string,null,int rows=4
+duckdb/thousands_separator_simple.csv: delim=',' quote=- escape=- comment=- skip=0 header=false kinds=float,string error=Corrupt Some((3, 3, None, TooManyFields { expected: 2, found: 3 }))
+duckdb/timestamp.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string rows=1
+duckdb/timestamp_timezone.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string,string rows=8
+duckdb/unguessed_delimiters.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string rows=2
+duckdb/weather.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=date,int,int,float,string,string,string rows=366
+duckdb/wrongtype.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string,string rows=22
+hand/backslash_escape.csv: delim=',' quote='"' escape='\\' comment=- skip=0 header=true kinds=int,string rows=4
+hand/bom_utf8.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string,int rows=3
+hand/comments.csv: delim=',' quote=- escape=- comment='#' skip=0 header=true kinds=int,string,float rows=3
+hand/cr_only.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,string,float rows=20
+hand/crlf.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,string,float rows=20
+hand/dup_empty_names.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,int,int,int rows=2
+hand/empty.csv: error=Empty
+hand/excel_empty_trailing_cols.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string,int,float rows=3
+hand/excel_sep_hint.csv: delim=';' quote=- escape=- comment=- skip=1 header=true kinds=string,int,string rows=3
+hand/header_only.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=null,null,null rows=0
+hand/inner_quotes.csv: delim=',' quote='"' escape='"' comment=- skip=0 header=true kinds=string,string,int rows=3
+hand/latin1.csv: error=NotUtf8 { column: 2 }
+hand/leading_zeros.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string,string,int rows=4
+hand/lf.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,string,float rows=20
+hand/mixed_endings.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,string,float rows=20
+hand/null_spellings.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,string,string rows=40
+hand/numeric_header.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string,int,int,int rows=3
+hand/one_column.csv: delim=',' quote=- escape=- comment=- skip=1 header=true kinds=string,string rows=2
+hand/pipes.csv: delim='|' quote=- escape=- comment=- skip=0 header=true kinds=int,string,float rows=3
+hand/preamble.csv: delim=',' quote=- escape=- comment=- skip=2 header=true kinds=string,int,int rows=3
+hand/quoted_newlines.csv: delim=',' quote='"' escape='"' comment=- skip=0 header=true kinds=int,string,float rows=6
+hand/ragged_rows.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,int,int,int error=Corrupt Some((3, 3, None, TooFewFields { expected: 4, found: 2 }))
+hand/semicolon_decimal_comma.csv: delim=';' quote=- escape=- comment=- skip=0 header=true kinds=string,string,int,string rows=4
+hand/spaces_after_delim.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,string,float rows=3
+hand/tabs.tsv: delim='\t' quote=- escape=- comment=- skip=0 header=true kinds=int,string,float rows=3
+hand/temporal_bool.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=bool,date,string,string,date rows=3
+hand/text_no_header.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string,string rows=3
+hand/text_with_header.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=string,string rows=4
+hand/trailing_delimiter.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,string,float rows=3
+hand/unterminated_quote.csv: delim=',' quote='"' escape='"' comment=- skip=0 header=true kinds=int,string error=Corrupt Some((3, 3, None, Unterminated))
+made/long_line.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,string rows=2
+made/wide_1000.csv: delim=',' quote=- escape=- comment=- skip=0 header=true kinds=int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int,int rows=2

@@ -98,6 +98,13 @@ fn run(env: &Env, files: &[TableFile], query: &[u8]) -> Option<u64> {
         sources.push(bytes).ok()?;
     }
     for source in sources.iter() {
+        #[cfg(feature = "csv")]
+        if !source.starts_with(b"PAR1") {
+            let options = pipit_csv::Options::default();
+            let table = pipit_csv::CsvTable::open(env, &[source], &options).ok()?;
+            tables.tables.push(DynScannable::new(env, table).ok()?).ok()?;
+            continue;
+        }
         let table = ParquetTable::open(env, &Uncompressed, &[source]).ok()?;
         tables.tables.push(DynScannable::new(env, table).ok()?).ok()?;
     }
