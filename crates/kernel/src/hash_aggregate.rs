@@ -222,18 +222,21 @@ struct Flat<'b, 'r> {
 }
 
 impl<'b, 'r> Flat<'b, 'r> {
+    /// The first `keys` of `read` are keys: a string one can be a constant,
+    /// as the group table interns it once a batch.
     fn new(
         context: &mut Context,
         batch: &'b RowBatch<'r>,
         read: impl Iterator<Item = u32>,
+        keys: usize,
     ) -> Result<Flat<'b, 'r>, Error> {
         let mut flat = Flat { batch, copies: SmallVec::new(context.env(), SMALL_VEC_MAX)? };
-        for position in read {
+        for (i, position) in read.enumerate() {
             let column = batch.column(position);
-            let forms = if column.data_type() == DataType::String {
-                Forms::FLAT | Forms::DICTIONARY
-            } else {
-                Forms::FLAT
+            let forms = match column.data_type() {
+                DataType::String if i < keys => Forms::FLAT | Forms::DICTIONARY | Forms::CONSTANT,
+                DataType::String => Forms::FLAT | Forms::DICTIONARY,
+                _ => Forms::FLAT,
             };
             if !column.is_in(forms) && flat.copy(position).is_none() {
                 let mut copy = column.clone();
@@ -305,7 +308,7 @@ impl Breaker for HashAggregate {
         if rows == 0 {
             return Ok(());
         }
-        let input = Flat::new(context, input, self.read())?;
+        let input = Flat::new(context, input, self.read(), self.spec.key_columns.len())?;
         // Find each row's group. Groups are numbered in the order first seen,
         // so a row starts a new group when its number equals the group count.
         // With no keys, every row is in the one group.

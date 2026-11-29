@@ -127,10 +127,15 @@ impl<'c> Op<'c> for AggregateOp {
         }
     }
 
-    /// Its keys in dictionaries too: a string key's entries are each
-    /// interned once, rather than each row's. Only strings come in them.
+    /// Its keys in dictionaries and constants too: a string key's entries
+    /// are each interned once, rather than each row's. Only strings come in
+    /// them; other keys are made flat.
     fn accepts(&self, _: &Exprs, column: ColumnId) -> Forms {
-        if self.keys.contains(&column) { Forms::FLAT | Forms::DICTIONARY } else { Forms::FLAT }
+        if self.keys.contains(&column) {
+            Forms::FLAT | Forms::DICTIONARY | Forms::CONSTANT
+        } else {
+            Forms::FLAT
+        }
     }
 
     /// False for every column: what comes out is one row per group, and any
