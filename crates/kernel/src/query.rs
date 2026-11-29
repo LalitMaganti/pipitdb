@@ -19,6 +19,7 @@ use crate::expression::{
 };
 use crate::function::DynFunction;
 use crate::names::{Name, Names};
+use crate::ordered::float_key;
 pub use crate::plan::PLAN_NODES_MAX;
 use crate::plan::{CHILDREN_MAX, ColumnId, DynOp, LogicalPlan, PlanNodeId, Scope, has};
 
@@ -376,16 +377,38 @@ impl<'e> Builder<'e> {
     ///
     /// [`Error::WrongType`] if the list has integers, and
     /// [`Error::TooLarge`] if the plan has the most values it can.
+    pub fn list_double(&mut self, list: &mut InList, value: f64) -> Result<(), Error> {
+        self.list(list, float_key(value), DataType::Float64)
+    }
+
     pub fn list_string(&mut self, list: &mut InList, value: &[u8]) -> Result<(), Error> {
         let id = self.plan.add_literal(self.env, value)?;
         self.list(list, i64::from(id.raw_id()), DataType::String)
     }
 
     /// Adds `value`, of type `data_type`, to `list`.
+    /// Lists `value`, of `data_type`. Integers listed with doubles are
+    /// widened, as a comparison widens them: an error if one isn't exact.
     fn list(&mut self, list: &mut InList, value: i64, data_type: DataType) -> Result<(), Error> {
-        if list.data_type.is_some_and(|listed| listed != data_type) {
-            return Err(Error::WrongType(TypeError::Kinds));
-        }
+        let key = |value: i64| {
+            #[expect(clippy::cast_precision_loss, reason = "checked to be exact")]
+            let double = value as f64;
+            let exact = value.unsigned_abs() >> f64::MANTISSA_DIGITS == 0;
+            exact.then(|| float_key(double)).ok_or(Error::WrongType(TypeError::Inexact))
+        };
+        let (value, data_type) = match (list.data_type, data_type) {
+            (Some(DataType::Float64), DataType::Int64) => (key(value)?, DataType::Float64),
+            (Some(DataType::Int64), DataType::Float64) => {
+                for listed in self.plan.exprs.values_from(list.start) {
+                    *listed = key(*listed)?;
+                }
+                (value, data_type)
+            }
+            (Some(listed), _) if listed != data_type => {
+                return Err(Error::WrongType(TypeError::Kinds));
+            }
+            _ => (value, data_type),
+        };
         if self.plan.exprs.values().len() == PLAN_EXPR_VALUES_MAX {
             return Err(Error::TooLarge);
         }

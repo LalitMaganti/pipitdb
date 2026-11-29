@@ -894,6 +894,11 @@ mod tests {
         assert_eq!(kept("FROM t |> SELECT 0.1 + 0.2 AS x |> LIMIT 1"), [0.1 + 0.2]);
         let precise = "FROM t |> SELECT 0.12345678901234567 AS x";
         assert_eq!(error(precise), (ErrorCode::Unsupported, 17));
+        // A list of decimals, and of integers with them, is of doubles.
+        assert_eq!(kept("FROM t |> WHERE f IN (2.5, 7) |> SELECT f"), [2.5]);
+        assert_eq!(kept("FROM t |> WHERE a IN (2.0, 0.5) |> SELECT a"), [2.0]);
+        assert_eq!(kept("FROM t |> WHERE f * -1 IN (-0.5, 1) |> SELECT f"), [0.5]);
+        assert_eq!(kept("FROM t |> WHERE NOT f IN (2.5, 3.5) |> SELECT f"), [0.5]);
         // A double is true unless it's 0, as an integer is.
         assert_eq!(kept("FROM t |> WHERE f * 2 - 1 |> SELECT f"), [2.5]);
         assert_eq!(kept("FROM t |> WHERE NOT f * 2 - 1 |> SELECT f"), [0.5]);
@@ -1214,7 +1219,10 @@ mod tests {
         );
         assert_eq!(error("FROM t |> SELECT 'x' + 1 AS x"), (ErrorCode::ExpectedNumber, 17));
         assert_eq!(error("FROM t |> SELECT -'x' AS x"), (ErrorCode::ExpectedNumber, 18));
-        assert_eq!(error("FROM t |> WHERE f IN (1.5, 2)"), (ErrorCode::Unsupported, 22));
+        assert_eq!(
+            error("FROM t |> WHERE f IN (0.5, 9007199254740993)"),
+            (ErrorCode::Unsupported, 27)
+        );
         assert_eq!(
             error("FROM t |> SELECT 9223372036854775808 AS x"),
             (ErrorCode::NumberTooLarge, 17)
