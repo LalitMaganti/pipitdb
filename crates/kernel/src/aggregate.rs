@@ -54,9 +54,8 @@ impl Function {
     /// #383.
     pub fn reads(self, input: DataType) -> bool {
         match self {
-            Function::Min | Function::Max => true,
+            Function::Min | Function::Max | Function::CountStar | Function::Count => true,
             Function::Sum | Function::Avg => input != DataType::String,
-            Function::CountStar | Function::Count => input == DataType::Int64,
         }
     }
 }
