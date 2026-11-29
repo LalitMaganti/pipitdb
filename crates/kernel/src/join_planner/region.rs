@@ -2,13 +2,13 @@
 //! plan, and rebuilding it in the order planned.
 
 use crate::allocator::AllocError;
-use crate::containers::{SmallVec, SpillVec};
+use crate::containers::{Array, SmallVec, SpillVec};
 use crate::env::Env;
 use crate::error::Error;
 use crate::estimate::Estimate;
 use crate::expression::{Expr, Exprs};
 use crate::join::{JoinKind as Kind, JoinOp, equality};
-use crate::plan::{ColumnId, DynOp, LogicalPlan, PLAN_COLUMNS_MAX, PLAN_NODES_MAX, PlanNodeId};
+use crate::plan::{ColumnId, DynOp, LogicalPlan, PLAN_NODES_MAX, PlanNodeId};
 use crate::scannable::Key;
 
 use super::{EquivalenceSet, JoinEdge, JoinNode, JoinTree, QueryGraph, Relation, RelationSet};
@@ -112,7 +112,7 @@ fn plan_region(
         return Ok(false);
     }
     // Each column's relation, by the joins' lists of each child's columns.
-    let mut relation_of = [NONE; PLAN_COLUMNS_MAX];
+    let mut relation_of = Array::from_fn(env, plan.columns.len(), |_| NONE)?;
     for &id in joins.iter() {
         let node = at!(plan.nodes, id as usize);
         let Some(join) = node.op.as_join() else { failed!() };
@@ -142,7 +142,7 @@ fn plan_region(
     if unplaced {
         return Ok(false);
     }
-    let graph = graph(env, estimates, &leaves, &equalities)?;
+    let graph = graph(env, plan.columns.len(), estimates, &leaves, &equalities)?;
     let tree = match super::plan(env, &graph) {
         Ok(Some(tree)) => tree,
         Ok(None) | Err(Error::Unsupported) => return Ok(false),
@@ -166,6 +166,7 @@ fn plan_region(
 /// `leaves`, joined by `equalities`.
 fn graph(
     env: &Env,
+    columns: usize,
     estimates: &[Estimate],
     leaves: &[PlanNodeId],
     equalities: &[Equality],
@@ -180,7 +181,7 @@ fn graph(
     }
     // Each column's equivalence set: columns joined by equality, directly or
     // through others, hold the same values.
-    let mut set_of = [NONE; PLAN_COLUMNS_MAX];
+    let mut set_of = Array::from_fn(env, columns, |_| NONE)?;
     for equality in equalities {
         let [a, b] = equality.columns.map(|column| *at!(set_of, column as usize));
         let set = match (a, b) {
@@ -310,7 +311,7 @@ fn columns_of(
 ) -> Result<SmallVec<ColumnId>, AllocError> {
     let of = |&relation: &u32| relation != NONE && under >> relation & 1 != 0;
     let mut columns = SmallVec::fixed(env, relation_of.iter().filter(|r| of(r)).count())?;
-    #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_COLUMNS_MAX`")]
+    #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
     columns.extend_within(
         (0..relation_of.len()).filter(|&c| of(at!(relation_of, c))).map(|c| c as ColumnId),
     );
@@ -402,7 +403,7 @@ mod tests {
             let nodes = [column(previous), column(a.column.0), ExprStep::new(ExprOp::Eq, 0, 1, 0)];
             let condition = plan.exprs.add(&nodes).unwrap();
             let conjuncts = conjuncts_of(env, &plan.exprs, condition).unwrap();
-            let mut all = SmallVec::new(env, PLAN_COLUMNS_MAX).unwrap();
+            let mut all = SmallVec::new(env, crate::containers::SMALL_VEC_MAX).unwrap();
             for &column in left_columns.iter().chain(&[a.column.0, b.column.0]) {
                 all.push(column).unwrap();
             }

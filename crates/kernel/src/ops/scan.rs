@@ -22,7 +22,7 @@ impl<'e> Scan<'e> for Builder<'e> {
     fn scan(&mut self, table: &'e DynScannable<'e>) -> Result<(Relation, Columns), Error> {
         let count = table.column_count();
         let mut reads = SmallVec::fixed(self.env, count as usize)?;
-        #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_COLUMNS_MAX`")]
+        #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
         let first = self.plan.columns.len() as ColumnId;
         for column in 0..count {
             let data_type = table.column_type(column);

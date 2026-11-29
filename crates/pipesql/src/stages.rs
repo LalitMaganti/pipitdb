@@ -6,7 +6,7 @@ use pipit_kernel::names::Name;
 use pipit_kernel::ops::{
     Aggregate, Compute, Extension, Filter, Function, Join, JoinKind, Limit, Order, Sort,
 };
-use pipit_kernel::query::{Binary, Expr, PLAN_COLUMNS_MAX};
+use pipit_kernel::query::{Binary, Expr, SMALL_VEC_MAX};
 
 use crate::ast::{Node, Operator, Tag};
 use crate::compile::{Compiler, Named};
@@ -176,7 +176,7 @@ fn compile_from(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Erro
 /// `AS a`: the columns in scope, named by alias `a`, the only one.
 fn compile_as(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
     compiler.clear_aliases();
-    let mut scope = SmallVec::new(compiler.env(), PLAN_COLUMNS_MAX)?;
+    let mut scope = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
     scope.extend_from_slice(&compiler.scope)?;
     compiler.add_alias(compiler.node(stage.first_child()), &scope)
 }
@@ -289,10 +289,10 @@ fn using_columns(
     using: Node,
 ) -> Result<Expr, Error> {
     let env = compiler.env();
-    let mut scope = SmallVec::new(env, PLAN_COLUMNS_MAX)?;
+    let mut scope = SmallVec::new(env, SMALL_VEC_MAX)?;
     let mut before = None;
     // Each build column joined on, one for each name in the list.
-    let mut joined = SmallVec::new(env, PLAN_COLUMNS_MAX)?;
+    let mut joined = SmallVec::new(env, SMALL_VEC_MAX)?;
     for i in 0..using.child_count() {
         let name = listed_once(compiler, using, i, 0)?;
         let (left, right) = (compiler.find_column(name)?, compiler.find_in(build, name)?);
@@ -352,7 +352,7 @@ fn compile_extend(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Er
 /// The column of each item of `stage`'s list, under its alias if it has
 /// one, after the scope's columns if `extend`, are the new scope.
 fn project(compiler: &mut Compiler<'_, '_>, stage: Node, extend: bool) -> Result<(), Error> {
-    let mut scope = SmallVec::new(compiler.env(), PLAN_COLUMNS_MAX)?;
+    let mut scope = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
     if extend {
         scope.extend_from_slice(&compiler.scope)?;
     }
@@ -399,7 +399,7 @@ fn named(
 /// `DROP a, b`: removes every column named `a` or `b`. One must be left.
 fn compile_drop(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
     let list = compiler.node(stage.first_child());
-    let mut scope = SmallVec::new(compiler.env(), PLAN_COLUMNS_MAX)?;
+    let mut scope = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
     scope.extend_from_slice(&compiler.scope)?;
     for i in 0..list.child_count() {
         let name = listed_once(compiler, list, i, 0)?;
@@ -440,7 +440,7 @@ fn change_in_place(
     renames: bool,
 ) -> Result<(), Error> {
     let list = compiler.node(stage.first_child());
-    let mut scope = SmallVec::new(compiler.env(), PLAN_COLUMNS_MAX)?;
+    let mut scope = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
     scope.extend_from_slice(&compiler.scope)?;
     let rows = compiler.rows();
     let mut extension = compiler.builder.extend(rows, list.child_count() as usize)?;
@@ -564,7 +564,7 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
     let env = compiler.env();
     let (keys, aggregates) = (by.child_count() as usize, list.child_count() as usize);
     let mut grouping = compiler.builder.group(keys, aggregates)?;
-    let mut scope = SmallVec::new(env, PLAN_COLUMNS_MAX)?;
+    let mut scope = SmallVec::new(env, SMALL_VEC_MAX)?;
     // Keys and arguments that are expressions are computed first, as an
     // `EXTEND` before the stage would.
     let rows = compiler.rows();

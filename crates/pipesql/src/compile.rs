@@ -9,7 +9,7 @@ use pipit_kernel::names::Name;
 use pipit_kernel::ops::Scan;
 pub use pipit_kernel::query::Named;
 use pipit_kernel::query::{Builder, Query, Relation};
-use pipit_kernel::query::{PLAN_COLUMNS_MAX, PLAN_NODES_MAX};
+use pipit_kernel::query::{PLAN_NODES_MAX, SMALL_VEC_MAX};
 use pipit_kernel::scannable::Catalog;
 
 use crate::ast::{Ast, Node, Tag};
@@ -42,9 +42,6 @@ const ALIASES_MAX: usize = PLAN_NODES_MAX;
 
 /// How many aliases are held in place, as most queries have no more.
 const ALIASES_INLINE: usize = 8;
-
-/// The most columns of all aliases at once.
-const ALIAS_COLUMNS_MAX: usize = ALIASES_MAX * PLAN_COLUMNS_MAX;
 
 /// A plan being compiled from a query, which each stage's rule adds to.
 pub struct Compiler<'q, 'c> {
@@ -238,7 +235,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
             return Err(Error::new(ErrorCode::UnknownTable, span));
         };
         let (relation, made) = self.builder.scan(table)?;
-        let mut columns = SmallVec::new(self.env, PLAN_COLUMNS_MAX)?;
+        let mut columns = SmallVec::new(self.env, SMALL_VEC_MAX)?;
         for (i, column) in (0..).zip(made.iter()) {
             columns.push(Named {
                 name: self.builder.names_mut().add(table.column_name(i))?,
@@ -271,7 +268,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
             return Err(Error::new(ErrorCode::NestingTooDeep, self.span(query)));
         }
         let rows = self.rows.take();
-        let scope = core::mem::replace(&mut self.scope, SmallVec::new(self.env, PLAN_COLUMNS_MAX)?);
+        let scope = core::mem::replace(&mut self.scope, SmallVec::new(self.env, SMALL_VEC_MAX)?);
         // Its aliases go after the ones in scope, which it can't see, and
         // are dropped once it's compiled.
         let start = core::mem::replace(&mut self.aliases_start, self.aliases.len());
@@ -302,10 +299,10 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// Adds the alias `name`, a name, for `columns`.
     pub fn add_alias(&mut self, name: Node, columns: &[Named]) -> Result<(), Error> {
         let name = self.add_name(name.span())?;
-        #[expect(clippy::cast_possible_truncation, reason = "at most `ALIAS_COLUMNS_MAX`")]
+        #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
         let start = self.alias_columns.len() as u32;
         self.alias_columns.extend_from_slice(columns)?;
-        #[expect(clippy::cast_possible_truncation, reason = "at most `ALIAS_COLUMNS_MAX`")]
+        #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
         let end = self.alias_columns.len() as u32;
         Ok(self.aliases.push(TableAlias { name, start, end })?)
     }
@@ -365,9 +362,9 @@ pub fn compile<'e>(
         registry,
         builder: Builder::unchecked(env)?,
         rows: None,
-        scope: SmallVec::new(env, PLAN_COLUMNS_MAX)?,
+        scope: SmallVec::new(env, SMALL_VEC_MAX)?,
         aliases: SpillVec::new(env, ALIASES_MAX),
-        alias_columns: SmallVec::new(env, ALIAS_COLUMNS_MAX)?,
+        alias_columns: SmallVec::new(env, SMALL_VEC_MAX)?,
         aliases_start: 0,
         named,
         named_visible: named.map_or(0, Node::child_count),

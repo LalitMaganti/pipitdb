@@ -12,7 +12,7 @@ use core::ptr::NonNull;
 use crate::allocator::AllocError;
 use crate::column::{DataType, Forms};
 use crate::condition::{CONDITIONS_MAX, Condition, Cutoff};
-use crate::containers::{BitSlice, Bitmap, Box, ErasedBox, InlineVec, SmallVec};
+use crate::containers::{BitSlice, Bitmap, Box, ErasedBox, InlineVec, SMALL_VEC_MAX, SmallVec};
 use crate::env::Env;
 use crate::erase::{value_mut_of, value_of};
 use crate::error::Error;
@@ -34,12 +34,10 @@ use crate::statement::Statement;
 use crate::step::{DynTransform, Step};
 use crate::string_pool::Id;
 
-/// The most columns a plan can have.
-pub const PLAN_COLUMNS_MAX: usize = 1 << 10;
 /// The most nodes a plan can have.
 pub const PLAN_NODES_MAX: usize = 1 << 16;
 /// The most bytes a plan's names take.
-pub const PLAN_NAME_BYTES_MAX: usize = 1 << 14;
+pub const PLAN_NAME_BYTES_MAX: usize = SMALL_VEC_MAX;
 
 /// Stable within a plan. Lowering gives each a position in batches.
 pub type ColumnId = u32;
@@ -646,10 +644,10 @@ impl<'c> LogicalPlan<'c> {
     pub fn new(env: &Env) -> Result<LogicalPlan<'c>, AllocError> {
         Ok(LogicalPlan {
             names: Names::new(env, PLAN_NAME_BYTES_MAX)?,
-            columns: SmallVec::new(env, PLAN_COLUMNS_MAX)?,
+            columns: SmallVec::new(env, SMALL_VEC_MAX)?,
             nodes: SmallVec::new(env, PLAN_NODES_MAX)?,
             root: 0,
-            output: SmallVec::new(env, PLAN_COLUMNS_MAX)?,
+            output: SmallVec::new(env, SMALL_VEC_MAX)?,
             exprs: Exprs::new(env)?,
             statement: Statement::default(),
         })
@@ -691,7 +689,7 @@ impl<'c> LogicalPlan<'c> {
     }
 
     /// A new column, which has a name only if it's output.
-    #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_COLUMNS_MAX`")]
+    #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
     pub fn add_unnamed_column(
         &mut self,
         data_type: DataType,
