@@ -15,7 +15,7 @@ use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
 use crate::group_table::{Interned, load_string_words, write_strings};
-use crate::ordered::ordered_if;
+use crate::ordered::{order_of, ordered_if};
 use crate::row_batch::BATCH_ROWS_MAX;
 use crate::string_pool::Id;
 
@@ -524,7 +524,7 @@ impl AggregateFunction for Sum {
 /// is the value, its bits flipped by a mask chosen so that, as unsigned words, the
 /// larger state is the value wanted and zero is below every value: a zeroed
 /// state holds nothing, and states merge by unsigned maximum. A double's bits
-/// are first made to order as an integer's, with `ordered_if`.
+/// are first made to order as an integer's, with `order_of`.
 struct Extreme {
     /// What a value's bits are flipped by.
     mask: u64,
@@ -535,7 +535,7 @@ struct Extreme {
 impl Extreme {
     /// `value` as a state, or zero if not `valid`.
     fn encode(&self, value: i64, valid: bool) -> u64 {
-        (ordered_if(value, self.double).cast_unsigned() ^ self.mask) & mask(valid).cast_unsigned()
+        (order_of(value, self.double).cast_unsigned() ^ self.mask) & mask(valid).cast_unsigned()
     }
 
     /// The value `state` holds.

@@ -32,6 +32,18 @@ pub(crate) const fn ordered_if(bits: i64, float: bool) -> i64 {
     if float { ordered(bits) } else { bits }
 }
 
+/// As `ordered_if`, of the double `canonical` makes of `bits` if `float`:
+/// what sorts and extremes order by, so every NaN is above every number and
+/// -0 is 0, as filters order them. Not undone by `ordered_if`: what it
+/// orders by, not what it holds.
+#[inline]
+pub(crate) fn order_of(bits: i64, float: bool) -> i64 {
+    if !float {
+        return bits;
+    }
+    ordered(canonical(f64::from_bits(bits.cast_unsigned())).to_bits().cast_signed())
+}
+
 /// The value of sort key `key`, which orders unsigned once `invert`, all
 /// ones for a descending key, is undone: an integer, or a double's bits if
 /// `float`.
@@ -53,5 +65,11 @@ mod tests {
             assert_eq!(ordered(word).cast_unsigned(), d.to_bits());
         }
         assert_eq!(ordered_if(-5, false), -5);
+        // Ordered by, every NaN is the greatest, and -0 is 0.
+        let bits = |d: f64| d.to_bits().cast_signed();
+        let order = |d: f64| order_of(bits(d), true);
+        assert!(order(f64::INFINITY) < order(-f64::NAN) && order(-f64::NAN) == order(f64::NAN));
+        assert_eq!(order(-0.0), order(0.0));
+        assert_eq!(order_of(-5, false), -5);
     }
 }
