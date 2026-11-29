@@ -34,3 +34,5 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release --target wasm32-unknown-unknown --workspace
 ```
+
+A PR's description gives its numbers as `crates/bench/numbers.py BASE HEAD` prints them, from its own numbers files, and CI checks they match. Write them again after every rebase.
