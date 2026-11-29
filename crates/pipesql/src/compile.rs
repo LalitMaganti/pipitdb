@@ -1194,6 +1194,10 @@ mod tests {
         // `ids` is in order of `id`, which needs no sort, but still can be.
         assert_eq!(kept("FROM ids |> ORDER BY id |> SELECT id"), [10.0, 11.0, 12.0]);
         assert_eq!(kept("FROM ids |> ORDER BY id DESC |> LIMIT 2 |> SELECT id"), [12.0, 11.0]);
+        // A key computed, which isn't output.
+        assert_eq!(kept("FROM t |> ORDER BY -a |> SELECT a"), [2.0, 1.0]);
+        assert_eq!(kept("FROM t |> ORDER BY b - a DESC, a |> SELECT a"), [2.0, 1.0]);
+        assert_eq!(run("FROM t |> ORDER BY a * 2 DESC").len(), 4);
         let top = "FROM t |> AGGREGATE count(*) AS n GROUP BY b |> ORDER BY b DESC |> LIMIT 1";
         assert_eq!(run(top)[0].1, [20.0]);
     }
@@ -1297,7 +1301,7 @@ mod tests {
         assert_eq!(error("FROM t |> WHERE s IN ('a', 1)"), (ErrorCode::ExpectedOneKind, 27));
         assert_eq!(error("FROM t |> WHERE a IN ('a')"), (ErrorCode::ExpectedOneKind, 16));
         assert_eq!(error("FROM t |> AGGREGATE median(a)"), (ErrorCode::UnknownFunction, 20));
-        assert_eq!(error("FROM t |> ORDER BY a + 1"), (ErrorCode::Unsupported, 19));
+        assert_eq!(error("FROM t |> ORDER BY 1"), (ErrorCode::Unsupported, 19));
         assert_eq!(error("FROM t |> AGGREGATE sum(s)"), (ErrorCode::Unsupported, 20));
         assert_eq!(error("FROM t |> AGGREGATE count(DISTINCT *)"), (ErrorCode::Unsupported, 20));
         assert_eq!(error("FROM t |> AGGREGATE sum(a + 1)"), (ErrorCode::ExpectedName, 24));

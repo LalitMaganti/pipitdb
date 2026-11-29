@@ -583,9 +583,9 @@ mod tests {
         let mut grouping = builder.group(1, 0)?;
         builder.group_by(&mut grouping, a)?;
         let rows = builder.grouped(rows, grouping)?;
-        let mut sorting = builder.sort(rows, 1)?;
+        let mut sorting = builder.sort(1)?;
         sorting.by(b, Order::Ascending)?;
-        let rows = builder.sorted(sorting)?;
+        let rows = builder.sorted(rows, sorting)?;
         let name = builder.names_mut().add("a")?;
         Ok((rows, SmallVec::fixed_from(Env::current(), [Named { name, column: a }].into_iter())?))
     }

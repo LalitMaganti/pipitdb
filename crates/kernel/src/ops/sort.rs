@@ -6,10 +6,8 @@ use crate::order_by::OrderByOp;
 use crate::plan::{DynOp, SortKey};
 use crate::query::{Builder, Column, Relation};
 
-/// Rows being sorted, by keys added one at a time.
+/// Keys to sort rows by, added one at a time.
 pub struct Sorting {
-    /// The rows sorted.
-    relation: Relation,
     /// The keys, in turn.
     keys: SmallVec<SortKey>,
 }
@@ -36,29 +34,29 @@ pub enum Order {
 
 /// Sorts rows.
 pub trait Sort {
-    /// The rows of `relation`, to be sorted by up to `len` keys, which
-    /// [`Sorting::by`] adds.
+    /// A sort by up to `len` keys, which [`Sorting::by`] adds.
     ///
     /// # Errors
     ///
     /// [`Error::OutOfMemory`] if `env` has too little left.
-    fn sort(&mut self, relation: Relation, len: usize) -> Result<Sorting, Error>;
+    fn sort(&mut self, len: usize) -> Result<Sorting, Error>;
 
-    /// The rows of `sorting`, sorted by its keys in turn, stably.
+    /// The rows of `relation`, sorted by the keys of `sorting` in turn,
+    /// stably.
     ///
     /// # Errors
     ///
     /// [`Error::OutOfMemory`] if `env` has too little left.
-    fn sorted(&mut self, sorting: Sorting) -> Result<Relation, Error>;
+    fn sorted(&mut self, relation: Relation, sorting: Sorting) -> Result<Relation, Error>;
 }
 
 impl Sort for Builder<'_> {
-    fn sort(&mut self, relation: Relation, len: usize) -> Result<Sorting, Error> {
-        Ok(Sorting { relation, keys: SmallVec::fixed(self.env, len)? })
+    fn sort(&mut self, len: usize) -> Result<Sorting, Error> {
+        Ok(Sorting { keys: SmallVec::fixed(self.env, len)? })
     }
 
-    fn sorted(&mut self, sorting: Sorting) -> Result<Relation, Error> {
-        let Sorting { relation, keys } = sorting;
+    fn sorted(&mut self, relation: Relation, sorting: Sorting) -> Result<Relation, Error> {
+        let Sorting { keys } = sorting;
         self.add(DynOp::new(self.env, OrderByOp { keys })?, [relation])
     }
 }
