@@ -984,6 +984,12 @@ mod tests {
         assert_eq!(kept("FROM n |> SELECT coalesce(x, NULL, 3) AS y"), [1.0, 3.0]);
         assert_eq!(kept("FROM n |> SELECT ifnull(x, 0) AS y"), [1.0, 0.0]);
         assert_eq!(kept("FROM t |> SELECT coalesce(a * 2, 0) AS x"), [2.0, 4.0]);
+        // An integer met with a double is taken as a double, as arithmetic
+        // takes it.
+        assert_eq!(kept("FROM t |> SELECT coalesce(f, 0) AS x"), [0.5, 2.5]);
+        assert_eq!(kept("FROM t |> SELECT iif(a > 1, f, 0) AS x"), [0.0, 2.5]);
+        assert_eq!(kept("FROM t |> SELECT f > a AS x"), [0.0, 1.0]);
+        assert_eq!(kept("FROM t |> WHERE a < f |> SELECT a"), [2.0]);
         let groups = "FROM t |> EXTEND iif(a > 1, 'big', 'small') AS k |> AGGREGATE count(*) AS c GROUP BY k |> SELECT c";
         assert_eq!(kept(groups), [1.0, 1.0]);
         // `CASE`, as `iif`s.
@@ -1129,7 +1135,6 @@ mod tests {
         assert_eq!(error("FROM t |> SELECT half(s) AS y"), (ErrorCode::ArgumentType, 17));
         assert_eq!(error("FROM t |> SELECT half(a, b) AS y"), (ErrorCode::ArgumentCount, 17));
         assert_eq!(error("FROM t |> SELECT s LIKE s AS y"), (ErrorCode::Unsupported, 24));
-        assert_eq!(error("FROM t |> SELECT f > a AS x"), (ErrorCode::ExpectedOneType, 17));
         let inexact = "FROM t |> SELECT f = 9007199254740993 AS x";
         assert_eq!(error(inexact), (ErrorCode::Unsupported, 17));
     }

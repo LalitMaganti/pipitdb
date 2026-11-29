@@ -1324,41 +1324,45 @@ impl Typer<'_> {
         let mut a = at!(self.nodes, node.a as usize).1;
         let mut b = at!(self.nodes, node.b as usize).1;
         if a_type != b_type {
-            // An integer literal compared with a double is that double, as
-            // a filter compares it.
-            let literal = |i: u32| {
-                let node = at!(nodes, i as usize);
-                (node.op == ExprOp::Constant && node.data_type == DataType::Int64)
-                    .then_some(node.int_value)
+            // The integer is taken as a double, as arithmetic takes it: a
+            // literal as that double, as a filter compares it.
+            let (side, i) =
+                if a_type == DataType::Int64 { (&mut a, node.a) } else { (&mut b, node.b) };
+            let literal = at!(nodes, i as usize);
+            *side = if literal.op == ExprOp::Constant && literal.data_type == DataType::Int64 {
+                let value = literal.int_value;
+                #[expect(clippy::cast_precision_loss, reason = "checked to be exact")]
+                let double = value as f64;
+                #[expect(clippy::cast_possible_truncation, reason = "a check, not a use")]
+                if double as i128 != i128::from(value) {
+                    return Err(Error::WrongType(TypeError::Inexact));
+                }
+                let mut constant = step(ExprOp::Constant, DataType::Float64, 0, 0);
+                constant.double_value = double;
+                self.add(constant)?
+            } else {
+                self.materialize(i, DataType::Float64)?
             };
-            let (side, value) = match (a_type, literal(node.a), literal(node.b)) {
-                (DataType::Int64, Some(value), _) => (&mut a, value),
-                (DataType::Float64, _, Some(value)) => (&mut b, value),
-                _ => return Err(Error::WrongType(TypeError::Types)),
-            };
-            #[expect(clippy::cast_precision_loss, reason = "checked to be exact")]
-            let double = value as f64;
-            #[expect(clippy::cast_possible_truncation, reason = "a check, not a use")]
-            if double as i128 != i128::from(value) {
-                return Err(Error::WrongType(TypeError::Inexact));
-            }
-            let mut constant = step(ExprOp::Constant, DataType::Float64, 0, 0);
-            constant.double_value = double;
-            *side = self.add(constant)?;
         }
         Ok((Some(DataType::Int64), self.add(step(node.op, DataType::Int64, a, b))?))
     }
 }
 
 /// The one type of `types`, `None` for NULL going with any: `None` if all are,
-/// and an error if two differ.
+/// a double if integers and doubles mix, as in arithmetic, and an error if a
+/// string meets a number.
 fn one_type(types: impl Iterator<Item = Option<DataType>>) -> Result<Option<DataType>, Error> {
     let mut one = None;
     for data_type in types.flatten() {
-        if one.is_some_and(|one| one != data_type) {
-            return Err(Error::WrongType(TypeError::Choices));
-        }
-        one = Some(data_type);
+        one = Some(match one {
+            None => data_type,
+            Some(one) if one == data_type => one,
+            Some(DataType::String) => return Err(Error::WrongType(TypeError::Choices)),
+            Some(_) if data_type == DataType::String => {
+                return Err(Error::WrongType(TypeError::Choices));
+            }
+            Some(_) => DataType::Float64,
+        });
     }
     Ok(one)
 }
