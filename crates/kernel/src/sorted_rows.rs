@@ -280,8 +280,7 @@ impl SortedRows {
             let k = first_key(columns, column);
             let Some(layout) = &self.layout else { failed!() };
             let (slot, data_type) = (layout.slot(k), at!(columns, k).data_type);
-            let float = data_type == DataType::Float64;
-            let in_words = order.slot_in_words(slot, float);
+            let in_words = order.slot_in_words(slot);
             let range = start as usize..end as usize;
             let mut values = context.values_buffer(rows.len() * 8)?;
             if let Some((words, in_words)) = &in_words
@@ -294,7 +293,7 @@ impl SortedRows {
                 let value_at = usize::from(slot.offset) + usize::from(slot.nullable);
                 for (out, &row) in values.as_mut_slice::<i64>().iter_mut().zip(rows) {
                     let value = at!(keys.get(row), value_at..value_at + 8);
-                    *out = row_layout::decode_value(slot, value, float);
+                    *out = row_layout::decode_value(slot, value);
                 }
                 return Ok(ColumnView::new(context, data_type, values, None)?);
             }
@@ -313,7 +312,7 @@ impl SortedRows {
                 }
             } else {
                 for (r, &row) in (0..).zip(rows) {
-                    put(r, row_layout::decode(slot, keys.get(row), float));
+                    put(r, row_layout::decode(slot, keys.get(row)));
                 }
             }
             Ok(ColumnView::new(context, data_type, values, nulls.then_some(validity))?)
@@ -338,16 +337,13 @@ impl SortedRows {
             let mut slots = SmallVec::fixed(context.env(), self.decoded.count_ones() as usize)?;
             for column in bits(self.decoded) {
                 let k = first_key(&self.columns, column);
-                let (slot, float) =
-                    (layout.slot(k), at!(self.columns, k).data_type == DataType::Float64);
-                let in_words =
-                    fixed.as_ref().map(|f| SlotInWords::new(packing, varying, f, slot, float));
-                slots.push((column, slot, float, in_words))?;
+                let slot = layout.slot(k);
+                let in_words = fixed.as_ref().map(|f| SlotInWords::new(packing, varying, f, slot));
+                slots.push((column, slot, in_words))?;
             }
             let keys = &mut self.keys;
             decode = Some(move |column: usize, word_or_row: u64| {
-                let Some((_, slot, float, in_words)) =
-                    slots.iter().find(|(c, ..)| *c as usize == column)
+                let Some((_, slot, in_words)) = slots.iter().find(|(c, ..)| *c as usize == column)
                 else {
                     failed!()
                 };
@@ -361,7 +357,7 @@ impl SortedRows {
                     keys.let_go_below(row, false);
                 }
                 let at = usize::from(slot.offset) + usize::from(slot.nullable);
-                row_layout::decode_value(*slot, at!(keys.get(row), at..at + 8), *float)
+                row_layout::decode_value(*slot, at!(keys.get(row), at..at + 8))
             });
         }
         let by_word = fixed.is_some();

@@ -190,7 +190,7 @@ fn first_values(
     if float {
         let words = canonicals.insert(context.values_buffer(input.rows * 8)?);
         for (word, &value) in words.as_mut_slice::<i64>().iter_mut().zip(all) {
-            *word = canonical(f64::from_bits(value.cast_unsigned())).to_bits().cast_signed();
+            *word = canonical(value);
         }
         all = at!(words.as_slice::<i64>(), ..input.rows);
     }

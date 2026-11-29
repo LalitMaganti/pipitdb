@@ -9,19 +9,22 @@ pub(crate) const fn ordered(bits: i64) -> i64 {
     bits ^ ((bits >> 63).cast_unsigned() >> 1).cast_signed()
 }
 
-/// `value` as SQL engines like DuckDB compare doubles: -0 is 0, and every
-/// NaN is one NaN.
+/// A double's `bits` as SQL engines like DuckDB compare doubles: -0 is 0,
+/// and every NaN is one NaN.
 #[inline]
-pub(crate) fn canonical(value: f64) -> f64 {
+pub(crate) fn canonical(bits: i64) -> i64 {
+    let value = f64::from_bits(bits.cast_unsigned());
     // Adding 0 turns -0 into 0.
-    if value.is_nan() { f64::NAN } else { value + 0.0 }
+    let value = if value.is_nan() { f64::NAN } else { value + 0.0 };
+    value.to_bits().cast_signed()
 }
 
 /// A double's place in the order `canonical` compares doubles in, where NaN
-/// is above every other number.
+/// is above every other number: what filters, comparisons, `IN`, sorts and
+/// extremes order doubles by. `ordered` undoes it, to the canonical double.
 #[inline]
 pub(crate) fn float_key(value: f64) -> i64 {
-    if value.is_nan() { i64::MAX } else { ordered(canonical(value).to_bits().cast_signed()) }
+    ordered(canonical(value.to_bits().cast_signed()))
 }
 
 /// As `ordered` if `float`, and `bits` as they are if not. Takes whether
@@ -32,24 +35,17 @@ pub(crate) const fn ordered_if(bits: i64, float: bool) -> i64 {
     if float { ordered(bits) } else { bits }
 }
 
-/// As `ordered_if`, of the double `canonical` makes of `bits` if `float`:
-/// what sorts and extremes order by, so every NaN is above every number and
-/// -0 is 0, as filters order them. Not undone by `ordered_if`: what it
-/// orders by, not what it holds.
+/// `float_key` of the double of `bits` if `float`, and `bits` if not.
 #[inline]
-pub(crate) fn order_of(bits: i64, float: bool) -> i64 {
-    if !float {
-        return bits;
-    }
-    ordered(canonical(f64::from_bits(bits.cast_unsigned())).to_bits().cast_signed())
+pub(crate) fn key_if(bits: i64, float: bool) -> i64 {
+    if float { ordered(canonical(bits)) } else { bits }
 }
 
-/// The value of sort key `key`, which orders unsigned once `invert`, all
-/// ones for a descending key, is undone: an integer, or a double's bits if
-/// `float`.
+/// The value of sort key `key`, an integer, which orders unsigned once
+/// `invert`, all ones for a descending key, is undone.
 #[inline]
-pub(crate) const fn key_value(key: u64, invert: u64, float: bool) -> i64 {
-    ordered_if((key ^ invert).cast_signed() ^ i64::MIN, float)
+pub(crate) const fn key_value(key: u64, invert: u64) -> i64 {
+    (key ^ invert).cast_signed() ^ i64::MIN
 }
 
 #[cfg(test)]
@@ -66,10 +62,9 @@ mod tests {
         }
         assert_eq!(ordered_if(-5, false), -5);
         // Ordered by, every NaN is the greatest, and -0 is 0.
-        let bits = |d: f64| d.to_bits().cast_signed();
-        let order = |d: f64| order_of(bits(d), true);
+        let order = float_key;
         assert!(order(f64::INFINITY) < order(-f64::NAN) && order(-f64::NAN) == order(f64::NAN));
         assert_eq!(order(-0.0), order(0.0));
-        assert_eq!(order_of(-5, false), -5);
+        assert_eq!(key_if(-5, false), -5);
     }
 }

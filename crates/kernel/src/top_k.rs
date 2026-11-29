@@ -195,7 +195,7 @@ impl TopK {
         let env = context.env();
         let keys = SmallVec::fixed_from(env, first.keys_of(last).iter().copied())?;
         if let Some(slot) = self.publish {
-            context.set_cutoff(slot, decode(first.layout().slot(0), &keys, false));
+            context.set_cutoff(slot, decode(first.layout().slot(0), &keys));
         }
         let mut strings = SmallVec::fixed(env, self.keys.len())?;
         let mut bytes = SmallVec::new(env, 1 << 31)?;
