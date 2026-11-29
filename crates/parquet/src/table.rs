@@ -344,9 +344,11 @@ impl Handle {
 }
 
 /// What loading lazy columns keeps between batches: a reader for each
-/// column loaded, with the file and row group it reads.
+/// column loaded, with the file and row group it reads, and by column, one
+/// more than where its reader is, or 0 if it has none.
 pub struct Loader<'a> {
     readers: SmallVec<((u32, u32, u32), ChunkReader<'a>)>,
+    reader_of: SmallVec<u32>,
 }
 
 impl<'a> Scannable for ParquetTable<'a> {
@@ -393,7 +395,11 @@ impl<'a> Scannable for ParquetTable<'a> {
     }
 
     fn new_loader(&self, context: &mut Context) -> Result<Loader<'a>, Error> {
-        Ok(Loader { readers: SmallVec::new(context.env(), SMALL_VEC_MAX)? })
+        let env = context.env();
+        Ok(Loader {
+            readers: SmallVec::new(env, SMALL_VEC_MAX)?,
+            reader_of: SmallVec::new(env, SMALL_VEC_MAX)?,
+        })
     }
 
     /// Reads the rows of `lazy` `selection` keeps, keeping a reader for each
@@ -410,12 +416,16 @@ impl<'a> Scannable for ParquetTable<'a> {
         let (bytes, start) = lazy.handle();
         let handle = Handle::from_bytes(bytes)?;
         let key = (handle.column, handle.file, handle.group);
-        let found = loader.readers.iter().position(|((column, ..), _)| *column == handle.column);
+        let c = handle.column as usize;
+        if loader.reader_of.len() <= c {
+            loader.reader_of.extend_zeroed(c + 1 - loader.reader_of.len())?;
+        }
+        let found = at!(loader.reader_of, c).checked_sub(1).map(|at| at as usize);
         let at = match found {
             Some(at) if at!(loader.readers, at).0 == key => at,
             _ => {
                 let file = self.files.get(handle.file as usize).ok_or(Error::Corrupt)?;
-                let (group, c) = (handle.group as usize, handle.column as usize);
+                let group = handle.group as usize;
                 if group >= file.footer.row_groups() || c >= file.footer.columns().len() {
                     return Err(Error::Corrupt);
                 }
@@ -429,6 +439,9 @@ impl<'a> Scannable for ParquetTable<'a> {
                 } else {
                     let reader = ChunkReader::new(file.source, self.codecs, column, chunk)?;
                     loader.readers.push((key, reader)).map_err(|_| Error::OutOfMemory)?;
+                    #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
+                    let count = loader.readers.len() as u32;
+                    *at_mut!(loader.reader_of, c) = count;
                     loader.readers.len() - 1
                 };
                 // Past the dictionary page, if any, so data pages can be
