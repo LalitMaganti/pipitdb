@@ -7,25 +7,36 @@ use core::mem::MaybeUninit;
 use crate::eight::Halves;
 use crate::row_batch::BATCH_ROWS_MAX;
 
-/// For each 4 bits, the positions of those set, from the lowest, then zeros,
-/// each in 16 bits: where the rows of four that they keep are, for the first
-/// four of eight, then for the last, 4 more. Adding the eight's first row to
-/// each lane at once gives the rows.
-static POSITIONS: [u64; 32] = positions();
+/// For each 4 bits, the rows of four they keep, for the first four of
+/// eight, then for the last, and how many. One table, so a loop holds one
+/// address for both.
+struct Positions {
+    /// The positions of those set, from the lowest, then zeros, each in 16
+    /// bits; for the last four, 4 more. Adding the eight's first row to each
+    /// lane at once gives the rows.
+    rows: [u64; 32],
+    /// How many are set: a load, where `count_ones` can cost an instruction
+    /// more to break a dependency.
+    counts: [u8; 32],
+}
 
-const fn positions() -> [u64; 32] {
-    let mut table = [0; 32];
+static POSITIONS: Positions = positions();
+
+const fn positions() -> Positions {
+    let mut table = Positions { rows: [0; 32], counts: [0; 32] };
     let mut bits = 0;
     while bits < 16 {
-        let (mut bit, mut set) = (0, 0);
+        let (mut bit, mut set) = (0, 0_u8);
         while bit < 4 {
             if bits >> bit & 1 == 1 {
-                table[bits] |= bit << (16 * set);
+                table.rows[bits] |= bit << (16 * set);
                 set += 1;
             }
             bit += 1;
         }
-        table[16 + bits] = table[bits] + 0x0004_0004_0004_0004;
+        table.rows[16 + bits] = table.rows[bits] + 0x0004_0004_0004_0004;
+        table.counts[bits] = set;
+        table.counts[16 + bits] = set;
         bits += 1;
     }
     table
@@ -113,24 +124,16 @@ impl Selection {
         let len = self.len as usize;
         check!(len <= self.indices.len());
         let indices = self.indices.as_mut_ptr().cast::<u16>();
+        let prefix = self.prefix;
         let mut kept = 0;
-        // Two loops, so neither checks `prefix` for each row. In both, `kept`
-        // never passes `i`, which is below `len`, so every index is in bounds.
-        if self.prefix {
-            for i in 0..len {
-                let row = i as u16;
-                // SAFETY: see above.
-                unsafe { indices.add(kept).write(row) };
-                kept += usize::from(keep(row));
-            }
-        } else {
-            for i in 0..len {
-                // SAFETY: see above; the first `len` indices were written.
-                let row = unsafe { indices.add(i).read() };
-                // SAFETY: see above.
-                unsafe { indices.add(kept).write(row) };
-                kept += usize::from(keep(row));
-            }
+        // `kept` never passes `i`, which is below `len`, so every index is in
+        // bounds, and unless `prefix` the first `len` were written.
+        for i in 0..len {
+            // SAFETY: see above.
+            let row = if prefix { i as u16 } else { unsafe { indices.add(i).read() } };
+            // SAFETY: see above.
+            unsafe { indices.add(kept).write(row) };
+            kept += usize::from(keep(row));
         }
         // A prefix all of whose rows are kept stays one, which needs no indices.
         self.prefix &= kept == self.len as usize;
@@ -160,13 +163,16 @@ impl Selection {
             // The eight's first row in each 16-bit lane: rows are below 2^11
             // and positions below 8, so no lane carries into the next.
             let first = at as u64 * 0x0001_0001_0001_0001;
-            for (half, bits) in [(0, low), (16, high)] {
-                let rows = at!(POSITIONS, half + usize::from(bits)) + first;
+            let mut write = |half: usize, bits: u8| {
+                let entry = half + usize::from(bits);
+                let rows = at!(POSITIONS.rows, entry) + first;
                 // SAFETY: `kept` is at most `at`, or `at + 4` for the last
                 // four, so the four are below `at + 8`, at most `len`.
                 unsafe { indices.add(kept).cast::<u64>().write_unaligned(rows.to_le()) };
-                kept += bits.count_ones() as usize;
-            }
+                kept += usize::from(*at!(POSITIONS.counts, entry));
+            };
+            write(0, low);
+            write(16, high);
         }
         for row in full..len {
             // SAFETY: as above.

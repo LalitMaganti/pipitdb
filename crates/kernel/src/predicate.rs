@@ -14,7 +14,7 @@ use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
 use crate::expression::{Compute, ComputeState, EXPR_NODES_MAX, Expr, ExprOp, ExprStep, Exprs};
-use crate::filter::{self, Comparison, Entries, Value};
+use crate::filter::{self, Comparison, Entries, EntryTest, Value};
 use crate::flat_hash_map::FlatHashMap;
 use crate::murmur_hash;
 use crate::plan::ColumnId;
@@ -356,24 +356,20 @@ impl Leaf {
                     filter::compare_string(column, comparison, string, selection);
                     return Ok(());
                 }
-                let entries = at_mut!(inputs.entries, node as usize);
-                let entries = entries.find(inputs.env, column, want, &|values, bits| {
-                    filter::compare_string_bits(values, comparison, string, bits);
-                })?;
-                filter::keep_entries(column, entries, selection);
+                let test = EntryTest::Compare(comparison, string);
+                keep_entries(inputs, node, column, want, test, selection)?;
             }
             Leaf::Like { column, pattern } => {
                 let pattern = literal(inputs.literals, i64::from(pattern.raw_id()));
                 let column = at!(inputs.columns, column as usize);
-                if !matches!(column.form(), Form::Dictionary(_)) {
-                    filter::like(column, pattern, want, selection);
-                    return Ok(());
+                if let Some(needle) = crate::like::contained(pattern) {
+                    let bytes = column.values().strings().bytes();
+                    let contains = crate::like::Contains::new(bytes, needle);
+                    let holds = |cell: &[u8]| contains.within(cell) == want;
+                    return strings(inputs, node, column, want, &holds, selection);
                 }
-                let entries = at_mut!(inputs.entries, node as usize);
-                let entries = entries.find(inputs.env, column, want, &|values, bits| {
-                    filter::like_bits(values, pattern, want, bits);
-                })?;
-                filter::keep_entries(column, entries, selection);
+                let holds = |cell: &[u8]| crate::like::like(cell, pattern) == want;
+                strings(inputs, node, column, want, &holds, selection)?;
             }
             Leaf::IsNull { column } => {
                 let column = at!(inputs.columns, column as usize);
@@ -381,11 +377,7 @@ impl Leaf {
                     filter::is_null(column, want, selection);
                     return Ok(());
                 }
-                let entries = at_mut!(inputs.entries, node as usize);
-                let entries = entries.find(inputs.env, column, want, &|values, bits| {
-                    filter::null_bits(values, want, bits);
-                })?;
-                filter::keep_entries(column, entries, selection);
+                keep_entries(inputs, node, column, want, EntryTest::Null, selection)?;
             }
             Leaf::In { column, start, len } => {
                 let values = at!(inputs.values, start as usize..(start + len) as usize);
@@ -427,15 +419,40 @@ fn in_strings(
         }
         _ => &scanned,
     };
+    let holds = |cell: &[u8]| listed(cell) == want;
     let column = at!(inputs.columns, column as usize);
+    strings(inputs, node, column, want, &holds, selection)
+}
+
+/// Narrows `selection` to the rows of `column`, a string column, whose string
+/// `holds` is true for, as node `node` wanted `want`.
+fn strings(
+    inputs: &mut Inputs<'_>,
+    node: u32,
+    column: &ColumnView,
+    want: bool,
+    holds: &dyn Fn(&[u8]) -> bool,
+    selection: &mut Selection,
+) -> Result<(), AllocError> {
     if !matches!(column.form(), Form::Dictionary(_)) {
-        filter::is_in_strings(column, listed, want, selection);
+        filter::keep_strings(column, holds, selection);
         return Ok(());
     }
+    keep_entries(inputs, node, column, want, EntryTest::String(holds), selection)
+}
+
+/// Narrows `selection` to the rows of `column`, a dictionary, whose entry
+/// passes node `node`'s test, wanted `want`, as `Entries::find` tests it.
+fn keep_entries(
+    inputs: &mut Inputs<'_>,
+    node: u32,
+    column: &ColumnView,
+    want: bool,
+    test: EntryTest<'_>,
+    selection: &mut Selection,
+) -> Result<(), AllocError> {
     let entries = at_mut!(inputs.entries, node as usize);
-    let entries = entries.find(inputs.env, column, want, &|values, bits| {
-        filter::in_strings_bits(values, listed, want, bits);
-    })?;
+    let entries = entries.find(inputs.env, column, want, test)?;
     filter::keep_entries(column, entries, selection);
     Ok(())
 }
