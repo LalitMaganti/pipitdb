@@ -421,6 +421,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pipitdb-dates"
+version = "0.0.0"
+dependencies = [
+ "pipitdb-kernel",
+ "pipitdb-pipesql",
+]
+
+[[package]]
 name = "pipitdb-diagnostics"
 version = "0.0.0"
 
