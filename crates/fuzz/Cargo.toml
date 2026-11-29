@@ -1,0 +1,29 @@
+[package]
+name = "pipitdb-fuzz"
+description = "Fuzzes pipitdb against DuckDB and against itself."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Never shipped, so it may use crates the engine can't. Not for Wasm, which
+# builds it empty.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+duckdb = { version = "=1.10504.0", features = ["bundled", "parquet"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+pipitdb-kernel = { path = "../kernel", features = ["check-lines", "std"] }
+pipitdb-parquet = { path = "../parquet" }
+pipitdb-parquet-full = { path = "../parquet-full" }
+pipitdb-pipesql = { path = "../pipesql", features = ["string-functions"] }
+
+[features]
+# DuckDB, built in, as the oracle and the writer of Parquet files. Off by
+# default, as it takes minutes to build: without it, tables are only in
+# memory, and only checks that need no oracle run.
+oracle = ["dep:duckdb"]
+
+[lints]
+workspace = true
