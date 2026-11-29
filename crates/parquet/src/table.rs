@@ -249,7 +249,7 @@ impl<'a> ParquetTable<'a> {
                 let c = condition.column() as usize;
                 let chunk = file.footer.chunk(group, c);
                 let bounds = bounds::of_chunk(*at!(file.footer.columns(), c), chunk);
-                bounds.is_none_or(|bounds| condition.may_keep(bounds))
+                condition.may_keep(bounds, chunk.nulls, file.footer.group_rows(group))
             })
         };
         let mut groups = SmallVec::new(env, ROW_GROUPS_MAX)?;

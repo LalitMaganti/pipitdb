@@ -35,11 +35,16 @@ impl Condition {
         self.column
     }
 
-    /// Whether a row whose value is within `bounds`, or is null, could be
-    /// kept: false only if no value within them is.
-    pub fn may_keep(&self, bounds: Bounds) -> bool {
-        let within = Values::Range(Range::between(bounds.min, bounds.max));
-        self.nulls || !matches!(self.values.and(within), Values::None)
+    /// Whether one of `rows` rows, whose values are within `bounds` and of
+    /// which `nulls` are null, each if known, could be kept.
+    pub fn may_keep(&self, bounds: Option<Bounds>, nulls: Option<u64>, rows: u64) -> bool {
+        let values = match bounds {
+            Some(bounds) => self.values.and(Values::Range(Range::between(bounds.min, bounds.max))),
+            None => self.values,
+        };
+        let some_values = nulls.is_none_or(|nulls| nulls < rows);
+        let some_nulls = nulls != Some(0);
+        (some_values && !matches!(values, Values::None)) || (some_nulls && self.nulls)
     }
 }
 
@@ -260,11 +265,13 @@ mod tests {
             let nodes = SmallVec::fixed_from(env, nodes.iter().copied()).unwrap();
             Condition::new(0, &Predicate::with_values(env, nodes, &listed).unwrap())
         };
-        let bounds = |min, max| Bounds { min, max };
+        let keeps = |condition: &Condition, min, max| {
+            condition.may_keep(Some(Bounds { min, max }), None, 10)
+        };
         let tested = condition(&[in_list]);
-        assert!(tested.may_keep(bounds(10, 20)) && tested.may_keep(bounds(0, 7)));
-        assert!(!tested.may_keep(bounds(13, 20)) && !tested.may_keep(bounds(-5, 6)));
-        assert!(condition(&[in_list, Node::Not(0)]).may_keep(bounds(8, 9)));
+        assert!(keeps(&tested, 10, 20) && keeps(&tested, 0, 7));
+        assert!(!keeps(&tested, 13, 20) && !keeps(&tested, -5, 6));
+        assert!(keeps(&condition(&[in_list, Node::Not(0)]), 8, 9));
     }
 
     #[test]
@@ -339,19 +346,25 @@ mod tests {
             build(expr, &mut nodes);
             Condition::new(0, &Predicate::new(env, nodes).unwrap())
         };
-        let between = |min, max| Bounds { min, max };
+        let between = |min, max| Some(Bounds { min, max });
         let above_3 = condition(&Expr::Compare(Comparison::Greater, 3));
-        assert!(!above_3.may_keep(between(0, 3)));
-        assert!(above_3.may_keep(between(0, 4)));
+        assert!(!above_3.may_keep(between(0, 3), None, 10));
+        assert!(above_3.may_keep(between(0, 4), None, 10));
         let not_3 = condition(&Expr::Compare(Comparison::NotEqual, 3));
-        assert!(!not_3.may_keep(between(3, 3)));
-        assert!(not_3.may_keep(between(3, 4)));
+        assert!(!not_3.may_keep(between(3, 3), None, 10));
+        assert!(not_3.may_keep(between(3, 4), None, 10));
         // Nulls aren't within bounds, which say nothing of them.
         let null_or_above_3 = condition(&Expr::Or(
             alloc::boxed::Box::new(Expr::IsNull),
             alloc::boxed::Box::new(Expr::Compare(Comparison::Greater, 3)),
         ));
-        assert!(null_or_above_3.may_keep(between(0, 3)));
+        assert!(null_or_above_3.may_keep(between(0, 3), None, 10));
+        // Unless their count says there are none, or only nulls.
+        assert!(!null_or_above_3.may_keep(between(0, 3), Some(0), 10));
+        let null = condition(&Expr::IsNull);
+        assert!(!null.may_keep(None, Some(0), 10) && null.may_keep(None, Some(1), 10));
+        let not_null = condition(&Expr::Not(alloc::boxed::Box::new(Expr::IsNull)));
+        assert!(!not_null.may_keep(None, Some(10), 10) && not_null.may_keep(None, Some(9), 10));
     }
 
     #[test]
