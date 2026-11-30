@@ -174,12 +174,33 @@ mod block {
         places.fold(0, |found, (i, (&a, &b))| found | u32::from(a == first && b == last) << i)
     }
 
-    #[cfg(target_arch = "wasm32")]
+    /// Wasm with SIMD: 16 places at a time.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline]
+    pub(super) fn pairs(firsts: &[u8; 32], lasts: &[u8; 32], first: u8, last: u8) -> u32 {
+        use core::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat, v128, v128_and, v128_load};
+        let half = |h: usize| {
+            // SAFETY: the loads read 16 of the blocks' 32 bytes.
+            let (a, b) = unsafe {
+                #[expect(clippy::cast_ptr_alignment, reason = "wasm's loads are unaligned")]
+                let load = |block: &[u8; 32]| v128_load(block.as_ptr().add(16 * h).cast::<v128>());
+                (load(firsts), load(lasts))
+            };
+            let both = v128_and(u8x16_eq(a, u8x16_splat(first)), u8x16_eq(b, u8x16_splat(last)));
+            u32::from(u8x16_bitmask(both))
+        };
+        half(0) | half(1) << 16
+    }
+
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
     pub(super) use swar::pairs;
 
-    /// Eight bytes at a time in a `u64`, for wasm, where the fold runs a
-    /// byte at a time without SIMD.
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), expect(dead_code, reason = "wasm only"))]
+    /// Eight bytes at a time in a `u64`, for wasm without SIMD, where the
+    /// fold runs a byte at a time.
+    #[cfg_attr(
+        not(any(all(target_arch = "wasm32", not(target_feature = "simd128")), test)),
+        expect(dead_code, reason = "wasm without SIMD only")
+    )]
     pub(super) mod swar {
         const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
 
