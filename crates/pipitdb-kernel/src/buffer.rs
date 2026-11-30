@@ -299,6 +299,16 @@ impl<T: Primitive> Unwritten<T> {
         self.written += values.len();
     }
 
+    /// Writes the values at `indices` of `values` next: checked together, so
+    /// each one needn't be.
+    #[inline]
+    pub fn extend_gathered(&mut self, values: &[T], indices: &[u32]) {
+        let max = indices.iter().fold(0, |max, &i| max.max(i));
+        check!(indices.is_empty() || (max as usize) < values.len());
+        // SAFETY: every index is below `values.len()`, checked above.
+        self.extend(indices.iter().map(|&i| unsafe { *values.get_unchecked(i as usize) }));
+    }
+
     /// Writes `value` to every value not yet written.
     #[inline]
     pub fn fill(&mut self, value: T) {
