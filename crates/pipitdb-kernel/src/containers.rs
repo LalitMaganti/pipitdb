@@ -951,6 +951,10 @@ impl RawBlocks {
             } else {
                 BLOCK_RECORDS
             };
+            // Everything that can fail comes before anything changes, so a
+            // failure leaves the blocks as they were.
+            self.arrays.reserve(1)?;
+            self.starts.reserve(1)?;
             let mut block = Array::zeroed(env, records * self.record_bytes)?;
             if grow && let Some(old) = self.arrays.pop() {
                 self.starts.pop();
@@ -961,8 +965,10 @@ impl RawBlocks {
             if grow {
                 self.first = records;
             }
-            self.starts.push(block.as_mut_ptr())?;
-            self.arrays.push(block)?;
+            let (Ok(()), Ok(())) = (self.starts.push(block.as_mut_ptr()), self.arrays.push(block))
+            else {
+                failed!()
+            };
         }
         Ok(())
     }
@@ -1276,6 +1282,39 @@ impl RankBitmap {
 
 #[cfg(test)]
 mod tests {
+    use alloc::rc::Rc;
+    use core::alloc::Layout;
+    use core::cell::Cell;
+    use core::ptr::NonNull;
+
+    use crate::allocator::{AllocError, Allocator, Heap};
+
+    /// Allows `left` allocations, counting those still live. An `Env`
+    /// over it takes one, for itself, and holds it while it lives.
+    #[derive(Clone)]
+    struct Limited {
+        left: Rc<Cell<u32>>,
+        live: Rc<Cell<u32>>,
+    }
+
+    // SAFETY: forwards to `Heap`.
+    unsafe impl Allocator for Limited {
+        fn allocate(&self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
+            if self.left.get() == 0 {
+                return Err(AllocError);
+            }
+            self.left.set(self.left.get() - 1);
+            self.live.set(self.live.get() + 1);
+            Heap.allocate(layout)
+        }
+
+        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            self.live.set(self.live.get() - 1);
+            // SAFETY: forwarded from the caller.
+            unsafe { Heap.deallocate(ptr, layout) }
+        }
+    }
+
     mod array {
         use crate::containers::*;
 
@@ -1322,39 +1361,13 @@ mod tests {
     mod small_vec {
         use alloc::rc::Rc;
         use alloc::vec::Vec as StdVec;
+        use core::alloc::Layout;
         use core::cell::{Cell, RefCell};
         use core::ptr::NonNull;
 
-        use crate::containers::*;
-        use core::alloc::Layout;
-
+        use super::Limited;
         use crate::allocator::{Allocator, Heap, PAGE_BYTES};
-
-        /// Allows `left` allocations, counting those still live. An `Env`
-        /// over it takes one, for itself, and holds it while it lives.
-        #[derive(Clone)]
-        struct Limited {
-            left: Rc<Cell<u32>>,
-            live: Rc<Cell<u32>>,
-        }
-
-        // SAFETY: forwards to `Heap`.
-        unsafe impl Allocator for Limited {
-            fn allocate(&self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
-                if self.left.get() == 0 {
-                    return Err(AllocError);
-                }
-                self.left.set(self.left.get() - 1);
-                self.live.set(self.live.get() + 1);
-                Heap.allocate(layout)
-            }
-
-            unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-                self.live.set(self.live.get() - 1);
-                // SAFETY: forwarded from the caller.
-                unsafe { Heap.deallocate(ptr, layout) }
-            }
-        }
+        use crate::containers::*;
 
         #[test]
         fn grows_from_its_allocator() {
@@ -1555,6 +1568,10 @@ mod tests {
     }
 
     mod blocks {
+        use alloc::rc::Rc;
+        use core::cell::Cell;
+
+        use super::Limited;
         use crate::containers::*;
 
         #[test]
@@ -1585,6 +1602,18 @@ mod tests {
             blocks.reserve(env, BLOCK_RECORDS).unwrap();
             // SAFETY: as above.
             assert_eq!(unsafe { *blocks.record_ptr(0) }, 7);
+        }
+
+        #[test]
+        fn has_no_room_it_failed_to_make() {
+            // The `Env`'s own, then the block, its start, and not its array.
+            for left in 1..4 {
+                let allocator = Limited { left: Rc::new(Cell::new(left)), live: Rc::default() };
+                let env = Env::new(crate::env::Memory::new(allocator, usize::MAX)).unwrap();
+                let mut blocks = Blocks::<u64>::new(&env, 1).unwrap();
+                assert_eq!(blocks.reserve(&env, 1), Err(AllocError));
+                assert_eq!((blocks.capacity(), blocks.starts().len()), (0, 0));
+            }
         }
     }
 
