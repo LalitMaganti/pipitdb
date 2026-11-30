@@ -7,9 +7,10 @@ Parquet file DuckDB writes. A panic in pipitdb, or rows other than DuckDB's,
 is a failure.
 
 It starts small, and grows as each part earns its place:
-- `WHERE`, `SELECT` and `AGGREGATE` with `count`, `sum`, `min` and `max`;
-- columns, literals, `+`, `-`, `*`, comparisons, `IS NULL`, `NOT`, `AND` and
-  `OR`;
+- `WHERE`, `SELECT` and `AGGREGATE` with `count(*)`, and `count`, `sum`,
+  `min` and `max`, of all values or `DISTINCT` ones;
+- columns, literals, `NULL`, `+`, `-`, `*`, `CASE`, comparisons, `IS NULL`,
+  `IN`, `LIKE`, `NOT`, `AND` and `OR`;
 - rows compared in any order.
 
 The grammar writes both dialects at once, one rule per type, so each query

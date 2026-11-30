@@ -2,6 +2,8 @@
 //! SQL, over one of `DATASETS` tables. Each rule of the grammar writes both
 //! at once, of one type, so both are typed by construction.
 
+use std::fmt::Write;
+
 /// A column's type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ty {
@@ -36,6 +38,7 @@ const TYPES: &[Ty] = &[Ty::Int, Ty::Double, Ty::Str];
 const INTS: &[i64] = &[0, 1, -1, 2, 7, 100, 4_294_967_296, i64::MAX, -i64::MAX];
 const DOUBLES: &[&str] = &["0.5", "2.0", "-0.25", "0.0"];
 const STRINGS: &[&str] = &["", "a", "A", "é", "k1", "日本"];
+const PATTERNS: &[&str] = &["%", "", "_", "k%", "%1", "k_", "a", "%a%", "_本", "%é", "__"];
 
 /// Choices read from the fuzzer's bytes, all 0 once they run out.
 struct Choices<'a>(&'a [u8]);
@@ -60,6 +63,15 @@ struct E {
 
 fn e(pipe: impl Into<String>, duck: impl Into<String>) -> E {
     E { pipe: pipe.into(), duck: duck.into() }
+}
+
+fn null(ty: Ty) -> E {
+    let cast = match ty {
+        Ty::Int => "BIGINT",
+        Ty::Double => "DOUBLE",
+        Ty::Str => "VARCHAR",
+    };
+    e("NULL", format!("CAST(NULL AS {cast})"))
 }
 
 pub fn generate(bytes: &[u8], dir: &str) -> Case {
@@ -161,38 +173,64 @@ impl Generator<'_, '_> {
         Some(e(name.clone(), name))
     }
 
-    /// A value of `ty`: a column, a literal, or for numbers, `+`, `-` or `*`
-    /// of two values nested at most `depth` deep.
+    /// A value of `ty`: a column, a literal, `NULL`, or nested at most
+    /// `depth` deep, a `CASE` or, for numbers, `+`, `-` or `*` of two values.
     fn value(&mut self, ty: Ty, depth: usize) -> E {
-        let choice = self.choices.below(if depth == 0 || ty == Ty::Str { 2 } else { 3 });
-        match (ty, choice) {
-            (_, 0) if let Some(column) = self.column(ty) => column,
-            (Ty::Int, 0 | 1) => {
-                let v = *self.choices.pick(INTS);
-                let pipe = if v < 0 { format!("({v})") } else { v.to_string() };
-                e(pipe, format!("CAST({v} AS BIGINT)"))
-            }
-            (Ty::Double, 0 | 1) => {
-                let v = *self.choices.pick(DOUBLES);
-                let pipe = if v.starts_with('-') { format!("({v})") } else { v.to_string() };
-                e(pipe, format!("CAST({v} AS DOUBLE)"))
-            }
-            (Ty::Str, _) => {
-                let s = self.choices.pick(STRINGS);
-                e(format!("'{s}'"), format!("'{s}'"))
-            }
-            _ => {
+        match (ty, self.choices.below(if depth == 0 { 5 } else { 7 })) {
+            (_, 0 | 1) if let Some(column) = self.column(ty) => column,
+            (_, 4) => null(ty),
+            (Ty::Int | Ty::Double, 6) => {
                 let (a, b) = (self.value(ty, depth - 1), self.value(ty, depth - 1));
                 let op = *self.choices.pick(&["+", "-", "*"]);
                 e(format!("({} {op} {})", a.pipe, b.pipe), format!("({} {op} {})", a.duck, b.duck))
             }
+            (_, 5 | 6) => self.case(ty, depth - 1),
+            _ => {
+                let literal = self.literal(ty);
+                let negative = literal.pipe.starts_with('-');
+                if negative { e(format!("({})", literal.pipe), literal.duck) } else { literal }
+            }
         }
     }
 
-    /// A comparison, `IS NULL`, or `NOT`, `AND` or `OR` of conditions
-    /// nested at most `depth` deep.
+    fn literal(&mut self, ty: Ty) -> E {
+        match ty {
+            Ty::Int => {
+                let v = *self.choices.pick(INTS);
+                e(v.to_string(), format!("CAST({v} AS BIGINT)"))
+            }
+            Ty::Double => {
+                let v = *self.choices.pick(DOUBLES);
+                e(v, format!("CAST({v} AS DOUBLE)"))
+            }
+            Ty::Str => {
+                let s = self.choices.pick(STRINGS);
+                e(format!("'{s}'"), format!("'{s}'"))
+            }
+        }
+    }
+
+    /// `CASE` with one or two `WHEN`s, perhaps an `ELSE`, of values nested
+    /// at most `depth` deep.
+    fn case(&mut self, ty: Ty, depth: usize) -> E {
+        let (mut pipe, mut duck) = ("CASE".to_string(), "CASE".to_string());
+        for _ in 0..=self.choices.below(2) {
+            let (when, then) = (self.condition(0), self.value(ty, depth));
+            _ = write!(pipe, " WHEN {} THEN {}", when.pipe, then.pipe);
+            _ = write!(duck, " WHEN {} THEN {}", when.duck, then.duck);
+        }
+        if self.choices.below(2) == 1 {
+            let otherwise = self.value(ty, depth);
+            _ = write!(pipe, " ELSE {}", otherwise.pipe);
+            _ = write!(duck, " ELSE {}", otherwise.duck);
+        }
+        e(format!("({pipe} END)"), format!("({duck} END)"))
+    }
+
+    /// A comparison, `IS NULL`, `IN`, `LIKE`, or `NOT`, `AND` or `OR` of
+    /// conditions nested at most `depth` deep.
     fn condition(&mut self, depth: usize) -> E {
-        match self.choices.below(if depth == 0 { 2 } else { 5 }) {
+        match self.choices.below(if depth == 0 { 4 } else { 7 }) {
             0 => {
                 let ty = *self.choices.pick(TYPES);
                 let (a, b) = (self.value(ty, 1), self.value(ty, 1));
@@ -205,6 +243,27 @@ impl Generator<'_, '_> {
                 e(format!("({} IS NULL)", a.pipe), format!("({} IS NULL)", a.duck))
             }
             2 => {
+                let ty = *self.choices.pick(TYPES);
+                let a = self.value(ty, 1);
+                // PipeSQL's lists are of literals, negative ones bare.
+                let list: Vec<E> = (0..=self.choices.below(3))
+                    .map(|_| if self.choices.below(5) == 0 { null(ty) } else { self.literal(ty) })
+                    .collect();
+                let join = |f: fn(&E) -> &str| list.iter().map(f).collect::<Vec<_>>().join(", ");
+                e(
+                    format!("({} IN ({}))", a.pipe, join(|v| &v.pipe)),
+                    format!("({} IN ({}))", a.duck, join(|v| &v.duck)),
+                )
+            }
+            3 => {
+                let a = self.value(Ty::Str, 1);
+                let pattern = self.choices.pick(PATTERNS);
+                e(
+                    format!("({} LIKE '{pattern}')", a.pipe),
+                    format!("({} LIKE '{pattern}')", a.duck),
+                )
+            }
+            4 => {
                 let a = self.condition(depth - 1);
                 e(format!("(NOT {})", a.pipe), format!("(NOT {})", a.duck))
             }
@@ -236,7 +295,8 @@ impl Generator<'_, '_> {
         (format!("SELECT {}", pipe.join(", ")), format!("SELECT {} FROM {duck}", sql.join(", ")))
     }
 
-    /// `count`, `sum`, `min` or `max`, by up to two keys. DuckDB groups by
+    /// `count`, `sum`, `min` or `max`, perhaps of `DISTINCT` values, or
+    /// `count(*)`, by up to two keys. DuckDB groups by
     /// position, as it leaves constants out of `GROUP BY ALL`.
     fn aggregate(&mut self, duck: &str) -> (String, String) {
         let (mut keys, mut aggregates, mut sql, mut scope) =
@@ -249,14 +309,23 @@ impl Generator<'_, '_> {
         }
         for _ in 0..=self.choices.below(2) {
             let (argument, name, ty) = self.item(1);
-            let (function, out) = match self.choices.below(4) {
+            let (function, out) = match self.choices.below(5) {
                 0 => ("count", Ty::Int),
                 1 if ty == Ty::Int => ("sum", Ty::Int),
+                4 => ("count(*)", Ty::Int),
                 _ => (*self.choices.pick(&["min", "max"]), ty),
             };
-            aggregates.push(format!("{function}({}) AS {name}", argument.pipe));
+            let distinct = if self.choices.below(4) == 0 { "DISTINCT " } else { "" };
+            let (pipe, call) = if function == "count(*)" {
+                (function.to_string(), function.to_string())
+            } else {
+                (
+                    format!("{function}({distinct}{})", argument.pipe),
+                    format!("{function}({distinct}{})", argument.duck),
+                )
+            };
+            aggregates.push(format!("{pipe} AS {name}"));
             // DuckDB's `sum` of integers is 128 bits: as 64, it overflows.
-            let call = format!("{function}({})", argument.duck);
             sql.push(if function == "sum" {
                 format!("CAST({call} AS BIGINT) AS {name}")
             } else {
