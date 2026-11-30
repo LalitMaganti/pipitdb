@@ -10,7 +10,6 @@ use crate::column::ColumnView;
 use crate::containers::Array;
 use crate::env::Env;
 use crate::selection::Selection;
-use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
 pub const BATCH_ROWS_MAX: u32 = 2048;
@@ -75,17 +74,28 @@ impl<'a> PlacedBatch<'a> {
     }
 }
 
-impl<'a> Deref for PlacedBatch<'a> {
-    type Target = RowBatch<'a>;
-
-    fn deref(&self) -> &RowBatch<'a> {
-        &self.batch
+impl<'a> PlacedBatch<'a> {
+    /// The batch at `placed`, borrowed without the room beside it, which its
+    /// columns point into: a reference to the room would invalidate theirs.
+    ///
+    /// # Safety
+    ///
+    /// `placed` must be a `PlacedBatch`, whose batch nothing else borrows for
+    /// `'b`.
+    pub(crate) unsafe fn batch<'b>(placed: *mut PlacedBatch<'a>) -> &'b mut RowBatch<'a> {
+        // SAFETY: upheld by the caller.
+        unsafe { &mut *(&raw mut (*placed).batch) }
     }
-}
 
-impl DerefMut for PlacedBatch<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.batch
+    /// Drops the batch at `placed`, as `batch` borrows it: its room holds
+    /// nothing to drop.
+    ///
+    /// # Safety
+    ///
+    /// `placed` must be a `PlacedBatch`, not used again.
+    pub(crate) unsafe fn drop_in_place(placed: *mut PlacedBatch<'a>) {
+        // SAFETY: upheld by the caller.
+        unsafe { (&raw mut (*placed).batch).drop_in_place() }
     }
 }
 

@@ -509,8 +509,8 @@ impl<'p> Execution<'p> {
         // SAFETY: the run's layout has a batch at `offset`, which `Run::new`
         // made, and which nothing else borrows: the run reaches its memory
         // only through its slots and states.
-        let output = unsafe { self.run.memory.add(offset).cast::<PlacedBatch<'p>>().as_mut() };
-        if self.run.next(&mut self.context, output)? { Ok(Some(&**output)) } else { Ok(None) }
+        let output = unsafe { PlacedBatch::batch(self.run.memory.add(offset).cast().as_ptr()) };
+        if self.run.next(&mut self.context, output)? { Ok(Some(output)) } else { Ok(None) }
     }
 }
 
@@ -660,7 +660,7 @@ impl<'p> Run<'p> {
             output
         } else {
             // SAFETY: the next operator's slot, which nothing else borrows.
-            unsafe { &mut *(*self.slot(end)).input }
+            unsafe { PlacedBatch::batch(&raw mut (*self.slot(end)).input) }
         };
         let (made, first) = if k == 0 {
             (self.read_source(context, batch), 0)
@@ -726,7 +726,7 @@ impl<'p> Run<'p> {
             failed!();
         };
         // SAFETY: the operator's slot, which nothing else borrows.
-        let input = unsafe { &*(*self.slot(op)).input };
+        let input = &*unsafe { PlacedBatch::batch(&raw mut (*self.slot(op)).input) };
         let state = self.state(Some(op));
         // SAFETY: the operator's state was made by `Run::new`.
         let progress = unsafe {
@@ -780,7 +780,7 @@ impl Drop for Run<'_> {
     fn drop(&mut self) {
         if let Some(offset) = self.output {
             // SAFETY: made by `Run::new`, and dropped once.
-            unsafe { self.memory.add(offset).cast::<PlacedBatch>().drop_in_place() };
+            unsafe { PlacedBatch::drop_in_place(self.memory.add(offset).cast().as_ptr()) };
         }
         let pipeline = self.pipeline;
         if self.made == 0 {
@@ -791,7 +791,7 @@ impl Drop for Run<'_> {
             (pipeline.source.functions.drop_state)(self.state(None));
             for (i, step) in pipeline.steps.iter().enumerate().take(self.made - 1) {
                 step.drop_state(self.state(Some(i)));
-                self.slot(i).drop_in_place();
+                PlacedBatch::drop_in_place(&raw mut (*self.slot(i)).input);
             }
         }
     }
