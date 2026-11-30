@@ -471,6 +471,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pipitdb-io"
+version = "0.0.0"
+dependencies = [
+ "pipitdb-kernel",
+]
+
+[[package]]
 name = "pipitdb-kernel"
 version = "0.0.0"
 

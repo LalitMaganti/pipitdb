@@ -176,6 +176,11 @@ impl Env {
     pub fn peak(&self) -> usize {
         self.budget.peak.get()
     }
+
+    /// How many more bytes can be allocated.
+    pub fn left(&self) -> usize {
+        self.budget.limit.saturating_sub(self.budget.used.get())
+    }
 }
 
 /// Owns an `Env` from `Env::new`, and frees it when dropped, checking first
