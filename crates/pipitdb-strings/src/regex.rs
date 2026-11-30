@@ -1,8 +1,5 @@
 //! Regular expressions in expressions: `regexp_replace`. The engine is a
-//! feature: `lite`, the small `regex-lite`, or `full`, the fast `regex`.
-
-#[cfg(not(any(feature = "lite", feature = "full")))]
-compile_error!("pipitdb-regex needs an engine: the `lite` or `full` feature");
+//! feature: `regex`, the small `regex-lite`, or `regex-full`, the fast `regex`.
 
 use pipit_kernel::allocator::AllocError;
 use pipit_kernel::column::{ColumnView, DataType};
@@ -167,9 +164,9 @@ fn each_match(
     Ok(())
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "regex-full")]
 mod engine {
-    pub type Pattern = regex::bytes::Regex;
+    pub type Pattern = ::regex::bytes::Regex;
 
     pub fn compile(pattern: &[u8]) -> Option<Pattern> {
         Pattern::new(core::str::from_utf8(pattern).ok()?).ok()
@@ -183,7 +180,7 @@ mod engine {
 }
 
 /// Matches strings that are UTF-8: one that isn't has no matches.
-#[cfg(all(feature = "lite", not(feature = "full")))]
+#[cfg(all(feature = "regex", not(feature = "regex-full")))]
 mod engine {
     pub type Pattern = regex_lite::Regex;
 
@@ -199,6 +196,11 @@ mod engine {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use std::string::{String, ToString};
+    use std::vec::Vec;
+
     use pipit_kernel::env::Env;
     use pipit_kernel::scannable::{Catalog, DynScannable};
     use pipit_kernel::selection::Kept;

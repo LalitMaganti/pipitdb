@@ -1,8 +1,14 @@
 //! String functions in expressions, under each name DuckDB, Postgres,
 //! `BigQuery` and SQLite give them, and as they do, or as most do where they
-//! differ. An embedder registers them as the set `STRING_FUNCTIONS`.
+//! differ. An embedder registers them as the set `STRING_FUNCTIONS`, and
+//! regular expressions, behind a feature, as `REGEX_FUNCTIONS`.
 
 #![no_std]
+
+#[cfg(any(feature = "regex", feature = "regex-full"))]
+mod regex;
+#[cfg(any(feature = "regex", feature = "regex-full"))]
+pub use self::regex::REGEX_FUNCTIONS;
 
 use pipit_kernel::allocator::AllocError;
 use pipit_kernel::at;

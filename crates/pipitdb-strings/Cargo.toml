@@ -13,6 +13,14 @@ name = "pipit_strings"
 [dependencies]
 pipitdb-kernel = { path = "../pipitdb-kernel" }
 pipitdb-pipesql = { path = "../pipitdb-pipesql" }
+regex = { version = "1.13", optional = true }
+regex-lite = { version = "0.1.9", optional = true }
+
+[features]
+# Regular expressions, with an engine: `regex-lite`, which is small, or with
+# `regex-full`, `regex`, which is fast and wins if both are on.
+regex = ["dep:regex-lite"]
+regex-full = ["dep:regex"]
 
 [dev-dependencies]
 # Tests use each thread's `Global`.
