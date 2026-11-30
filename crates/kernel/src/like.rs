@@ -167,11 +167,56 @@ mod block {
     }
 
     /// Anywhere else: a fold the compiler can vectorize.
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    #[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2"), target_arch = "wasm32")))]
     #[inline]
     pub(super) fn pairs(firsts: &[u8; 32], lasts: &[u8; 32], first: u8, last: u8) -> u32 {
         let places = firsts.iter().zip(lasts).enumerate();
         places.fold(0, |found, (i, (&a, &b))| found | u32::from(a == first && b == last) << i)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) use swar::pairs;
+
+    /// Eight bytes at a time in a `u64`, for wasm, where the fold runs a
+    /// byte at a time without SIMD.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), expect(dead_code, reason = "wasm only"))]
+    pub(super) mod swar {
+        const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+        #[inline]
+        pub(in super::super) fn pairs(
+            firsts: &[u8; 32],
+            lasts: &[u8; 32],
+            first: u8,
+            last: u8,
+        ) -> u32 {
+            let mut found = 0;
+            for w in 0..4 {
+                let both =
+                    zeros(word(firsts, w) ^ splat(first)) & zeros(word(lasts, w) ^ splat(last));
+                let bits = ((both >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u32;
+                found |= bits << (8 * w);
+            }
+            found
+        }
+
+        /// The top bit of each byte of `v` that is zero.
+        #[inline]
+        fn zeros(v: u64) -> u64 {
+            !(((v & LOW7) + LOW7) | v | LOW7)
+        }
+
+        #[inline]
+        fn splat(byte: u8) -> u64 {
+            u64::from(byte) * 0x0101_0101_0101_0101
+        }
+
+        #[inline]
+        fn word(block: &[u8; 32], w: usize) -> u64 {
+            let mut bytes = [0; 8];
+            bytes.copy_from_slice(at!(block, 8 * w..8 * w + 8));
+            u64::from_le_bytes(bytes)
+        }
     }
 }
 
@@ -222,6 +267,24 @@ mod tests {
                 expected,
                 "{text} LIKE {pattern}"
             );
+        }
+    }
+
+    #[test]
+    fn swar_finds_what_a_fold_does() {
+        let mut seed = 1u64;
+        for _ in 0..10_000 {
+            let mut firsts = [0u8; 32];
+            let mut lasts = [0u8; 32];
+            for b in firsts.iter_mut().chain(lasts.iter_mut()) {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                *b = [b'a', b'b', 0, 0x80, 0xff][(seed >> 60) as usize % 5];
+            }
+            for (first, last) in [(b'a', b'b'), (0, 0x80), (0xff, b'a')] {
+                let want = (0..32)
+                    .fold(0u32, |f, i| f | u32::from(firsts[i] == first && lasts[i] == last) << i);
+                assert_eq!(block::swar::pairs(&firsts, &lasts, first, last), want);
+            }
         }
     }
 
