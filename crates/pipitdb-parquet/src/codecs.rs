@@ -71,7 +71,7 @@ mod tests {
     #[test]
     fn reads_snappy_pages() {
         let env = pipit_testing::env();
-        let table = ParquetTable::open(env, &Codecs, &[&SNAPPY_FILE]).unwrap();
+        let table = ParquetTable::open(env, &Codecs, &[&SNAPPY_FILE]).expect_ready().unwrap();
         let mut context = Context::new(env, None);
         let mut state = table.open(&mut context, &[(0, Forms::FLAT), (1, Forms::FLAT)]).unwrap();
         let mut batch = RowBatch::new();
@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn needs_codecs_for_compressed_pages() {
         let env = pipit_testing::env();
-        let table = ParquetTable::open(env, &Uncompressed, &[&SNAPPY_FILE]).unwrap();
+        let table = ParquetTable::open(env, &Uncompressed, &[&SNAPPY_FILE]).expect_ready().unwrap();
         let mut context = Context::new(env, None);
         let mut state = table.open(&mut context, &[(0, Forms::FLAT)]).unwrap();
         let mut batch = RowBatch::new();

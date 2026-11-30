@@ -12,6 +12,7 @@ use pipit_kernel::filter::{
     self,
     Comparison::{GreaterEqual, LessEqual},
 };
+use pipit_kernel::now;
 use pipit_kernel::ready::Ready;
 use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use pipit_kernel::scannable::{Scannable, Summary};
@@ -41,6 +42,47 @@ const PLAN_RANGES_MAX: usize = 1 << 12;
 pub struct ParquetTable<'a, S = &'a dyn ByteSource> {
     files: SmallVec<File<S>>,
     codecs: &'a dyn Codec,
+}
+
+/// A `ParquetTable` being opened: its sources, with the footers read so far.
+pub struct Opening<'a, S> {
+    files: SmallVec<(Option<S>, Option<ParquetFile>)>,
+    codecs: &'a dyn Codec,
+}
+
+impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Opening<'a, S> {
+    /// Reads the footers not read yet, every one of them before it pends, so
+    /// a host feeds them all at once.
+    pub fn poll(&mut self, env: &Env) -> Result<Ready<()>, Error> {
+        let mut pended = None;
+        for (source, footer) in self.files.iter_mut() {
+            let (Some(source), None) = (source, &footer) else { continue };
+            match ParquetFile::open(env, &**source)? {
+                Ready::Now(read) => *footer = Some(read),
+                Ready::Later(wait) => pended = Some(wait),
+            }
+        }
+        Ok(pended.map_or(Ready::Now(()), Ready::Later))
+    }
+
+    /// The table, once `poll` has read every footer.
+    pub fn table(self) -> Result<ParquetTable<'a, S>, Error> {
+        let Opening { files: mut opened, codecs } = self;
+        let mut files: SmallVec<File<S>> = SmallVec::new(opened.env(), FILES_MAX)?;
+        for (source, footer) in opened.iter_mut() {
+            let (Some(source), Some(footer)) = (source.take(), footer.take()) else {
+                return Err(Error::Unsupported);
+            };
+            if let Some(first) = files.first() {
+                check_same_columns(&first.footer, &footer)?;
+            }
+            files.push(File { source, footer }).map_err(|_| Error::OutOfMemory)?;
+        }
+        if files.is_empty() {
+            return Err(Error::Unsupported);
+        }
+        Ok(ParquetTable { files, codecs })
+    }
 }
 
 struct File<S> {
@@ -117,9 +159,9 @@ impl<'a> Rows<'a> {
             bytes += chunk.len;
             let column = *at!(file.footer.columns(), c);
             if let Some(reader) = self.readers.get_mut(i) {
-                reader.restart(source, table.codecs, column, chunk)?;
+                reader.restart(table.codecs, column, chunk)?;
             } else {
-                let reader = ChunkReader::new(source, table.codecs, column, chunk)?;
+                let reader = ChunkReader::new(table.codecs, column, chunk)?;
                 self.readers.push(reader).map_err(|_| Error::OutOfMemory)?;
             }
         }
@@ -149,49 +191,63 @@ impl<'a> Rows<'a> {
     /// `cutoff`, on the column at that index of `columns`, once a `TopK` has
     /// published one it keeps only the rows that could come before it, and
     /// skips batches with none, without reading the other columns' pages.
+    /// Reads every page a batch takes rows from before taking any, so a
+    /// read that pends takes none.
     fn next(
         &mut self,
         context: &mut Context,
         columns: &[(u32, Forms)],
         cutoff: Option<(usize, Cutoff)>,
         batch: &mut RowBatch,
-    ) -> Result<bool, Error> {
+    ) -> Result<Ready<bool>, Error> {
+        let Some(source) = self.source else { pipit_kernel::failed!() };
         loop {
             // A batch stays within each column's page, so pages are read whole.
             let mut rows = u32::try_from(self.left).unwrap_or(u32::MAX).min(BATCH_ROWS_MAX);
             for reader in self.readers.iter_mut() {
-                rows = rows.min(u32::try_from(reader.page_left(context)?).unwrap_or(u32::MAX));
+                let left = now!(reader.page_left(context, source));
+                rows = rows.min(u32::try_from(left).unwrap_or(u32::MAX));
             }
             if rows == 0 {
                 if self.left > 0 {
                     return Err(Error::Corrupt);
                 }
                 self.started = false;
-                return Ok(false);
+                return Ok(Ready::Now(false));
             }
-            self.left -= u64::from(rows);
             batch.reset(rows);
             // The cutoff's column is read flat, even if it could be lazy, to
-            // test its rows.
+            // test its rows, noting where its reader was.
             let published =
                 cutoff.and_then(|(c, cutoff)| Some((c, cutoff, context.cutoff(cutoff.slot)?)));
             let mut tested = match published {
                 Some((c, cutoff, value)) => {
-                    let values =
-                        at_mut!(self.readers, c).read(context, rows as usize, Forms::FLAT)?;
+                    let reader = at_mut!(self.readers, c);
+                    now!(reader.prepare(context, source));
+                    let before = reader.position();
+                    let values = reader.read(context, rows as usize, Forms::FLAT)?;
                     // Nulls sort first ascending, so they're kept, which
                     // `compare` doesn't do.
                     if cutoff.descending || !values.has_nulls() {
                         let by = if cutoff.descending { GreaterEqual } else { LessEqual };
                         filter::compare(&values, by, value, batch.selection_mut());
                     }
-                    Some((c, values))
+                    Some((c, values, before))
                 }
                 _ => None,
             };
-            if batch.selection().is_empty() {
+            let kept = !batch.selection().is_empty();
+            let tested_at = tested.as_ref().map(|t| t.0);
+            if kept && let Ready::Later(wait) = self.prepare(context, source, columns, tested_at)? {
+                if let Some((c, _, before)) = tested {
+                    at_mut!(self.readers, c).seek(before);
+                }
+                return Ok(Ready::Later(wait));
+            }
+            self.left -= u64::from(rows);
+            if !kept {
                 for (i, reader) in self.readers.iter_mut().enumerate() {
-                    if tested.as_ref().is_none_or(|&(c, _)| c != i) {
+                    if tested.as_ref().is_none_or(|t| t.0 != i) {
                         reader.skip(context, rows as usize)?;
                     }
                 }
@@ -199,8 +255,8 @@ impl<'a> Rows<'a> {
             }
             for (i, (reader, &(column, forms))) in self.readers.iter_mut().zip(columns).enumerate()
             {
-                let view = match tested.take_if(|(c, _)| *c == i) {
-                    Some((_, view)) => view,
+                let view = match tested.take_if(|t| t.0 == i) {
+                    Some((_, view, _)) => view,
                     None if forms.contains(Forms::LAZY) => {
                         // Where its rows are, for `load`: only counted here, so
                         // no page body is read.
@@ -215,8 +271,29 @@ impl<'a> Rows<'a> {
                 };
                 batch.push_column(context.env(), view)?;
             }
-            return Ok(true);
+            return Ok(Ready::Now(true));
         }
+    }
+
+    /// Reads from `source` the pages of the batch's columns that aren't lazy
+    /// or `tested`, which is read: all wanted at once if any pends.
+    fn prepare(
+        &mut self,
+        context: &mut Context,
+        source: &dyn ByteSource,
+        columns: &[(u32, Forms)],
+        tested: Option<usize>,
+    ) -> Result<Ready<()>, Error> {
+        let mut pended = None;
+        for (i, (reader, &(_, forms))) in self.readers.iter_mut().zip(columns).enumerate() {
+            if !forms.contains(Forms::LAZY)
+                && tested != Some(i)
+                && let Ready::Later(wait) = reader.prepare(context, source)?
+            {
+                pended = Some(wait);
+            }
+        }
+        Ok(pended.map_or(Ready::Now(()), Ready::Later))
     }
 }
 
@@ -281,7 +358,7 @@ impl<'p, 'a, S: Deref<Target = dyn ByteSource + 'a>> Source for Pruned<'p, 'a, S
                 let c = self.columns.iter().position(|&(column, _)| column == cutoff.column)?;
                 Some((c, cutoff))
             });
-            if rows.next(context, &self.columns, cutoff, batch)? {
+            if now!(rows.next(context, &self.columns, cutoff, batch)) {
                 return Ok(Ready::Now(true));
             }
         }
@@ -331,19 +408,46 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> ParquetTable<'a, S> {
         env: &Env,
         codecs: &'a dyn Codec,
         sources: impl IntoIterator<Item = S>,
-    ) -> Result<ParquetTable<'a, S>, Error> {
+    ) -> Result<Ready<ParquetTable<'a, S>>, Error> {
         let mut files: SmallVec<File<S>> = SmallVec::new(env, FILES_MAX)?;
+        // Every file's footer is read, or says it wants its bytes, so a host
+        // feeds them all at once. To go on after a pend without reading
+        // footers again, use `opening`.
+        let mut pended = None;
         for source in sources {
-            let footer = ParquetFile::open(env, &*source)?;
+            let footer = match ParquetFile::open(env, &*source)? {
+                Ready::Now(footer) => footer,
+                Ready::Later(wait) => {
+                    pended = Some(wait);
+                    continue;
+                }
+            };
             if let Some(first) = files.first() {
                 check_same_columns(&first.footer, &footer)?;
             }
             files.push(File { source, footer }).map_err(|_| Error::OutOfMemory)?;
         }
+        if let Some(wait) = pended {
+            return Ok(Ready::Later(wait));
+        }
         if files.is_empty() {
             return Err(Error::Unsupported);
         }
-        Ok(ParquetTable { files, codecs })
+        Ok(Ready::Now(ParquetTable { files, codecs }))
+    }
+
+    /// As `open_sources`, but to `poll` until every footer is read, so a
+    /// footer read before a pend isn't read again.
+    pub fn opening(
+        env: &Env,
+        codecs: &'a dyn Codec,
+        sources: impl IntoIterator<Item = S>,
+    ) -> Result<Opening<'a, S>, Error> {
+        let mut files = SmallVec::new(env, FILES_MAX)?;
+        for source in sources {
+            files.push((Some(source), None)).map_err(|_| Error::OutOfMemory)?;
+        }
+        Ok(Opening { files, codecs })
     }
 
     /// The first of its files, by index, with a chunk compressed by a codec
@@ -373,7 +477,7 @@ impl<'a> ParquetTable<'a> {
         env: &Env,
         codecs: &'a dyn Codec,
         sources: &[&'a dyn ByteSource],
-    ) -> Result<ParquetTable<'a>, Error> {
+    ) -> Result<Ready<ParquetTable<'a>>, Error> {
         ParquetTable::open_sources(env, codecs, sources.iter().copied())
     }
 }
@@ -506,37 +610,37 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
             loader.reader_of.extend_zeroed(c + 1 - loader.reader_of.len())?;
         }
         let found = at!(loader.reader_of, c).checked_sub(1).map(|at| at as usize);
+        let file = self.files.get(handle.file as usize).ok_or(Error::Corrupt)?;
         let at = match found {
             Some(at) if at!(loader.readers, at).0 == key => at,
             _ => {
-                let file = self.files.get(handle.file as usize).ok_or(Error::Corrupt)?;
                 let group = handle.group as usize;
                 if group >= file.footer.row_groups() || c >= file.footer.columns().len() {
                     return Err(Error::Corrupt);
                 }
                 let column = *at!(file.footer.columns(), c);
                 let chunk = file.footer.chunk(group, c);
-                let at = if let Some(at) = found {
+                if let Some(at) = found {
                     let (was, reader) = at_mut!(loader.readers, at);
-                    reader.restart(&*file.source, self.codecs, column, chunk)?;
+                    reader.restart(self.codecs, column, chunk)?;
                     *was = key;
                     at
                 } else {
-                    let reader = ChunkReader::new(&*file.source, self.codecs, column, chunk)?;
+                    let reader = ChunkReader::new(self.codecs, column, chunk)?;
                     loader.readers.push((key, reader)).map_err(|_| Error::OutOfMemory)?;
                     #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
                     let count = loader.readers.len() as u32;
                     *at_mut!(loader.reader_of, c) = count;
                     loader.readers.len() - 1
-                };
-                // Past the dictionary page, if any, so data pages can be
-                // gone to.
-                at_mut!(loader.readers, at).1.page_left(context)?;
-                at
+                }
             }
         };
-        let reader = &mut at_mut!(loader.readers, at).1;
-        reader.go_to(context, handle.header, handle.row as usize + start as usize)?;
+        // Where the rows are, and their page, read; then their values,
+        // decoded, reading nothing.
+        let (reader, source) = (&mut at_mut!(loader.readers, at).1, &*file.source);
+        let row = handle.row as usize + start as usize;
+        now!(reader.go_to(context, source, handle.header, row));
+        now!(reader.prepare(context, source));
         let rows = lazy.row_count() as usize;
         let column = match selection.kept() {
             Kept::Select(kept) if kept.len() < rows / KEPT_FEW => {
@@ -575,7 +679,7 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
                 state.rows.start(context.env(), self, state.columns, at, &mut upcoming)?;
                 state.group += 1;
             }
-            if state.rows.next(context, state.columns, None, batch)? {
+            if now!(state.rows.next(context, state.columns, None, batch)) {
                 return Ok(Ready::Now(true));
             }
         }
@@ -626,6 +730,7 @@ mod tests {
 
     use core::cell::RefCell;
 
+    use pipit_io::pending::PendingSource;
     use pipit_kernel::bytes::ReadError;
     use pipit_kernel::filter::float_key;
 
@@ -678,7 +783,8 @@ mod tests {
     #[test]
     fn loads_lazy_columns_as_read_eagerly() {
         let env = pipit_testing::env();
-        let table = ParquetTable::open(env, &Uncompressed, &[&NULLS, &NULLS]).unwrap();
+        let table =
+            ParquetTable::open(env, &Uncompressed, &[&NULLS, &NULLS]).expect_ready().unwrap();
         let mut context = Context::new(env, None);
         let batches = |forms: Forms, context: &mut Context| {
             let read = [(2, forms), (0, forms), (1, forms)];
@@ -714,16 +820,18 @@ mod tests {
     fn knows_columns_without_nulls_from_their_statistics() {
         let env = pipit_testing::env();
         // Both files' columns are optional; only `NULLS` counts any nulls.
-        let none = ParquetTable::open(env, &Uncompressed, &[&SMALL, &SMALL]).unwrap();
+        let none =
+            ParquetTable::open(env, &Uncompressed, &[&SMALL, &SMALL]).expect_ready().unwrap();
         assert!((0..3).all(|column| !none.column_nullable(column)));
-        let some = ParquetTable::open(env, &Uncompressed, &[&NULLS]).unwrap();
+        let some = ParquetTable::open(env, &Uncompressed, &[&NULLS]).expect_ready().unwrap();
         assert!((0..3).all(|column| some.column_nullable(column)));
     }
 
     #[test]
     fn scans_files_as_one_table() {
         let env = pipit_testing::env();
-        let table = ParquetTable::open(env, &Uncompressed, &[&NULLS, &NULLS]).unwrap();
+        let table =
+            ParquetTable::open(env, &Uncompressed, &[&NULLS, &NULLS]).expect_ready().unwrap();
         assert_eq!(table.column_count(), 3);
         assert_eq!(table.column_name(2), "name");
         assert!(table.column_type(2) == DataType::String);
@@ -735,7 +843,7 @@ mod tests {
         assert_eq!(scan(&table, &[]), (10_000, Vec::new()));
         let owned: [std::boxed::Box<dyn ByteSource>; 2] =
             [std::boxed::Box::new(NULLS), std::boxed::Box::new(NULLS)];
-        let table = ParquetTable::open_sources(env, &Uncompressed, owned).unwrap();
+        let table = ParquetTable::open_sources(env, &Uncompressed, owned).expect_ready().unwrap();
         assert_eq!(scan(&table, &[2, 0]).1[5000..], expected);
     }
 
@@ -750,7 +858,7 @@ mod tests {
             self.0.len() as u64
         }
 
-        fn read(&self, offset: u64, into: &mut [u8]) -> Result<(), ReadError> {
+        fn read(&self, offset: u64, into: &mut [u8]) -> Result<Ready<()>, ReadError> {
             self.0.read(offset, into)
         }
 
@@ -767,13 +875,15 @@ mod tests {
     fn tells_the_source_what_a_scan_reads() {
         let env = pipit_testing::env();
         let source = Noting(NULLS, RefCell::new(Vec::new()));
-        let table = ParquetTable::open(env, &Uncompressed, &[&source, &source]).unwrap();
+        let table =
+            ParquetTable::open(env, &Uncompressed, &[&source, &source]).expect_ready().unwrap();
         let footer = &table.files[0].footer;
         let tail = ByteRange { offset: NULLS.len() as u64 - 8, len: 8 };
         let before = ByteRange { offset: tail.offset - (64 << 10), len: 64 << 10 };
         let footers = [Some((std::vec![tail, before], 1)), None];
         assert_eq!(source.1.take(), [footers.clone(), footers].concat());
-        let plain = ParquetTable::open(env, &Uncompressed, &[&NULLS, &NULLS]).unwrap();
+        let plain =
+            ParquetTable::open(env, &Uncompressed, &[&NULLS, &NULLS]).expect_ready().unwrap();
         assert_eq!(scan(&table, &[2, 0]), scan(&plain, &[2, 0]));
         // Each row group's chunks, then the file's later ones, and done with
         // each file.
@@ -790,7 +900,7 @@ mod tests {
     fn files_must_have_the_same_columns() {
         let env = pipit_testing::env();
         let opened = ParquetTable::open(env, &Uncompressed, &[&NULLS, &SMALL]);
-        assert_eq!(opened.err(), Some(Error::Unsupported));
+        assert_eq!(opened.expect_ready().err(), Some(Error::Unsupported));
     }
 
     /// A required 32-bit `a` in one file and an optional 64-bit one, with a
@@ -800,7 +910,8 @@ mod tests {
         const REQUIRED: &[u8] = include_bytes!("../tests/data/required_int32.parquet");
         const OPTIONAL: &[u8] = include_bytes!("../tests/data/optional_int64.parquet");
         let env = pipit_testing::env();
-        let table = ParquetTable::open(env, &Uncompressed, &[&REQUIRED, &OPTIONAL]).unwrap();
+        let table =
+            ParquetTable::open(env, &Uncompressed, &[&REQUIRED, &OPTIONAL]).expect_ready().unwrap();
         assert!(table.column_nullable(0));
         assert_eq!(scan(&table, &[0, 1]), (4, Vec::from([1, 2, 3, -1])));
     }
@@ -826,7 +937,9 @@ mod tests {
             let mut damaged = SMALL.to_vec();
             damaged[at..at + most.len()].copy_from_slice(&most);
             let bytes = damaged.as_slice();
-            let Ok(table) = ParquetTable::open(env, &Uncompressed, &[&bytes, &bytes]) else {
+            let Ok(table) =
+                ParquetTable::open(env, &Uncompressed, &[&bytes, &bytes]).expect_ready()
+            else {
                 continue;
             };
             for column in [None, Some(0)] {
@@ -838,7 +951,7 @@ mod tests {
     #[test]
     fn bounds_columns_by_their_row_groups_statistics() {
         let env = pipit_testing::env();
-        let table = ParquetTable::open(env, &Uncompressed, &[&TYPES]).unwrap();
+        let table = ParquetTable::open(env, &Uncompressed, &[&TYPES]).expect_ready().unwrap();
         let mut context = Context::new(env, None);
         let read = [(0, Forms::FLAT), (1, Forms::FLAT), (2, Forms::FLAT)];
         let mut state = table.open(&mut context, &read).unwrap();
@@ -853,7 +966,7 @@ mod tests {
     #[test]
     fn reads_unsigned_integers_above_31_bits() {
         let env = pipit_testing::env();
-        let table = ParquetTable::open(env, &Uncompressed, &[&TYPES]).unwrap();
+        let table = ParquetTable::open(env, &Uncompressed, &[&TYPES]).expect_ready().unwrap();
         let mut context = Context::new(env, None);
         let mut state = table.open(&mut context, &[(1, Forms::FLAT)]).unwrap();
         let mut batch = RowBatch::new();
@@ -873,7 +986,7 @@ mod tests {
     #[test]
     fn leaves_out_columns_it_cant_read() {
         let env = pipit_testing::env();
-        let table = ParquetTable::open(env, &Uncompressed, &[&MIXED]).unwrap();
+        let table = ParquetTable::open(env, &Uncompressed, &[&MIXED]).expect_ready().unwrap();
         let names: Vec<_> = (0..table.column_count()).map(|c| table.column_name(c)).collect();
         assert_eq!(names, ["id", "name", "n"]);
         let mut context = Context::new(env, None);
@@ -888,7 +1001,7 @@ mod tests {
     fn doesnt_read_decimals_as_integers() {
         let env = pipit_testing::env();
         let opened = ParquetTable::open(env, &Uncompressed, &[&DECIMAL]);
-        assert_eq!(opened.err(), Some(Error::Unsupported));
+        assert_eq!(opened.expect_ready().err(), Some(Error::Unsupported));
     }
 
     /// The `id`s `pruned` keeps, as the first column it reads. After each
@@ -913,7 +1026,8 @@ mod tests {
     #[test]
     fn skips_row_groups_statistics_rule_out() {
         let env = pipit_testing::env();
-        let table = ParquetTable::open(env, &Uncompressed, &[&SMALL, &SMALL]).unwrap();
+        let table =
+            ParquetTable::open(env, &Uncompressed, &[&SMALL, &SMALL]).expect_ready().unwrap();
         // Each file's row groups have `id`s 0 to 2047, 2048 to 4095 and 4096
         // to 4999.
         let ids = |min, max| {
@@ -937,7 +1051,9 @@ mod tests {
     #[test]
     fn skips_row_groups_of_doubles_unless_they_may_hold_nan_or_zero() {
         let env = pipit_testing::env();
-        let table = ParquetTable::open(env, &Uncompressed, &[&DOUBLES, &DOUBLES_ARROW]).unwrap();
+        let table = ParquetTable::open(env, &Uncompressed, &[&DOUBLES, &DOUBLES_ARROW])
+            .expect_ready()
+            .unwrap();
         let read = |conditions: &[Condition]| {
             let pruned = table.pruned(env, &[(0, Forms::FLAT)], conditions, None, Ok).unwrap();
             let (mut context, pruned) = (Context::new(env, None), pruned.unwrap());
@@ -966,7 +1082,8 @@ mod tests {
     #[test]
     fn skips_rows_after_a_cutoff() {
         let env = pipit_testing::env();
-        let table = ParquetTable::open(env, &Uncompressed, &[&SMALL, &SMALL]).unwrap();
+        let table =
+            ParquetTable::open(env, &Uncompressed, &[&SMALL, &SMALL]).expect_ready().unwrap();
         // Each file's row groups have `id`s 0 to 2047, 2048 to 4095 and 4096
         // to 4999. Once the first two are read, a `TopK` of the first 3 by
         // `id` publishes 2: the third is skipped, and of the second file
@@ -983,10 +1100,108 @@ mod tests {
         assert_eq!(ids, (0..4096).chain(0..3).collect::<Vec<i64>>());
     }
 
+    /// `$e` once it doesn't pend, feeding `$source` what it wants each time
+    /// it does: a run that pends with nothing to feed fails.
+    macro_rules! fed {
+        ($source:expr, $e:expr) => {
+            loop {
+                match $e {
+                    Ok(Ready::Now(done)) => break Ok(done),
+                    Ok(Ready::Later(_)) => assert!($source.is_some_and(PendingSource::feed)),
+                    Err(error) => break Err(error),
+                }
+            }
+        };
+    }
+
+    /// Every batch's rows of every column, read in `forms`, lazy ones
+    /// loaded as each batch is read, keeping one row in three, as text. With
+    /// a `cutoff`, pruned, as a `TopK` keeping `id`s up to 3000 would.
+    fn scanned(
+        table: &ParquetTable,
+        source: Option<&PendingSource>,
+        forms: Forms,
+        cutoff: Option<Cutoff>,
+    ) -> Vec<Vec<String>> {
+        let env = pipit_testing::env();
+        let mut context = Context::new(env, None);
+        let read: Vec<_> = (0..table.column_count()).map(|c| (c, forms)).collect();
+        let mut loader = table.new_loader(&mut context).unwrap();
+        let pruned =
+            cutoff.map(|cutoff| table.pruned(env, &read, &[], Some(cutoff), Ok).unwrap().unwrap());
+        let mut pruned_state = pruned.as_ref().map(|p| p.new_state(&mut context).unwrap());
+        if cutoff.is_some() {
+            context.reserve_cutoff(0).unwrap();
+            context.set_cutoff(0, Some(3000));
+        }
+        let mut state = table.open(&mut context, &read).unwrap();
+        let (mut batch, mut out) = (RowBatch::new(), Vec::new());
+        loop {
+            let more = fed!(
+                source,
+                match (&pruned, &mut pruned_state) {
+                    (Some(pruned), Some(state)) => pruned.next(&mut context, state, &mut batch),
+                    _ => table.next(&mut context, &mut state, &mut batch),
+                }
+            );
+            if !more.unwrap() {
+                return out;
+            }
+            let rows = batch.row_count();
+            let kept: Vec<u16> =
+                (0..rows).filter(|r| r % 3 == 1).map(|r| u16::try_from(r).unwrap()).collect();
+            let mut selection = Selection::all(rows);
+            selection.retain(|row| row % 3 == 1);
+            for c in 0..batch.column_count() {
+                let mut column = batch.column(c).clone();
+                if column.is_lazy() {
+                    column = fed!(
+                        source,
+                        table.load(&mut context, &mut loader, &column, &selection, forms)
+                    )
+                    .unwrap();
+                }
+                let cells = cells(&mut context, &column);
+                out.push(kept.iter().map(|&r| cells[r as usize].clone()).collect());
+            }
+        }
+    }
+
+    /// Scans, loads and pruned scans, through a source that pends each new
+    /// read once, or at random, give what reading all at once does.
+    #[test]
+    fn reads_through_sources_that_pend() {
+        const DICT: &[u8] = include_bytes!("../tests/data/dict.parquet");
+        let env = pipit_testing::env();
+        let all = Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY;
+        for file in [SMALL, NULLS, DICT, TYPES, MIXED] {
+            let table =
+                ParquetTable::open(env, &Uncompressed, &[&file, &file]).expect_ready().unwrap();
+            let cutoff = Some(Cutoff { slot: 0, column: 0, descending: false });
+            for forms in [Forms::FLAT, all, Forms::FLAT | Forms::LAZY, all | Forms::LAZY] {
+                for pruned in [None, cutoff] {
+                    let expected = scanned(&table, None, forms, pruned);
+                    for (seed, chance) in [(0, 0), (1, 64), (2, 128), (3, 200)] {
+                        let source = PendingSource::random(file, seed, chance);
+                        let sources: [&dyn ByteSource; 2] = [&source, &source];
+                        let mut opening =
+                            ParquetTable::opening(env, &Uncompressed, sources).unwrap();
+                        fed!(Some(&source), opening.poll(env)).unwrap();
+                        let table = opening.table().unwrap();
+                        let got = scanned(&table, Some(&source), forms, pruned);
+                        assert_eq!(got, expected, "forms {forms:?} seed {seed}");
+                        assert!(source.pends() > 0);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn summarizes_from_statistics() {
         let env = pipit_testing::env();
-        let table = ParquetTable::open(env, &Uncompressed, &[&SMALL, &SMALL]).unwrap();
+        let table =
+            ParquetTable::open(env, &Uncompressed, &[&SMALL, &SMALL]).expect_ready().unwrap();
         let summary =
             |column| table.summary(column).map(|s| (s.rows, s.bounds.map(|b| (b.min, b.max))));
         assert_eq!(summary(None), Some((10000, None)));
@@ -1000,7 +1215,7 @@ mod tests {
     fn makes_dictionaries_where_allowed() {
         const DICT: &[u8] = include_bytes!("../tests/data/dict.parquet");
         let env = pipit_testing::env();
-        let table = ParquetTable::open(env, &Uncompressed, &[&DICT]).unwrap();
+        let table = ParquetTable::open(env, &Uncompressed, &[&DICT]).expect_ready().unwrap();
         // `name`, a string column of dictionary pages.
         assert!(table.forms(2).contains(Forms::DICTIONARY));
         let first = |forms: Forms| {

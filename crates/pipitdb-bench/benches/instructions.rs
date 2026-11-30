@@ -13,6 +13,7 @@ use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_parquet::codecs::Codecs;
 use pipit_parquet::table::ParquetTable;
+use pipit_testing::ExpectReady;
 use pipitdb_bench::Ready;
 
 #[library_benchmark]
@@ -90,7 +91,7 @@ fn hits_query(name: &str) -> Option<Ready> {
         Box::leak(Box::new(FileSource::open(&path).expect("clickbench/fetch.sh fetched it")));
     let sources: &'static [&dyn ByteSource] = Box::leak(Box::new([file as &dyn ByteSource]));
     let env = pipitdb_bench::env();
-    let table = ParquetTable::open(env, &Codecs, sources).expect("a Parquet file");
+    let table = ParquetTable::open(env, &Codecs, sources).expect_ready().expect("a Parquet file");
     let hits = Hits(DynScannable::new(env, table).expect("allocates"));
     let query = pipitdb_bench::real::clickbench_query(name).expect("a query pipitdb runs");
     Some(pipitdb_bench::plan(Box::leak(Box::new(hits)), query).expect("compiles"))
@@ -162,7 +163,8 @@ fn tpc(suite: &str, number: &str) -> Option<(&'static dyn Catalog, &'static str)
         let file: &'static FileSource =
             Box::leak(Box::new(FileSource::open(&path).expect("readable")));
         let sources: &'static [&dyn ByteSource] = Box::leak(Box::new([file as &dyn ByteSource]));
-        let table = ParquetTable::open(env, &Codecs, sources).expect("a Parquet file");
+        let table =
+            ParquetTable::open(env, &Codecs, sources).expect_ready().expect("a Parquet file");
         tables.push((name, DynScannable::new(env, table).expect("allocates")));
     }
     let query = pipitdb_bench::real::tpc_query(suite, number).expect("a query pipitdb runs");

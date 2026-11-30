@@ -25,6 +25,8 @@ file = []
 http = []
 # `Ureq`, a `Transport` over HTTP and HTTPS, with ureq and rustls.
 https = ["http", "dep:ureq"]
+# `PendingSource`, a file in memory whose reads pend, for tests and fuzzers.
+pending = ["pipitdb-kernel/wait"]
 
 [dev-dependencies]
 # Tests use each thread's `Env`.

@@ -23,9 +23,11 @@ snappy = ["dep:snap"]
 # Snappy through Google's C++ library, which decompresses faster than snap
 # but needs a C++ compiler. It doesn't build for Wasm, which uses snap.
 snappy-cpp = ["snappy", "dep:snappy_src"]
+# Sources whose reads can pend, as the kernel's `wait`.
+wait = ["pipitdb-kernel/wait"]
 
 [dev-dependencies]
-pipitdb-io = { path = "../pipitdb-io", features = ["file"] }
+pipitdb-io = { path = "../pipitdb-io", features = ["file", "pending"] }
 # Tests use each thread's `Env`.
 pipitdb-testing = { path = "../pipitdb-testing" }
 

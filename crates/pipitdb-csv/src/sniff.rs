@@ -10,7 +10,7 @@ use pipit_kernel::containers::SmallVec;
 use pipit_kernel::env::Env;
 
 use crate::dialect::{Dialect, Field, Machine, Row};
-use crate::reader::{Rows, Step, count_lines};
+use crate::reader::{Rows, Step, count_lines, read};
 use crate::types::{self, ANY, Kind};
 use crate::{Error, Options};
 
@@ -115,7 +115,7 @@ pub fn sniff(env: &Env, sources: &[&dyn ByteSource], options: &Options) -> Resul
             let len = usize::try_from(source.len()).unwrap_or(usize::MAX).min(DIALECT_BYTES);
             let mut head = SmallVec::fixed(env, DIALECT_BYTES)?;
             head.extend_zeroed(len)?;
-            source.read(0, &mut head)?;
+            read(source, 0, &mut head)?;
             if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
                 return Err(Error::Utf16);
             }

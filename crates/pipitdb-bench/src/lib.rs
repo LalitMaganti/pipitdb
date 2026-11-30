@@ -403,6 +403,7 @@ mod tests {
     use pipit_parquet::table::ParquetTable;
 
     use super::*;
+    use pipit_testing::ExpectReady;
 
     /// A Parquet file of 5,000 rows of `id`, `quarter` and `name`.
     static NULLS: &[u8] = include_bytes!("../../pipitdb-parquet/tests/data/nulls.parquet");
@@ -419,7 +420,7 @@ mod tests {
     #[test]
     fn sorts_by_columns_it_then_drops() {
         let sources: &'static [&dyn ByteSource] = Box::leak(Box::new([&NULLS as &dyn ByteSource]));
-        let table = ParquetTable::open(env(), &Uncompressed, sources).unwrap();
+        let table = ParquetTable::open(env(), &Uncompressed, sources).expect_ready().unwrap();
         let catalog = Box::leak(Box::new(Lazy(DynScannable::new(env(), table).unwrap())));
         // A sort's columns are loaded before it, even ones only above it
         // reads: a top-k can't carry lazy columns through.
@@ -439,7 +440,7 @@ mod tests {
     fn finds_doubles_in_row_groups_their_statistics_keep() {
         let sources: &'static [&dyn ByteSource] =
             Box::leak(Box::new([&DOUBLES as &dyn ByteSource, &DOUBLES_ARROW]));
-        let table = ParquetTable::open(env(), &Uncompressed, sources).unwrap();
+        let table = ParquetTable::open(env(), &Uncompressed, sources).expect_ready().unwrap();
         let catalog = Box::leak(Box::new(Lazy(DynScannable::new(env(), table).unwrap())));
         let count = |condition| plan_and_run(catalog, &format!("FROM t |> WHERE {condition}"));
         assert_eq!(count("x > 2.5"), 3075);

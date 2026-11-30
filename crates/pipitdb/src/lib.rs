@@ -339,8 +339,11 @@ impl<'e> Database<'e> {
                 let codecs = &pipit_parquet::codecs::Codecs;
                 #[cfg(not(feature = "std"))]
                 let codecs = &pipit_parquet::Uncompressed;
-                let table = ParquetTable::open_sources(self.env, codecs, files);
-                let table = table.map_err(fail)?;
+                let table = ParquetTable::open_sources(self.env, codecs, files).map_err(fail)?;
+                let table = match table {
+                    Ready::Now(table) => table,
+                    Ready::Later(_) => return Err(Error::Run(RunError::Unsupported)),
+                };
                 if let Some((file, codec)) = table.missing_codec() {
                     let codec = pipit_parquet::footer::codec_name(codec);
                     return Err(Error::Open(format!(
@@ -455,7 +458,7 @@ fn format(location: &str, first: &dyn ByteSource) -> Result<Format, Error> {
     let is = |extensions: &[&str], magic: &[u8; 4]| {
         let mut first_bytes = [0; 4];
         extensions.iter().any(|e| extension.eq_ignore_ascii_case(e))
-            || (first.read(0, &mut first_bytes).is_ok() && &first_bytes == magic)
+            || (first.read(0, &mut first_bytes) == Ok(Ready::Now(())) && &first_bytes == magic)
     };
     if is(&["parquet", "parq", "pq"], b"PAR1") {
         return Ok(Format::Parquet);

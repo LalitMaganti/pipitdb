@@ -108,7 +108,10 @@ fn run(env: &Env, files: &[TableFile], query: &[u8]) -> Option<u64> {
             tables.tables.push(DynScannable::new(env, table).ok()?).ok()?;
             continue;
         }
-        let table = ParquetTable::open(env, &Uncompressed, &[source]).ok()?;
+        let table = match ParquetTable::open(env, &Uncompressed, &[source]).ok()? {
+            Ready::Now(table) => table,
+            Ready::Later(_) => return None,
+        };
         tables.tables.push(DynScannable::new(env, table).ok()?).ok()?;
     }
     let mut session = Session::new(env);

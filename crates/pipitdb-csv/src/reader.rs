@@ -3,8 +3,9 @@
 //! line or the byte order mark. A file isn't over until they add up.
 
 use pipit_kernel::buffer::Buffer;
-use pipit_kernel::bytes::ByteSource;
+use pipit_kernel::bytes::{ByteSource, ReadError};
 use pipit_kernel::env::Env;
+use pipit_kernel::ready::Ready;
 
 use crate::Error;
 use crate::dialect::{Dialect, Field, Machine, Row};
@@ -118,7 +119,7 @@ impl<'s> Rows<'s> {
         let end = self.offset + self.len as u64;
         let more = usize::try_from(self.source.len().saturating_sub(end)).unwrap_or(usize::MAX);
         let more = more.min(bytes.len() - self.len);
-        self.source.read(end, at_mut!(bytes, self.len..self.len + more))?;
+        read(self.source, end, at_mut!(bytes, self.len..self.len + more))?;
         self.len += more;
         self.last = end + more as u64 >= self.source.len();
         Ok(())
@@ -166,6 +167,15 @@ impl<'s> Rows<'s> {
     }
 }
 
+/// Reads `source` as `ByteSource::read`, but a read that pends fails: rows
+/// are found as they're read, so they can't wait for bytes.
+pub fn read(source: &dyn ByteSource, offset: u64, into: &mut [u8]) -> Result<(), ReadError> {
+    match source.read(offset, into)? {
+        Ready::Now(()) => Ok(()),
+        Ready::Later(_) => Err(ReadError),
+    }
+}
+
 /// How many lines end before `offset` of `source`: each `\n`, `\r\n` or
 /// lone `\r`.
 pub fn count_lines(env: &Env, source: &dyn ByteSource, offset: u64) -> Result<u64, Error> {
@@ -174,7 +184,7 @@ pub fn count_lines(env: &Env, source: &dyn ByteSource, offset: u64) -> Result<u6
     while at < offset {
         let len = usize::try_from(offset - at).unwrap_or(usize::MAX).min(chunk.size_bytes());
         let bytes = at_mut!(chunk.as_mut_slice::<u8>(), ..len);
-        source.read(at, bytes)?;
+        read(source, at, bytes)?;
         for &b in bytes.iter() {
             lines += u64::from(b == b'\r' || (b == b'\n' && !cr));
             cr = b == b'\r';

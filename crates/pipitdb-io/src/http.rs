@@ -18,6 +18,7 @@ use std::vec::Vec;
 
 use pipit_kernel::bytes::{ByteRange, ByteSource, Plan, ReadError};
 use pipit_kernel::env::Env;
+use pipit_kernel::ready::Ready;
 
 use crate::read_ahead::ReadAhead;
 
@@ -123,15 +124,16 @@ impl ByteSource for HttpSource {
         self.len
     }
 
-    fn read(&self, offset: u64, into: &mut [u8]) -> Result<(), ReadError> {
+    fn read(&self, offset: u64, into: &mut [u8]) -> Result<Ready<()>, ReadError> {
         let fits = offset.checked_add(into.len() as u64).is_some_and(|end| end <= self.len);
         if !fits {
             return Err(ReadError);
         }
         if into.is_empty() || self.ahead.read(offset, into, |r, i| self.read_ranges(r, i))? {
-            return Ok(());
+            return Ok(Ready::Now(()));
         }
-        self.transport.get(&self.url, offset, into).map_err(|_| ReadError)
+        self.transport.get(&self.url, offset, into).map_err(|_| ReadError)?;
+        Ok(Ready::Now(()))
     }
 
     fn plan(&self, env: &Env, plan: Plan<'_>) {
@@ -148,6 +150,7 @@ mod tests {
     use std::vec;
 
     use super::*;
+    use pipit_testing::ExpectReady;
 
     /// A file in memory, counting the requests for it, fetched on as many
     /// threads as it says.
@@ -203,11 +206,11 @@ mod tests {
         source.plan(env, Plan { ranges: &ranges, now: 1, before: 0 });
         let mut into = [0; 100];
         for range in ranges {
-            source.read(range.offset, &mut into).unwrap();
+            source.read(range.offset, &mut into).expect_ready().unwrap();
             assert_eq!(into[..], bytes[usize::try_from(range.offset).unwrap()..][..100]);
         }
         assert_eq!(*memory.1.lock().unwrap(), 1);
-        source.read(1000, &mut into).unwrap();
+        source.read(1000, &mut into).expect_ready().unwrap();
         assert_eq!(*memory.1.lock().unwrap(), 2);
         source.done();
         assert_eq!(env.used(), used);

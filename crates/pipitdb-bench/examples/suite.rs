@@ -210,7 +210,7 @@ fn open_tables<'a>(
 ) -> Result<Tables<'a>, String> {
     let mut tables = Vec::new();
     for (name, sources) in sources {
-        match ParquetTable::open(pipitdb_bench::env(), codecs, sources) {
+        match ParquetTable::open(pipitdb_bench::env(), codecs, sources).expect_ready() {
             Ok(table) => {
                 let table =
                     DynScannable::new(pipitdb_bench::env(), table).map_err(|e| format!("{e:?}"))?;

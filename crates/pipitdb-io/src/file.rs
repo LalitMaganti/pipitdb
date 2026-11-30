@@ -4,6 +4,7 @@ use std::fs::File;
 use std::path::Path;
 
 use pipit_kernel::bytes::{ByteSource, ReadError};
+use pipit_kernel::ready::Ready;
 
 pub struct FileSource {
     file: File,
@@ -23,12 +24,13 @@ impl ByteSource for FileSource {
         self.len
     }
 
-    fn read(&self, offset: u64, into: &mut [u8]) -> Result<(), ReadError> {
+    fn read(&self, offset: u64, into: &mut [u8]) -> Result<Ready<()>, ReadError> {
         let fits = offset.checked_add(into.len() as u64).is_some_and(|end| end <= self.len);
         if !fits {
             return Err(ReadError);
         }
-        read_at(&self.file, into, offset).map_err(|_| ReadError)
+        read_at(&self.file, into, offset).map_err(|_| ReadError)?;
+        Ok(Ready::Now(()))
     }
 }
 
@@ -68,7 +70,7 @@ mod tests {
         let source = FileSource::open(&path).unwrap();
         let mut into = [0; 3];
         assert_eq!(source.len(), 7);
-        assert_eq!(source.read(4, &mut into), Ok(()));
+        assert_eq!(source.read(4, &mut into), Ok(Ready::Now(())));
         assert_eq!(&into, b"tdb");
         assert_eq!(source.read(5, &mut into), Err(ReadError));
         std::fs::remove_file(&path).unwrap();

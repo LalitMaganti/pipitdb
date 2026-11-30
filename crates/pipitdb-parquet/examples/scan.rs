@@ -24,7 +24,8 @@ fn main() -> Result<(), String> {
         files.push(FileSource::open(&path).map_err(|e| format!("{path}: {e}"))?);
     }
     let sources: Vec<&dyn ByteSource> = files.iter().map(|file| file as &dyn ByteSource).collect();
-    let table = ParquetTable::open(env, &Codecs, &sources).map_err(|e| format!("{e:?}"))?;
+    let table = ParquetTable::open(env, &Codecs, &sources).expect_ready();
+    let table = table.map_err(|e| format!("{e:?}"))?;
     let start = Instant::now();
     for column in 0..table.column_count() {
         let mut context = Context::new(env, None);

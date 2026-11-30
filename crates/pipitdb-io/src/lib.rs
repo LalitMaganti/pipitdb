@@ -6,6 +6,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "pending")]
+extern crate alloc;
 #[cfg(any(feature = "file", feature = "http"))]
 extern crate std;
 
@@ -13,4 +15,6 @@ extern crate std;
 pub mod file;
 #[cfg(feature = "http")]
 pub mod http;
+#[cfg(feature = "pending")]
+pub mod pending;
 pub mod read_ahead;

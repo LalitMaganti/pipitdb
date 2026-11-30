@@ -285,6 +285,7 @@ fn read_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pipit_testing::ExpectReady;
 
     #[test]
     fn reads_ahead_close_ranges_as_one_and_as_much_as_was_read() {
@@ -303,7 +304,7 @@ mod tests {
             for range in ranges {
                 reads.borrow_mut().push(*range);
                 let (to, rest) = into.split_at_mut(usize::try_from(range.len).unwrap());
-                (&data[..]).read(range.offset, to)?;
+                (&data[..]).read(range.offset, to).expect_ready()?;
                 into = rest;
             }
             Ok(())
