@@ -182,7 +182,10 @@ impl Scannable for CsvTable<'_> {
         = ScanState<'s>
     where
         Self: 's;
-    type Loader = ();
+    type Loader<'s>
+        = ()
+    where
+        Self: 's;
 
     fn column_count(&self) -> u32 {
         u32::try_from(self.sniffed.columns.len()).unwrap_or(0)
@@ -295,7 +298,10 @@ impl Scannable for &CsvTable<'_> {
         = ScanState<'s>
     where
         Self: 's;
-    type Loader = ();
+    type Loader<'s>
+        = ()
+    where
+        Self: 's;
 
     fn column_count(&self) -> u32 {
         (**self).column_count()

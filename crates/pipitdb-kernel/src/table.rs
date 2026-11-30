@@ -123,7 +123,10 @@ pub struct ScanState<'s> {
 /// borrows the table's views, so nothing is counted.
 impl Scannable for Table {
     type State<'s> = ScanState<'s>;
-    type Loader = ();
+    type Loader<'s>
+        = ()
+    where
+        Self: 's;
 
     #[expect(clippy::cast_possible_truncation, reason = "checked by `new`")]
     fn column_count(&self) -> u32 {

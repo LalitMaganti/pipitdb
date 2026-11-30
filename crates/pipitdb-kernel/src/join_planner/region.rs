@@ -343,7 +343,10 @@ mod tests {
             = ()
         where
             Self: 's;
-        type Loader = ();
+        type Loader<'s>
+            = ()
+        where
+            Self: 's;
 
         fn column_count(&self) -> u32 {
             2

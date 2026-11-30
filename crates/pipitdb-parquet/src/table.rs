@@ -1,5 +1,7 @@
 //! `ParquetTable`: Parquet files with the same columns, scanned as one table.
 
+use core::ops::Deref;
+
 use pipit_kernel::allocator::AllocError;
 use pipit_kernel::bytes::{ByteRange, ByteSource, Plan};
 use pipit_kernel::column::{Bounds, ColumnView, DataType, Forms};
@@ -33,17 +35,19 @@ const ROW_GROUPS_MAX: usize = 1 << 24;
 /// The most chunks a scan's plan lists: more than a source reads ahead.
 const PLAN_RANGES_MAX: usize = 1 << 12;
 
-pub struct ParquetTable<'a> {
-    files: SmallVec<File<'a>>,
+/// Its files' sources are held as `S`: borrowed, by default, or owned, as
+/// by a `Box`.
+pub struct ParquetTable<'a, S = &'a dyn ByteSource> {
+    files: SmallVec<File<S>>,
     codecs: &'a dyn Codec,
 }
 
-struct File<'a> {
-    source: &'a dyn ByteSource,
+struct File<S> {
+    source: S,
     footer: ParquetFile,
 }
 
-impl File<'_> {
+impl<S> File<S> {
     /// Adds `columns`' chunks of row group `group` to `ranges`, or fails
     /// when there's no room.
     fn chunks(
@@ -93,15 +97,16 @@ impl<'a> Rows<'a> {
     /// Starts reading `columns` of row group `group` of file `file` of
     /// `table`, telling its source the scan then reads the row groups
     /// `upcoming` of that file, in order.
-    fn start(
+    fn start<'t, S: Deref<Target = dyn ByteSource + 't>>(
         &mut self,
         env: &Env,
-        table: &ParquetTable<'a>,
+        table: &'a ParquetTable<'t, S>,
         columns: &[(u32, Forms)],
         (file, group): (usize, usize),
         upcoming: &mut dyn Iterator<Item = usize>,
     ) -> Result<(), Error> {
         let (index, file) = (file, at!(table.files, file));
+        let source: &'a dyn ByteSource = &*file.source;
         let mut bytes = 0;
         // Each column's reader from the last row group, if there was one,
         // keeps its buffers.
@@ -111,9 +116,9 @@ impl<'a> Rows<'a> {
             bytes += chunk.len;
             let column = *at!(file.footer.columns(), c);
             if let Some(reader) = self.readers.get_mut(i) {
-                reader.restart(file.source, table.codecs, column, chunk)?;
+                reader.restart(source, table.codecs, column, chunk)?;
             } else {
-                let reader = ChunkReader::new(file.source, table.codecs, column, chunk)?;
+                let reader = ChunkReader::new(source, table.codecs, column, chunk)?;
                 self.readers.push(reader).map_err(|_| Error::OutOfMemory)?;
             }
         }
@@ -125,12 +130,12 @@ impl<'a> Rows<'a> {
                 break;
             }
         }
-        if let Some(last) = self.source.replace(file.source)
+        if let Some(last) = self.source.replace(source)
             && index != self.file as usize
         {
             last.done();
         }
-        file.source.plan(env, Plan { ranges: &ranges, now, before: self.before });
+        source.plan(env, Plan { ranges: &ranges, now, before: self.before });
         self.before += bytes;
         (self.started, self.left) = (true, file.footer.group_rows(group));
         self.file = u32::try_from(index).map_err(|_| Error::Unsupported)?;
@@ -224,9 +229,9 @@ impl Drop for Rows<'_> {
 
 /// A scan of a `ParquetTable` that reads only `groups`, by file and row
 /// group in it: those whose statistics don't rule out the values kept.
-struct Pruned<'a> {
+struct Pruned<'p, 'a, S> {
     /// The table it scans.
-    table: &'a ParquetTable<'a>,
+    table: &'p ParquetTable<'a, S>,
     /// The columns it reads, and the forms each may take.
     columns: SmallVec<(u32, Forms)>,
     /// The row groups it reads, as a file and a row group in it.
@@ -236,19 +241,19 @@ struct Pruned<'a> {
     cutoff: Option<Cutoff>,
 }
 
-impl<'a> Source for Pruned<'a> {
+impl<'p, 'a, S: Deref<Target = dyn ByteSource + 'a>> Source for Pruned<'p, 'a, S> {
     const NAME: &'static str = "Pruned";
     /// How many of `groups` are started, and the rows of the last.
-    type State = (usize, Rows<'a>);
+    type State = (usize, Rows<'p>);
 
-    fn new_state(&self, context: &mut Context) -> Result<(usize, Rows<'a>), Error> {
+    fn new_state(&self, context: &mut Context) -> Result<(usize, Rows<'p>), Error> {
         Ok((0, Rows::new(context.env(), self.columns.len())?))
     }
 
     fn next<'s>(
         &'s self,
         context: &mut Context,
-        (started, rows): &mut (usize, Rows<'a>),
+        (started, rows): &mut (usize, Rows<'p>),
         batch: &mut RowBatch<'s>,
     ) -> Result<bool, Error> {
         loop {
@@ -280,7 +285,7 @@ impl<'a> Source for Pruned<'a> {
     }
 }
 
-impl<'a> ParquetTable<'a> {
+impl<'a, S: Deref<Target = dyn ByteSource + 'a>> ParquetTable<'a, S> {
     /// What `make` makes of the scan `scan_within` makes, or `None` if it
     /// would skip nothing.
     fn pruned<'s, T>(
@@ -289,9 +294,9 @@ impl<'a> ParquetTable<'a> {
         columns: &[(u32, Forms)],
         conditions: &[Condition],
         cutoff: Option<Cutoff>,
-        make: impl FnOnce(Pruned<'s>) -> Result<T, AllocError>,
+        make: impl FnOnce(Pruned<'s, 'a, S>) -> Result<T, AllocError>,
     ) -> Result<Option<T>, AllocError> {
-        let may_keep = |file: &File, group: usize| {
+        let may_keep = |file: &File<S>, group: usize| {
             conditions.iter().all(|condition| {
                 let c = condition.column() as usize;
                 let chunk = file.footer.chunk(group, c);
@@ -318,18 +323,15 @@ impl<'a> ParquetTable<'a> {
         Ok(Some(make(Pruned { table: self, columns, groups, cutoff })?))
     }
 
-    /// The files in `sources`, which must have the same columns, in the same
-    /// order. Columns of types the kernel doesn't have, and nested ones, are
-    /// left out. Their pages are decompressed with
-    /// `codecs`.
-    pub fn open(
+    /// As `open`, with each source held as `S`, such as a `Box` to own it.
+    pub fn open_sources(
         env: &Env,
         codecs: &'a dyn Codec,
-        sources: &[&'a dyn ByteSource],
-    ) -> Result<ParquetTable<'a>, Error> {
-        let mut files: SmallVec<File<'a>> = SmallVec::new(env, FILES_MAX)?;
-        for &source in sources {
-            let footer = ParquetFile::open(env, source)?;
+        sources: impl IntoIterator<Item = S>,
+    ) -> Result<ParquetTable<'a, S>, Error> {
+        let mut files: SmallVec<File<S>> = SmallVec::new(env, FILES_MAX)?;
+        for source in sources {
+            let footer = ParquetFile::open(env, &*source)?;
             if let Some(first) = files.first() {
                 check_same_columns(&first.footer, &footer)?;
             }
@@ -356,6 +358,20 @@ impl<'a> ParquetTable<'a> {
 
     fn first(&self) -> &ParquetFile {
         &at!(self.files, 0).footer
+    }
+}
+
+impl<'a> ParquetTable<'a> {
+    /// The files in `sources`, which must have the same columns, in the same
+    /// order. Columns of types the kernel doesn't have, and nested ones, are
+    /// left out. Their pages are decompressed with
+    /// `codecs`.
+    pub fn open(
+        env: &Env,
+        codecs: &'a dyn Codec,
+        sources: &[&'a dyn ByteSource],
+    ) -> Result<ParquetTable<'a>, Error> {
+        ParquetTable::open_sources(env, codecs, sources.iter().copied())
     }
 }
 
@@ -414,12 +430,15 @@ pub struct Loader<'a> {
     reader_of: SmallVec<u32>,
 }
 
-impl<'a> Scannable for ParquetTable<'a> {
+impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, S> {
     type State<'s>
         = ScanState<'s>
     where
         Self: 's;
-    type Loader = Loader<'a>;
+    type Loader<'s>
+        = Loader<'s>
+    where
+        Self: 's;
 
     fn column_count(&self) -> u32 {
         let Ok(count) = u32::try_from(self.first().columns().len()) else {
@@ -457,7 +476,7 @@ impl<'a> Scannable for ParquetTable<'a> {
         Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY | Forms::LAZY
     }
 
-    fn new_loader(&self, context: &mut Context) -> Result<Loader<'a>, Error> {
+    fn new_loader<'s>(&'s self, context: &mut Context) -> Result<Loader<'s>, Error> {
         let env = context.env();
         Ok(Loader {
             readers: SmallVec::new(env, SMALL_VEC_MAX)?,
@@ -468,10 +487,10 @@ impl<'a> Scannable for ParquetTable<'a> {
     /// Reads the rows of `lazy` `selection` keeps, keeping a reader for each
     /// column from batch to batch. Only those rows' values are decoded when
     /// few are kept; all are otherwise, which is faster per row.
-    fn load(
-        &self,
+    fn load<'s>(
+        &'s self,
         context: &mut Context,
-        loader: &mut Loader<'a>,
+        loader: &mut Loader<'s>,
         lazy: &ColumnView,
         selection: &Selection,
         forms: Forms,
@@ -496,11 +515,11 @@ impl<'a> Scannable for ParquetTable<'a> {
                 let chunk = file.footer.chunk(group, c);
                 let at = if let Some(at) = found {
                     let (was, reader) = at_mut!(loader.readers, at);
-                    reader.restart(file.source, self.codecs, column, chunk)?;
+                    reader.restart(&*file.source, self.codecs, column, chunk)?;
                     *was = key;
                     at
                 } else {
-                    let reader = ChunkReader::new(file.source, self.codecs, column, chunk)?;
+                    let reader = ChunkReader::new(&*file.source, self.codecs, column, chunk)?;
                     loader.readers.push((key, reader)).map_err(|_| Error::OutOfMemory)?;
                     #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
                     let count = loader.readers.len() as u32;
@@ -615,7 +634,7 @@ mod tests {
     const NULLS: &[u8] = include_bytes!("../tests/data/nulls.parquet");
 
     /// Every batch's rows of `columns`: each row's `id`s, or -1 for nulls.
-    fn scan(table: &ParquetTable, columns: &[u32]) -> (usize, Vec<i64>) {
+    fn scan(table: &impl Scannable, columns: &[u32]) -> (usize, Vec<i64>) {
         let env = Env::current();
         let mut context = Context::new(env, None);
         let read: Vec<_> = columns.iter().map(|&column| (column, Forms::FLAT)).collect();
@@ -707,6 +726,10 @@ mod tests {
         assert_eq!((&ids[..5000], &ids[5000..]), (&expected[..], &expected[..]));
         // With no columns, only rows are counted.
         assert_eq!(scan(&table, &[]), (10_000, Vec::new()));
+        let owned: [std::boxed::Box<dyn ByteSource>; 2] =
+            [std::boxed::Box::new(NULLS), std::boxed::Box::new(NULLS)];
+        let table = ParquetTable::open_sources(env, &Uncompressed, owned).unwrap();
+        assert_eq!(scan(&table, &[2, 0]).1[5000..], expected);
     }
 
     /// Each plan's ranges and how many are waited on, or `None` for done.
@@ -863,7 +886,10 @@ mod tests {
 
     /// The `id`s `pruned` keeps, as the first column it reads. After each
     /// batch, `after` is given the context and how many rows were read.
-    fn kept(pruned: &Pruned<'_>, mut after: impl FnMut(&mut Context, usize)) -> Vec<i64> {
+    fn kept(
+        pruned: &Pruned<'_, '_, &dyn ByteSource>,
+        mut after: impl FnMut(&mut Context, usize),
+    ) -> Vec<i64> {
         let mut context = Context::new(Env::current(), None);
         let mut state = pruned.new_state(&mut context).unwrap();
         let (mut batch, mut ids, mut read) = (RowBatch::new(), Vec::new(), 0);

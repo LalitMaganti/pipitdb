@@ -34,9 +34,11 @@ pub trait Scannable {
         Self: 's;
 
     /// What loading lazy columns keeps between batches, such as a reader for
-    /// each column and what it has read. A scannable none of whose columns
-    /// can be lazy has `()`.
-    type Loader;
+    /// each column and what it has read. It borrows the scannable, for `'s`.
+    /// A scannable none of whose columns can be lazy has `()`.
+    type Loader<'s>
+    where
+        Self: 's;
 
     /// How many columns there are, numbered from 0.
     fn column_count(&self) -> u32;
@@ -120,7 +122,7 @@ pub trait Scannable {
 
     /// A loader, made for each run that loads columns. Only called if
     /// `forms` says a column can be lazy.
-    fn new_loader(&self, context: &mut Context) -> Result<Self::Loader, Error> {
+    fn new_loader<'s>(&'s self, context: &mut Context) -> Result<Self::Loader<'s>, Error> {
         let _ = context;
         failed!()
     }
@@ -129,10 +131,10 @@ pub trait Scannable {
     /// keeps: a column of as many rows, in one of `forms`. The rows
     /// it doesn't keep hold any values. Only called if `forms` says a column
     /// can be lazy.
-    fn load(
-        &self,
+    fn load<'s>(
+        &'s self,
         context: &mut Context,
-        loader: &mut Self::Loader,
+        loader: &mut Self::Loader<'s>,
         lazy: &ColumnView,
         selection: &Selection,
         forms: Forms,
@@ -266,20 +268,21 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
         },
         materialize: StepFunctions {
             name: Name::new("Materialize"),
-            state_layout: Layout::new::<T::Loader>(),
+            state_layout: Layout::new::<T::Loader<'a>>(),
             // SAFETY: only called with a `Materialize` of this scannable and
-            // its loader, as is each below.
+            // its loader, as is each below. The loader borrows the scannable,
+            // which outlives the `Materialize`.
             new_state: |materialize, context, loader| unsafe {
                 let scannable = value_of::<T>(value_of::<Materialize>(materialize).scannable);
                 write_state(loader, scannable.new_loader(context)?);
                 Ok(())
             },
-            drop_state: drop_state::<T::Loader>,
+            drop_state: drop_state::<T::Loader<'a>>,
             // SAFETY: as above.
             run: |materialize, context, loader, batch| unsafe {
                 let materialize = value_of::<Materialize>(materialize);
                 let scannable = value_of::<T>(materialize.scannable);
-                let loader = state_of::<T::Loader>(loader);
+                let loader = state_of::<T::Loader<'a>>(loader);
                 materialize.process(context, batch, &mut |context, lazy, selection, forms| {
                     scannable.load(context, loader, lazy, selection, forms)
                 })
@@ -291,7 +294,7 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
 impl<'a> DynScannable<'a> {
     pub fn new<T: Scannable + 'a>(env: &Env, scannable: T) -> Result<DynScannable<'a>, AllocError> {
         const { assert!(align_of::<T::State<'a>>() <= BUFFER_ALIGNMENT_BYTES) };
-        const { assert!(align_of::<T::Loader>() <= BUFFER_ALIGNMENT_BYTES) };
+        const { assert!(align_of::<T::Loader<'a>>() <= BUFFER_ALIGNMENT_BYTES) };
         let scannable = Box::new(env, scannable)?.erase();
         Ok(DynScannable { scannable, functions: &Functions::<'a, T>::TABLE })
     }
@@ -467,7 +470,10 @@ mod tests {
             = (bool, &'s [(u32, Forms)])
         where
             Self: 's;
-        type Loader = ();
+        type Loader<'s>
+            = ()
+        where
+            Self: 's;
 
         fn column_count(&self) -> u32 {
             3
@@ -563,7 +569,10 @@ mod tests {
             = (u8, &'s [(u32, Forms)])
         where
             Self: 's;
-        type Loader = ();
+        type Loader<'s>
+            = ()
+        where
+            Self: 's;
 
         fn column_count(&self) -> u32 {
             1
