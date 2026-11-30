@@ -4,6 +4,8 @@
 
 use core::alloc::Layout;
 use core::cell::Cell;
+use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
 use crate::allocator::AllocError;
@@ -223,6 +225,98 @@ fn layout(size_bytes: usize) -> Result<Layout, AllocError> {
     crate::allocator::layout(HEADER_BYTES.checked_add(size_bytes).ok_or(AllocError)?)
 }
 
+/// `len` values of `T` in a buffer not yet written, written in order. Only
+/// those written can be read, and it's a `Buffer` once all of them are, so
+/// no value is read before it's written.
+pub struct Unwritten<T: Primitive> {
+    /// The bytes, of which the first `written` values are written.
+    bytes: Buffer,
+    /// How many values are written.
+    written: usize,
+    /// The type of its values.
+    values: PhantomData<T>,
+}
+
+impl<T: Primitive> Unwritten<T> {
+    /// Room for `len` values from `env`'s allocator of `kind`.
+    pub fn new(env: &Env, kind: MemoryKind, len: usize) -> Result<Unwritten<T>, AllocError> {
+        let size_bytes = len.checked_mul(size_of::<T>()).ok_or(AllocError)?;
+        // SAFETY: only values written are read, through `written`.
+        let bytes = unsafe { Buffer::allocate_with((env, kind), size_bytes, false) }?;
+        Ok(Unwritten { bytes, written: 0, values: PhantomData })
+    }
+
+    /// How many values it has room for.
+    pub fn capacity(&self) -> usize {
+        self.bytes.len::<T>()
+    }
+
+    /// The values written.
+    pub fn written(&self) -> &[T] {
+        // SAFETY: the first `written` values are written, and any bit
+        // pattern is a valid `T`.
+        unsafe { core::slice::from_raw_parts(self.bytes.data.as_ptr().cast(), self.written) }
+    }
+
+    /// As `written`, to change them.
+    pub fn written_mut(&mut self) -> &mut [T] {
+        // SAFETY: as in `written`, and this is the only reference.
+        unsafe { core::slice::from_raw_parts_mut(self.bytes.data.as_ptr().cast(), self.written) }
+    }
+
+    /// The values not yet written.
+    fn rest(&mut self) -> &mut [MaybeUninit<T>] {
+        // SAFETY: the values after `written` are within the bytes, which only
+        // this references, and `MaybeUninit` needs nothing written.
+        unsafe {
+            let rest = self.bytes.data.as_ptr().cast::<MaybeUninit<T>>().add(self.written);
+            core::slice::from_raw_parts_mut(rest, self.capacity() - self.written)
+        }
+    }
+
+    /// Writes `value` next.
+    #[inline]
+    pub fn push(&mut self, value: T) {
+        at_mut!(self.rest(), 0).write(value);
+        self.written += 1;
+    }
+
+    /// Writes `values` next, as many as there's room for.
+    #[inline]
+    pub fn extend(&mut self, values: impl IntoIterator<Item = T>) {
+        let mut count = 0;
+        for (slot, value) in self.rest().iter_mut().zip(values) {
+            slot.write(value);
+            count += 1;
+        }
+        self.written += count;
+    }
+
+    /// Writes copies of `values` next.
+    #[inline]
+    pub fn extend_from_slice(&mut self, values: &[T]) {
+        at_mut!(self.rest(), ..values.len()).write_copy_of_slice(values);
+        self.written += values.len();
+    }
+
+    /// Writes `value` to every value not yet written.
+    #[inline]
+    pub fn fill(&mut self, value: T) {
+        let rest = self.rest();
+        let count = rest.len();
+        for slot in rest {
+            slot.write(value);
+        }
+        self.written += count;
+    }
+
+    /// The buffer, once every value is written.
+    pub fn finish(self) -> Buffer {
+        check!(self.written == self.capacity());
+        self.bytes
+    }
+}
+
 impl Clone for Buffer {
     fn clone(&self) -> Buffer {
         let references = &self.header().references;
@@ -299,6 +393,30 @@ mod tests {
     fn oversized_allocation_fails() {
         let env = Env::current();
         assert_eq!(Buffer::allocate(env, usize::MAX).err(), Some(AllocError));
+    }
+
+    #[test]
+    fn reads_only_what_was_written() {
+        let env = Env::current();
+        let mut values = Unwritten::<i64>::new(env, MemoryKind::Base, 6).unwrap();
+        assert!(values.written().is_empty());
+        values.push(1);
+        values.extend_from_slice(&[2, 3]);
+        values.extend([4]);
+        assert_eq!(values.written(), [1, 2, 3, 4]);
+        values.fill(0);
+        values.written_mut()[5] = 9;
+        assert_eq!(values.finish().as_slice::<i64>(), [1, 2, 3, 4, 0, 9]);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "written"))]
+    #[cfg_attr(not(debug_assertions), should_panic(expected = "check failed"))]
+    fn is_a_buffer_only_once_written() {
+        let env = Env::current();
+        let mut values = Unwritten::<u32>::new(env, MemoryKind::Base, 2).unwrap();
+        values.push(1);
+        let _ = values.finish();
     }
 
     #[test]
