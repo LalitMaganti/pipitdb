@@ -345,7 +345,8 @@ pub(crate) fn test(
                 let holds = |cell: &[u8]| contains.within(cell) == want;
                 return strings(env, prepared, column, want, &holds, selection);
             }
-            let holds = |cell: &[u8]| crate::like::like(cell, pattern) == want;
+            let like = crate::like::matcher(pattern);
+            let holds = |cell: &[u8]| like(cell, pattern) == want;
             strings(env, prepared, column, want, &holds, selection)
         }
         ExprOp::In if column.data_type() == DataType::String => {
