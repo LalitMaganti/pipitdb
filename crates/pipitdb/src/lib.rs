@@ -215,6 +215,15 @@ mod tests {
         assert_eq!(added.err(), Some(Error::Codec { file: 1, codec: "ZSTD" }));
     }
 
+    /// A cross join of tables nothing reads a column of makes batches of no
+    /// columns, which `count(*)` read its column of anyway.
+    #[test]
+    fn counts_a_cross_join_of_no_columns() {
+        let output =
+            database().query("FROM ids |> CROSS JOIN ids AS u |> AGGREGATE count(*) AS n", 1 << 20);
+        assert_eq!(output.unwrap().rows, [[Value::Int64(9)]]);
+    }
+
     #[test]
     fn runs_queries() {
         let db = database();
