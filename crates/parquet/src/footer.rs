@@ -102,6 +102,15 @@ pub struct ParquetFile {
     ordered: bool,
 }
 
+/// Parquet's codecs' names, by number.
+const CODECS: [&str; 8] =
+    ["UNCOMPRESSED", "SNAPPY", "GZIP", "LZO", "BROTLI", "LZ4", "ZSTD", "LZ4_RAW"];
+
+/// The name of Parquet's codec `codec`.
+pub fn codec_name(codec: u8) -> &'static str {
+    CODECS.get(usize::from(codec)).copied().unwrap_or("unknown")
+}
+
 /// The magic bytes at the start and end of every Parquet file.
 const MAGIC: &[u8; 4] = b"PAR1";
 

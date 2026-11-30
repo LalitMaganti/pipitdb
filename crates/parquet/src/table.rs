@@ -287,6 +287,19 @@ impl<'a> ParquetTable<'a> {
         Ok(ParquetTable { files, codecs })
     }
 
+    /// The first of its files, by index, with a chunk compressed by a codec
+    /// its codecs don't have, and that codec: reading that chunk would fail.
+    pub fn missing_codec(&self) -> Option<(usize, u8)> {
+        self.files.iter().enumerate().find_map(|(index, file)| {
+            let footer = &file.footer;
+            let chunks = (0..footer.row_groups())
+                .flat_map(|group| (0..footer.columns().len()).map(move |c| footer.chunk(group, c)));
+            let mut codecs = chunks.map(|chunk| chunk.codec);
+            let missing = codecs.find(|&codec| codec != 0 && !self.codecs.has(codec))?;
+            Some((index, missing))
+        })
+    }
+
     fn first(&self) -> &ParquetFile {
         &at!(self.files, 0).footer
     }

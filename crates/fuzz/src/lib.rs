@@ -60,7 +60,7 @@ pub fn check(bytes: &[u8]) -> bool {
         // an overflow fails a query depends on what's still being read.
         Err(pipitdb::Error::Query(_)) => return false,
         Err(pipitdb::Error::Run(e)) if rejected(e) || e == Error::Overflow => return false,
-        Err(pipitdb::Error::Run(e)) => panic!("pipitdb failed with {e:?}"),
+        Err(e) => panic!("pipitdb failed with {e:?}"),
     };
     let theirs = match theirs {
         Ok(rows) => rows,
