@@ -2,7 +2,7 @@
 //! group's size and column chunks.
 
 use pipit_kernel::buffer::Buffer;
-use pipit_kernel::bytes::ByteSource;
+use pipit_kernel::bytes::{ByteRange, ByteSource, Plan};
 use pipit_kernel::column::DataType;
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::env::Env;
@@ -114,13 +114,28 @@ pub fn codec_name(codec: u8) -> &'static str {
 /// The magic bytes at the start and end of every Parquet file.
 const MAGIC: &[u8; 4] = b"PAR1";
 
+/// Most footers are shorter than this.
+const FOOTER_BYTES: u64 = 64 << 10;
+
 impl ParquetFile {
     /// Reads `source`'s footer, with memory from `env`.
     pub fn open(env: &Env, source: &dyn ByteSource) -> Result<ParquetFile, Error> {
-        // The footer, then its length and the magic bytes again.
-        let mut tail = [0; 8];
+        let file = ParquetFile::read(env, source);
+        source.done();
+        file
+    }
+
+    fn read(env: &Env, source: &dyn ByteSource) -> Result<ParquetFile, Error> {
+        // The footer, then its length and the magic bytes again, read in
+        // that order.
         let len = source.len();
-        source.read(len.checked_sub(8).ok_or(Error::Corrupt)?, &mut tail)?;
+        let tail_at = len.checked_sub(8).ok_or(Error::Corrupt)?;
+        let before = tail_at.saturating_sub(FOOTER_BYTES);
+        let tail = ByteRange { offset: tail_at, len: 8 };
+        let ranges = [tail, ByteRange { offset: before, len: tail_at - before }];
+        source.plan(env, Plan { ranges: &ranges, now: 1, before: 0 });
+        let mut tail = [0; 8];
+        source.read(tail_at, &mut tail)?;
         let footer_len = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
         if &tail[4..] != MAGIC || footer_len + 12 > len {
             return Err(Error::Corrupt);
