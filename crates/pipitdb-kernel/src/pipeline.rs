@@ -64,8 +64,8 @@ impl<'a> Pipeline<'a> {
         statement: Option<&'r Statement>,
     ) -> Result<Execution<'r>, Error> {
         let mut context = Context::new(env, statement);
-        let run = Run::new(self, &mut context, true, None)?;
-        Ok(Execution { run, context })
+        let run = Run::new(self, &mut context, None)?;
+        Ok(Execution { run, context, output: RowBatch::new() })
     }
 
     /// As `start`, of a plan whose pipelines that end in sinks are `sinks`,
@@ -78,8 +78,8 @@ impl<'a> Pipeline<'a> {
         memory: Option<&'r mut Array<u8>>,
     ) -> Result<Execution<'r>, Error> {
         let mut context = Context::with_sinks(env, statement, sinks);
-        let run = Run::new(self, &mut context, true, memory)?;
-        Ok(Execution { run, context })
+        let run = Run::new(self, &mut context, memory)?;
+        Ok(Execution { run, context, output: RowBatch::new() })
     }
 
     #[cfg(test)]
@@ -92,15 +92,13 @@ impl<'a> Pipeline<'a> {
         Ok(unsafe { DynSource::from_parts(pipeline, &PIPELINE_SOURCE) })
     }
 
-    /// A `Segment` per segment, a `Slot` per step, the source's state, each
-    /// step's, then if `output`, a batch for the run's output. Calls `state`
-    /// with each state's step, or `None` for the source, and its offset.
-    /// Returns the slots' offset and the output's too.
+    /// A `Segment` per segment, a `Slot` per step, the source's state, then
+    /// each step's. Calls `state` with each state's step, or `None` for the
+    /// source, and its offset. Returns the slots' offset too.
     fn layout(
         &self,
-        output: bool,
         mut state: impl FnMut(Option<usize>, usize),
-    ) -> Result<(Layout, usize, Option<usize>), AllocError> {
+    ) -> Result<(Layout, usize), AllocError> {
         let segments = Layout::array::<Segment>(self.segment_count).map_err(|_| AllocError)?;
         let slots = Layout::array::<Slot>(self.steps.len()).map_err(|_| AllocError)?;
         let (layout, slots) = segments.extend(slots).map_err(|_| AllocError)?;
@@ -112,14 +110,8 @@ impl<'a> Pipeline<'a> {
             (layout, offset) = layout.extend(step.state_layout()).map_err(|_| AllocError)?;
             state(Some(i), offset);
         }
-        let mut batch = None;
-        if output {
-            let offset;
-            (layout, offset) = layout.extend(Layout::new::<RowBatch>()).map_err(|_| AllocError)?;
-            batch = Some(offset);
-        }
         check!(layout.align() <= BUFFER_ALIGNMENT_BYTES);
-        Ok((layout, slots, batch))
+        Ok((layout, slots))
     }
 }
 
@@ -311,7 +303,7 @@ pub(crate) fn built(context: &mut Context, id: u32) -> Result<NonNull<u8>, Error
     // One run, consuming into one local state, which it combines.
     let local = sink.new_local(context)?;
     {
-        let mut run = Run::new(pipeline, context, false, None)?;
+        let mut run = Run::new(pipeline, context, None)?;
         let mut batch = RowBatch::new();
         while run.next(context, &mut batch)? {
             // SAFETY: `local` is the sink's.
@@ -424,6 +416,7 @@ enum Made {
 pub struct Execution<'p> {
     run: Run<'p>,
     context: Context<'p>,
+    output: RowBatch<'p>,
 }
 
 /// A run's memory, and where it is in it.
@@ -438,8 +431,6 @@ struct Run<'p> {
     source_state: usize,
     /// How many states are made: the source's, then each step's, in order.
     made: usize,
-    /// Where its output batch is in `memory`, if it has one of its own.
-    output: Option<usize>,
     /// Why a step failed, if one has. Its segment then reports that it
     /// ended, so the loop pays for failures only where segments end.
     failed: Cell<Option<Error>>,
@@ -471,7 +462,7 @@ unsafe fn new_run(
     // SAFETY: a source outlives its states, so `'static` stands in for how
     // long the pipeline lives, which its run doesn't outlive.
     let pipeline = unsafe { value_of::<Pipeline<'static>>(pipeline) };
-    let run = Run::new(pipeline, context, false, None)?;
+    let run = Run::new(pipeline, context, None)?;
     // SAFETY: `state` has room for a run, as the source's layout says.
     unsafe { write_state(state, run) };
     Ok(())
@@ -501,15 +492,16 @@ impl<'p> Execution<'p> {
         self.run.next(&mut self.context, output)
     }
 
-    /// The next batch, in the run's own output batch, lent until the next
-    /// call, or `None` once there are no more.
+    /// The next batch, in the execution's own output batch, lent until the
+    /// next call, or `None` once there are no more.
     pub(crate) fn next_batch(&mut self) -> Result<Option<&RowBatch<'p>>, Error> {
-        let Some(offset) = self.run.output else { failed!() };
-        // SAFETY: the run's layout has a batch at `offset`, which `Run::new`
-        // made, and which nothing else borrows: the run reaches its memory
-        // only through its slots and states.
-        let output = unsafe { self.run.memory.add(offset).cast::<RowBatch<'p>>().as_mut() };
-        if self.run.next(&mut self.context, output)? { Ok(Some(output)) } else { Ok(None) }
+        let more = self.run.next(&mut self.context, &mut self.output)?;
+        Ok(more.then_some(&self.output))
+    }
+
+    /// The batch `next_batch` last filled.
+    pub(crate) fn batch(&self) -> &RowBatch<'p> {
+        &self.output
     }
 }
 
@@ -519,10 +511,9 @@ impl<'p> Run<'p> {
     fn new(
         pipeline: &'p Pipeline<'p>,
         context: &mut Context,
-        output: bool,
         lent: Option<&'p mut Array<u8>>,
     ) -> Result<Run<'p>, Error> {
-        let Ok((layout, slots, output)) = pipeline.layout(output, |_, _| {}) else {
+        let Ok((layout, slots)) = pipeline.layout(|_, _| {}) else {
             failed!();
         };
         // In memory lent to it, grown if it's too small, or of its own. What
@@ -539,18 +530,13 @@ impl<'p> Run<'p> {
             let owned = unsafe { Array::<u8>::uninit(context.env(), layout.size())? };
             (owned.as_non_null(), Some(owned))
         };
-        if let Some(offset) = output {
-            // SAFETY: the layout has room for a batch at `offset`.
-            unsafe { memory.add(offset).cast().write(RowBatch::new()) };
-        }
         let failed = Cell::new(None);
         let (source_state, made) = (0, 0);
-        let mut run =
-            Run { pipeline, memory, slots, source_state, made, output, failed, _memory: owned };
+        let mut run = Run { pipeline, memory, slots, source_state, made, failed, _memory: owned };
         let mut failed = None;
         // SAFETY: the memory was allocated with this layout, so it has room
         // for each state at its offset, and for the slots.
-        let layout = pipeline.layout(output.is_some(), |i, state| unsafe {
+        let layout = pipeline.layout(|i, state| unsafe {
             if failed.is_some() {
                 return;
             }
@@ -774,10 +760,6 @@ impl<'p> Run<'p> {
 
 impl Drop for Run<'_> {
     fn drop(&mut self) {
-        if let Some(offset) = self.output {
-            // SAFETY: made by `Run::new`, and dropped once.
-            unsafe { self.memory.add(offset).cast::<RowBatch>().drop_in_place() };
-        }
         let pipeline = self.pipeline;
         if self.made == 0 {
             return;

@@ -1,6 +1,6 @@
 [package]
 name = "pipitdb"
-description = "pipitdb to embed: name tables, run PipeSQL over them, read the rows. Not audited, and not stable yet."
+description = "pipitdb to embed: name tables by where their files are, run PipeSQL over them, read the rows. Not audited, and not stable yet."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,20 +8,45 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+pipitdb-io = { path = "../pipitdb-io", optional = true }
 pipitdb-kernel = { path = "../pipitdb-kernel" }
-pipitdb-parquet = { path = "../pipitdb-parquet", optional = true }
 pipitdb-math = { path = "../pipitdb-math", optional = true }
-pipitdb-pipesql = { path = "../pipitdb-pipesql" }
+pipitdb-parquet = { path = "../pipitdb-parquet", optional = true }
+pipitdb-pipesql = { path = "../pipitdb-pipesql", features = ["diagnostics"] }
+pipitdb-s3 = { path = "../pipitdb-s3", optional = true }
 pipitdb-strings = { path = "../pipitdb-strings" }
 
 [features]
-default = ["math", "parquet"]
+default = ["std", "file", "http", "s3", "math", "parquet"]
+# `Database::new`, over a heap `Env` for each thread, and Snappy for
+# `parquet`. Without it the crate is `no_std`, and takes the caller's `Env`.
+std = ["pipitdb-parquet?/snappy"]
+# Tables of local files.
+file = ["std", "dep:pipitdb-io", "pipitdb-io/file"]
+# Tables of files over HTTP(S), fetched with the `https` feature's client or
+# a host's `Transport`.
+http = ["std", "dep:pipitdb-io", "pipitdb-io/http"]
+# pipitdb's own client for `http`, over ureq and rustls, where there are
+# sockets. It adds 1.2 MB, so it's off by default.
+https = ["http", "pipitdb-io/https"]
+# Tables of objects in S3, read over `http`.
+s3 = ["http", "dep:pipitdb-s3"]
 # Math functions, built on libm.
 math = ["dep:pipitdb-math"]
-# Tables of Parquet files, with the codecs they're compressed with.
-parquet = ["dep:pipitdb-parquet", "pipitdb-parquet/snappy"]
+# Tables of Parquet files: uncompressed, or with `std` compressed with Snappy.
+parquet = ["dep:pipitdb-parquet"]
+
+[[example]]
+name = "query"
+required-features = ["std"]
+
+[[test]]
+name = "easy"
+required-features = ["file", "http", "parquet"]
 
 [dev-dependencies]
+pipitdb-io = { path = "../pipitdb-io", features = ["https"] }
+# Tests use each thread's `Global`.
 pipitdb-kernel = { path = "../pipitdb-kernel", features = ["std"] }
 
 [lints]
