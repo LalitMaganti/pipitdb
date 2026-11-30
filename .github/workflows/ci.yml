@@ -84,7 +84,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: ${{ matrix.target }}-${{ hashFiles('Cargo.toml') }}
-      - run: cargo clippy -p pipitdb-bench --example size --features size --target ${{ matrix.target }} -- -D warnings
+      - run: cargo clippy -p pipitdb-bench --example size --no-default-features --features size,check-lines,strings --target ${{ matrix.target }} -- -D warnings
       # `shell: bash` sets pipefail, so `tee` doesn't hide a failure.
       - shell: bash
         run: crates/pipitdb-bench/check_size.sh ${{ matrix.target }} | tee -a "$GITHUB_STEP_SUMMARY"

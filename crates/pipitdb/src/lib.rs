@@ -105,7 +105,7 @@ impl<'e> Database<'e> {
         name: &str,
         files: &[&'e dyn pipit_kernel::bytes::ByteSource],
     ) -> Result<(), Error> {
-        let codecs = &pipit_parquet_full::Codecs;
+        let codecs = &pipit_parquet::codecs::Codecs;
         let table = pipit_parquet::table::ParquetTable::open(self.env, codecs, files)?;
         if let Some((file, codec)) = table.missing_codec() {
             return Err(Error::Codec { file, codec: pipit_parquet::footer::codec_name(codec) });

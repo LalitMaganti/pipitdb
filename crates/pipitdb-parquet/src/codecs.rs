@@ -1,9 +1,8 @@
-//! What the small Parquet reader leaves out, such as compression codecs,
-//! plugged into it as its `Codec`.
+//! Codecs the small reader leaves out, plugged into it as its `Codec`.
 
 #![allow(unsafe_code)]
 
-use pipit_parquet::{Codec, Error};
+use crate::{Codec, Error};
 
 /// Parquet's codec numbers.
 const SNAPPY: u8 = 1;
@@ -26,12 +25,12 @@ impl Codec for Codecs {
 }
 
 /// Decompresses Snappy's `input` into all of `output`, or says it couldn't.
-#[cfg(not(feature = "snappy-cpp"))]
+#[cfg(not(all(feature = "snappy-cpp", not(target_family = "wasm"))))]
 fn snappy(input: &[u8], output: &mut [u8]) -> bool {
     snap::raw::Decoder::new().decompress(input, output).is_ok_and(|len| len == output.len())
 }
 
-#[cfg(feature = "snappy-cpp")]
+#[cfg(all(feature = "snappy-cpp", not(target_family = "wasm")))]
 fn snappy(input: &[u8], output: &mut [u8]) -> bool {
     let mut len = output.len();
     // SAFETY: the C library reads `input` and writes at most `len` bytes of
@@ -49,16 +48,19 @@ fn snappy(input: &[u8], output: &mut [u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use std::format;
 
     use pipit_kernel::column::Forms;
     use pipit_kernel::context::Context;
+    use pipit_kernel::env::Env;
     use pipit_kernel::row_batch::RowBatch;
     use pipit_kernel::scannable::Scannable;
-    use pipit_parquet::Uncompressed;
-    use pipit_parquet::table::ParquetTable;
 
     use super::*;
-    use pipit_kernel::env::Env;
+    use crate::Uncompressed;
+    use crate::table::ParquetTable;
 
     /// 5000 rows: `id` is the row, null every 7th from the 3rd, and `name`
     /// "name" and the row mod 13, null every 11th from the 2nd, compressed

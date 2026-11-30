@@ -9,6 +9,8 @@ extern crate pipit_kernel;
 mod bits;
 mod bounds;
 pub mod chunk;
+#[cfg(feature = "snappy")]
+pub mod codecs;
 pub mod footer;
 mod hybrid;
 mod page;
@@ -18,8 +20,8 @@ mod thrift;
 
 pub use pipit_kernel::error::Error;
 
-/// Decompresses pages. The codecs aren't in this crate, which stays small:
-/// `pipitdb-parquet-full` has them.
+/// Decompresses pages. The codecs are behind features, so the reader stays
+/// small without them: `snappy` has `codecs::Codecs`.
 pub trait Codec {
     /// Decompresses `input`, compressed with Parquet's codec `codec`, into all
     /// of `output`.

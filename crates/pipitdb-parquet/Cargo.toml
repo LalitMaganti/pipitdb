@@ -12,11 +12,26 @@ name = "pipit_parquet"
 
 [dependencies]
 pipitdb-kernel = { path = "../pipitdb-kernel" }
+snap = { version = "1", optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+snappy_src = { version = "0.2", optional = true }
+
+[features]
+# Snappy, the codec most Parquet files are compressed with.
+snappy = ["dep:snap"]
+# Snappy through Google's C++ library, which decompresses faster than snap
+# but needs a C++ compiler. It doesn't build for Wasm, which uses snap.
+snappy-cpp = ["snappy", "dep:snappy_src"]
 
 [dev-dependencies]
 # Tests use each thread's `Global`.
 pipitdb-kernel = { path = "../pipitdb-kernel", features = ["std"] }
 pipitdb-file = { path = "../pipitdb-file" }
+
+[[example]]
+name = "scan"
+required-features = ["snappy"]
 
 [lints]
 workspace = true
