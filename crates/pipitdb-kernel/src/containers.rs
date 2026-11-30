@@ -338,6 +338,11 @@ impl<T> SmallVec<T> {
         SmallVec::empty(env, len, len)
     }
 
+    /// The `Env` its values come from.
+    pub fn env(&self) -> &Env {
+        self.raw.memory.env()
+    }
+
     /// An empty `SmallVec` that allocates nothing and never grows.
     pub fn none(env: &Env) -> SmallVec<T> {
         let raw = RawVec { memory: ManuallyDrop::new(Array::empty(env)), len: 0, max: 0 };

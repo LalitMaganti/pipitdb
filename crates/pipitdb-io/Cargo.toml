@@ -1,0 +1,17 @@
+[package]
+name = "pipitdb-io"
+description = "Where pipitdb reads files from, and how it reads them ahead."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pipit_io"
+
+[dependencies]
+pipitdb-kernel = { path = "../pipitdb-kernel" }
+
+[lints]
+workspace = true
