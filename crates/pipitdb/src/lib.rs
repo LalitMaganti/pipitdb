@@ -194,7 +194,7 @@ mod tests {
     #[test]
     #[cfg(feature = "parquet")]
     fn sorts_what_reads_no_column_of_a_table() {
-        let file: &[u8] = include_bytes!("../../parquet/tests/data/small.parquet");
+        let file: &[u8] = include_bytes!("../../pipitdb-parquet/tests/data/small.parquet");
         let mut db = database();
         db.add_parquet("small", &[&file]).unwrap();
         let query = "FROM small |> SELECT 'x' AS c |> CROSS JOIN ids |> ORDER BY id |> LIMIT 2";
@@ -211,8 +211,8 @@ mod tests {
     #[test]
     #[cfg(feature = "parquet")]
     fn names_a_file_of_a_codec_it_lacks() {
-        let small: &[u8] = include_bytes!("../../parquet/tests/data/small.parquet");
-        let zstd: &[u8] = include_bytes!("../../parquet/tests/data/zstd.parquet");
+        let small: &[u8] = include_bytes!("../../pipitdb-parquet/tests/data/small.parquet");
+        let zstd: &[u8] = include_bytes!("../../pipitdb-parquet/tests/data/zstd.parquet");
         let added = database().add_parquet("t", &[&small, &zstd]);
         assert_eq!(added.err(), Some(Error::Codec { file: 1, codec: "ZSTD" }));
     }

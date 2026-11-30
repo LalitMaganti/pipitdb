@@ -8,12 +8,12 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-pipitdb-kernel = { path = "../kernel" }
-pipitdb-parquet = { path = "../parquet", optional = true }
-pipitdb-parquet-full = { path = "../parquet-full", optional = true }
-pipitdb-math = { path = "../math", optional = true }
-pipitdb-pipesql = { path = "../pipesql" }
-pipitdb-strings = { path = "../strings" }
+pipitdb-kernel = { path = "../pipitdb-kernel" }
+pipitdb-parquet = { path = "../pipitdb-parquet", optional = true }
+pipitdb-parquet-full = { path = "../pipitdb-parquet-full", optional = true }
+pipitdb-math = { path = "../pipitdb-math", optional = true }
+pipitdb-pipesql = { path = "../pipitdb-pipesql" }
+pipitdb-strings = { path = "../pipitdb-strings" }
 
 [features]
 default = ["math", "parquet"]
@@ -23,7 +23,7 @@ math = ["dep:pipitdb-math"]
 parquet = ["dep:pipitdb-parquet", "dep:pipitdb-parquet-full"]
 
 [dev-dependencies]
-pipitdb-kernel = { path = "../kernel", features = ["std"] }
+pipitdb-kernel = { path = "../pipitdb-kernel", features = ["std"] }
 
 [lints]
 workspace = true

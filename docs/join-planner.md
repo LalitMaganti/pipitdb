@@ -157,7 +157,7 @@ What it needs of a function is its cost per call and its selectivity.
 
 - **Cost.** C_out counts the rows each join makes, but not that building
   a hash table costs more than probing one: 8 to 15 times a row, on Intel,
-  AMD and Apple CPUs alike, as `crates/bench/build_cost.py` measures.
+  AMD and Apple CPUs alike, as `crates/pipitdb-bench/build_cost.py` measures.
   PostgreSQL charges about 5 times; DuckDB's thesis on join ordering
   (Ebergen 2022, §6.3) found plans with fewer rows built ran faster despite
   more rows made. So each join also costs 10 for each row of its smaller
