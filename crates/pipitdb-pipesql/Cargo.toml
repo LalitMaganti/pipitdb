@@ -15,8 +15,9 @@ pipitdb-diagnostics = { path = "../pipitdb-diagnostics", optional = true }
 pipitdb-kernel = { path = "../pipitdb-kernel" }
 
 [dev-dependencies]
-# Tests use each thread's `Global`.
-pipitdb-kernel = { path = "../pipitdb-kernel", features = ["explain", "std"] }
+# Tests explain plans, and use each thread's `Env`.
+pipitdb-kernel = { path = "../pipitdb-kernel", features = ["explain"] }
+pipitdb-testing = { path = "../pipitdb-testing" }
 
 [features]
 # Error messages, and `pipit-explain` to print them.

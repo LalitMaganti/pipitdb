@@ -23,8 +23,8 @@ regex = ["dep:regex-lite"]
 regex-full = ["dep:regex"]
 
 [dev-dependencies]
-# Tests use each thread's `Global`.
-pipitdb-kernel = { path = "../pipitdb-kernel", features = ["std"] }
+# Tests use each thread's `Env`.
+pipitdb-testing = { path = "../pipitdb-testing" }
 
 [lints]
 workspace = true

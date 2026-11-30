@@ -46,8 +46,8 @@ required-features = ["file", "http", "parquet"]
 
 [dev-dependencies]
 pipitdb-io = { path = "../pipitdb-io", features = ["https"] }
-# Tests use each thread's `Global`.
-pipitdb-kernel = { path = "../pipitdb-kernel", features = ["std"] }
+# Tests use each thread's `Env`.
+pipitdb-testing = { path = "../pipitdb-testing" }
 
 [lints]
 workspace = true

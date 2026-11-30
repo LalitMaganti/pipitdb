@@ -16,8 +16,8 @@ pipitdb-pipesql = { path = "../pipitdb-pipesql" }
 libm = "0.2.16"
 
 [dev-dependencies]
-# Tests use each thread's `Global`.
-pipitdb-kernel = { path = "../pipitdb-kernel", features = ["std"] }
+# Tests use each thread's `Env`.
+pipitdb-testing = { path = "../pipitdb-testing" }
 
 [lints]
 workspace = true

@@ -15,6 +15,7 @@ pipitdb-math = { path = "../pipitdb-math", optional = true }
 pipitdb-parquet = { path = "../pipitdb-parquet" }
 pipitdb-pipesql = { path = "../pipitdb-pipesql" }
 pipitdb-strings = { path = "../pipitdb-strings", optional = true }
+pipitdb-testing = { path = "../pipitdb-testing" }
 pipitdb-csv = { path = "../pipitdb-csv", optional = true }
 
 # Not for Wasm, which only builds the size example.

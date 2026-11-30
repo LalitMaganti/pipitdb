@@ -54,7 +54,7 @@ mod tests {
 
     use pipit_kernel::column::Forms;
     use pipit_kernel::context::Context;
-    use pipit_kernel::env::Env;
+
     use pipit_kernel::row_batch::RowBatch;
     use pipit_kernel::scannable::Scannable;
 
@@ -70,7 +70,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn reads_snappy_pages() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Codecs, &[&SNAPPY_FILE]).unwrap();
         let mut context = Context::new(env, None);
         let mut state = table.open(&mut context, &[(0, Forms::FLAT), (1, Forms::FLAT)]).unwrap();
@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn needs_codecs_for_compressed_pages() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&SNAPPY_FILE]).unwrap();
         let mut context = Context::new(env, None);
         let mut state = table.open(&mut context, &[(0, Forms::FLAT)]).unwrap();

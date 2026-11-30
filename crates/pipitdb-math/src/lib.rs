@@ -207,7 +207,6 @@ mod tests {
     use std::string::String;
     use std::vec::Vec;
 
-    use pipit_kernel::env::Env;
     use pipit_kernel::scannable::{Catalog, DynScannable};
     use pipit_kernel::session::Session;
     use pipit_kernel::table::Table;
@@ -229,22 +228,22 @@ mod tests {
     }
 
     fn catalog() -> Tables {
-        let context = &mut Context::new(Env::current(), None);
+        let context = &mut Context::new(pipit_testing::env(), None);
         let i = ColumnView::from_int64s(context, [-7, 0, 1000].map(Some).into_iter()).unwrap();
         let mut doubles = context.values_buffer(3 * 8).unwrap();
         doubles.as_mut_slice::<f64>().copy_from_slice(&[-2.5, 0.5, 1000.0]);
         let x = ColumnView::new(context, DataType::Float64, doubles, None).unwrap();
         let n = ColumnView::from_int64s(context, [None; 3].into_iter()).unwrap();
         let columns = &[("i", DataType::Int64), ("x", DataType::Float64), ("n", DataType::Int64)];
-        let table = Table::new(Env::current(), columns, &[&[i, x, n]]).unwrap();
-        Tables(DynScannable::new(Env::current(), table).unwrap())
+        let table = Table::new(pipit_testing::env(), columns, &[&[i, x, n]]).unwrap();
+        Tables(DynScannable::new(pipit_testing::env(), table).unwrap())
     }
 
     /// The values of `query`'s one column, as text, a null as "null".
     fn values(query: &str) -> Vec<String> {
         let catalog = catalog();
-        let mut session = Session::new(Env::current());
-        let query = compile(Env::current(), &REGISTRY, &catalog, query.as_bytes()).unwrap();
+        let mut session = Session::new(pipit_testing::env());
+        let query = compile(pipit_testing::env(), &REGISTRY, &catalog, query.as_bytes()).unwrap();
         let prepared = session.prepare(query).unwrap();
         let mut rows = prepared.run(&mut session).unwrap();
         let mut out = Vec::new();

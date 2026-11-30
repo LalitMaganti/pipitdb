@@ -15,7 +15,7 @@ cargo-fuzz = true
 # builds it empty.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 libfuzzer-sys = { version = "0.4", optional = true }
-pipitdb-kernel = { path = "../pipitdb-kernel", features = ["check-lines", "std"] }
+pipitdb-kernel = { path = "../pipitdb-kernel", features = ["check-lines"] }
 pipitdb = { path = "../pipitdb" }
 
 [features]

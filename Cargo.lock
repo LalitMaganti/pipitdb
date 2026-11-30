@@ -473,6 +473,7 @@ dependencies = [
  "pipitdb-pipesql",
  "pipitdb-s3",
  "pipitdb-strings",
+ "pipitdb-testing",
 ]
 
 [[package]]
@@ -490,6 +491,7 @@ dependencies = [
  "pipitdb-pipesql",
  "pipitdb-s3",
  "pipitdb-strings",
+ "pipitdb-testing",
 ]
 
 [[package]]
@@ -500,6 +502,7 @@ dependencies = [
  "pipitdb-io",
  "pipitdb-kernel",
  "pipitdb-pipesql",
+ "pipitdb-testing",
 ]
 
 [[package]]
@@ -508,6 +511,7 @@ version = "0.0.0"
 dependencies = [
  "pipitdb-kernel",
  "pipitdb-pipesql",
+ "pipitdb-testing",
 ]
 
 [[package]]
@@ -528,6 +532,7 @@ name = "pipitdb-io"
 version = "0.0.0"
 dependencies = [
  "pipitdb-kernel",
+ "pipitdb-testing",
  "ureq",
 ]
 
@@ -542,6 +547,7 @@ dependencies = [
  "libm",
  "pipitdb-kernel",
  "pipitdb-pipesql",
+ "pipitdb-testing",
 ]
 
 [[package]]
@@ -550,6 +556,7 @@ version = "0.0.0"
 dependencies = [
  "pipitdb-io",
  "pipitdb-kernel",
+ "pipitdb-testing",
  "snap",
  "snappy_src",
 ]
@@ -560,6 +567,7 @@ version = "0.0.0"
 dependencies = [
  "pipitdb-diagnostics",
  "pipitdb-kernel",
+ "pipitdb-testing",
 ]
 
 [[package]]
@@ -575,8 +583,16 @@ version = "0.0.0"
 dependencies = [
  "pipitdb-kernel",
  "pipitdb-pipesql",
+ "pipitdb-testing",
  "regex",
  "regex-lite",
+]
+
+[[package]]
+name = "pipitdb-testing"
+version = "0.0.0"
+dependencies = [
+ "pipitdb-kernel",
 ]
 
 [[package]]

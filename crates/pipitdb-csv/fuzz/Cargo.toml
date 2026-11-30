@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 pipitdb-csv = { path = ".." }
-pipitdb-kernel = { path = "../../pipitdb-kernel", features = ["std"] }
+pipitdb-kernel = { path = "../../pipitdb-kernel" }
 
 [[bin]]
 name = "read"

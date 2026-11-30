@@ -137,15 +137,12 @@ impl Env {
         Ok(OwnedEnv(allocation.cast()))
     }
 
-    /// This thread's `Env`, from the system's heap, without a limit, made
-    /// the first time it's asked for, and freed when the thread exits unless
-    /// something allocated from it is still held: for tools, and tests.
-    ///
-    /// Not quite `'static`: a thread-local's destructor that runs after its
-    /// own mustn't use what was allocated from it, as an empty list, which
-    /// holds no memory, would then grow from a freed `Env`.
-    #[cfg(any(test, feature = "std"))]
-    pub fn current() -> &'static Env {
+    /// This thread's `Env`, for the kernel's own tests, which can't use
+    /// `pipitdb-testing`'s: it's made from the system's heap, without a
+    /// limit, the first time it's asked for, and freed when the thread exits
+    /// unless something allocated from it is still held.
+    #[cfg(test)]
+    pub(crate) fn current() -> &'static Env {
         std::thread_local! {
             // SAFETY: kept in a thread-local.
             static CURRENT: ThreadEnv = unsafe { ThreadEnv::new() };
@@ -212,7 +209,7 @@ impl OwnedEnv {
     /// Frees the `Env` if nothing allocated from it is held, and keeps it
     /// for good if something is, which can then still use it: for a
     /// thread's `Env`, which may hold what's kept for the whole program.
-    fn release(self) {
+    pub fn release(self) {
         if !self.holds_nothing() {
             core::mem::forget(self);
         }
@@ -221,8 +218,10 @@ impl OwnedEnv {
 
 /// Holds an `Env` for a thread, and frees it as `OwnedEnv::release` does
 /// when the thread exits.
-pub struct ThreadEnv(core::mem::ManuallyDrop<OwnedEnv>);
+#[cfg(test)]
+struct ThreadEnv(core::mem::ManuallyDrop<OwnedEnv>);
 
+#[cfg(test)]
 impl ThreadEnv {
     /// An `Env` from the system's heap, without a limit.
     ///
@@ -230,7 +229,7 @@ impl ThreadEnv {
     ///
     /// It must be kept in a thread-local, as `get` lends the `Env` for
     /// as long as the thread lives, under `Env::current`'s rule.
-    pub unsafe fn new() -> ThreadEnv {
+    unsafe fn new() -> ThreadEnv {
         let memory = Memory::new(crate::allocator::Heap, usize::MAX);
         let Ok(env) = Env::new(memory) else { failed!() };
         ThreadEnv(core::mem::ManuallyDrop::new(env))
@@ -238,12 +237,13 @@ impl ThreadEnv {
 
     /// The `Env`, for as long as the thread lives, as
     /// `Env::current` says.
-    pub fn get(&self) -> &'static Env {
+    fn get(&self) -> &'static Env {
         // SAFETY: it's freed only when the thread exits.
         unsafe { self.0.0.as_ref() }
     }
 }
 
+#[cfg(test)]
 impl Drop for ThreadEnv {
     fn drop(&mut self) {
         // SAFETY: taken once, here.

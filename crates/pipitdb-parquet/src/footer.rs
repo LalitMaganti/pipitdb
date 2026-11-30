@@ -470,7 +470,7 @@ mod tests {
     const SMALL: &[u8] = include_bytes!("../tests/data/small.parquet");
 
     fn small() -> ParquetFile {
-        let env = Env::current();
+        let env = pipit_testing::env();
         ParquetFile::open(env, &SMALL).unwrap()
     }
 
@@ -515,7 +515,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri can't use real files")]
     fn reads_through_a_file() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/small.parquet");
         let file = ParquetFile::open(env, &FileSource::open(path).unwrap()).unwrap();
         assert_eq!(file.row_groups(), 3);
@@ -544,7 +544,7 @@ mod tests {
     /// so it has none, is corrupt, not one whose chunks are another's.
     #[test]
     fn rejects_a_row_group_without_its_chunks() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/mixed.parquet");
         let bytes = std::fs::read(path).unwrap();
         let footer_len =
@@ -567,7 +567,7 @@ mod tests {
 
     #[test]
     fn rejects_what_isnt_parquet() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let bytes: &[u8] = b"not parquet at all";
         assert_eq!(ParquetFile::open(env, &bytes).err(), Some(Error::Corrupt));
     }

@@ -10,7 +10,6 @@ use pipit_io::file::FileSource;
 use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::column::{DataType, Forms};
 use pipit_kernel::context::Context;
-use pipit_kernel::env::Env;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::Scannable;
 use pipit_parquet::codecs::Codecs;
@@ -18,7 +17,7 @@ use pipit_parquet::table::ParquetTable;
 
 #[expect(clippy::cast_possible_truncation, reason = "floats are summed roughly")]
 fn main() -> Result<(), String> {
-    let env = Env::current();
+    let env = pipit_testing::env();
     let mut files = Vec::new();
     for path in std::env::args().skip(1) {
         files.push(FileSource::open(&path).map_err(|e| format!("{path}: {e}"))?);

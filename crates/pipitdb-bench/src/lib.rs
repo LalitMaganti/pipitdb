@@ -1,12 +1,10 @@
 //! Inputs and helpers shared by the benchmarks in `benches/`.
 
-#![allow(unsafe_code)]
-
 use pipit_kernel::buffer::Buffer;
 use pipit_kernel::column::{ColumnView, DataType};
 use pipit_kernel::containers::BitSlice;
 use pipit_kernel::context::Context;
-use pipit_kernel::env::{Env, ThreadEnv};
+use pipit_kernel::env::Env;
 use pipit_kernel::row_batch::BATCH_ROWS_MAX;
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::session::{Prepared, Session};
@@ -16,14 +14,9 @@ use pipit_pipesql::lexer::{Lexer, TokenKind};
 use pipit_pipesql::parser::{parse_expression, parse_query};
 use pipit_pipesql::registry::Registry;
 
-/// This thread's `Env`, as the kernel's `Env::current`, which needs
-/// its `std` feature, and so `std` in the size example, which has none.
+/// This thread's `Env`.
 pub fn env() -> &'static Env {
-    std::thread_local! {
-        // SAFETY: kept in a thread-local.
-        static ENV: ThreadEnv = unsafe { ThreadEnv::new() };
-    }
-    ENV.with(ThreadEnv::get)
+    pipit_testing::env()
 }
 
 pub mod real;

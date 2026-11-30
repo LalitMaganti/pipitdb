@@ -977,13 +977,13 @@ mod tests {
     }
 
     fn parse(source: &str) -> String {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let ast = parse_expression(env, source.as_bytes()).unwrap();
         render(source, &ast, ast.root())
     }
 
     fn error(source: &str) -> (ErrorCode, u32) {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let error = parse_expression(env, source.as_bytes()).err().unwrap();
         (error.code, error.span.start)
     }
@@ -1044,7 +1044,7 @@ mod tests {
         // Each stage's list is gathered above the query's stages so far.
         let wheres = "|> SELECT a, b ".repeat(100);
         let source = format!("FROM t {wheres}|> SELECT {}", items.join(", "));
-        let ast = parse_query(Env::current(), &REGISTRY, source.as_bytes()).unwrap();
+        let ast = parse_query(pipit_testing::env(), &REGISTRY, source.as_bytes()).unwrap();
         let query = ast.node(ast.root());
         assert_eq!(query.child_count(), 102);
         let last = ast.node(query.first_child() + 101);
@@ -1076,7 +1076,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn parses_past_the_first_block() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let long = vec!["a"; crate::ast::BLOCK_NODES].join("+");
         let ast = parse_expression(env, long.as_bytes()).unwrap();
         assert_eq!(ast.node_count() as usize, 2 * crate::ast::BLOCK_NODES - 1);

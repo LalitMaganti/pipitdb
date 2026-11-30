@@ -631,7 +631,7 @@ mod tests {
     /// `ids`: `id` 10, 11 and 12, as a sequence, and `v` 1, 2 and 3; and
     /// Parquet files in memory, by name, as `memory://small.parquet`.
     fn database() -> Database<'static> {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let id = ColumnView::sequence(&mut Context::new(env, None), 10, 3).unwrap();
         let mut values = Buffer::allocate(env, 24).unwrap();
         values.as_mut_slice::<i64>().copy_from_slice(&[1, 2, 3]);
@@ -699,8 +699,9 @@ mod tests {
     #[test]
     fn reads_tables_by_quoted_names() {
         let mut db = database();
-        let id = ColumnView::sequence(&mut Context::new(Env::current(), None), 10, 3).unwrap();
-        let table = Table::new(Env::current(), &[("id", DataType::Int64)], &[&[id]]).unwrap();
+        let id =
+            ColumnView::sequence(&mut Context::new(pipit_testing::env(), None), 10, 3).unwrap();
+        let table = Table::new(pipit_testing::env(), &[("id", DataType::Int64)], &[&[id]]).unwrap();
         db.add_table("my-table.v2", table).unwrap();
         for query in [
             r#"FROM "my-table.v2" |> SELECT "my-table.v2".id"#,
@@ -807,7 +808,7 @@ mod tests {
     #[test]
     #[cfg(all(feature = "s3", not(feature = "https")))]
     fn says_which_feature_reads_a_remote_file() {
-        let mut db = Database::with_env(Env::current());
+        let mut db = Database::with_env(pipit_testing::env());
         for (location, scheme) in [("https://host/t.parquet", "https"), ("s3://b/t.parquet", "s3")]
         {
             let needs = format!(

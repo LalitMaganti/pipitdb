@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn reads_what_it_read_ahead_without_asking_again() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let bytes: Vec<u8> = (0..1 << 20).map(|i| u8::try_from(i % 251).unwrap()).collect();
         let memory = Arc::new(Memory(bytes.clone(), Mutex::new(0), 1));
         let source = HttpSource::open(memory.clone(), "http://host/file").unwrap();

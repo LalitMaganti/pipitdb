@@ -417,7 +417,7 @@ mod tests {
     use pipit_kernel::buffer::Buffer;
     use pipit_kernel::column::{ColumnView, DataType};
     use pipit_kernel::context::Context;
-    use pipit_kernel::env::Env;
+
     use pipit_kernel::scannable::DynScannable;
     use pipit_kernel::selection::Kept;
     use pipit_kernel::session::{Prepared, Session};
@@ -519,17 +519,18 @@ mod tests {
 
     fn catalog() -> Tables {
         let column = |data_type, values: [i64; 2]| {
-            let mut buffer = Buffer::allocate(Env::current(), 16).unwrap();
+            let mut buffer = Buffer::allocate(pipit_testing::env(), 16).unwrap();
             buffer.as_mut_slice::<i64>().copy_from_slice(&values);
-            ColumnView::new(&mut Context::new(Env::current(), None), data_type, buffer, None)
+            ColumnView::new(&mut Context::new(pipit_testing::env(), None), data_type, buffer, None)
                 .unwrap()
         };
         let floats = [0.5_f64.to_bits().cast_signed(), 2.5_f64.to_bits().cast_signed()];
         let values: [&[u8]; 2] = [b"it's", b""];
-        let strings = ColumnView::from_strings(&mut Context::new(Env::current(), None), 2, |i| {
-            Some(values[i])
-        })
-        .unwrap();
+        let strings =
+            ColumnView::from_strings(&mut Context::new(pipit_testing::env(), None), 2, |i| {
+                Some(values[i])
+            })
+            .unwrap();
         let columns = [
             column(DataType::Int64, [1, 2]),
             column(DataType::Int64, [10, 20]),
@@ -542,39 +543,44 @@ mod tests {
             ("f", DataType::Float64),
             ("s", DataType::String),
         ];
-        let table = Table::new(Env::current(), &schema, &[&columns]).unwrap();
+        let table = Table::new(pipit_testing::env(), &schema, &[&columns]).unwrap();
         let same = [column(DataType::Int64, [1, 2]), column(DataType::Int64, [3, 4])];
         let same_names = [("a", DataType::Int64), ("A", DataType::Int64)];
-        let same = Table::new(Env::current(), &same_names, &[&same]).unwrap();
+        let same = Table::new(pipit_testing::env(), &same_names, &[&same]).unwrap();
         // `x` is 1 and null.
-        let mut values = Buffer::allocate(Env::current(), 16).unwrap();
+        let mut values = Buffer::allocate(pipit_testing::env(), 16).unwrap();
         values.as_mut_slice::<i64>().copy_from_slice(&[1, 0]);
-        let mut validity = Buffer::allocate(Env::current(), 8).unwrap();
+        let mut validity = Buffer::allocate(pipit_testing::env(), 8).unwrap();
         validity.as_mut_slice::<u8>().copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
         let x = ColumnView::new(
-            &mut Context::new(Env::current(), None),
+            &mut Context::new(pipit_testing::env(), None),
             DataType::Int64,
             values,
             Some(validity),
         );
         let nulls =
-            Table::new(Env::current(), &[("x", DataType::Int64)], &[&[x.unwrap()]]).unwrap();
-        let scannable = |table| DynScannable::new(Env::current(), table).unwrap();
+            Table::new(pipit_testing::env(), &[("x", DataType::Int64)], &[&[x.unwrap()]]).unwrap();
+        let scannable = |table| DynScannable::new(pipit_testing::env(), table).unwrap();
         // `id` is 10, 11 and 12, stored as a sequence, and `v` 1, 2 and 3.
-        let id = ColumnView::sequence(&mut Context::new(Env::current(), None), 10, 3).unwrap();
-        let mut values = Buffer::allocate(Env::current(), 24).unwrap();
+        let id =
+            ColumnView::sequence(&mut Context::new(pipit_testing::env(), None), 10, 3).unwrap();
+        let mut values = Buffer::allocate(pipit_testing::env(), 24).unwrap();
         values.as_mut_slice::<i64>().copy_from_slice(&[1, 2, 3]);
-        let v =
-            ColumnView::new(&mut Context::new(Env::current(), None), DataType::Int64, values, None)
-                .unwrap();
+        let v = ColumnView::new(
+            &mut Context::new(pipit_testing::env(), None),
+            DataType::Int64,
+            values,
+            None,
+        )
+        .unwrap();
         let schema = [("id", DataType::Int64), ("v", DataType::Int64)];
-        let ids = Table::new(Env::current(), &schema, &[&[id, v]]).unwrap();
+        let ids = Table::new(pipit_testing::env(), &schema, &[&[id, v]]).unwrap();
         Tables(scannable(table), scannable(same), scannable(nulls), scannable(ids))
     }
 
     /// `query` over `catalog`, compiled and prepared in `session`.
     fn prepare<'e>(session: &Session<'e>, catalog: &'e Tables, query: &[u8]) -> Prepared<'e> {
-        let query = compile(Env::current(), &REGISTRY, catalog, query).unwrap();
+        let query = compile(pipit_testing::env(), &REGISTRY, catalog, query).unwrap();
         session.prepare(query).unwrap()
     }
 
@@ -582,7 +588,7 @@ mod tests {
     /// the rows kept, as floats.
     fn run(query: &str) -> StdVec<(StdVec<u8>, StdVec<f64>)> {
         let catalog = catalog();
-        let mut session = Session::new(Env::current());
+        let mut session = Session::new(pipit_testing::env());
         let prepared = prepare(&session, &catalog, query.as_bytes());
         let mut rows = prepared.run(&mut session).unwrap();
         let mut columns: StdVec<_> =
@@ -619,14 +625,16 @@ mod tests {
 
     fn error(query: &str) -> (ErrorCode, u32) {
         let catalog = catalog();
-        let error = compile(Env::current(), &REGISTRY, &catalog, query.as_bytes()).err().unwrap();
+        let error =
+            compile(pipit_testing::env(), &REGISTRY, &catalog, query.as_bytes()).err().unwrap();
         (error.code, error.span.start)
     }
 
     #[test]
     fn runs_only_in_the_session_it_was_prepared_in() {
         let catalog = catalog();
-        let (mut first, mut second) = (Session::new(Env::current()), Session::new(Env::current()));
+        let (mut first, mut second) =
+            (Session::new(pipit_testing::env()), Session::new(pipit_testing::env()));
         let prepared = prepare(&first, &catalog, b"FROM t");
         assert_eq!(prepared.run(&mut second).err(), Some(pipit_kernel::error::Error::WrongSession));
         assert!(prepared.run(&mut first).unwrap().next().unwrap().is_some());
@@ -641,7 +649,7 @@ mod tests {
 
     #[test]
     fn explains_how_a_query_runs() {
-        let (catalog, session) = (catalog(), Session::new(Env::current()));
+        let (catalog, session) = (catalog(), Session::new(pipit_testing::env()));
         let prepared = prepare(&session, &catalog, b"FROM t |> ORDER BY a |> LIMIT 1");
         let mut explained = std::string::String::new();
         prepared.explain(&mut explained).unwrap();
@@ -1103,7 +1111,7 @@ mod tests {
         // unspecified, so one may fail for a row that doesn't take it.
         let fails = |query: &str| {
             let catalog = catalog();
-            let mut session = Session::new(Env::current());
+            let mut session = Session::new(pipit_testing::env());
             let prepared = prepare(&session, &catalog, query.as_bytes());
             prepared.run(&mut session).unwrap().next().err()
         };
@@ -1284,8 +1292,8 @@ mod tests {
         assert_eq!(kept(&format!("{} |> SELECT a", limits(deepest))), [2.0]);
         let deep = limits(pipit_kernel::settings::PLAN_DEPTH_MAX);
         let catalog = catalog();
-        let query = compile(Env::current(), &REGISTRY, &catalog, deep.as_bytes()).unwrap();
-        let prepared = Session::new(Env::current()).prepare(query);
+        let query = compile(pipit_testing::env(), &REGISTRY, &catalog, deep.as_bytes()).unwrap();
+        let prepared = Session::new(pipit_testing::env()).prepare(query);
         assert_eq!(prepared.err(), Some(pipit_kernel::error::Error::TooDeep));
     }
 
@@ -1331,7 +1339,7 @@ mod tests {
         // A chain of operators is as deep as it is long.
         let chain = |n| format!("FROM t |> SELECT a{} AS x", " + a".repeat(n));
         let deepest = chain(crate::parser::NESTING_MAX - 1);
-        assert!(compile(Env::current(), &REGISTRY, &catalog(), deepest.as_bytes()).is_ok());
+        assert!(compile(pipit_testing::env(), &REGISTRY, &catalog(), deepest.as_bytes()).is_ok());
         assert_eq!(error(&chain(crate::parser::NESTING_MAX)), (ErrorCode::NestingTooDeep, 17));
         assert_eq!(error("FROM t |> WHERE c > 1"), (ErrorCode::UnknownColumn, 16));
         // Computed, as a predicate can't test them.
@@ -1363,7 +1371,7 @@ mod tests {
     /// result column's values.
     fn optimized(query: &str) -> (u32, StdVec<i64>) {
         let catalog = catalog();
-        let mut session = Session::new(Env::current());
+        let mut session = Session::new(pipit_testing::env());
         let prepared = prepare(&session, &catalog, query.as_bytes());
         let mut rows = prepared.run(&mut session).unwrap();
         let batch = rows.next().unwrap().unwrap();

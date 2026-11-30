@@ -421,7 +421,7 @@ mod tests {
 
     #[test]
     fn nodes_span_blocks() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let mut nodes = Nodes::new(env).unwrap();
         let count = u32::try_from(2 * BLOCK_NODES + 1).unwrap();
         for i in 0..count {
