@@ -11,8 +11,8 @@ use gungraun::prelude::*;
 use pipit_file::source::FileSource;
 use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::scannable::{Catalog, DynScannable};
+use pipit_parquet::codecs::Codecs;
 use pipit_parquet::table::ParquetTable;
-use pipit_parquet_full::Codecs;
 use pipitdb_bench::Ready;
 
 #[library_benchmark]

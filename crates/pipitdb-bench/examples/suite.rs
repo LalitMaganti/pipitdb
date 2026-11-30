@@ -25,8 +25,8 @@ use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::selection::Kept;
 use pipit_kernel::session::Session;
 use pipit_parquet::Codec;
+use pipit_parquet::codecs::Codecs;
 use pipit_parquet::table::ParquetTable;
-use pipit_parquet_full::Codecs;
 use pipit_pipesql::compile::compile;
 use pipit_pipesql::registry::Registry;
 

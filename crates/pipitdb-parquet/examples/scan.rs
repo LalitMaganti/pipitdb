@@ -2,7 +2,7 @@
 //! column's non-null count and checksum: the sum of its integers, or of its
 //! strings' lengths. For checking the reader against other engines.
 //!
-//! Usage: `cargo run --release -p pipitdb-parquet-full --example scan -- FILE...`
+//! Usage: `cargo run --release -p pipitdb-parquet --features snappy --example scan -- FILE...`
 
 use std::time::Instant;
 
@@ -13,8 +13,8 @@ use pipit_kernel::context::Context;
 use pipit_kernel::env::Env;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::Scannable;
+use pipit_parquet::codecs::Codecs;
 use pipit_parquet::table::ParquetTable;
-use pipit_parquet_full::Codecs;
 
 #[expect(clippy::cast_possible_truncation, reason = "floats are summed roughly")]
 fn main() -> Result<(), String> {

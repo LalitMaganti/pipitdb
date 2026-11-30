@@ -412,7 +412,6 @@ dependencies = [
  "pipitdb-kernel",
  "pipitdb-math",
  "pipitdb-parquet",
- "pipitdb-parquet-full",
  "pipitdb-pipesql",
  "pipitdb-strings",
 ]
@@ -429,7 +428,6 @@ dependencies = [
  "pipitdb-kernel",
  "pipitdb-math",
  "pipitdb-parquet",
- "pipitdb-parquet-full",
  "pipitdb-pipesql",
  "pipitdb-regex",
  "pipitdb-strings",
@@ -492,15 +490,6 @@ version = "0.0.0"
 dependencies = [
  "pipitdb-file",
  "pipitdb-kernel",
-]
-
-[[package]]
-name = "pipitdb-parquet-full"
-version = "0.0.0"
-dependencies = [
- "pipitdb-file",
- "pipitdb-kernel",
- "pipitdb-parquet",
  "snap",
  "snappy_src",
 ]

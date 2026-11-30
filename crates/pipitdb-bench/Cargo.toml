@@ -22,11 +22,10 @@ pipitdb-csv = { path = "../pipitdb-csv", optional = true }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 gungraun = "0.20"
 pipitdb-file = { path = "../pipitdb-file" }
-pipitdb-parquet-full = { path = "../pipitdb-parquet-full", features = ["snappy-cpp"] }
 pipitdb-regex = { path = "../pipitdb-regex", default-features = false, features = ["full"] }
 
 [features]
-default = ["check-lines", "strings"]
+default = ["check-lines", "strings", "snappy-cpp"]
 # Failed checks say their line, as in every build of ours but the size
 # example, which measures what an embedder ships.
 check-lines = ["pipitdb-kernel/check-lines"]
@@ -35,6 +34,9 @@ check-lines = ["pipitdb-kernel/check-lines"]
 strings = ["dep:pipitdb-strings"]
 math = ["dep:pipitdb-math"]
 dates = ["dep:pipitdb-dates"]
+# Snappy through Google's C++ library, for the benchmarks' compressed files.
+# Not in the size example, which can't take its `std`.
+snappy-cpp = ["pipitdb-parquet/snappy-cpp"]
 # Builds the size example, which `cargo test` can't: it has no unwinding.
 size = []
 # Lets the size example read CSV files too, to measure what that adds.
@@ -46,6 +48,10 @@ name = "size"
 crate-type = ["cdylib"]
 required-features = ["size"]
 
+[[example]]
+name = "suite"
+required-features = ["snappy-cpp"]
+
 [[bench]]
 name = "wall_clock"
 harness = false
@@ -53,6 +59,7 @@ harness = false
 [[bench]]
 name = "instructions"
 harness = false
+required-features = ["snappy-cpp"]
 
 [lints]
 workspace = true

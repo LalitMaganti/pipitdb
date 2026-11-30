@@ -10,7 +10,6 @@ rust-version.workspace = true
 [dependencies]
 pipitdb-kernel = { path = "../pipitdb-kernel" }
 pipitdb-parquet = { path = "../pipitdb-parquet", optional = true }
-pipitdb-parquet-full = { path = "../pipitdb-parquet-full", optional = true }
 pipitdb-math = { path = "../pipitdb-math", optional = true }
 pipitdb-pipesql = { path = "../pipitdb-pipesql" }
 pipitdb-strings = { path = "../pipitdb-strings" }
@@ -20,7 +19,7 @@ default = ["math", "parquet"]
 # Math functions, built on libm.
 math = ["dep:pipitdb-math"]
 # Tables of Parquet files, with the codecs they're compressed with.
-parquet = ["dep:pipitdb-parquet", "dep:pipitdb-parquet-full"]
+parquet = ["dep:pipitdb-parquet", "pipitdb-parquet/snappy"]
 
 [dev-dependencies]
 pipitdb-kernel = { path = "../pipitdb-kernel", features = ["std"] }
