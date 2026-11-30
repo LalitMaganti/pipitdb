@@ -1,16 +1,23 @@
 //! Matching strings with SQL's `LIKE` patterns, where `%` is any run of bytes
-//! and `_` is any one byte, as Perfetto's `GlobMatcher` matches globs: the
-//! pattern is split at each `%` into segments, the first must start the
-//! string, the last must end it, and the others are found in order between.
-//! There's no escape character, as in DuckDB by default.
+//! and `_` is any one UTF-8 character. A pattern without `_` is matched as
+//! Perfetto's `GlobMatcher` matches globs: it's split at each `%` into
+//! segments, the first must start the string, the last must end it, and
+//! the others are found in order between. There's no escape character, as
+//! in DuckDB by default.
 
 #![allow(unsafe_code)]
 
 use core::cell::Cell;
 
-/// Whether `text` matches `pattern`.
+/// How to match strings with `pattern`: as `like`, or as `like_characters`
+/// if `pattern` has a `_`, whose matches can be of different lengths.
+pub fn matcher(pattern: &[u8]) -> fn(&[u8], &[u8]) -> bool {
+    if pattern.contains(&b'_') { like_characters } else { like }
+}
+
+/// Whether `text` matches `pattern`, which has no `_`.
 #[inline(never)]
-pub fn like(text: &[u8], pattern: &[u8]) -> bool {
+fn like(text: &[u8], pattern: &[u8]) -> bool {
     let mut segments = pattern.split(|&byte| byte == b'%');
     let Some(first) = segments.next() else { failed!() };
     if !starts_with(text, first) {
@@ -31,6 +38,46 @@ pub fn like(text: &[u8], pattern: &[u8]) -> bool {
         middle = at!(middle, at + segment.len()..);
     }
     true
+}
+
+/// Whether `text` matches `pattern`, a character at a time: `%` takes one
+/// byte more each time what follows it fails to match.
+#[inline(never)]
+fn like_characters(text: &[u8], pattern: &[u8]) -> bool {
+    let next = |mut at: usize| {
+        at += 1;
+        while text.get(at).is_some_and(|&byte| continues(byte)) {
+            at += 1;
+        }
+        at
+    };
+    let (mut t, mut p, mut star) = (0, 0, None);
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(b'%') => {
+                star = Some((p + 1, t));
+                p += 1;
+                continue;
+            }
+            Some(b'_') => {
+                (t, p) = (next(t), p + 1);
+                continue;
+            }
+            Some(&want) if want == *at!(text, t) => {
+                (t, p) = (t + 1, p + 1);
+                continue;
+            }
+            _ => {}
+        }
+        let Some((after, from)) = star else { return false };
+        (t, p, star) = (from + 1, after, Some((after, from + 1)));
+    }
+    at!(pattern, p..).iter().all(|&byte| byte == b'%')
+}
+
+/// Whether `byte` continues a UTF-8 character, rather than starting one.
+fn continues(byte: u8) -> bool {
+    byte & 0xc0 == 0x80
 }
 
 /// The middle of a pattern `%middle%`, if the middle has no `%` or `_`: the
@@ -91,24 +138,20 @@ impl<'a> Contains<'a> {
     }
 }
 
-/// Whether `text` starts with `segment`, whose `_`s match any byte.
+/// Whether `text` starts with `segment`, compared inline rather than with a
+/// call to `memcmp`, as segments are short.
 fn starts_with(text: &[u8], segment: &[u8]) -> bool {
-    text.len() >= segment.len()
-        && text.iter().zip(segment).all(|(&byte, &want)| want == b'_' || byte == want)
+    text.len() >= segment.len() && text.iter().zip(segment).all(|(&byte, &want)| byte == want)
 }
 
-/// Where `segment` first starts in `text`, its `_`s matching any byte. A
-/// segment with neither its first nor its last byte a `_` is looked for
-/// where both are, 32 places at a time, so a common first byte alone
+/// Where `segment` first starts in `text`. It's looked for where its first
+/// and last bytes are, 32 places at a time, so a common first byte alone
 /// doesn't stop the search at each.
 fn find(text: &[u8], segment: &[u8]) -> Option<usize> {
     let starts = text.len().checked_sub(segment.len())?;
     let (Some(&first), Some(&last)) = (segment.first(), segment.last()) else {
         return Some(0);
     };
-    if first == b'_' || last == b'_' {
-        return (0..=starts).find(|&at| starts_with(at!(text, at..), segment));
-    }
     let gap = segment.len() - 1;
     let mut at = 0;
     // Where a block's last byte, `gap` on, is still in `text`.
@@ -281,10 +324,18 @@ mod tests {
             ("_______________________________________________________googlx__", "%googl_%", true),
             ("_______________________________________________________xoogle__", "%_oogle%", true),
             ("________________________________________________________________", "%_x%", false),
+            // Found by fuzzing: `_` is one character, of however many bytes.
+            ("é", "_", true),
+            ("é", "__", false),
+            ("日本", "__", true),
+            ("aé", "%a_", true),
+            ("éa", "_%a", true),
+            ("xaéb", "%a_b%", true),
+            ("xaéb", "%a__b%", false),
         ];
         for &(text, pattern, expected) in cases {
             assert_eq!(
-                like(text.as_bytes(), pattern.as_bytes()),
+                matcher(pattern.as_bytes())(text.as_bytes(), pattern.as_bytes()),
                 expected,
                 "{text} LIKE {pattern}"
             );
@@ -334,7 +385,8 @@ mod tests {
         }
     }
 
-    /// Whether `text` matches `pattern`, by dynamic programming.
+    /// Whether `text` matches `pattern`, by dynamic programming: `%` any
+    /// bytes, `_` one character.
     fn naive(text: &[u8], pattern: &[u8]) -> bool {
         let mut row = alloc::vec![false; text.len() + 1];
         row[0] = true;
@@ -348,7 +400,16 @@ mod tests {
                 }
             } else {
                 for (j, &byte) in text.iter().enumerate() {
-                    next[j + 1] = row[j] && (want == b'_' || want == byte);
+                    if !row[j] {
+                        continue;
+                    }
+                    if want == b'_' {
+                        let end =
+                            j + 1 + text[j + 1..].iter().take_while(|&&b| continues(b)).count();
+                        next[end] = true;
+                    } else if want == byte {
+                        next[j + 1] = true;
+                    }
                 }
             }
             row = next;
@@ -404,7 +465,11 @@ mod tests {
             for pattern in &patterns {
                 for range in &ranges {
                     let text = &bytes[range.clone()];
-                    assert_eq!(like(text, pattern), naive(text, pattern), "{text:?} {pattern:?}");
+                    assert_eq!(
+                        matcher(pattern)(text, pattern),
+                        naive(text, pattern),
+                        "{text:?} {pattern:?}"
+                    );
                 }
             }
             let contains = Contains::new(&bytes, &plain);

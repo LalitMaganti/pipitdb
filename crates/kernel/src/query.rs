@@ -342,7 +342,7 @@ impl<'e> Builder<'e> {
     }
 
     /// Whether `a` matches `pattern`, in which `%` is any bytes and `_` any
-    /// one.
+    /// one character.
     ///
     /// # Errors
     ///
