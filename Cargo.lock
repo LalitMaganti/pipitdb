@@ -412,8 +412,10 @@ version = "0.0.0"
 dependencies = [
  "criterion",
  "gungraun",
+ "pipitdb-dates",
  "pipitdb-file",
  "pipitdb-kernel",
+ "pipitdb-math",
  "pipitdb-parquet",
  "pipitdb-parquet-full",
  "pipitdb-pipesql",
