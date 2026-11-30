@@ -15,7 +15,7 @@ use crate::eight;
 use crate::env::Env;
 use crate::flat_hash_map::{FlatHashMap, Key};
 use crate::murmur_hash;
-use crate::ordered::float_key;
+pub use crate::ordered::float_key;
 use crate::row_batch::BATCH_ROWS_MAX;
 use crate::selection::Selection;
 

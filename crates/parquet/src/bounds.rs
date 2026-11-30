@@ -1,5 +1,5 @@
-//! Bounds of a chunk's integers, from their type and the chunk's
-//! statistics.
+//! Bounds of a chunk's integers, or doubles' keys, from their type and the
+//! chunk's statistics.
 
 use pipit_kernel::column::{Bounds, ColumnView, DataType};
 
@@ -30,5 +30,16 @@ pub(crate) fn of_chunk(column: Column, chunk: &Chunk) -> Option<Bounds> {
         (None, None) => return None,
     };
     // Statistics at odds with the type are no use.
+    (min <= max).then_some(Bounds { min, max })
+}
+
+/// Bounds of the keys filters compare `column`'s values in `chunk` by:
+/// `of_chunk`'s for integers, and doubles' `float_key`s if their statistics
+/// are `ordered` as those are.
+pub(crate) fn of_keys(ordered: bool, column: Column, chunk: &Chunk) -> Option<Bounds> {
+    if column.data_type() != Some(DataType::Float64) {
+        return of_chunk(column, chunk);
+    }
+    let (min, max) = chunk.min.zip(chunk.max).filter(|_| ordered)?;
     (min <= max).then_some(Bounds { min, max })
 }

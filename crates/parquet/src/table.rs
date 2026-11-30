@@ -241,7 +241,8 @@ impl<'a> ParquetTable<'a> {
             conditions.iter().all(|condition| {
                 let c = condition.column() as usize;
                 let chunk = file.footer.chunk(group, c);
-                let bounds = bounds::of_chunk(*at!(file.footer.columns(), c), chunk);
+                let column = *at!(file.footer.columns(), c);
+                let bounds = bounds::of_keys(file.footer.ordered(), column, chunk);
                 condition.may_keep(bounds, chunk.nulls, file.footer.group_rows(group))
             })
         };
@@ -531,6 +532,8 @@ mod tests {
     use std::string::{String, ToString};
     use std::vec::Vec;
 
+    use pipit_kernel::filter::float_key;
+
     use pipit_kernel::env::Env;
 
     use super::*;
@@ -771,6 +774,41 @@ mod tests {
         assert_eq!(ids(3000, 3000), Some([&middle[..], &middle[..]].concat()));
         assert_eq!(ids(5000, i64::MAX), Some(Vec::new()));
         assert_eq!(ids(0, 4999), None);
+    }
+
+    /// A double `x` in row groups of -1 and -0, 0 and 1, 2 and NaN, and 3:
+    /// 2048 rows each written by DuckDB, which counts NaNs, and 2 by Arrow,
+    /// which doesn't.
+    const DOUBLES: &[u8] = include_bytes!("../tests/data/doubles.parquet");
+    const DOUBLES_ARROW: &[u8] = include_bytes!("../tests/data/doubles_arrow.parquet");
+
+    #[test]
+    fn skips_row_groups_of_doubles_unless_they_may_hold_nan_or_zero() {
+        let env = Env::current();
+        let table = ParquetTable::open(env, &Uncompressed, &[&DOUBLES, &DOUBLES_ARROW]).unwrap();
+        let read = |conditions: &[Condition]| {
+            let pruned = table.pruned(env, &[(0, Forms::FLAT)], conditions, None, Ok).unwrap();
+            let (mut context, pruned) = (Context::new(env, None), pruned.unwrap());
+            let mut state = pruned.new_state(&mut context).unwrap();
+            let (mut batch, mut rows) = (RowBatch::new(), 0);
+            while pruned.next(&mut context, &mut state, &mut batch).unwrap() {
+                rows += batch.row_count();
+            }
+            rows
+        };
+        let rows = |min, max| read(&[Condition::between(0, min, max)]);
+        let keys = |min: f64, max: f64| rows(float_key(min), float_key(max));
+        // -0 is 0, which both files' first two groups may hold.
+        assert_eq!(keys(-0.0, -0.0), 3 * 2048 + 2 * 2);
+        assert_eq!(rows(i64::MIN, float_key(0.0) - 1), 2 * 2048 + 2);
+        // DuckDB's group holding NaN has no bounds, and each of Arrow's,
+        // which may hold NaN, which is above every number, no upper bound.
+        assert_eq!(keys(1.5, 2.5), 2048 + 3 * 2);
+        assert_eq!(rows(float_key(2.5) + 1, i64::MAX), 2 * 2048 + 4 * 2);
+        assert_eq!(keys(f64::NAN, f64::NAN), 2048 + 4 * 2);
+        let above = Condition::between(0, float_key(0.5), i64::MAX);
+        let below = Condition::between(0, i64::MIN, float_key(1.5));
+        assert_eq!(read(&[above, below]), 2 * 2048 + 2 * 2);
     }
 
     #[test]
