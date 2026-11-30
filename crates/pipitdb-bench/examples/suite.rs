@@ -9,7 +9,7 @@
 //! `hits_0.parquet` and `hits_1.parquet` are both `hits`.
 //!
 //! A file can be an `http://` or `https://` URL, read with `Range` requests
-//! by `pipitdb-io`, as from object storage.
+//! by `pipitdb-io`, or an `s3://` URL, read by `pipitdb-s3`.
 //!
 //! `QUERY` runs only that query, `REPEAT` runs each that many times and times
 //! the last, `QUIET` doesn't print rows, and `BUDGET` limits each timed
@@ -116,7 +116,9 @@ fn open_files(paths: &[String]) -> Result<Vec<(String, Files)>, String> {
     let transport: Arc<dyn Transport> = Arc::new(Ureq::new());
     for path in paths {
         let remote = ["http://", "https://"].iter().any(|scheme| path.starts_with(scheme));
-        let file: Box<dyn ByteSource> = if remote {
+        let file: Box<dyn ByteSource> = if path.starts_with("s3://") {
+            Box::new(pipit_s3::open(transport.clone(), path).map_err(|e| format!("{path}: {e}"))?)
+        } else if remote {
             Box::new(HttpSource::open(transport.clone(), path).map_err(|e| format!("{path}: {e}"))?)
         } else {
             Box::new(FileSource::open(path).map_err(|e| format!("{path}: {e}"))?)

@@ -486,6 +486,7 @@ dependencies = [
  "pipitdb-math",
  "pipitdb-parquet",
  "pipitdb-pipesql",
+ "pipitdb-s3",
  "pipitdb-strings",
 ]
 
@@ -557,6 +558,13 @@ version = "0.0.0"
 dependencies = [
  "pipitdb-diagnostics",
  "pipitdb-kernel",
+]
+
+[[package]]
+name = "pipitdb-s3"
+version = "0.0.0"
+dependencies = [
+ "pipitdb-io",
 ]
 
 [[package]]

@@ -22,6 +22,7 @@ pipitdb-csv = { path = "../pipitdb-csv", optional = true }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 gungraun = "0.20"
 pipitdb-io = { path = "../pipitdb-io", features = ["file", "https"] }
+pipitdb-s3 = { path = "../pipitdb-s3" }
 
 [features]
 default = ["check-lines", "strings", "regex-full", "snappy-cpp"]
