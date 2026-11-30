@@ -145,21 +145,26 @@ impl Selection {
         self.prefix
     }
 
-    /// As `retain`, for a prefix: `eight(at)` says which of the eight rows
-    /// from `at` to keep, as `Halves`, and `one(row)` whether to keep
-    /// each row after the last eight. Each eight's kept rows are written
+    /// As `retain`, for a prefix: `eights` says which rows of each eight to
+    /// keep, as `Halves`, for every whole eight, and `one(row)` whether to
+    /// keep each row after the last eight. Each eight's kept rows are written
     /// together, at a cost that doesn't depend on how many are kept.
     #[expect(clippy::cast_possible_truncation, reason = "rows are below `BATCH_ROWS_MAX`")]
     #[expect(clippy::inline_always, reason = "its loop compiles 12% better in its caller")]
     #[inline(always)]
-    pub fn keep_prefix(&mut self, eight: impl Fn(usize) -> Halves, one: impl Fn(usize) -> bool) {
+    pub fn keep_prefix(
+        &mut self,
+        eights: impl IntoIterator<Item = Halves>,
+        one: impl Fn(usize) -> bool,
+    ) {
         check!(self.prefix);
         let len = self.len as usize;
         let indices = self.indices.as_mut_ptr().cast::<u16>();
         let mut kept = 0;
         let full = len - len % 8;
-        for at in (0..full).step_by(8) {
-            let (low, high) = eight(at);
+        let mut done = 0;
+        for (eight, (low, high)) in (0..full / 8).zip(eights) {
+            let at = eight * 8;
             // The eight's first row in each 16-bit lane: rows are below 2^11
             // and positions below 8, so no lane carries into the next.
             let first = at as u64 * 0x0001_0001_0001_0001;
@@ -173,7 +178,9 @@ impl Selection {
             };
             write(0, low);
             write(16, high);
+            done += 1;
         }
+        check!(done == full / 8);
         for row in full..len {
             // SAFETY: as above.
             unsafe { indices.add(kept).write(row as u16) };

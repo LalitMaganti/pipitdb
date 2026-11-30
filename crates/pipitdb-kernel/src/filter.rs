@@ -117,9 +117,8 @@ pub(crate) fn keep_within(column: &ColumnView, range: Range, selection: &mut Sel
     let aligned = validity.is_none_or(|validity| validity.bits().1 == 0);
     if eight::EIGHT_AT_A_TIME && flat && selection.is_prefix() && aligned {
         let cells = at!(cells, ..selection.len() as usize);
-        // SAFETY: `keep_prefix` asks for eights below `len()`, which
-        // `cells` has a cell for each of.
-        let kept = |at| unsafe { eight::in_range(cells, at, range.lo, range.span) };
+        let kept = |eight| eight::in_range(eight, range.lo, range.span);
+        let eights = cells.as_chunks::<8>().0;
         #[expect(clippy::cast_possible_truncation, reason = "a batch's row")]
         let one = |row: usize| {
             // SAFETY: `row` is below `len()`, a row of `column`.
@@ -128,16 +127,15 @@ pub(crate) fn keep_within(column: &ColumnView, range: Range, selection: &mut Sel
             valid & range.contains(*at!(cells, row))
         };
         let Some(validity) = validity else {
-            return selection.keep_prefix(kept, one);
+            return selection.keep_prefix(eights.iter().map(kept), one);
         };
         let (bits, _) = validity.bits();
         // Every row has a bit, so each eight's bits are a byte of the bitmap.
         check!(bits.len() * 8 >= cells.len());
         // Each half kept and not null.
         let both = |(low, high): eight::Halves, valid: u8| (low & valid, high & valid >> 4);
-        // SAFETY: as checked.
-        let valid = |at: usize| unsafe { *bits.get_unchecked(at / 8) };
-        return selection.keep_prefix(|at| both(kept(at), valid(at)), one);
+        let eights = eights.iter().zip(bits).map(|(eight, &valid)| both(kept(eight), valid));
+        return selection.keep_prefix(eights, one);
     }
     compare_form(column, cells, |cell| cell, range, selection);
 }
@@ -419,10 +417,9 @@ pub fn keep_entries(column: &ColumnView, entries: &Entries, selection: &mut Sele
     let only = entries.matched == 1;
     if eight::EIGHT_AT_A_TIME && only && selection.is_prefix() {
         let indices = at!(indices, ..selection.len() as usize);
-        // SAFETY: `keep_prefix` asks for eights below `len()`, which
-        // `indices` has an index for each of.
-        let equal = |at| unsafe { eight::equal(indices, at, entries.only) };
-        return selection.keep_prefix(equal, |row| *at!(indices, row) == entries.only);
+        let eights =
+            indices.as_chunks::<8>().0.iter().map(|eight| eight::equal(eight, entries.only));
+        return selection.keep_prefix(eights, |row| *at!(indices, row) == entries.only);
     }
     // Checked together, so each row's lookup needn't be.
     let rows = at!(indices, ..selection.rows() as usize);
