@@ -459,7 +459,7 @@ fn integer(bytes: &[u8], column: Column) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use pipit_file::source::FileSource;
+    use pipit_io::file::FileSource;
     use pipit_kernel::allocator::Heap;
     use pipit_kernel::env::Memory;
 

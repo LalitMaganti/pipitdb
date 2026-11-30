@@ -8,7 +8,7 @@
 use std::hint::black_box;
 
 use gungraun::prelude::*;
-use pipit_file::source::FileSource;
+use pipit_io::file::FileSource;
 use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_parquet::codecs::Codecs;

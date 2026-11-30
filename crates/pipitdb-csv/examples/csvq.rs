@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use pipit_csv::CsvTable;
-use pipit_file::source::FileSource;
+use pipit_io::file::FileSource;
 use pipit_kernel::allocator::Heap;
 use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::column::{ColumnView, DataType, Forms};

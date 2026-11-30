@@ -51,7 +51,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: ${{ hashFiles('Cargo.toml') }}
-      - run: cargo test -p pipitdb-kernel -p pipitdb-file -p pipitdb-pipesql -p pipitdb-diagnostics
+      - run: cargo test -p pipitdb-kernel -p pipitdb-io -p pipitdb-pipesql -p pipitdb-diagnostics --features pipitdb-io/file
 
   # The engine where a pointer is 32 bits, as in Wasm and on microcontrollers.
   i686:
@@ -66,7 +66,8 @@ jobs:
           key: ${{ hashFiles('Cargo.toml') }}
       - run: >-
           cargo test --target i686-unknown-linux-gnu
-          -p pipitdb-kernel -p pipitdb-file -p pipitdb-pipesql -p pipitdb-parquet
+          -p pipitdb-kernel -p pipitdb-io -p pipitdb-pipesql -p pipitdb-parquet
+          --features pipitdb-io/file
 
   size:
     strategy:

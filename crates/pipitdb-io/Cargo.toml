@@ -13,5 +13,9 @@ name = "pipit_io"
 [dependencies]
 pipitdb-kernel = { path = "../pipitdb-kernel" }
 
+[features]
+# `FileSource`, local files, which needs `std`.
+file = []
+
 [lints]
 workspace = true
