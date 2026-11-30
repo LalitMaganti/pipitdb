@@ -272,7 +272,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri")]
     fn top_k_keeps_the_first_rows_a_sort_would() {
         // Names that tie, share prefixes, and include the empty one.
         const NAMES: [&str; 7] = ["", "a", "ab", "abc", "b", "ba", "\u{e9}"];

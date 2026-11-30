@@ -171,7 +171,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "Miri is slow at copying parts this big")]
     fn reads_ranges_in_parts() {
         for threads in [1, 4] {
             reads_ranges_in_parts_on(threads);

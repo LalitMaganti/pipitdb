@@ -960,7 +960,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "too slow under Miri")]
     #[expect(clippy::cast_precision_loss, reason = "small test values")]
     fn reads_plain_values() {
         let rows = 0..5000_i64;
@@ -973,7 +972,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn reads_nulls() {
         for c in 0..3 {
             let expected: Vec<_> = (0..5000).map(|i| nulls(c, i)).collect();
@@ -1009,7 +1007,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn reads_dictionaries() {
         for c in 0..3 {
             let expected: Vec<_> = (0..5000).map(|i| dict(c, i)).collect();

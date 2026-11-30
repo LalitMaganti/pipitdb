@@ -513,7 +513,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "Miri can't use real files")]
     fn reads_through_a_file() {
         let env = pipit_testing::env();
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/small.parquet");
@@ -522,7 +521,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "Miri can't use real files")]
     fn runs_out_of_memory_as_an_error() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/mixed.parquet");
         let file = FileSource::open(path).unwrap();

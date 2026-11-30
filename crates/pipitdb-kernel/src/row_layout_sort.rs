@@ -474,7 +474,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri")]
     fn sorts_rows_stably() {
         // Short and long rows, rows needing ties sorted on later bytes, few
         // rows, and many, sorted by radix.

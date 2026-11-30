@@ -62,7 +62,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg_attr(miri, ignore = "Miri can't use real files")]
     fn reads_ranges_of_a_file() {
         let path = std::env::temp_dir().join(std::format!("pipitdb-source-{}", std::process::id()));
         std::fs::write(&path, b"pipitdb").unwrap();
