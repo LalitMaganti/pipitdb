@@ -440,12 +440,22 @@ impl<T> SmallVec<T> {
         self.raw.len = 0;
     }
 
-    /// Empties it, keeping its memory.
-    pub fn clear(&mut self)
-    where
-        T: Copy,
-    {
+    /// Makes room for `additional` more values, growing if there isn't
+    /// any. Fails if that would take it past `max` or it can't grow.
+    pub fn reserve(&mut self, additional: usize) -> Result<(), AllocError> {
+        if additional > self.capacity() - self.raw.len() {
+            self.raw.make_room(size_of::<T>(), additional)?;
+        }
+        Ok(())
+    }
+
+    /// Empties it, dropping its values and keeping its memory.
+    pub fn clear(&mut self) {
+        let values = core::ptr::slice_from_raw_parts_mut(self.slot(0).as_ptr(), self.raw.len());
         self.raw.len = 0;
+        // SAFETY: the first `len` values were written, and are no longer
+        // counted, so they're dropped once.
+        unsafe { values.drop_in_place() };
     }
 
     /// Keeps the first `len` values, forgetting the rest.

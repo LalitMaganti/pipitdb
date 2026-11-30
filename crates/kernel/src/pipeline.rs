@@ -34,7 +34,7 @@ use crate::erase::{drop_state, write_state};
 use crate::erase::{state_of, value_of};
 use crate::error::Error;
 use crate::plan::PLAN_NODES_MAX;
-use crate::row_batch::{PlacedBatch, RowBatch};
+use crate::row_batch::RowBatch;
 use crate::statement::Statement;
 use crate::step::{Breaker, DynSink, DynSource, Progress, Sink, Source, Step};
 #[cfg(test)]
@@ -115,8 +115,7 @@ impl<'a> Pipeline<'a> {
         let mut batch = None;
         if output {
             let offset;
-            (layout, offset) =
-                layout.extend(Layout::new::<PlacedBatch>()).map_err(|_| AllocError)?;
+            (layout, offset) = layout.extend(Layout::new::<RowBatch>()).map_err(|_| AllocError)?;
             batch = Some(offset);
         }
         check!(layout.align() <= BUFFER_ALIGNMENT_BYTES);
@@ -408,7 +407,7 @@ struct Slot<'p> {
     /// Where the step's state is in the run's memory.
     state: usize,
     /// For operators: their input.
-    input: PlacedBatch<'p>,
+    input: RowBatch<'p>,
 }
 
 /// What a segment did when run.
@@ -509,8 +508,8 @@ impl<'p> Execution<'p> {
         // SAFETY: the run's layout has a batch at `offset`, which `Run::new`
         // made, and which nothing else borrows: the run reaches its memory
         // only through its slots and states.
-        let output = unsafe { self.run.memory.add(offset).cast::<PlacedBatch<'p>>().as_mut() };
-        if self.run.next(&mut self.context, output)? { Ok(Some(&**output)) } else { Ok(None) }
+        let output = unsafe { self.run.memory.add(offset).cast::<RowBatch<'p>>().as_mut() };
+        if self.run.next(&mut self.context, output)? { Ok(Some(output)) } else { Ok(None) }
     }
 }
 
@@ -541,9 +540,8 @@ impl<'p> Run<'p> {
             (owned.as_non_null(), Some(owned))
         };
         if let Some(offset) = output {
-            // SAFETY: the layout has room for a batch at `offset`, built in
-            // place as it's too big to build and then copy.
-            unsafe { PlacedBatch::init(memory.add(offset).cast().as_ptr()) };
+            // SAFETY: the layout has room for a batch at `offset`.
+            unsafe { memory.add(offset).cast().write(RowBatch::new()) };
         }
         let failed = Cell::new(None);
         let (source_state, made) = (0, 0);
@@ -567,10 +565,8 @@ impl<'p> Run<'p> {
             match i {
                 None => run.source_state = state,
                 Some(i) => {
-                    // Built in place: a batch is too big to build and then copy.
-                    let slot = memory.add(slots).cast::<Slot>().add(i).as_ptr();
-                    (&raw mut (*slot).state).write(state);
-                    PlacedBatch::init(&raw mut (*slot).input);
+                    let slot = memory.add(slots).cast::<Slot>().add(i);
+                    slot.write(Slot { state, input: RowBatch::new() });
                 }
             }
             run.made += 1;
@@ -660,7 +656,7 @@ impl<'p> Run<'p> {
             output
         } else {
             // SAFETY: the next operator's slot, which nothing else borrows.
-            unsafe { &mut *(*self.slot(end)).input }
+            unsafe { &mut (*self.slot(end)).input }
         };
         let (made, first) = if k == 0 {
             (self.read_source(context, batch), 0)
@@ -726,7 +722,7 @@ impl<'p> Run<'p> {
             failed!();
         };
         // SAFETY: the operator's slot, which nothing else borrows.
-        let input = unsafe { &*(*self.slot(op)).input };
+        let input = unsafe { &(*self.slot(op)).input };
         let state = self.state(Some(op));
         // SAFETY: the operator's state was made by `Run::new`.
         let progress = unsafe {
@@ -780,7 +776,7 @@ impl Drop for Run<'_> {
     fn drop(&mut self) {
         if let Some(offset) = self.output {
             // SAFETY: made by `Run::new`, and dropped once.
-            unsafe { self.memory.add(offset).cast::<PlacedBatch>().drop_in_place() };
+            unsafe { self.memory.add(offset).cast::<RowBatch>().drop_in_place() };
         }
         let pipeline = self.pipeline;
         if self.made == 0 {
