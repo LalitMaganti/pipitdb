@@ -1239,20 +1239,15 @@ mod tests {
     }
 
     #[test]
-    fn batches_borrow_views_without_a_reference() {
+    fn batches_mark_columns_lent_to_them() {
         let (a, b) = (int64s(&[1, 2], &[]), int64s(&[3, 4], &[]));
         let mut batch = crate::row_batch::RowBatch::new();
         batch.reset(2);
         batch.push_borrowed(Env::current(), [&a, &b]).unwrap();
-        assert!(a.header.is_unique() && b.header.is_unique());
-        // A clone holds a reference, so it can outlive the batch.
-        let clone = batch.column(1).clone();
-        assert!(!b.header.is_unique());
-        // Replacing or dropping borrowed columns leaves the views alone.
+        assert!(batch.is_borrowed(0) && !a.header.is_unique());
         batch.set_column(0, int64s(&[5, 6], &[]));
+        assert!(!batch.is_borrowed(0) && a.header.is_unique());
         drop(batch);
-        assert!(a.header.is_unique());
-        drop(b);
-        assert_eq!(clone.int64s(), [3, 4]);
+        assert!(b.header.is_unique());
     }
 }
