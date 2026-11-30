@@ -178,22 +178,31 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// a`, but then the name can't be used, as in Perfetto.
     #[inline(never)]
     pub fn find_column(&self, name: Node) -> Result<Named, Error> {
-        let text = self.text(name.span()).as_bytes();
-        let Some(dot) = text.iter().position(|&byte| byte == b'.') else {
-            return self.find_named(&self.scope, text, name.span());
-        };
-        let (wanted, column) = (at!(text, ..dot).trim_ascii(), at!(text, dot + 1..).trim_ascii());
-        let mut found = at!(self.aliases, self.aliases_start..)
-            .iter()
-            .filter(|a| same_word(self.builder.names().get(a.name).as_bytes(), wanted));
+        if name.tag() != Tag::Qualified {
+            return self.find_named(&self.scope, self.text(name.span()).as_bytes(), name.span());
+        }
+        let (wanted, column) = (self.child(name, 0).span(), self.child(name, 1).span());
+        let mut found = at!(self.aliases, self.aliases_start..).iter().filter(|a| {
+            same_word(self.builder.names().get(a.name).as_bytes(), self.text(wanted).as_bytes())
+        });
         let Some(alias) = found.next() else {
-            return Err(Error::new(ErrorCode::UnknownColumn, name.span()));
+            return Err(Error::new(ErrorCode::UnknownColumn, self.name_span(name)));
         };
         if found.next().is_some() {
-            return Err(Error::new(ErrorCode::AmbiguousColumn, name.span()));
+            return Err(Error::new(ErrorCode::AmbiguousColumn, self.name_span(name)));
         }
         let columns = at!(self.alias_columns, alias.start as usize..alias.end as usize);
-        self.find_named(columns, column, name.span())
+        self.find_named(columns, self.text(column).as_bytes(), self.name_span(name))
+    }
+
+    /// Where `name`, a `Name` or a `Qualified`, is written, from its alias
+    /// to its column.
+    pub fn name_span(&self, name: Node) -> Span {
+        if name.tag() != Tag::Qualified {
+            return name.span();
+        }
+        let (alias, column) = (self.child(name, 0).span(), self.child(name, 1).span());
+        Span { start: alias.start, len: column.start + column.len - alias.start }
     }
 
     /// The one column of `columns` that `name` names, ignoring case.

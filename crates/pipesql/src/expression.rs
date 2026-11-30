@@ -90,7 +90,7 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
             b'n' => compiler.builder.null()?,
             letter => compiler.builder.int(i64::from(letter == b't'))?,
         },
-        Tag::Name => {
+        Tag::Name | Tag::Qualified => {
             let column = compiler.find_column(node)?.column;
             compiler.builder.column_value(column)?
         }

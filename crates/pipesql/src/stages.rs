@@ -390,10 +390,11 @@ fn compile_drop(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Erro
     scope.extend_from_slice(&compiler.scope)?;
     for i in 0..list.child_count() {
         let name = listed_once(compiler, list, i, 0)?;
-        let text = compiler.text(name.span()).as_bytes();
+        let text = compiler.text(compiler.name_span(name)).as_bytes();
         // A qualified name drops the one column it finds; a name alone,
         // every column of that name.
-        let qualified = if text.contains(&b'.') { Some(compiler.find_column(name)?) } else { None };
+        let qualified =
+            if name.tag() == Tag::Qualified { Some(compiler.find_column(name)?) } else { None };
         let kept = |column: &Named| match qualified {
             Some(found) => column.column != found.column || column.name != found.name,
             None => !same_word(compiler.builder.names().get(column.name).as_bytes(), text),
@@ -401,7 +402,7 @@ fn compile_drop(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Erro
         let before = scope.len();
         scope.retain(kept);
         if scope.len() == before {
-            return Err(Error::new(ErrorCode::UnknownColumn, name.span()));
+            return Err(Error::new(ErrorCode::UnknownColumn, compiler.name_span(name)));
         }
     }
     if scope.is_empty() {
@@ -444,7 +445,7 @@ fn change_in_place(
         // An alias's column can have left scope since, as by a `DROP`.
         let same = |column: &Named| (column.name, column.column) == (found.name, found.column);
         let Some(at) = compiler.scope.iter().position(same) else {
-            return Err(Error::new(ErrorCode::UnknownColumn, listed.span()));
+            return Err(Error::new(ErrorCode::UnknownColumn, compiler.name_span(listed)));
         };
         let item = compiler.child(list, i);
         let column = at_mut!(scope, at);
@@ -477,9 +478,9 @@ fn listed_once(
         if item.tag() == Tag::Named { compiler.child(item, target) } else { item }
     };
     let listed = name(i);
-    let text = compiler.text(listed.span()).as_bytes();
-    if (0..i).any(|j| same_word(compiler.text(name(j).span()).as_bytes(), text)) {
-        return Err(Error::new(ErrorCode::ListedTwice, listed.span()));
+    let text = |node| compiler.text(compiler.name_span(node)).as_bytes();
+    if (0..i).any(|j| same_word(text(name(j)), text(listed))) {
+        return Err(Error::new(ErrorCode::ListedTwice, compiler.name_span(listed)));
     }
     Ok(listed)
 }
@@ -492,7 +493,7 @@ fn value_of(
     name: Option<Name>,
     extension: &mut Extension,
 ) -> Result<Named, Error> {
-    if value.tag() == Tag::Name {
+    if matches!(value.tag(), Tag::Name | Tag::Qualified) {
         let column = compiler.find_column(value)?;
         return Ok(Named { name: name.unwrap_or(column.name), column: column.column });
     }
@@ -656,7 +657,7 @@ mod tests {
                 let rule = REGISTRY.rule(node.rule());
                 (rule.keyword.to_uppercase(), u32::try_from(rule.items.len()).unwrap())
             }
-            Tag::Named => ("Named".to_string(), 2),
+            Tag::Named | Tag::Qualified => (format!("{:?}", node.tag()), 2),
             Tag::SortKey => ((if node.descending() { "DESC" } else { "ASC" }).to_string(), 1),
             Tag::Unary => (format!("{:?}", node.operator()), 1),
             Tag::Binary => (format!("{:?}", node.operator()), 2),
@@ -705,7 +706,7 @@ mod tests {
         // A qualified name is one name, spaces and all.
         assert_eq!(
             parse("FROM t |> WHERE t.a > u . b"),
-            "(Query (FROM t (List )) (WHERE (Greater t.a u . b)))"
+            "(Query (FROM t (List )) (WHERE (Greater (Qualified t a) (Qualified u b))))"
         );
         assert_eq!(parse("FROM t |> LIMIT 1"), "(Query (FROM t (List )) (LIMIT 1 (List )))");
         assert_eq!(
