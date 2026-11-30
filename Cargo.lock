@@ -424,7 +424,7 @@ dependencies = [
  "gungraun",
  "pipitdb-csv",
  "pipitdb-dates",
- "pipitdb-file",
+ "pipitdb-io",
  "pipitdb-kernel",
  "pipitdb-math",
  "pipitdb-parquet",
@@ -437,7 +437,7 @@ name = "pipitdb-csv"
 version = "0.0.0"
 dependencies = [
  "csv-core",
- "pipitdb-file",
+ "pipitdb-io",
  "pipitdb-kernel",
  "pipitdb-pipesql",
 ]
@@ -453,13 +453,6 @@ dependencies = [
 [[package]]
 name = "pipitdb-diagnostics"
 version = "0.0.0"
-
-[[package]]
-name = "pipitdb-file"
-version = "0.0.0"
-dependencies = [
- "pipitdb-kernel",
-]
 
 [[package]]
 name = "pipitdb-fuzz"
@@ -494,7 +487,7 @@ dependencies = [
 name = "pipitdb-parquet"
 version = "0.0.0"
 dependencies = [
- "pipitdb-file",
+ "pipitdb-io",
  "pipitdb-kernel",
  "snap",
  "snappy_src",

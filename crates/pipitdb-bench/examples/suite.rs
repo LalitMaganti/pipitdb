@@ -16,7 +16,7 @@
 use std::cell::Cell;
 use std::time::Instant;
 
-use pipit_file::source::FileSource;
+use pipit_io::file::FileSource;
 use pipit_kernel::allocator::Heap;
 use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::column::{ColumnView, DataType, Form};

@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use pipit_file::source::FileSource;
+use pipit_io::file::FileSource;
 use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::column::{DataType, Forms};
 use pipit_kernel::context::Context;

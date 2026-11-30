@@ -21,7 +21,7 @@ pipitdb-csv = { path = "../pipitdb-csv", optional = true }
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 gungraun = "0.20"
-pipitdb-file = { path = "../pipitdb-file" }
+pipitdb-io = { path = "../pipitdb-io", features = ["file"] }
 
 [features]
 default = ["check-lines", "strings", "regex-full", "snappy-cpp"]

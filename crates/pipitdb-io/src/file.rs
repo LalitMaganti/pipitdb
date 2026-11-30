@@ -5,8 +5,6 @@ use std::path::Path;
 
 use pipit_kernel::bytes::{ByteSource, ReadError};
 
-use crate::read_at;
-
 pub struct FileSource {
     file: File,
     len: u64,
@@ -34,6 +32,31 @@ impl ByteSource for FileSource {
     }
 }
 
+/// Fills `into` with `file`'s bytes from `offset`.
+#[cfg(unix)]
+fn read_at(file: &File, into: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, into, offset)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, mut into: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !into.is_empty() {
+        let read = std::os::windows::fs::FileExt::seek_read(file, into, offset)?;
+        if read == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        into = &mut into[read..];
+        offset += read as u64;
+    }
+    Ok(())
+}
+
+/// Elsewhere, such as Wasm, there are no files to read.
+#[cfg(not(any(unix, windows)))]
+fn read_at(_: &File, _: &mut [u8], _: u64) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41,7 +64,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri can't use real files")]
     fn reads_ranges_of_a_file() {
-        let path = std::env::temp_dir().join(format!("pipitdb-source-{}", std::process::id()));
+        let path = std::env::temp_dir().join(std::format!("pipitdb-source-{}", std::process::id()));
         std::fs::write(&path, b"pipitdb").unwrap();
         let source = FileSource::open(&path).unwrap();
         let mut into = [0; 3];
