@@ -1,0 +1,9 @@
+id,text,amount
+1,plain,3.5
+2,"has ""quotes"" inside",4.25
+3,"line one
+line two",5
+4,"comma, inside",-1.5
+5,,0
+6,"ends with newline
+",2

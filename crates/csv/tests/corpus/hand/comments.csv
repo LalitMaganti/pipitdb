@@ -1,0 +1,7 @@
+# exported by sensor-tool 1.2
+# units: celsius
+ts,sensor,temp
+1,a,20.5
+# sensor b rebooted
+2,b,21.0
+3,a,19.75
