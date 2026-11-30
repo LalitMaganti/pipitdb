@@ -25,6 +25,9 @@ jobs:
         with:
           key: ${{ hashFiles('Cargo.toml') }}
       - run: cargo fmt --check
+      # Only tests and benchmarks may use pipitdb-testing's `Env`: code that
+      # runs queries is given its own.
+      - run: test "$(cargo tree -q -e normal,build -i pipitdb-testing --workspace --depth 1 --prefix none | sort -u | grep -v '^pipitdb-testing ' | cut -d' ' -f1)" = pipitdb-bench
       # Warnings are denied here rather than by RUSTFLAGS, which would replace
       # .cargo/config.toml's.
       - run: cargo clippy --all-targets -- -D warnings

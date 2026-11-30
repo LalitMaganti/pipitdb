@@ -555,7 +555,7 @@ mod tests {
 
     /// Every row of `table`'s columns, as text, or the error a scan fails with.
     fn scan(table: &CsvTable) -> Result<Vec<Vec<Option<Vec<u8>>>>, KernelError> {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let mut context = Context::new(env, None);
         let columns: Vec<(u32, Forms)> =
             (0..table.column_count()).map(|c| (c, Forms::FLAT)).collect();
@@ -603,7 +603,7 @@ mod tests {
         let nullstr: &[&[u8]] = &[b"NA"];
         let options =
             Options { decimal_separator: b',', nullstr, null_padding: true, ..Options::default() };
-        let table = CsvTable::open(Env::current(), &[&bytes], &options).unwrap();
+        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &options).unwrap();
         let s = table.describe();
         assert_eq!((s.dialect.delimiter, s.skip_rows, s.header), (b';', 2, true));
         let kinds: Vec<&str> = s.columns.iter().map(|c| c.kind.name()).collect();
@@ -628,7 +628,7 @@ mod tests {
         }
         let bytes: &[u8] = bytes.as_bytes();
         let options = Options::default();
-        let table = CsvTable::open(Env::current(), &[&bytes], &options).unwrap();
+        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &options).unwrap();
         assert_eq!(scan(&table).err(), Some(KernelError::Corrupt));
         let error = table.error().unwrap();
         assert_eq!(
@@ -636,7 +636,7 @@ mod tests {
             (25_002, Some(1), RowErrorKind::NotOfType)
         );
         let options = Options { ignore_errors: true, ..options };
-        let table = CsvTable::open(Env::current(), &[&bytes], &options).unwrap();
+        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &options).unwrap();
         assert_eq!(scan(&table).unwrap().len(), 29_999);
         assert_eq!(table.skipped(), 1);
     }
@@ -649,7 +649,7 @@ mod tests {
         }
         bytes.extend_from_slice(b"caf\xE9 \x80\r\n");
         let bytes: &[u8] = &bytes;
-        let table = CsvTable::open(Env::current(), &[&bytes], &Options::default()).unwrap();
+        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &Options::default()).unwrap();
         assert_eq!(scan(&table).err(), Some(KernelError::Corrupt));
         let error = table.error().unwrap();
         let place = (error.line, error.row, error.column, error.kind, error.value());
@@ -659,18 +659,18 @@ mod tests {
     #[test]
     fn fails_on_a_short_row_unless_padding_or_skipping_as_duckdb_does() {
         let bytes: &[u8] = b"a,b,c\n1,2,3\n4,5\n6,7,8,\n9,10,11,12\n0,0,0\n0,0,0\n";
-        let table = CsvTable::open(Env::current(), &[&bytes], &Options::default()).unwrap();
+        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &Options::default()).unwrap();
         assert_eq!(scan(&table).err(), Some(KernelError::Corrupt));
         let error = table.error().unwrap();
         let few = RowErrorKind::TooFewFields { expected: 3, found: 2 };
         assert_eq!((error.line, error.kind), (3, few));
         let padded = Options { null_padding: true, ..Options::default() };
-        let table = CsvTable::open(Env::current(), &[&bytes], &padded).unwrap();
+        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &padded).unwrap();
         assert_eq!(scan(&table).err(), Some(KernelError::Corrupt));
         let many = RowErrorKind::TooManyFields { expected: 3, found: 4 };
         assert_eq!(table.error().map(|e| (e.line, e.kind)), Some((5, many)));
         let both = Options { ignore_errors: true, ..padded };
-        let table = CsvTable::open(Env::current(), &[&bytes], &both).unwrap();
+        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &both).unwrap();
         let rows = [
             ["1", "2", "3"],
             ["4", "5", "NULL"],
@@ -680,7 +680,7 @@ mod tests {
         ];
         assert_eq!(text(&scan(&table).unwrap()), rows);
         let skip = Options { ignore_errors: true, ..Options::default() };
-        let table = CsvTable::open(Env::current(), &[&bytes], &skip).unwrap();
+        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &skip).unwrap();
         let rows = [["1", "2", "3"], ["6", "7", "8"], ["0", "0", "0"], ["0", "0", "0"]];
         assert_eq!(text(&scan(&table).unwrap()), rows);
     }
@@ -688,16 +688,16 @@ mod tests {
     #[test]
     fn reads_blank_lines_in_one_column_as_nulls_as_duckdb_does() {
         let (one, two): (&[u8], &[u8]) = (b"\na\n1\n\n2\n\n", b"a,b\n1,2\n\n3,4\n");
-        let table = CsvTable::open(Env::current(), &[&one], &Options::default()).unwrap();
+        let table = CsvTable::open(pipit_testing::env(), &[&one], &Options::default()).unwrap();
         assert_eq!(text(&scan(&table).unwrap()), [["1"], ["NULL"], ["2"], ["NULL"]]);
-        let table = CsvTable::open(Env::current(), &[&two], &Options::default()).unwrap();
+        let table = CsvTable::open(pipit_testing::env(), &[&two], &Options::default()).unwrap();
         assert_eq!(text(&scan(&table).unwrap()), [["1", "2"], ["3", "4"]]);
     }
 
     #[test]
     fn fails_on_a_file_that_ends_in_a_quoted_field() {
         let bytes: &[u8] = b"a,b\n1,x\n2,\"never closed\n3,y\n";
-        let table = CsvTable::open(Env::current(), &[&bytes], &Options::default()).unwrap();
+        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &Options::default()).unwrap();
         assert_eq!(scan(&table).err(), Some(KernelError::Corrupt));
         let error = table.error().unwrap();
         assert_eq!((error.line, error.row, error.kind), (3, 3, RowErrorKind::Unterminated));
@@ -707,7 +707,7 @@ mod tests {
     fn reads_a_glob_whose_first_file_has_only_a_header() {
         let (first, second): (&[u8], &[u8]) = (b"a,b\n", b"a,b\n1,x\n2,y\n");
         let table =
-            CsvTable::open(Env::current(), &[&first, &second], &Options::default()).unwrap();
+            CsvTable::open(pipit_testing::env(), &[&first, &second], &Options::default()).unwrap();
         assert!(table.column_type(0) == DataType::Int64);
         assert_eq!(text(&scan(&table).unwrap()), [["1", "x"], ["2", "y"]]);
     }

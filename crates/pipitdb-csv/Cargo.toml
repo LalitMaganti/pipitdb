@@ -17,8 +17,8 @@ pipitdb-kernel = { path = "../pipitdb-kernel" }
 # Tests compare our parser with csv-core's.
 csv-core = { version = "0.1.13", default-features = false }
 pipitdb-io = { path = "../pipitdb-io", features = ["file"] }
-# Tests and examples use each thread's `Global`.
-pipitdb-kernel = { path = "../pipitdb-kernel", features = ["std"] }
+# Tests and examples use each thread's `Env`.
+pipitdb-testing = { path = "../pipitdb-testing" }
 pipitdb-pipesql = { path = "../pipitdb-pipesql" }
 
 [lints]

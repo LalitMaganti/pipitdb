@@ -12,7 +12,6 @@ use pipit_kernel::buffer::Buffer;
 use pipit_kernel::column::{ColumnView, DataType};
 use pipit_kernel::containers::BitSlice;
 use pipit_kernel::context::Context;
-use pipit_kernel::env::Env;
 use pipit_kernel::row_batch::BATCH_ROWS_MAX;
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::session::Session;
@@ -25,14 +24,15 @@ use crate::stages::{AGGREGATION, JOINS, RELATIONAL};
 static REGISTRY: Registry = Registry::new(&[RELATIONAL, JOINS, AGGREGATION]);
 
 fn int64s(values: &[Option<i64>]) -> ColumnView {
-    let mut buffer = Buffer::allocate(Env::current(), values.len() * 8).unwrap();
+    let mut buffer = Buffer::allocate(pipit_testing::env(), values.len() * 8).unwrap();
     for (slot, value) in buffer.as_mut_slice::<i64>().iter_mut().zip(values) {
         *slot = value.unwrap_or(0);
     }
     // A bit a row, set where it isn't null.
     let validity = values.iter().any(Option::is_none).then(|| {
         let mut bits =
-            Buffer::allocate(Env::current(), BitSlice::<u8>::words_for(values.len())).unwrap();
+            Buffer::allocate(pipit_testing::env(), BitSlice::<u8>::words_for(values.len()))
+                .unwrap();
         let bytes = bits.as_mut_slice::<u8>();
         bytes.fill(0);
         for (row, value) in values.iter().enumerate() {
@@ -40,8 +40,13 @@ fn int64s(values: &[Option<i64>]) -> ColumnView {
         }
         bits
     });
-    ColumnView::new(&mut Context::new(Env::current(), None), DataType::Int64, buffer, validity)
-        .unwrap()
+    ColumnView::new(
+        &mut Context::new(pipit_testing::env(), None),
+        DataType::Int64,
+        buffer,
+        validity,
+    )
+    .unwrap()
 }
 
 /// A table of its key column, as given, then its row number column, named
@@ -69,7 +74,7 @@ fn sequences(names: [&str; 2], groups: &[(i64, u32)]) -> (DynScannable<'static>,
             keys.extend((first..).take(rows as usize).map(Some));
             let numbers: Vec<Option<i64>> = (row..).take(rows as usize).map(Some).collect();
             row += i64::from(rows);
-            let context = &mut Context::new(Env::current(), None);
+            let context = &mut Context::new(pipit_testing::env(), None);
             [ColumnView::sequence(context, first, rows).unwrap(), int64s(&numbers)]
         })
         .collect();
@@ -79,8 +84,11 @@ fn sequences(names: [&str; 2], groups: &[(i64, u32)]) -> (DynScannable<'static>,
 fn tabled(names: [&str; 2], groups: &[[ColumnView; 2]]) -> DynScannable<'static> {
     let groups: Vec<&[ColumnView]> = groups.iter().map(|group| &group[..]).collect();
     let schema = [(names[0], DataType::Int64), (names[1], DataType::Int64)];
-    DynScannable::new(Env::current(), Table::new(Env::current(), &schema, &groups).unwrap())
-        .unwrap()
+    DynScannable::new(
+        pipit_testing::env(),
+        Table::new(pipit_testing::env(), &schema, &groups).unwrap(),
+    )
+    .unwrap()
 }
 
 /// Tables by name.
@@ -95,8 +103,8 @@ impl Catalog for Tables<'_> {
 /// Each row of `query` over `tables`, as its columns' values, a null as
 /// `None`, sorted.
 fn run(tables: &Tables<'_>, query: &str) -> Vec<Vec<Option<i64>>> {
-    let mut session = Session::new(Env::current());
-    let query = compile(Env::current(), &REGISTRY, tables, query.as_bytes()).unwrap();
+    let mut session = Session::new(pipit_testing::env());
+    let query = compile(pipit_testing::env(), &REGISTRY, tables, query.as_bytes()).unwrap();
     let prepared = session.prepare(query).unwrap();
     let positions: Vec<u32> = prepared.columns().iter().map(|column| column.position).collect();
     let mut rows = Vec::new();
@@ -441,7 +449,7 @@ fn joined_expected(keys: &[Vec<Option<i64>>], edges: &[(usize, usize)]) -> Vec<V
 
 /// A string column of `values`, flat, an empty string null.
 fn strings(values: &[&str]) -> ColumnView {
-    let context = &mut Context::new(Env::current(), None);
+    let context = &mut Context::new(pipit_testing::env(), None);
     let value = |row: usize| Some(values[row].as_bytes()).filter(|value| !value.is_empty());
     ColumnView::from_strings(context, values.len(), value).unwrap()
 }
@@ -451,9 +459,9 @@ fn joins_on_strings_as_dictionaries_and_constants() {
     // The probe side's string key comes as a dictionary, then a constant;
     // the build side's as flat strings, one null. A row's `pk` is its
     // number mod 4, and its `pv` or `bv` its number.
-    let context = &mut Context::new(Env::current(), None);
+    let context = &mut Context::new(pipit_testing::env(), None);
     let rows = BATCH_ROWS_MAX;
-    let mut indices = Buffer::allocate(Env::current(), rows as usize * 4).unwrap();
+    let mut indices = Buffer::allocate(pipit_testing::env(), rows as usize * 4).unwrap();
     for (row, index) in (0..).zip(indices.as_mut_slice::<u32>()) {
         *index = row % 3;
     }
@@ -483,8 +491,11 @@ fn joins_on_strings_as_dictionaries_and_constants() {
             (names[1], DataType::String),
             (names[2], DataType::Int64),
         ];
-        DynScannable::new(Env::current(), Table::new(Env::current(), &schema, &groups).unwrap())
-            .unwrap()
+        DynScannable::new(
+            pipit_testing::env(),
+            Table::new(pipit_testing::env(), &schema, &groups).unwrap(),
+        )
+        .unwrap()
     };
     let (p, b) = (table(["pk", "ps", "pv"], &probe), table(["bk", "bs", "bv"], &build));
     let tables = Tables(Vec::from([(String::from("p"), &p), (String::from("b"), &b)]));
@@ -525,7 +536,7 @@ fn groups_by_small_dictionaries_of_more_build_rows_than_a_batch() {
     // other number, so some probe rows have no build row.
     let batch = BATCH_ROWS_MAX as usize;
     let rows = 2 * batch + 5;
-    let context = &mut Context::new(Env::current(), None);
+    let context = &mut Context::new(pipit_testing::env(), None);
     let entries = strings(&["x", "", "y"]);
     let s_of = |row: usize| Some(["x", "", "y"][row % 3]).filter(|s| !s.is_empty());
     let names: Vec<String> = (0..rows).map(|row| format!("t{row}")).collect();
@@ -535,7 +546,7 @@ fn groups_by_small_dictionaries_of_more_build_rows_than_a_batch() {
             let range = first..(first + batch).min(rows);
             let keys: Vec<Option<i64>> = range.clone().map(|row| Some(2 * row as i64)).collect();
             let names: Vec<&str> = names[range.clone()].iter().map(String::as_str).collect();
-            let mut indices = Buffer::allocate(Env::current(), range.len() * 4).unwrap();
+            let mut indices = Buffer::allocate(pipit_testing::env(), range.len() * 4).unwrap();
             for (index, row) in indices.as_mut_slice::<u32>().iter_mut().zip(range) {
                 *index = (row % 3) as u32;
             }
@@ -545,8 +556,11 @@ fn groups_by_small_dictionaries_of_more_build_rows_than_a_batch() {
         .collect();
     let b: Vec<&[ColumnView]> = b.iter().map(|group| &group[..]).collect();
     let schema = [("bk", DataType::Int64), ("bt", DataType::String), ("bs", DataType::String)];
-    let b = DynScannable::new(Env::current(), Table::new(Env::current(), &schema, &b).unwrap())
-        .unwrap();
+    let b = DynScannable::new(
+        pipit_testing::env(),
+        Table::new(pipit_testing::env(), &schema, &b).unwrap(),
+    )
+    .unwrap();
     let probe = 2 * rows + 10;
     let p = table(["pk", "pv"], &(0..probe as i64).map(Some).collect::<Vec<_>>());
     let tables = Tables(Vec::from([(String::from("p"), &p), (String::from("b"), &b)]));

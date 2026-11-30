@@ -201,7 +201,6 @@ mod tests {
     use std::string::{String, ToString};
     use std::vec::Vec;
 
-    use pipit_kernel::env::Env;
     use pipit_kernel::scannable::{Catalog, DynScannable};
     use pipit_kernel::selection::Kept;
     use pipit_kernel::session::Session;
@@ -226,18 +225,18 @@ mod tests {
     }
 
     fn catalog() -> Tables {
-        let context = &mut Context::new(Env::current(), None);
+        let context = &mut Context::new(pipit_testing::env(), None);
         let s = ColumnView::from_strings(context, ROWS.len(), |row| Some(ROWS[row].as_bytes()))
             .unwrap();
-        let table = Table::new(Env::current(), &[("s", DataType::String)], &[&[s]]).unwrap();
-        Tables(DynScannable::new(Env::current(), table).unwrap())
+        let table = Table::new(pipit_testing::env(), &[("s", DataType::String)], &[&[s]]).unwrap();
+        Tables(DynScannable::new(pipit_testing::env(), table).unwrap())
     }
 
     /// The strings of `query`'s one column, a null as `None`.
     fn strings(query: &str) -> Vec<Option<String>> {
         let catalog = catalog();
-        let mut session = Session::new(Env::current());
-        let query = compile(Env::current(), &REGISTRY, &catalog, query.as_bytes()).unwrap();
+        let mut session = Session::new(pipit_testing::env());
+        let query = compile(pipit_testing::env(), &REGISTRY, &catalog, query.as_bytes()).unwrap();
         let prepared = session.prepare(query).unwrap();
         let mut rows = prepared.run(&mut session).unwrap();
         let mut out = Vec::new();
@@ -255,7 +254,8 @@ mod tests {
 
     fn error(query: &str) -> (ErrorCode, u32) {
         let catalog = catalog();
-        let error = compile(Env::current(), &REGISTRY, &catalog, query.as_bytes()).err().unwrap();
+        let error =
+            compile(pipit_testing::env(), &REGISTRY, &catalog, query.as_bytes()).err().unwrap();
         (error.code, error.span.start)
     }
 

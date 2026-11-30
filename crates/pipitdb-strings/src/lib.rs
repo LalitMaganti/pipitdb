@@ -406,7 +406,6 @@ mod tests {
     use std::string::String;
     use std::vec::Vec;
 
-    use pipit_kernel::env::Env;
     use pipit_kernel::scannable::{Catalog, DynScannable};
     use pipit_kernel::session::Session;
     use pipit_kernel::table::Table;
@@ -429,13 +428,13 @@ mod tests {
 
     /// The value of `expression` over `t`, as text, a null as "null".
     fn value(expression: &str) -> String {
-        let context = &mut Context::new(Env::current(), None);
+        let context = &mut Context::new(pipit_testing::env(), None);
         let i = ColumnView::from_int64s(context, [Some(1)].into_iter()).unwrap();
-        let table = Table::new(Env::current(), &[("i", DataType::Int64)], &[&[i]]).unwrap();
-        let catalog = Tables(DynScannable::new(Env::current(), table).unwrap());
-        let mut session = Session::new(Env::current());
+        let table = Table::new(pipit_testing::env(), &[("i", DataType::Int64)], &[&[i]]).unwrap();
+        let catalog = Tables(DynScannable::new(pipit_testing::env(), table).unwrap());
+        let mut session = Session::new(pipit_testing::env());
         let query = std::format!("FROM t |> SELECT {expression} AS y");
-        let query = compile(Env::current(), &REGISTRY, &catalog, query.as_bytes()).unwrap();
+        let query = compile(pipit_testing::env(), &REGISTRY, &catalog, query.as_bytes()).unwrap();
         let prepared = session.prepare(query).unwrap();
         let mut rows = prepared.run(&mut session).unwrap();
         let mut out = Vec::new();

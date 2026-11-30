@@ -1,0 +1,18 @@
+[package]
+name = "pipitdb-testing"
+description = "What pipitdb's tests and tools use but its code mustn't: an Env for each thread."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "pipit_testing"
+
+[dependencies]
+pipitdb-kernel = { path = "../pipitdb-kernel" }
+
+[lints]
+workspace = true

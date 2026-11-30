@@ -641,7 +641,6 @@ mod tests {
     use crate::registry::Registry;
 
     use super::*;
-    use pipit_kernel::env::Env;
 
     static REGISTRY: Registry = Registry::new(&[RELATIONAL, AGGREGATION]);
 
@@ -672,13 +671,13 @@ mod tests {
     }
 
     fn parse(source: &str) -> String {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let ast = parse_query(env, &REGISTRY, source.as_bytes()).unwrap();
         render(source, &ast, ast.root())
     }
 
     fn error(source: &str) -> (ErrorCode, u32) {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let error = parse_query(env, &REGISTRY, source.as_bytes()).unwrap_err();
         (error.code, error.span.start)
     }

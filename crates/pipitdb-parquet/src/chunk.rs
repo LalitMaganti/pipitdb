@@ -859,7 +859,6 @@ mod tests {
 
     use super::*;
     use crate::Uncompressed;
-    use pipit_kernel::env::Env;
 
     /// Every form a reader can read in.
     const ANY: Forms = Forms::FLAT.union(Forms::CONSTANT).union(Forms::DICTIONARY);
@@ -920,7 +919,7 @@ mod tests {
     }
 
     fn cells(view: &ColumnView) -> Vec<Cell> {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let mut view = view.clone();
         view.make_in(&mut Context::new(env, None), Forms::FLAT).unwrap();
         (0..view.row_count())
@@ -940,7 +939,7 @@ mod tests {
 
     /// Every row of column `c` of `bytes`, read in batches of at most 1000.
     fn read_all(mut bytes: &[u8], c: usize) -> Vec<Cell> {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let source: &dyn ByteSource = &mut bytes;
         let file = ParquetFile::open(env, source).unwrap();
         let mut context = Context::new(env, None);
@@ -984,7 +983,7 @@ mod tests {
 
     #[test]
     fn reads_dictionaries_of_strings_as_dictionary_columns() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let mut bytes = DICT;
         let source: &dyn ByteSource = &mut bytes;
         let file = ParquetFile::open(env, source).unwrap();
@@ -1027,7 +1026,7 @@ mod tests {
     /// Skips and reads by turns through each column's first chunk of
     /// `bytes`, whose row `i` of column `c` is `expected(c, i)`.
     fn skips_and_seeks_in(mut bytes: &[u8], expected: fn(usize, i64) -> Cell) {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let source: &dyn ByteSource = &mut bytes;
         let file = ParquetFile::open(env, source).unwrap();
         let mut context = Context::new(env, None);
@@ -1068,7 +1067,7 @@ mod tests {
     /// Reads batches of each column's first chunk of `bytes` keeping some
     /// rows, then the next batch whole, which must start where they ended.
     fn reads_kept_rows_in(mut bytes: &[u8], expected: fn(usize, i64) -> Cell) {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let source: &dyn ByteSource = &mut bytes;
         let file = ParquetFile::open(env, source).unwrap();
         let mut context = Context::new(env, None);
@@ -1105,7 +1104,7 @@ mod tests {
     /// scan of lazy columns does, then reads from them out of order, as
     /// loads do: on, back within a page, and again.
     fn goes_to_places_passed_in(mut bytes: &[u8], expected: fn(usize, i64) -> Cell) {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let source: &dyn ByteSource = &mut bytes;
         let file = ParquetFile::open(env, source).unwrap();
         let mut context = Context::new(env, None);
@@ -1151,7 +1150,7 @@ mod tests {
 
     #[test]
     fn skipping_pages_reads_only_headers() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let source = Counting(SMALL, core::cell::Cell::new(0));
         let file = ParquetFile::open(env, &source).unwrap();
         let mut context = Context::new(env, None);
@@ -1173,7 +1172,7 @@ mod tests {
 
     #[test]
     fn decodes_the_dictionary_only_when_values_are_read() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let mut bytes = DICT;
         let source: &dyn ByteSource = &mut bytes;
         let file = ParquetFile::open(env, source).unwrap();

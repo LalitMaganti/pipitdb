@@ -635,7 +635,7 @@ mod tests {
 
     /// Every batch's rows of `columns`: each row's `id`s, or -1 for nulls.
     fn scan(table: &impl Scannable, columns: &[u32]) -> (usize, Vec<i64>) {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let mut context = Context::new(env, None);
         let read: Vec<_> = columns.iter().map(|&column| (column, Forms::FLAT)).collect();
         let mut state = table.open(&mut context, &read).unwrap();
@@ -672,7 +672,7 @@ mod tests {
 
     #[test]
     fn loads_lazy_columns_as_read_eagerly() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&NULLS, &NULLS]).unwrap();
         let mut context = Context::new(env, None);
         let batches = |forms: Forms, context: &mut Context| {
@@ -705,7 +705,7 @@ mod tests {
 
     #[test]
     fn knows_columns_without_nulls_from_their_statistics() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         // Both files' columns are optional; only `NULLS` counts any nulls.
         let none = ParquetTable::open(env, &Uncompressed, &[&SMALL, &SMALL]).unwrap();
         assert!((0..3).all(|column| !none.column_nullable(column)));
@@ -715,7 +715,7 @@ mod tests {
 
     #[test]
     fn scans_files_as_one_table() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&NULLS, &NULLS]).unwrap();
         assert_eq!(table.column_count(), 3);
         assert_eq!(table.column_name(2), "name");
@@ -758,7 +758,7 @@ mod tests {
 
     #[test]
     fn tells_the_source_what_a_scan_reads() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let source = Noting(NULLS, RefCell::new(Vec::new()));
         let table = ParquetTable::open(env, &Uncompressed, &[&source, &source]).unwrap();
         let footer = &table.files[0].footer;
@@ -781,7 +781,7 @@ mod tests {
 
     #[test]
     fn files_must_have_the_same_columns() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let opened = ParquetTable::open(env, &Uncompressed, &[&NULLS, &SMALL]);
         assert_eq!(opened.err(), Some(Error::Unsupported));
     }
@@ -792,7 +792,7 @@ mod tests {
     fn files_can_differ_in_nullness_and_width() {
         const REQUIRED: &[u8] = include_bytes!("../tests/data/required_int32.parquet");
         const OPTIONAL: &[u8] = include_bytes!("../tests/data/optional_int64.parquet");
-        let env = Env::current();
+        let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&REQUIRED, &OPTIONAL]).unwrap();
         assert!(table.column_nullable(0));
         assert_eq!(scan(&table, &[0, 1]), (4, Vec::from([1, 2, 3, -1])));
@@ -811,7 +811,7 @@ mod tests {
     /// overflow.
     #[test]
     fn summarizes_damaged_footers_without_overflowing() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let tail = SMALL.len() - 8;
         let footer = tail - u32::from_le_bytes(SMALL[tail..tail + 4].try_into().unwrap()) as usize;
         let most = [0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
@@ -830,7 +830,7 @@ mod tests {
 
     #[test]
     fn bounds_columns_by_their_row_groups_statistics() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&TYPES]).unwrap();
         let mut context = Context::new(env, None);
         let read = [(0, Forms::FLAT), (1, Forms::FLAT), (2, Forms::FLAT)];
@@ -845,7 +845,7 @@ mod tests {
 
     #[test]
     fn reads_unsigned_integers_above_31_bits() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&TYPES]).unwrap();
         let mut context = Context::new(env, None);
         let mut state = table.open(&mut context, &[(1, Forms::FLAT)]).unwrap();
@@ -865,7 +865,7 @@ mod tests {
 
     #[test]
     fn leaves_out_columns_it_cant_read() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&MIXED]).unwrap();
         let names: Vec<_> = (0..table.column_count()).map(|c| table.column_name(c)).collect();
         assert_eq!(names, ["id", "name", "n"]);
@@ -879,7 +879,7 @@ mod tests {
 
     #[test]
     fn doesnt_read_decimals_as_integers() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let opened = ParquetTable::open(env, &Uncompressed, &[&DECIMAL]);
         assert_eq!(opened.err(), Some(Error::Unsupported));
     }
@@ -890,7 +890,7 @@ mod tests {
         pruned: &Pruned<'_, '_, &dyn ByteSource>,
         mut after: impl FnMut(&mut Context, usize),
     ) -> Vec<i64> {
-        let mut context = Context::new(Env::current(), None);
+        let mut context = Context::new(pipit_testing::env(), None);
         let mut state = pruned.new_state(&mut context).unwrap();
         let (mut batch, mut ids, mut read) = (RowBatch::new(), Vec::new(), 0);
         while pruned.next(&mut context, &mut state, &mut batch).unwrap() {
@@ -905,7 +905,7 @@ mod tests {
 
     #[test]
     fn skips_row_groups_statistics_rule_out() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&SMALL, &SMALL]).unwrap();
         // Each file's row groups have `id`s 0 to 2047, 2048 to 4095 and 4096
         // to 4999.
@@ -929,7 +929,7 @@ mod tests {
 
     #[test]
     fn skips_row_groups_of_doubles_unless_they_may_hold_nan_or_zero() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&DOUBLES, &DOUBLES_ARROW]).unwrap();
         let read = |conditions: &[Condition]| {
             let pruned = table.pruned(env, &[(0, Forms::FLAT)], conditions, None, Ok).unwrap();
@@ -958,7 +958,7 @@ mod tests {
 
     #[test]
     fn skips_rows_after_a_cutoff() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&SMALL, &SMALL]).unwrap();
         // Each file's row groups have `id`s 0 to 2047, 2048 to 4095 and 4096
         // to 4999. Once the first two are read, a `TopK` of the first 3 by
@@ -978,7 +978,7 @@ mod tests {
 
     #[test]
     fn summarizes_from_statistics() {
-        let env = Env::current();
+        let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&SMALL, &SMALL]).unwrap();
         let summary =
             |column| table.summary(column).map(|s| (s.rows, s.bounds.map(|b| (b.min, b.max))));
@@ -992,7 +992,7 @@ mod tests {
     #[test]
     fn makes_dictionaries_where_allowed() {
         const DICT: &[u8] = include_bytes!("../tests/data/dict.parquet");
-        let env = Env::current();
+        let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&DICT]).unwrap();
         // `name`, a string column of dictionary pages.
         assert!(table.forms(2).contains(Forms::DICTIONARY));

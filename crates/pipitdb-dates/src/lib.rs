@@ -340,7 +340,6 @@ mod tests {
     use std::string::String;
     use std::vec::Vec;
 
-    use pipit_kernel::env::Env;
     use pipit_kernel::scannable::{Catalog, DynScannable};
     use pipit_kernel::session::Session;
     use pipit_kernel::table::Table;
@@ -366,21 +365,21 @@ mod tests {
     const MS: [i64; 4] = [1_709_214_330_250, -1, 0, -2_203_891_200_000 + 6 * 3_600_000];
 
     fn catalog() -> Tables {
-        let context = &mut Context::new(Env::current(), None);
+        let context = &mut Context::new(pipit_testing::env(), None);
         let days = MS.map(|ms| Some(ms.div_euclid(86_400_000)));
         let d = ColumnView::from_int64s(context, days.into_iter()).unwrap();
         let ms = ColumnView::from_int64s(context, MS.map(Some).into_iter()).unwrap();
         let columns = &[("d", DataType::Int64), ("ms", DataType::Int64)];
-        let table = Table::new(Env::current(), columns, &[&[d, ms]]).unwrap();
-        Tables(DynScannable::new(Env::current(), table).unwrap())
+        let table = Table::new(pipit_testing::env(), columns, &[&[d, ms]]).unwrap();
+        Tables(DynScannable::new(pipit_testing::env(), table).unwrap())
     }
 
     /// The values of `expression` at each row of `t`, as text.
     fn select(expression: &str) -> Vec<String> {
         let catalog = catalog();
         let query = std::format!("FROM t |> SELECT {expression} AS y");
-        let mut session = Session::new(Env::current());
-        let query = compile(Env::current(), &REGISTRY, &catalog, query.as_bytes()).unwrap();
+        let mut session = Session::new(pipit_testing::env());
+        let query = compile(pipit_testing::env(), &REGISTRY, &catalog, query.as_bytes()).unwrap();
         let prepared = session.prepare(query).unwrap();
         let mut rows = prepared.run(&mut session).unwrap();
         let mut out = Vec::new();
@@ -428,7 +427,7 @@ mod tests {
         let catalog = catalog();
         for query in ["date_part('fortnight', d, 'days')", "date(d, 'hours')", "date(d, ms)"] {
             let query = std::format!("FROM t |> SELECT {query} AS y");
-            let error = compile(Env::current(), &REGISTRY, &catalog, query.as_bytes());
+            let error = compile(pipit_testing::env(), &REGISTRY, &catalog, query.as_bytes());
             assert_eq!(error.err().map(|e| e.code), Some(ErrorCode::InvalidArgument));
         }
     }

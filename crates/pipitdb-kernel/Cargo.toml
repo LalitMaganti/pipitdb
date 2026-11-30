@@ -15,8 +15,6 @@ name = "pipit_kernel"
 check-lines = []
 # `Prepared::explain`, and the names of steps it writes.
 explain = []
-# `Global::current`, each thread's `Global`, which needs `std`.
-std = []
 
 [lints]
 workspace = true
