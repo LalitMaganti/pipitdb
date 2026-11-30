@@ -21,5 +21,3 @@ pub mod lexer;
 pub mod parser;
 pub mod registry;
 pub mod stages;
-#[cfg(feature = "string-functions")]
-pub mod string_functions;

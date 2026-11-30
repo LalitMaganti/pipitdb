@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bench", "crates/csv", "crates/dates", "crates/diagnostics", "crates/file", "crates/fuzz", "crates/kernel", "crates/math", "crates/parquet", "crates/parquet-full", "crates/pipesql", "crates/pipitdb", "crates/regex"]
+members = ["crates/bench", "crates/csv", "crates/dates", "crates/diagnostics", "crates/file", "crates/fuzz", "crates/kernel", "crates/math", "crates/parquet", "crates/parquet-full", "crates/pipesql", "crates/pipitdb", "crates/regex", "crates/strings"]
 
 [workspace.package]
 version = "0.0.0"

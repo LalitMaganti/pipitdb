@@ -410,9 +410,11 @@ name = "pipitdb"
 version = "0.0.0"
 dependencies = [
  "pipitdb-kernel",
+ "pipitdb-math",
  "pipitdb-parquet",
  "pipitdb-parquet-full",
  "pipitdb-pipesql",
+ "pipitdb-strings",
 ]
 
 [[package]]
@@ -430,6 +432,7 @@ dependencies = [
  "pipitdb-parquet-full",
  "pipitdb-pipesql",
  "pipitdb-regex",
+ "pipitdb-strings",
 ]
 
 [[package]]
@@ -518,6 +521,14 @@ dependencies = [
  "pipitdb-pipesql",
  "regex",
  "regex-lite",
+]
+
+[[package]]
+name = "pipitdb-strings"
+version = "0.0.0"
+dependencies = [
+ "pipitdb-kernel",
+ "pipitdb-pipesql",
 ]
 
 [[package]]
