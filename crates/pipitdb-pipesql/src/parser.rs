@@ -3,8 +3,6 @@
 //! `Parser` is the cursor over tokens that every part of the grammar uses, and
 //! writes the tree.
 
-#![allow(unsafe_code)]
-
 use crate::ast::{Ast, DATA_MAX, Node, Nodes, Operator, Tag};
 use crate::error::{Error, ErrorCode, Span};
 use crate::keywords::same_word;

@@ -211,7 +211,7 @@ pub(crate) fn call_function(
     depth: usize,
 ) -> Result<Value, Error> {
     let name = compiler.child(node, 0).span();
-    let text = compiler.text(name).as_bytes();
+    let text = compiler.bytes(name);
     let Some(rule) = compiler.registry().function(text) else {
         // An aggregate can't be called here.
         if aggregate(text).is_some() {
@@ -306,7 +306,7 @@ fn integer(compiler: &Compiler<'_, '_>, node: Node, negative: bool) -> Result<i6
 fn double(compiler: &Compiler<'_, '_>, node: Node, negative: bool) -> Result<f64, Error> {
     let mut digits = 0_u64;
     let mut scale = None;
-    for &byte in compiler.text(node.span()).as_bytes() {
+    for &byte in compiler.bytes(node.span()) {
         if byte == b'.' {
             scale = Some(0_u32);
             continue;

@@ -2,8 +2,6 @@
 //! Each stage's rule compiles it, so a stage an extension adds compiles
 //! the same way.
 
-#![allow(unsafe_code)]
-
 use pipit_kernel::containers::{Array, SmallVec, SpillVec};
 use pipit_kernel::names::Name;
 use pipit_kernel::ops::Scan;
@@ -105,10 +103,8 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// The text of a name, such as a table's or a column's: ASCII, or UTF-8
     /// in double quotes or written as an item, as the parser checks.
     pub fn text(&self, span: Span) -> &'q str {
-        let start = span.start as usize;
-        let bytes = at!(self.source, start..start + span.len as usize);
-        // SAFETY: a name is ASCII or, quoted or written, checked UTF-8.
-        unsafe { core::str::from_utf8_unchecked(bytes) }
+        let Ok(text) = core::str::from_utf8(self.bytes(span)) else { failed!() };
+        text
     }
 
     /// The bytes of `span`, such as a string literal's, which can hold any.
@@ -179,12 +175,12 @@ impl<'q, 'c> Compiler<'q, 'c> {
     #[inline(never)]
     pub fn find_column(&self, name: Node) -> Result<Named, Error> {
         if name.tag() != Tag::Qualified {
-            return self.find_named(&self.scope, self.text(name.span()).as_bytes(), name.span());
+            return self.find_named(&self.scope, self.bytes(name.span()), name.span());
         }
         let (wanted, column) = (self.child(name, 0).span(), self.child(name, 1).span());
-        let mut found = at!(self.aliases, self.aliases_start..).iter().filter(|a| {
-            same_word(self.builder.names().get(a.name).as_bytes(), self.text(wanted).as_bytes())
-        });
+        let mut found = at!(self.aliases, self.aliases_start..)
+            .iter()
+            .filter(|a| same_word(self.builder.names().get(a.name).as_bytes(), self.bytes(wanted)));
         let Some(alias) = found.next() else {
             return Err(Error::new(ErrorCode::UnknownColumn, self.name_span(name)));
         };
@@ -192,7 +188,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
             return Err(Error::new(ErrorCode::AmbiguousColumn, self.name_span(name)));
         }
         let columns = at!(self.alias_columns, alias.start as usize..alias.end as usize);
-        self.find_named(columns, self.text(column).as_bytes(), self.name_span(name))
+        self.find_named(columns, self.bytes(column), self.name_span(name))
     }
 
     /// Where `name`, a `Name` or a `Qualified`, is written, from its alias
@@ -207,7 +203,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
 
     /// The one column of `columns` that `name` names, ignoring case.
     pub fn find_in(&self, columns: &[Named], name: Node) -> Result<Named, Error> {
-        self.find_named(columns, self.text(name.span()).as_bytes(), name.span())
+        self.find_named(columns, self.bytes(name.span()), name.span())
     }
 
     /// The one column of `columns` named `text`, ignoring case, for `span`.
@@ -266,11 +262,11 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// the one being compiled is: its place among them, and its `Query`.
     fn named_query(&self, span: Span) -> Option<(u32, Node)> {
         let named = self.named?;
-        let text = self.text(span).as_bytes();
+        let text = self.bytes(span);
         (0..self.named_visible).find_map(|at| {
             let named = self.child(named, at);
             let [query, name] = [0, 1].map(|i| self.child(named, i));
-            same_word(self.text(name.span()).as_bytes(), text).then_some((at, query))
+            same_word(self.bytes(name.span()), text).then_some((at, query))
         })
     }
 
@@ -1005,6 +1001,16 @@ mod tests {
         assert_eq!(kept(r#"FROM t |> SELECT a AS "null" |> WHERE "null" > 1"#), [2.0]);
         assert_eq!(kept(r#"FROM t |> AGGREGATE count(*) |> SELECT "count(*)""#), [2.0]);
         assert_eq!(error(r#"FROM t |> SELECT "a"#), (ErrorCode::UnterminatedString, 17));
+    }
+
+    /// An aggregate named as written takes its name from the query's text,
+    /// comments and all: the parser checks it's UTF-8, as `text` needs.
+    #[test]
+    fn fails_on_a_name_that_is_not_utf8() {
+        let catalog = catalog();
+        let query = b"FROM t |> AGGREGATE count(* -- \xff\n)";
+        let error = compile(pipit_testing::env(), &REGISTRY, &catalog, query).err().unwrap();
+        assert_eq!((error.code, error.span.start), (ErrorCode::ExpectedName, 20));
     }
 
     /// A column of an alias, named in DROP, RENAME and SET as in expressions.

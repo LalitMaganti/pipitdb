@@ -390,7 +390,7 @@ fn compile_drop(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Erro
     scope.extend_from_slice(&compiler.scope)?;
     for i in 0..list.child_count() {
         let name = listed_once(compiler, list, i, 0)?;
-        let text = compiler.text(compiler.name_span(name)).as_bytes();
+        let text = compiler.bytes(compiler.name_span(name));
         // A qualified name drops the one column it finds; a name alone,
         // every column of that name.
         let qualified =
@@ -478,7 +478,7 @@ fn listed_once(
         if item.tag() == Tag::Named { compiler.child(item, target) } else { item }
     };
     let listed = name(i);
-    let text = |node| compiler.text(compiler.name_span(node)).as_bytes();
+    let text = |node| compiler.bytes(compiler.name_span(node));
     if (0..i).any(|j| same_word(text(name(j)), text(listed))) {
         return Err(Error::new(ErrorCode::ListedTwice, compiler.name_span(listed)));
     }
@@ -588,8 +588,7 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
             return Err(unsupported);
         }
         let called = compiler.child(item, 0).span();
-        let text = compiler.text(called);
-        let Some((function_name, function)) = aggregate(text.as_bytes()) else {
+        let Some((function_name, function)) = aggregate(compiler.bytes(called)) else {
             return Err(Error::new(ErrorCode::UnknownFunction, called));
         };
         let mut argument = compiler.child(item, 1);
@@ -609,7 +608,9 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
         let name = match alias {
             // Named as written, but its function as the registry spells it.
             Some(alias) if alias.span().start == called.start => {
-                let call = at!(compiler.text(alias.span()), called.len as usize..);
+                let Some(call) = compiler.text(alias.span()).get(called.len as usize..) else {
+                    failed!()
+                };
                 compiler.builder.names_mut().add_parts(&[function_name, call])?
             }
             Some(alias) => compiler.add_name(alias.span())?,
