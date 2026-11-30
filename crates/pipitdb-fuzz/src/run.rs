@@ -3,8 +3,6 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use pipit_kernel::bytes::ByteSource;
-use pipit_kernel::env::Env;
 use pipitdb::{Database, Value};
 
 use crate::generate::Case;
@@ -78,11 +76,9 @@ fn parse(value: &str) -> Value {
 
 /// Runs the case's PipeSQL over its file.
 pub fn pipitdb(case: &Case) -> Result<Vec<Vec<Value>>, pipitdb::Error> {
-    let bytes = std::fs::read(&case.file).unwrap();
-    let file: &[u8] = &bytes;
-    let mut db = Database::new(Env::current());
-    db.add_parquet("t", &[&file as &dyn ByteSource]).expect("opens what DuckDB wrote");
-    Ok(db.query(&case.pipesql, 1 << 30)?.rows)
+    let mut db = Database::new();
+    db.add("t", &case.file).expect("opens what DuckDB wrote");
+    Ok(db.query(&case.pipesql)?.rows)
 }
 
 /// What a value is compared by: -0 is 0, and every NaN one NaN.
