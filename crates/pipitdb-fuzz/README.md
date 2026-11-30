@@ -43,5 +43,11 @@ with `cargo fuzz tmin`.
 `cargo test -p pipitdb-fuzz` runs 400 cases, if a Python with DuckDB is
 found.
 
+The `pending` target, and its test of 200 cases, checks pipitdb against
+itself: each case runs through a file whose reads pend, once per range and
+at random, and its rows must be a plain run's, in the same order. The
+target's first byte is the chance, out of 256, that any read pends.
+`PIPIT_PENDING_CASES` sets how many cases the test runs.
+
 An overflow is skipped: whether a query fails on one is unspecified, as
 evaluation is lazy.

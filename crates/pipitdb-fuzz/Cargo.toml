@@ -16,7 +16,8 @@ cargo-fuzz = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 libfuzzer-sys = { version = "0.4", optional = true }
 pipitdb-kernel = { path = "../pipitdb-kernel", features = ["check-lines"] }
-pipitdb = { path = "../pipitdb" }
+pipitdb = { path = "../pipitdb", features = ["poll"] }
+pipitdb-io = { path = "../pipitdb-io", features = ["pending"] }
 
 [features]
 # libFuzzer, for `cargo fuzz`, which needs a nightly toolchain.
@@ -25,6 +26,14 @@ libfuzzer = ["dep:libfuzzer-sys"]
 [[bin]]
 name = "differential"
 path = "fuzz_targets/differential.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "pending"
+path = "fuzz_targets/pending.rs"
 test = false
 doc = false
 bench = false

@@ -3,7 +3,8 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use pipitdb::{Database, Value};
+use pipit_io::pending::PendingSource;
+use pipitdb::{ByteSource, Database, Ready, Value};
 
 use crate::generate::Case;
 
@@ -81,6 +82,36 @@ pub fn pipitdb(case: &Case) -> Result<Vec<Vec<Value>>, pipitdb::Error> {
     Ok(db.query(&case.pipesql)?.rows)
 }
 
+/// As `pipitdb`, through a file whose reads pend, as `PendingSource::random`
+/// with `seed` and `chance`, fed each time they do.
+pub fn pipitdb_pending(
+    case: &Case,
+    seed: u64,
+    chance: u32,
+) -> Result<Vec<Vec<Value>>, pipitdb::Error> {
+    let source = PendingSource::random(&std::fs::read(&case.file).unwrap(), seed, chance);
+    let opened = source.clone();
+    let open = move |_: &str| Ok(vec![Box::new(opened.clone()) as Box<dyn ByteSource>]);
+    let mut db = Database::builder().source("pending", open).build();
+    let feed = || assert!(source.feed(), "pended with nothing to feed");
+    while let Ready::Later(_) = db.poll_add("t", "pending://t.parquet")? {
+        feed();
+    }
+    let mut statement = db.prepare(&case.pipesql)?;
+    let width = statement.column_names().len();
+    let mut rows = statement.query()?;
+    let mut out = Vec::new();
+    loop {
+        match rows.poll_next()? {
+            Ready::Now(Some(row)) => {
+                out.push((0..width).map(|c| row.get(c)).collect::<Result<_, _>>()?);
+            }
+            Ready::Now(None) => return Ok(out),
+            Ready::Later(_) => feed(),
+        }
+    }
+}
+
 /// What a value is compared by: -0 is 0, and every NaN one NaN.
 fn key(value: &Value) -> (u8, i64, u64, &[u8]) {
     match value {
@@ -90,6 +121,16 @@ fn key(value: &Value) -> (u8, i64, u64, &[u8]) {
         Value::Float64(v) => (2, 0, (v + 0.0).to_bits(), &[]),
         Value::String(s) => (3, 0, 0, s),
     }
+}
+
+/// Fails unless `ours` are `theirs`, in the same order.
+pub fn compare_in_order(ours: &[Vec<Value>], theirs: &[Vec<Value>]) {
+    let same = ours.len() == theirs.len()
+        && ours
+            .iter()
+            .zip(theirs)
+            .all(|(a, b)| a.len() == b.len() && a.iter().map(key).eq(b.iter().map(key)));
+    assert!(same, "rows differ:\n{ours:?}\n{theirs:?}");
 }
 
 /// Fails unless pipitdb's rows are DuckDB's, in any order.
