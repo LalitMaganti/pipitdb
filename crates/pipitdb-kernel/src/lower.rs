@@ -378,7 +378,10 @@ mod tests {
             = (bool, &'s [(u32, Forms)])
         where
             Self: 's;
-        type Loader = ();
+        type Loader<'s>
+            = ()
+        where
+            Self: 's;
 
         fn sorted_by(&self) -> &[&[(u32, bool)]] {
             self.0
@@ -741,7 +744,10 @@ mod tests {
             = (bool, &'s [(u32, Forms)])
         where
             Self: 's;
-        type Loader = ();
+        type Loader<'s>
+            = ()
+        where
+            Self: 's;
 
         fn column_count(&self) -> u32 {
             2
@@ -855,7 +861,10 @@ mod tests {
             = ()
         where
             Self: 's;
-        type Loader = ();
+        type Loader<'s>
+            = ()
+        where
+            Self: 's;
 
         fn column_count(&self) -> u32 {
             self.0
@@ -913,7 +922,10 @@ mod tests {
             = (u8, &'s [(u32, Forms)])
         where
             Self: 's;
-        type Loader = ();
+        type Loader<'s>
+            = ()
+        where
+            Self: 's;
 
         fn column_count(&self) -> u32 {
             3
@@ -1215,7 +1227,10 @@ mod tests {
             = u32
         where
             Self: 's;
-        type Loader = ();
+        type Loader<'s>
+            = ()
+        where
+            Self: 's;
 
         fn column_count(&self) -> u32 {
             1
@@ -1313,7 +1328,10 @@ mod tests {
             = ()
         where
             Self: 's;
-        type Loader = ();
+        type Loader<'s>
+            = ()
+        where
+            Self: 's;
 
         fn column_count(&self) -> u32 {
             1
