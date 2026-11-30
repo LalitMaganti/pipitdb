@@ -37,7 +37,7 @@ const TYPES: &[Ty] = &[Ty::Int, Ty::Double, Ty::Str];
 
 const INTS: &[i64] = &[0, 1, -1, 2, 7, 100, 4_294_967_296, i64::MAX, -i64::MAX];
 const DOUBLES: &[&str] = &["0.5", "2.0", "-0.25", "0.0"];
-const STRINGS: &[&str] = &["", "a", "A", "é", "k1", "日本"];
+const STRINGS: &[&str] = &["", "a", "A", "é", "É", " k1 ", "k1", "日本"];
 const PATTERNS: &[&str] = &["%", "", "_", "k%", "%1", "k_", "a", "%a%", "_本", "%é", "__"];
 
 /// Choices read from the fuzzer's bytes, all 0 once they run out.
@@ -176,7 +176,7 @@ impl Generator<'_, '_> {
     /// A value of `ty`: a column, a literal, `NULL`, or nested at most
     /// `depth` deep, a `CASE` or, for numbers, `+`, `-` or `*` of two values.
     fn value(&mut self, ty: Ty, depth: usize) -> E {
-        match (ty, self.choices.below(if depth == 0 { 5 } else { 7 })) {
+        match (ty, self.choices.below(if depth == 0 { 5 } else { 8 })) {
             (_, 0 | 1) if let Some(column) = self.column(ty) => column,
             (_, 4) => null(ty),
             (Ty::Int | Ty::Double, 6) => {
@@ -184,13 +184,54 @@ impl Generator<'_, '_> {
                 let op = *self.choices.pick(&["+", "-", "*"]);
                 e(format!("({} {op} {})", a.pipe, b.pipe), format!("({} {op} {})", a.duck, b.duck))
             }
-            (_, 5 | 6) => self.case(ty, depth - 1),
+            (Ty::Int | Ty::Str, 7) => self.call(ty, depth - 1),
+            (_, 5..) => self.case(ty, depth - 1),
             _ => {
                 let literal = self.literal(ty);
                 let negative = literal.pipe.starts_with('-');
                 if negative { e(format!("({})", literal.pipe), literal.duck) } else { literal }
             }
         }
+    }
+
+    /// A string function's call, of `ty`, of values nested at most `depth`
+    /// deep.
+    fn call(&mut self, ty: Ty, depth: usize) -> E {
+        let s = |g: &mut Self| g.value(Ty::Str, depth);
+        let a = s(self);
+        let (function, duck, arguments) = match (ty, self.choices.below(4)) {
+            (Ty::Int, 0) => ("length", "length", Vec::new()),
+            (Ty::Int, 1) => ("octet_length", "strlen", Vec::new()),
+            (Ty::Int, _) => ("instr", "instr", Vec::from([s(self)])),
+            (_, 0) => {
+                let function = *self.choices.pick(&["lower", "upper"]);
+                (function, function, Vec::new())
+            }
+            (_, 1) => {
+                // DuckDB fails on, or wraps, a start or length past 32 bits.
+                let small = |g: &mut Self| {
+                    let v = *g.choices.pick(&[-3, -1, 0, 1, 2, 5]);
+                    e(if v < 0 { format!("({v})") } else { v.to_string() }, v.to_string())
+                };
+                let mut arguments = Vec::from([small(self)]);
+                if self.choices.below(2) == 1 {
+                    arguments.push(small(self));
+                }
+                ("substr", "substr", arguments)
+            }
+            (_, 2) => {
+                let arguments =
+                    if self.choices.below(2) == 1 { Vec::from([s(self)]) } else { Vec::new() };
+                ("trim", "trim", arguments)
+            }
+            _ => ("replace", "replace", Vec::from([s(self), s(self)])),
+        };
+        let (mut pipe, mut sql) = (Vec::from([a.pipe]), Vec::from([a.duck]));
+        for argument in arguments {
+            pipe.push(argument.pipe);
+            sql.push(argument.duck);
+        }
+        e(format!("{function}({})", pipe.join(", ")), format!("{duck}({})", sql.join(", ")))
     }
 
     fn literal(&mut self, ty: Ty) -> E {
