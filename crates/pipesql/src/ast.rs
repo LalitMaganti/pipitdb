@@ -64,6 +64,44 @@ pub enum Tag {
     Qualified,
 }
 
+impl Tag {
+    /// The tag whose value is `value`, if any.
+    pub const fn from_u8(value: u8) -> Option<Tag> {
+        Some(match value {
+            0 => Tag::Name,
+            1 => Tag::Integer,
+            2 => Tag::Float,
+            3 => Tag::String,
+            4 => Tag::Star,
+            5 => Tag::Word,
+            6 => Tag::Unary,
+            7 => Tag::Binary,
+            8 => Tag::Call,
+            9 => Tag::Case,
+            10 => Tag::List,
+            11 => Tag::Named,
+            12 => Tag::SortKey,
+            13 => Tag::Stage,
+            14 => Tag::Query,
+            15 => Tag::With,
+            16 => Tag::Qualified,
+            _ => return None,
+        })
+    }
+}
+
+// `from_u8` gives each tag for its own value.
+const _: () = {
+    let mut value = 0;
+    while value <= u8::MAX as usize {
+        #[expect(clippy::cast_possible_truncation, reason = "at most `u8::MAX`")]
+        if let Some(found) = Tag::from_u8(value as u8) {
+            assert!(found as usize == value);
+        }
+        value += 1;
+    }
+};
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Operator {
@@ -108,6 +146,47 @@ pub enum Operator {
     /// `DISTINCT a`, as an aggregate's argument.
     Distinct,
 }
+
+impl Operator {
+    /// The operator whose value is `value`, if any.
+    pub const fn from_u8(value: u8) -> Option<Operator> {
+        Some(match value {
+            0 => Operator::Negate,
+            1 => Operator::Not,
+            2 => Operator::Or,
+            3 => Operator::And,
+            4 => Operator::Equal,
+            5 => Operator::NotEqual,
+            6 => Operator::Less,
+            7 => Operator::LessEqual,
+            8 => Operator::Greater,
+            9 => Operator::GreaterEqual,
+            10 => Operator::Add,
+            11 => Operator::Subtract,
+            12 => Operator::Multiply,
+            13 => Operator::Divide,
+            14 => Operator::Modulo,
+            15 => Operator::Like,
+            16 => Operator::IsNull,
+            17 => Operator::IsNotNull,
+            18 => Operator::In,
+            19 => Operator::Distinct,
+            _ => return None,
+        })
+    }
+}
+
+// `from_u8` gives each operator for its own value.
+const _: () = {
+    let mut value = 0;
+    while value <= u8::MAX as usize {
+        #[expect(clippy::cast_possible_truncation, reason = "at most `u8::MAX`")]
+        if let Some(found) = Operator::from_u8(value as u8) {
+            assert!(found as usize == value);
+        }
+        value += 1;
+    }
+};
 
 /// `data` is the operator for `Unary` and `Binary`, the child count for `Call`,
 /// and the span's length for leaves. `payload` is the first child's index, or
@@ -190,16 +269,14 @@ impl Node {
     }
 
     pub fn tag(self) -> Tag {
-        check!(self.tag <= Tag::Qualified as u8);
-        // SAFETY: `Tag` is a `u8` and the value is in range, checked above.
-        unsafe { core::mem::transmute::<u8, Tag>(self.tag) }
+        let Some(tag) = Tag::from_u8(self.tag) else { failed!() };
+        tag
     }
 
     pub fn operator(self) -> Operator {
         check!(matches!(self.tag(), Tag::Unary | Tag::Binary));
-        check!(self.data[0] <= Operator::Distinct as u8);
-        // SAFETY: `Operator` is a `u8` and the value is in range, checked above.
-        unsafe { core::mem::transmute::<u8, Operator>(self.data[0]) }
+        let Some(operator) = Operator::from_u8(self.data[0]) else { failed!() };
+        operator
     }
 
     pub fn is_leaf(self) -> bool {

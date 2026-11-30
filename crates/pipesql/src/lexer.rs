@@ -3,8 +3,6 @@
 //! Keywords come out as identifiers: the parser decides what they mean, so
 //! modules can add their own.
 
-#![allow(unsafe_code)]
-
 use crate::error::{Error, ErrorCode, Span};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,20 +33,54 @@ pub enum TokenKind {
     End,
 }
 
+impl TokenKind {
+    /// The kind whose value is `value`, if any.
+    pub const fn from_u8(value: u8) -> Option<TokenKind> {
+        Some(match value {
+            0 => TokenKind::Identifier,
+            1 => TokenKind::Integer,
+            2 => TokenKind::Float,
+            3 => TokenKind::String,
+            4 => TokenKind::Pipe,
+            5 => TokenKind::LeftParen,
+            6 => TokenKind::RightParen,
+            7 => TokenKind::Comma,
+            8 => TokenKind::Dot,
+            9 => TokenKind::Semicolon,
+            10 => TokenKind::Star,
+            11 => TokenKind::Plus,
+            12 => TokenKind::Minus,
+            13 => TokenKind::Slash,
+            14 => TokenKind::Percent,
+            15 => TokenKind::Equal,
+            16 => TokenKind::NotEqual,
+            17 => TokenKind::Less,
+            18 => TokenKind::LessEqual,
+            19 => TokenKind::Greater,
+            20 => TokenKind::GreaterEqual,
+            21 => TokenKind::Quoted,
+            22 => TokenKind::End,
+            _ => return None,
+        })
+    }
+}
+
+// `from_u8` gives each kind for its own value.
+const _: () = {
+    let mut value = 0;
+    while value <= u8::MAX as usize {
+        #[expect(clippy::cast_possible_truncation, reason = "at most `u8::MAX`")]
+        if let Some(found) = TokenKind::from_u8(value as u8) {
+            assert!(found as usize == value);
+        }
+        value += 1;
+    }
+};
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
-}
-
-impl TokenKind {
-    pub fn from_u8(value: u8) -> Option<TokenKind> {
-        if value > TokenKind::End as u8 {
-            return None;
-        }
-        // SAFETY: `TokenKind` is a `u8` with no gaps up to `End`, the last.
-        Some(unsafe { core::mem::transmute::<u8, TokenKind>(value) })
-    }
 }
 
 // Classes of bytes that aren't a token on their own.
@@ -156,8 +188,8 @@ impl<'a> Lexer<'a> {
         self.position += 1;
         let class = class(byte);
         if class < SPACE {
-            // SAFETY: classes below `SPACE` are `TokenKind`s.
-            let kind = unsafe { core::mem::transmute::<u8, TokenKind>(class) };
+            // Classes below `SPACE` are `TokenKind`s.
+            let Some(kind) = TokenKind::from_u8(class) else { failed!() };
             return Ok(self.token(kind, start));
         }
         let kind = match class {
