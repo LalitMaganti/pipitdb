@@ -294,14 +294,16 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "BATCH_ROWS_MAX")]
+    #[cfg_attr(debug_assertions, should_panic(expected = "BATCH_ROWS_MAX"))]
+    #[cfg_attr(not(debug_assertions), should_panic(expected = "check failed"))]
     fn checks_row_groups_fit_in_a_batch() {
         let columns = [int64s(0..2049)];
         let _ = Table::new(Env::current(), &[("a", DataType::Int64)], &[&columns]);
     }
 
     #[test]
-    #[should_panic(expected = "data_type")]
+    #[cfg_attr(debug_assertions, should_panic(expected = "data_type"))]
+    #[cfg_attr(not(debug_assertions), should_panic(expected = "check failed"))]
     fn checks_column_types() {
         let columns = [int64s(0..1)];
         let _ = Table::new(Env::current(), &[("a", DataType::Float64)], &[&columns]);
@@ -317,7 +319,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "column_count")]
+    #[cfg_attr(debug_assertions, should_panic(expected = "column_count"))]
+    #[cfg_attr(not(debug_assertions), should_panic(expected = "check failed"))]
     fn checks_columns_read_when_opened() {
         let table =
             Table::new(Env::current(), &[("a", DataType::Int64)], &[&[int64s(0..1)]]).unwrap();

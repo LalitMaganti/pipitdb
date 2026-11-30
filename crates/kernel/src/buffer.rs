@@ -302,7 +302,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "references")]
+    #[cfg_attr(debug_assertions, should_panic(expected = "references"))]
+    #[cfg_attr(not(debug_assertions), should_panic(expected = "check failed"))]
     fn writing_shared_bytes_panics() {
         let env = Env::current();
         let mut buffer = Buffer::allocate(env, 8).unwrap();
