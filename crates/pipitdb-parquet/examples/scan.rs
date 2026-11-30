@@ -14,6 +14,7 @@ use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::Scannable;
 use pipit_parquet::codecs::Codecs;
 use pipit_parquet::table::ParquetTable;
+use pipit_testing::ExpectReady;
 
 #[expect(clippy::cast_possible_truncation, reason = "floats are summed roughly")]
 fn main() -> Result<(), String> {
@@ -33,6 +34,7 @@ fn main() -> Result<(), String> {
         let (mut count, mut sum) = (0_u64, 0_i128);
         while table
             .next(&mut context, &mut state, &mut batch)
+            .expect_ready()
             .map_err(|e| format!("{}: {e:?}", table.column_name(column)))?
         {
             let mut values = batch.column(0).clone();

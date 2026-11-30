@@ -61,6 +61,7 @@ mod tests {
     use super::*;
     use crate::Uncompressed;
     use crate::table::ParquetTable;
+    use pipit_testing::ExpectReady;
 
     /// 5000 rows: `id` is the row, null every 7th from the 3rd, and `name`
     /// "name" and the row mod 13, null every 11th from the 2nd, compressed
@@ -75,7 +76,7 @@ mod tests {
         let mut state = table.open(&mut context, &[(0, Forms::FLAT), (1, Forms::FLAT)]).unwrap();
         let mut batch = RowBatch::new();
         let mut row = 0;
-        while table.next(&mut context, &mut state, &mut batch).unwrap() {
+        while table.next(&mut context, &mut state, &mut batch).expect_ready().unwrap() {
             let (mut ids, mut names) = (batch.column(0).clone(), batch.column(1).clone());
             ids.make_in(&mut context, Forms::FLAT).unwrap();
             names.make_in(&mut context, Forms::FLAT).unwrap();

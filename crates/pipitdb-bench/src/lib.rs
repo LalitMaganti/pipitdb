@@ -5,6 +5,7 @@ use pipit_kernel::column::{ColumnView, DataType};
 use pipit_kernel::containers::BitSlice;
 use pipit_kernel::context::Context;
 use pipit_kernel::env::Env;
+use pipit_kernel::ready;
 use pipit_kernel::row_batch::BATCH_ROWS_MAX;
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::session::{Prepared, Session};
@@ -92,7 +93,7 @@ impl Ready {
     pub fn run(&mut self) -> u64 {
         let Ok(mut out) = self.prepared.run(&mut self.session) else { return 0 };
         let mut rows = 0;
-        while let Ok(Some(batch)) = out.next() {
+        while let Ok(ready::Ready::Now(Some(batch))) = out.poll_next() {
             rows += u64::from(batch.selection().len());
         }
         rows
@@ -115,7 +116,7 @@ pub fn plan_and_run(catalog: &'static dyn Catalog, query: &str) -> u64 {
     let Ok(prepared) = session.prepare(query) else { return 0 };
     let Ok(mut out) = prepared.run(&mut session) else { return 0 };
     let mut rows = 0;
-    while let Ok(Some(batch)) = out.next() {
+    while let Ok(ready::Ready::Now(Some(batch))) = out.poll_next() {
         rows += u64::from(batch.selection().len());
     }
     rows

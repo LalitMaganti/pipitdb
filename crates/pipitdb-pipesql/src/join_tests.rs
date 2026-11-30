@@ -16,6 +16,7 @@ use pipit_kernel::row_batch::BATCH_ROWS_MAX;
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::session::Session;
 use pipit_kernel::table::Table;
+use pipit_testing::ExpectReady;
 
 use crate::compile::compile;
 use crate::registry::Registry;
@@ -109,7 +110,7 @@ fn run(tables: &Tables<'_>, query: &str) -> Vec<Vec<Option<i64>>> {
     let positions: Vec<u32> = prepared.columns().iter().map(|column| column.position).collect();
     let mut rows = Vec::new();
     let mut out = prepared.run(&mut session).unwrap();
-    while let Some(batch) = out.next().unwrap() {
+    while let Some(batch) = out.poll_next().expect_ready().unwrap() {
         let selection = batch.selection();
         for row in (0..selection.len()).map(|i| selection.kept().row(i)) {
             let value = |&position: &u32| {

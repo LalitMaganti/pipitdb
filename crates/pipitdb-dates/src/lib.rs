@@ -348,6 +348,7 @@ mod tests {
     use pipit_pipesql::stages::RELATIONAL;
 
     use super::*;
+    use pipit_testing::ExpectReady;
 
     static REGISTRY: Registry = Registry::new(&[RELATIONAL]).with_functions(&[DATE_FUNCTIONS]);
 
@@ -383,7 +384,7 @@ mod tests {
         let prepared = session.prepare(query).unwrap();
         let mut rows = prepared.run(&mut session).unwrap();
         let mut out = Vec::new();
-        while let Some(batch) = rows.next().unwrap() {
+        while let Some(batch) = rows.poll_next().expect_ready().unwrap() {
             let column = batch.column(prepared.columns()[0].position);
             for i in 0..batch.selection().len() {
                 let row = batch.selection().kept().row(i) as usize;

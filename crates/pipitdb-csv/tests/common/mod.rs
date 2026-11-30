@@ -10,6 +10,7 @@ use pipit_kernel::context::Context;
 use pipit_kernel::env::{Env, Memory};
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::Scannable;
+use pipit_testing::ExpectReady;
 
 /// What sniffing found: dialect, preamble, header, names and kinds.
 pub fn summary(table: &CsvTable) -> String {
@@ -43,7 +44,7 @@ pub fn read(bytes: &[u8], options: &Options, budget: usize) -> Result<(String, S
     let scanned = (|| {
         let mut state = table.open(&mut context, &columns)?;
         let mut batch = RowBatch::new();
-        while table.next(&mut context, &mut state, &mut batch)? {
+        while table.next(&mut context, &mut state, &mut batch).expect_ready()? {
             let selection = batch.selection();
             for i in 0..selection.len() {
                 let row = selection.kept().row(i);

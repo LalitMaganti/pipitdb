@@ -6,6 +6,7 @@
 
 use pipit_kernel::allocator::Heap;
 use pipit_kernel::env::{Env, Memory, OwnedEnv};
+use pipit_kernel::ready::Ready;
 
 /// This thread's `Env`, made the first time it's asked for, and freed when
 /// the thread exits unless something allocated from it is still held.
@@ -40,6 +41,21 @@ impl Drop for ThreadEnv {
     fn drop(&mut self) {
         if let Some(env) = self.0.take() {
             env.release();
+        }
+    }
+}
+
+/// What a test calls on a step's result that mustn't pend: its value, or
+/// its error.
+pub trait ExpectReady<T, E> {
+    fn expect_ready(self) -> Result<T, E>;
+}
+
+impl<T, E> ExpectReady<T, E> for Result<Ready<T>, E> {
+    fn expect_ready(self) -> Result<T, E> {
+        match self? {
+            Ready::Now(value) => Ok(value),
+            Ready::Later(_) => panic!("pended"),
         }
     }
 }

@@ -15,6 +15,10 @@ name = "pipit_kernel"
 check-lines = []
 # `Prepared::explain`, and the names of steps it writes.
 explain = []
+# Steps that can wait on I/O the host does, pending until it's done.
+# Without it nothing pends, and the code that goes on after a pend isn't
+# built.
+wait = []
 
 [lints]
 workspace = true

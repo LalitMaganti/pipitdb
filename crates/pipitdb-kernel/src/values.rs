@@ -5,6 +5,7 @@ use crate::column::{ColumnView, DataType};
 use crate::containers::SmallVec;
 use crate::context::Context;
 use crate::error::Error;
+use crate::ready::Ready;
 use crate::row_batch::RowBatch;
 use crate::step::Source;
 
@@ -27,9 +28,9 @@ impl Source for Values {
         context: &mut Context,
         done: &mut bool,
         batch: &mut RowBatch,
-    ) -> Result<bool, Error> {
+    ) -> Result<Ready<bool>, Error> {
         if core::mem::replace(done, true) {
-            return Ok(false);
+            return Ok(Ready::Now(false));
         }
         batch.reset(1);
         for &value in self.values.iter() {
@@ -38,6 +39,6 @@ impl Source for Values {
             let column = ColumnView::new(context, DataType::Int64, values, None)?;
             batch.push_column(context.env(), column)?;
         }
-        Ok(true)
+        Ok(Ready::Now(true))
     }
 }

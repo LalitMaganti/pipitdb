@@ -212,6 +212,20 @@ impl<T> Box<T> {
         Ok(Box { value: value_ptr, env: NonNull::from(env) })
     }
 
+    /// The value, moved out, its memory freed.
+    pub fn into_inner(self) -> T {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: the value is read once, then its memory freed, which
+        // `ManuallyDrop` keeps `drop` from doing again.
+        unsafe {
+            let value = this.value.read();
+            if size_of::<T>() != 0 {
+                free_bytes(this.env.as_ref(), this.value.cast(), size_of::<T>());
+            }
+            value
+        }
+    }
+
     /// Forgets the value's type, keeping what's needed to drop it.
     pub fn erase(self) -> ErasedBox {
         let this = ManuallyDrop::new(self);

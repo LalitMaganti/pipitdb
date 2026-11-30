@@ -422,6 +422,7 @@ mod tests {
     use super::*;
     use pipit_kernel::function::validity_of;
     use pipit_kernel::function::{DynFunction, Function};
+    use pipit_testing::ExpectReady;
 
     use crate::choices::CHOICES;
     use crate::error::ErrorCode;
@@ -589,7 +590,7 @@ mod tests {
         let mut rows = prepared.run(&mut session).unwrap();
         let mut columns: StdVec<_> =
             prepared.columns().iter().map(|&c| (prepared.name(c).into(), StdVec::new())).collect();
-        while let Some(batch) = rows.next().unwrap() {
+        while let Some(batch) = rows.poll_next().expect_ready().unwrap() {
             let rows: StdVec<usize> = match batch.selection().kept() {
                 Kept::Prefix => (0..batch.selection().len() as usize).collect(),
                 Kept::None => StdVec::new(),
@@ -633,7 +634,7 @@ mod tests {
             (Session::new(pipit_testing::env()), Session::new(pipit_testing::env()));
         let prepared = prepare(&first, &catalog, b"FROM t");
         assert_eq!(prepared.run(&mut second).err(), Some(pipit_kernel::error::Error::WrongSession));
-        assert!(prepared.run(&mut first).unwrap().next().unwrap().is_some());
+        assert!(prepared.run(&mut first).unwrap().poll_next().expect_ready().unwrap().is_some());
     }
 
     #[test]
@@ -1119,7 +1120,7 @@ mod tests {
             let catalog = catalog();
             let mut session = Session::new(pipit_testing::env());
             let prepared = prepare(&session, &catalog, query.as_bytes());
-            prepared.run(&mut session).unwrap().next().err()
+            prepared.run(&mut session).unwrap().poll_next().err()
         };
         let overflow = Some(pipit_kernel::error::Error::Overflow);
         assert_eq!(fails("FROM t |> SELECT -(-9223372036854775808) AS x"), overflow);
@@ -1380,7 +1381,7 @@ mod tests {
         let mut session = Session::new(pipit_testing::env());
         let prepared = prepare(&session, &catalog, query.as_bytes());
         let mut rows = prepared.run(&mut session).unwrap();
-        let batch = rows.next().unwrap().unwrap();
+        let batch = rows.poll_next().expect_ready().unwrap().unwrap();
         let values = batch.column(prepared.columns()[0].position).int64s().to_vec();
         (batch.column_count(), values)
     }

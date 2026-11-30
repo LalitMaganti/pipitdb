@@ -13,6 +13,11 @@
 //! source and the transforms after it; each other is an operator and the
 //! transforms after it. A segment's transforms run in place on the batches its
 //! head makes, and each segment's batches are the next operator's input.
+//!
+//! A run whose step pends, waiting on I/O the host does, pends too, and goes
+//! on where it stopped on its next call: a transform with the batch it
+//! pended on, and a sink's build with the run that was building it. What it
+//! keeps to go on is `Waited`, so a build without `wait` keeps nothing.
 
 #![allow(unsafe_code)]
 
@@ -24,19 +29,18 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::allocator::AllocError;
 use crate::buffer::BUFFER_ALIGNMENT_BYTES;
-#[cfg(test)]
-use crate::containers::Box;
-use crate::containers::{Array, SmallVec};
-use crate::context::Context;
+use crate::containers::{Array, Box, SmallVec};
+use crate::context::{Built, Context};
 use crate::env::Env;
 #[cfg(test)]
 use crate::erase::{drop_state, write_state};
 use crate::erase::{state_of, value_of};
 use crate::error::Error;
 use crate::plan::PLAN_NODES_MAX;
+use crate::ready::{Ready, Wait, Waited, keep, kept};
 use crate::row_batch::RowBatch;
 use crate::statement::Statement;
-use crate::step::{Breaker, DynSink, DynSource, Progress, Sink, Source, Step};
+use crate::step::{Breaker, DynSink, DynSource, OwnedState, Progress, Sink, Source, Step};
 #[cfg(test)]
 use crate::step::{ErasedBatch, Name, SourceNext, StepFunctions};
 
@@ -226,14 +230,14 @@ pub(crate) fn with_built<T: Sink, R>(
     context: &mut Context,
     id: SinkId<T>,
     f: impl FnOnce(&mut Context, &T, &mut T::State) -> R,
-) -> Result<R, Error> {
-    let (sink, state) = built_in(context, id.index, id.list)?;
+) -> Result<Ready<R>, Error> {
+    let (sink, state) = now!(built_in(context, id.index, id.list));
     // SAFETY: sink `id` is a `T`, as only `Lowering::add_sink` makes ids,
     // so its state is a `T::State`. The plan holds the sink while the run
     // lasts. The state is in memory of its own, apart from the context's,
     // and the one step that reads it isn't running `f` already.
     let (sink, state) = unsafe { (sink.cast::<T>().as_ref(), state.cast::<T::State>().as_mut()) };
-    Ok(f(context, sink, state))
+    Ok(Ready::Now(f(context, sink, state)))
 }
 
 /// The source of a pipeline after a breaker, which serves what the breaker
@@ -266,46 +270,85 @@ impl Source for Served {
         context: &mut Context,
         done: &mut bool,
         batch: &mut RowBatch,
-    ) -> Result<bool, Error> {
+    ) -> Result<Ready<bool>, Error> {
         if *done {
-            return Ok(false);
+            return Ok(Ready::Now(false));
         }
         batch.reset(0);
-        let (breaker, state) = built_in(context, self.index, self.list)?;
+        let (breaker, state) = now!(built_in(context, self.index, self.list));
         // SAFETY: `served` made this source for its breaker, of its type,
         // which `built_in` checked is the run's.
         let more = unsafe { (self.serve)(breaker, context, state, batch)? };
         *done = !more;
-        Ok(true)
+        Ok(Ready::Now(true))
     }
 }
 
+/// A sink's pipeline's run, part way, the batch it last made, and the local
+/// state it consumes into.
+pub(crate) struct Building<'p> {
+    run: Run<'p>,
+    batch: RowBatch<'p>,
+    local: OwnedState,
+}
+
+/// Keeps `building`, sink `id`'s run, which pended, until the sink is next
+/// asked for.
+#[cold]
+#[inline(never)]
+fn keep_building<'a>(
+    context: &mut Context<'a>,
+    id: u32,
+    wait: Wait,
+    building: Building<'a>,
+) -> Result<Ready<NonNull<u8>>, Error> {
+    if let Some(building) = keep(wait, Box::new(context.env(), building)?) {
+        context.keep_built(id, Built::Building(building))?;
+    }
+    Ok(Ready::Later(wait))
+}
+
+/// A sink, and its state.
+type SinkAndState = (NonNull<()>, NonNull<u8>);
+
 /// Sink `index` of list `list`, which must be the run's, and its state,
 /// finalized, as `built` gives it.
-fn built_in(
-    context: &mut Context,
-    index: u32,
-    list: u32,
-) -> Result<(NonNull<()>, NonNull<u8>), Error> {
+fn built_in(context: &mut Context, index: u32, list: u32) -> Result<Ready<SinkAndState>, Error> {
     check!(list == context.sinks_list());
-    let state = built(context, index)?;
-    Ok((context.sink_pipeline(index).sink.step(), state))
+    let state = now!(built(context, index));
+    Ok(Ready::Now((context.sink_pipeline(index).sink.step(), state)))
 }
 
 /// Sink `id`'s state, finalized: built by running its pipeline to its end
 /// the first time the run asks for it. The run keeps it until it ends, so
 /// it outlives the states of the steps that read it.
-pub(crate) fn built(context: &mut Context, id: u32) -> Result<NonNull<u8>, Error> {
+pub(crate) fn built(context: &mut Context, id: u32) -> Result<Ready<NonNull<u8>>, Error> {
     if let Some(state) = context.built(id) {
-        return Ok(state);
+        return Ok(Ready::Now(state));
     }
     let SinkPipeline { pipeline, sink } = context.sink_pipeline(id);
-    // One run, consuming into one local state, which it combines.
-    let local = sink.new_local(context)?;
+    // One run, consuming into one local state, which it combines. A run that
+    // pends is kept, to go on with when the sink is next asked for.
+    let local;
     {
-        let mut run = Run::new(pipeline, context, None)?;
-        let mut batch = RowBatch::new();
-        while run.next(context, &mut batch)? {
+        let (mut run, mut batch);
+        if let Some(building) = context.take_building(id) {
+            Building { run, batch, local } = building.into_inner();
+        } else {
+            local = sink.new_local(context)?;
+            run = Run::new(pipeline, context, None)?;
+            batch = RowBatch::new();
+        }
+        loop {
+            let more = match run.next(context, &mut batch)? {
+                Ready::Now(more) => more,
+                Ready::Later(wait) => {
+                    return keep_building(context, id, wait, Building { run, batch, local });
+                }
+            };
+            if !more {
+                break;
+            }
             // SAFETY: `local` is the sink's.
             unsafe { sink.consume(context, &local, &batch)? };
         }
@@ -318,8 +361,8 @@ pub(crate) fn built(context: &mut Context, id: u32) -> Result<NonNull<u8>, Error
         sink.finalize(context, &state)?;
     }
     let built = state.as_ptr();
-    context.keep_built(id, state)?;
-    Ok(built)
+    context.keep_built(id, Built::Done(state))?;
+    Ok(Ready::Now(built))
 }
 
 #[cfg(any(test, feature = "explain"))]
@@ -411,6 +454,8 @@ enum Made {
     Nothing,
     /// No more batches.
     End,
+    /// Nothing yet: a step waits on I/O the host does.
+    Later(Wait),
 }
 
 pub struct Execution<'p> {
@@ -434,6 +479,9 @@ struct Run<'p> {
     /// Why a step failed, if one has. Its segment then reports that it
     /// ended, so the loop pays for failures only where segments end.
     failed: Cell<Option<Error>>,
+    /// Where a transform pended, as its segment and step: the next call goes
+    /// on from there, with the batch the segment held.
+    resume: Cell<Option<Waited<(usize, usize)>>>,
     /// Frees `memory`, unless it's lent.
     _memory: Option<Array<u8>>,
 }
@@ -479,7 +527,7 @@ unsafe fn next_of_run(
     context: &mut Context,
     state: NonNull<u8>,
     batch: ErasedBatch,
-) -> Result<bool, Error> {
+) -> Result<Ready<bool>, Error> {
     // SAFETY: `state` holds a run made by `new_run`, and `batch` is the
     // caller's, erased as the run's is.
     unsafe { state_of::<Run>(state).next(context, batch.cast().as_mut()) }
@@ -488,15 +536,15 @@ unsafe fn next_of_run(
 impl<'p> Execution<'p> {
     #[cfg(test)]
     /// As `Run::next`.
-    pub fn next(&mut self, output: &mut RowBatch<'p>) -> Result<bool, Error> {
+    pub fn next(&mut self, output: &mut RowBatch<'p>) -> Result<Ready<bool>, Error> {
         self.run.next(&mut self.context, output)
     }
 
     /// The next batch, in the execution's own output batch, lent until the
     /// next call, or `None` once there are no more.
-    pub(crate) fn next_batch(&mut self) -> Result<Option<&RowBatch<'p>>, Error> {
-        let more = self.run.next(&mut self.context, &mut self.output)?;
-        Ok(more.then_some(&self.output))
+    pub(crate) fn next_batch(&mut self) -> Result<Ready<Option<&RowBatch<'p>>>, Error> {
+        let more = now!(self.run.next(&mut self.context, &mut self.output));
+        Ok(Ready::Now(more.then_some(&self.output)))
     }
 
     /// The batch `next_batch` last filled.
@@ -530,9 +578,10 @@ impl<'p> Run<'p> {
             let owned = unsafe { Array::<u8>::uninit(context.env(), layout.size())? };
             (owned.as_non_null(), Some(owned))
         };
-        let failed = Cell::new(None);
+        let (failed, resume) = (Cell::new(None), Cell::new(None));
         let (source_state, made) = (0, 0);
-        let mut run = Run { pipeline, memory, slots, source_state, made, failed, _memory: owned };
+        let mut run =
+            Run { pipeline, memory, slots, source_state, made, failed, resume, _memory: owned };
         let mut failed = None;
         // SAFETY: the memory was allocated with this layout, so it has room
         // for each state at its offset, and for the slots.
@@ -583,23 +632,32 @@ impl<'p> Run<'p> {
 
     /// Fills `output` with the next batch, or returns false when there are
     /// none left. Fails if a step does, such as if it can't allocate what it
-    /// needs; the run can't go on after that, so later calls fail too.
+    /// needs; the run can't go on after that, so later calls fail too. Pends
+    /// if a step does, and the next call goes on where it stopped.
     ///
     /// Starting from the last segment, it moves to the one before when a
     /// segment's operator needs input, and to the one after when a segment
     /// makes a batch or ends.
-    fn next(&mut self, context: &mut Context, output: &mut RowBatch<'p>) -> Result<bool, Error> {
+    fn next(
+        &mut self,
+        context: &mut Context,
+        output: &mut RowBatch<'p>,
+    ) -> Result<Ready<bool>, Error> {
         if let Some(error) = self.failed.get() {
             return Err(error);
         }
         let last = self.pipeline.segment_count - 1;
         let mut k = self.ready(last);
+        if let Some(resume) = self.resume.get() {
+            k = kept(resume).0;
+        }
         loop {
             match self.make(context, k, output) {
                 Made::Nothing => k = self.ready(k),
-                Made::Batch if k == last => return Ok(true),
+                Made::Batch if k == last => return Ok(Ready::Now(true)),
                 Made::End if let Some(error) = self.failed.get() => return Err(error),
-                Made::End if k == last => return Ok(false),
+                Made::End if k == last => return Ok(Ready::Now(false)),
+                Made::Later(wait) => return Ok(Ready::Later(wait)),
                 made => {
                     k += 1;
                     let status = if made == Made::Batch { Status::Ready } else { Status::Ended };
@@ -632,8 +690,9 @@ impl<'p> Run<'p> {
         unsafe { (*self.segment(k)).status == Status::Waiting }
     }
 
-    /// Runs segment `k` once. Its batch goes to the next operator's input, or
-    /// to `output` if it is the last segment.
+    /// Runs segment `k` once, or, if one of its transforms pended, from that
+    /// transform on the batch it held. Its batch goes to the next operator's
+    /// input, or to `output` if it is the last segment.
     fn make(&self, context: &mut Context, k: usize, output: &mut RowBatch<'p>) -> Made {
         // SAFETY: the segments were written by `Run::new`.
         let segment = unsafe { &mut *self.segment(k) };
@@ -644,15 +703,14 @@ impl<'p> Run<'p> {
             // SAFETY: the next operator's slot, which nothing else borrows.
             unsafe { &mut (*self.slot(end)).input }
         };
-        let (made, first) = if k == 0 {
-            (self.read_source(context, batch), 0)
-        } else {
-            (self.execute(context, segment, batch), segment.head + 1)
+        let (made, mut i) = match self.resume.take() {
+            Some(resume) => (Made::Batch, kept(resume).1),
+            None if k == 0 => (self.read_source(context, batch), 0),
+            None => (self.execute(context, segment, batch), segment.head + 1),
         };
         if made != Made::Batch {
             return made;
         }
-        let mut i = first;
         // No step gets a batch with no rows: it would do nothing with it, or
         // load values no one reads, and one served empty may have no columns.
         while !batch.selection().is_empty() {
@@ -663,8 +721,10 @@ impl<'p> Run<'p> {
                 failed!();
             };
             // SAFETY: the transform's state was made by `Run::new`.
-            if let Err(error) = unsafe { transform.process(context, self.state(Some(i)), batch) } {
-                return self.fail(error);
+            match unsafe { transform.process(context, self.state(Some(i)), batch) } {
+                Ok(Ready::Now(())) => {}
+                Err(error) => return self.fail(error),
+                Ok(Ready::Later(wait)) => return self.pend(k, i, wait),
             }
             i += 1;
         }
@@ -675,9 +735,10 @@ impl<'p> Run<'p> {
         // Not reset here: the source resets it as it fills it.
         // SAFETY: the source's state was made by `Run::new`.
         match unsafe { self.pipeline.source.next(context, self.state(None), batch) } {
-            Ok(true) => Made::Batch,
-            Ok(false) => Self::end(batch),
+            Ok(Ready::Now(true)) => Made::Batch,
+            Ok(Ready::Now(false)) => Self::end(batch),
             Err(error) => self.fail(error),
+            Ok(Ready::Later(wait)) => Made::Later(wait),
         }
     }
 
@@ -694,6 +755,14 @@ impl<'p> Run<'p> {
     fn fail(&self, error: Error) -> Made {
         self.failed.set(Some(error));
         Made::End
+    }
+
+    /// Records that segment `k`'s step `i`, a transform, pended, to go on
+    /// from there.
+    #[cold]
+    fn pend(&self, k: usize, i: usize, wait: Wait) -> Made {
+        self.resume.set(keep(wait, (k, i)));
+        Made::Later(wait)
     }
 
     /// Runs the operator heading `segment` once.
@@ -726,8 +795,9 @@ impl<'p> Run<'p> {
             }
         };
         let progress = match progress {
-            Ok(progress) => progress,
+            Ok(Ready::Now(progress)) => progress,
             Err(error) => return self.fail(error),
+            Ok(Ready::Later(wait)) => return Made::Later(wait),
         };
         segment.status = *at!(at!(NEXT, progress as usize), segment.status as usize);
         // As in Perfetto, the steps after an operator see only batches with rows.
@@ -783,6 +853,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::allocator::Heap;
+    use crate::step::ExpectReady;
 
     /// How `plan` runs, as it explains it.
     fn explained(plan: &Pipeline<'_>) -> alloc::string::String {
@@ -834,16 +905,21 @@ pub(crate) mod tests {
             Ok(0)
         }
 
-        fn next(&self, _: &mut Context, i: &mut i64, batch: &mut RowBatch) -> Result<bool, Error> {
+        fn next(
+            &self,
+            _: &mut Context,
+            i: &mut i64,
+            batch: &mut RowBatch,
+        ) -> Result<Ready<bool>, Error> {
             if *i == self.batches {
-                return Ok(false);
+                return Ok(Ready::Now(false));
             }
             batch.reset(2);
             let first = *i * 2;
             assert!(batch.push_column(Env::current(), int64s(&[first, first + 1])).is_ok());
             assert!(batch.push_column(Env::current(), int64s(&[-first, -first - 1])).is_ok());
             *i += 1;
-            Ok(true)
+            Ok(Ready::Now(true))
         }
     }
 
@@ -857,14 +933,19 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn process(&self, _: &mut Context, (): &mut (), batch: &mut RowBatch) -> Result<(), Error> {
+        fn process(
+            &self,
+            _: &mut Context,
+            (): &mut (),
+            batch: &mut RowBatch,
+        ) -> Result<Ready<()>, Error> {
             let count = batch.column_count();
             let reversed: Vec<ColumnView> =
                 (0..count).rev().map(|i| batch.column(i).clone()).collect();
             for (i, column) in (0..).zip(reversed) {
                 batch.set_column(i, column);
             }
-            Ok(())
+            Ok(Ready::Now(()))
         }
     }
 
@@ -887,11 +968,11 @@ pub(crate) mod tests {
             _: &mut Context,
             (position, _): &mut (i64, Rc<()>),
             batch: &mut RowBatch,
-        ) -> Result<(), Error> {
+        ) -> Result<Ready<()>, Error> {
             let column = int64s(&alloc::vec![*position; batch.row_count() as usize]);
             assert!(batch.push_column(Env::current(), column).is_ok());
             *position += 1;
-            Ok(())
+            Ok(Ready::Now(()))
         }
     }
 
@@ -911,12 +992,12 @@ pub(crate) mod tests {
             _: &mut Context,
             odd: &mut bool,
             batch: &mut RowBatch,
-        ) -> Result<(), Error> {
+        ) -> Result<Ready<()>, Error> {
             if *odd {
                 batch.reset(0);
             }
             *odd = !*odd;
-            Ok(())
+            Ok(Ready::Now(()))
         }
     }
 
@@ -931,10 +1012,15 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn process(&self, _: &mut Context, (): &mut (), batch: &mut RowBatch) -> Result<(), Error> {
+        fn process(
+            &self,
+            _: &mut Context,
+            (): &mut (),
+            batch: &mut RowBatch,
+        ) -> Result<Ready<()>, Error> {
             let column = batch.column(0).clone();
             batch.selection_mut().retain(|row| column.int64s()[row as usize] % 2 == 0);
-            Ok(())
+            Ok(Ready::Now(()))
         }
     }
 
@@ -949,9 +1035,14 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn process(&self, _: &mut Context, (): &mut (), batch: &mut RowBatch) -> Result<(), Error> {
+        fn process(
+            &self,
+            _: &mut Context,
+            (): &mut (),
+            batch: &mut RowBatch,
+        ) -> Result<Ready<()>, Error> {
             batch.selection_mut().retain(|_| false);
-            Ok(())
+            Ok(Ready::Now(()))
         }
     }
 
@@ -973,10 +1064,10 @@ pub(crate) mod tests {
             _: &mut Context,
             made: &mut bool,
             batch: &mut RowBatch,
-        ) -> Result<bool, Error> {
+        ) -> Result<Ready<bool>, Error> {
             let env = Env::current();
             if *made {
-                return Ok(false);
+                return Ok(Ready::Now(false));
             }
             *made = true;
             batch.reset(1);
@@ -985,7 +1076,7 @@ pub(crate) mod tests {
                 ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, None)
                     .unwrap();
             assert!(batch.push_column(env, column).is_ok());
-            Ok(true)
+            Ok(Ready::Now(true))
         }
     }
 
@@ -1010,8 +1101,8 @@ pub(crate) mod tests {
             (): &mut (),
             _: &RowBatch,
             _: &mut RowBatch,
-        ) -> Result<Progress, Error> {
-            Ok(Progress::NeedInput)
+        ) -> Result<Ready<Progress>, Error> {
+            Ok(Ready::Now(Progress::NeedInput))
         }
 
         fn finish(
@@ -1019,9 +1110,9 @@ pub(crate) mod tests {
             _: &mut Context,
             (): &mut (),
             _: &mut RowBatch,
-        ) -> Result<Progress, Error> {
+        ) -> Result<Ready<Progress>, Error> {
             assert_eq!(self.live.used(), self.empty);
-            Ok(Progress::NeedInput)
+            Ok(Ready::Now(Progress::NeedInput))
         }
     }
 
@@ -1042,7 +1133,7 @@ pub(crate) mod tests {
             row: &mut u32,
             input: &RowBatch,
             output: &mut RowBatch,
-        ) -> Result<Progress, Error> {
+        ) -> Result<Ready<Progress>, Error> {
             output.reset(1);
             for column in 0..input.column_count() {
                 assert!(
@@ -1051,10 +1142,10 @@ pub(crate) mod tests {
             }
             *row += 1;
             if *row < input.row_count() {
-                return Ok(Progress::MoreOutput);
+                return Ok(Ready::Now(Progress::MoreOutput));
             }
             *row = 0;
-            Ok(Progress::NeedInput)
+            Ok(Ready::Now(Progress::NeedInput))
         }
 
         fn finish(
@@ -1062,8 +1153,8 @@ pub(crate) mod tests {
             _: &mut Context,
             _: &mut u32,
             _: &mut RowBatch,
-        ) -> Result<Progress, Error> {
-            Ok(Progress::NeedInput)
+        ) -> Result<Ready<Progress>, Error> {
+            Ok(Ready::Now(Progress::NeedInput))
         }
     }
 
@@ -1085,9 +1176,9 @@ pub(crate) mod tests {
             sum: &mut i64,
             input: &RowBatch,
             _: &mut RowBatch,
-        ) -> Result<Progress, Error> {
+        ) -> Result<Ready<Progress>, Error> {
             *sum += input.column(0).int64s().iter().sum::<i64>();
-            Ok(Progress::NeedInput)
+            Ok(Ready::Now(Progress::NeedInput))
         }
 
         fn finish(
@@ -1095,10 +1186,10 @@ pub(crate) mod tests {
             _: &mut Context,
             sum: &mut i64,
             output: &mut RowBatch,
-        ) -> Result<Progress, Error> {
+        ) -> Result<Ready<Progress>, Error> {
             output.reset(1);
             assert!(output.push_column(Env::current(), int64s(&[*sum])).is_ok());
-            Ok(Progress::NeedInput)
+            Ok(Ready::Now(Progress::NeedInput))
         }
     }
 
@@ -1124,10 +1215,10 @@ pub(crate) mod tests {
             _: &mut Context,
             number: &mut Self::State,
             batch: &mut RowBatch,
-        ) -> Result<(), Error> {
+        ) -> Result<Ready<()>, Error> {
             let column = int64s(&alloc::vec![**number; batch.row_count() as usize]);
             assert!(batch.push_column(Env::current(), column).is_ok());
-            Ok(())
+            Ok(Ready::Now(()))
         }
     }
 
@@ -1191,12 +1282,17 @@ pub(crate) mod tests {
             Ok(false)
         }
 
-        fn process(&self, _: &mut Context, seen: &mut bool, _: &mut RowBatch) -> Result<(), Error> {
+        fn process(
+            &self,
+            _: &mut Context,
+            seen: &mut bool,
+            _: &mut RowBatch,
+        ) -> Result<Ready<()>, Error> {
             if *seen {
                 return Err(Error::Corrupt);
             }
             *seen = true;
-            Ok(())
+            Ok(Ready::Now(()))
         }
     }
 
@@ -1254,12 +1350,12 @@ pub(crate) mod tests {
             (): &mut (),
             input: &RowBatch,
             output: &mut RowBatch,
-        ) -> Result<Progress, Error> {
-            let total = with_built(context, self.total, |_, _, total| *total)?;
+        ) -> Result<Ready<Progress>, Error> {
+            let total = now!(with_built(context, self.total, |_, _, total| *total));
             output.copy_from(context.env(), input)?;
             let column = int64s(&alloc::vec![total; input.row_count() as usize]);
             assert!(output.push_column(context.env(), column).is_ok());
-            Ok(Progress::NeedInput)
+            Ok(Ready::Now(Progress::NeedInput))
         }
 
         fn finish(
@@ -1267,8 +1363,8 @@ pub(crate) mod tests {
             _: &mut Context,
             (): &mut (),
             _: &mut RowBatch,
-        ) -> Result<Progress, Error> {
-            Ok(Progress::NeedInput)
+        ) -> Result<Ready<Progress>, Error> {
+            Ok(Ready::Now(Progress::NeedInput))
         }
     }
 
@@ -1276,7 +1372,7 @@ pub(crate) mod tests {
     fn batches(execution: &mut Execution) -> Vec<Vec<Vec<i64>>> {
         let mut batch = RowBatch::new();
         let mut batches = Vec::new();
-        while execution.next(&mut batch).unwrap() {
+        while execution.next(&mut batch).expect_ready().unwrap() {
             let rows = (0..batch.row_count() as usize).map(|row| {
                 (0..batch.column_count()).map(|i| batch.column(i).int64s()[row]).collect()
             });
@@ -1427,7 +1523,7 @@ pub(crate) mod tests {
         let mut execution = even.start(query, None).unwrap();
         let mut batch = RowBatch::new();
         let mut kept = alloc::vec::Vec::new();
-        while execution.next(&mut batch).unwrap() {
+        while execution.next(&mut batch).expect_ready().unwrap() {
             let Kept::Select(rows) = batch.selection().kept() else { panic!("not narrowed") };
             kept.extend(rows.iter().map(|&row| batch.column(0).int64s()[row as usize]));
         }
@@ -1436,11 +1532,14 @@ pub(crate) mod tests {
 
         let none = pipeline(Numbers { batches: 3 }, [transform(KeepNone)]);
         let query = Env::current();
-        assert!(!none.start(query, None).unwrap().next(&mut RowBatch::new()).unwrap());
+        assert!(
+            !none.start(query, None).unwrap().next(&mut RowBatch::new()).expect_ready().unwrap()
+        );
         // Steps after one that keeps no rows don't run: this one would fail.
         let stopped =
             pipeline(Numbers { batches: 3 }, [transform(KeepNone), transform(FailSecond)]);
-        assert_eq!(stopped.start(query, None).unwrap().next(&mut RowBatch::new()), Ok(false));
+        let mut stopped = stopped.start(query, None).unwrap();
+        assert_eq!(stopped.next(&mut RowBatch::new()), Ok(Ready::Now(false)));
     }
 
     #[test]
@@ -1449,7 +1548,7 @@ pub(crate) mod tests {
         let query = Env::current();
         let mut execution = failing.start(query, None).unwrap();
         let mut batch = RowBatch::new();
-        assert_eq!(execution.next(&mut batch), Ok(true));
+        assert_eq!(execution.next(&mut batch), Ok(Ready::Now(true)));
         assert_eq!(execution.next(&mut batch), Err(Error::Corrupt));
         // Rows aren't skipped: the run stays failed.
         assert_eq!(execution.next(&mut batch), Err(Error::Corrupt));
@@ -1475,11 +1574,11 @@ pub(crate) mod tests {
             context: &mut Context,
             (): &mut (),
             _: &mut RowBatch,
-        ) -> Result<(), Error> {
+        ) -> Result<Ready<()>, Error> {
             let env = context.env();
             let (_, number) = context.string_pool()?.intern_numbered(env, self.string)?;
             assert_eq!(number, self.number);
-            Ok(())
+            Ok(Ready::Now(()))
         }
     }
 
@@ -1546,5 +1645,118 @@ pub(crate) mod tests {
         let mut batch = RowBatch::new();
         // A sum of the first batch alone would be wrong.
         assert_eq!(execution.next(&mut batch), Err(Error::Corrupt));
+    }
+    /// Runs whose steps pend, which only a build with `wait` has.
+    #[cfg(feature = "wait")]
+    mod pending {
+        use super::*;
+        use crate::ready::Wait;
+
+        /// As `batches`, calling again each time the run pends, and how many
+        /// times it did.
+        fn batches_pending(execution: &mut Execution) -> (Vec<Vec<Vec<i64>>>, usize) {
+            let (mut batch, mut batches, mut pends) = (RowBatch::new(), Vec::new(), 0);
+            loop {
+                match execution.next(&mut batch) {
+                    Ok(Ready::Later(Wait)) => pends += 1,
+                    Ok(Ready::Now(true)) => {
+                        let rows = (0..batch.row_count() as usize).map(|row| {
+                            (0..batch.column_count())
+                                .map(|i| batch.column(i).int64s()[row])
+                                .collect()
+                        });
+                        batches.push(rows.collect());
+                    }
+                    done => {
+                        assert_eq!(done, Ok(Ready::Now(false)));
+                        return (batches, pends);
+                    }
+                }
+            }
+        }
+
+        /// `S`, pending once before each batch, as a source waiting on bytes.
+        struct Pends<S>(S);
+
+        impl<S: Source> Source for Pends<S> {
+            const NAME: &'static str = "Pends";
+            /// `S`'s, and whether it has pended for the next batch.
+            type State = (S::State, bool);
+
+            fn new_state(&self, context: &mut Context) -> Result<Self::State, Error> {
+                Ok((self.0.new_state(context)?, false))
+            }
+
+            fn next<'s>(
+                &'s self,
+                context: &mut Context,
+                (state, pended): &mut Self::State,
+                batch: &mut RowBatch<'s>,
+            ) -> Result<Ready<bool>, Error> {
+                if !core::mem::replace(pended, !*pended) {
+                    return Ok(Ready::Later(Wait));
+                }
+                self.0.next(context, state, batch)
+            }
+        }
+
+        /// Pends once for each batch, before passing it on.
+        struct PendsOnce;
+
+        impl Transform for PendsOnce {
+            const NAME: &'static str = "PendsOnce";
+            type State = bool;
+
+            fn new_state(&self, _: &mut Context) -> Result<bool, Error> {
+                Ok(false)
+            }
+
+            fn process(
+                &self,
+                _: &mut Context,
+                pended: &mut bool,
+                _: &mut RowBatch,
+            ) -> Result<Ready<()>, Error> {
+                if core::mem::replace(pended, !*pended) {
+                    Ok(Ready::Now(()))
+                } else {
+                    Ok(Ready::Later(Wait))
+                }
+            }
+        }
+
+        /// A run that pends goes on where it stopped: a source is asked again,
+        /// a transform gets the batch it pended on, after an operator too, and a
+        /// sink's build goes on, built once.
+        #[test]
+        fn goes_on_where_a_step_pended() {
+            let (env, builds) = (Env::current(), Cell::new(0));
+            let live = Rc::new(());
+            let steps = [
+                transform(PendsOnce),
+                operator(Split),
+                transform(Position { live: live.clone() }),
+                transform(PendsOnce),
+            ];
+            let flat =
+                pipeline(Numbers { batches: 3 }, [operator(Split), transform(Position { live })]);
+            let expected = batches(&mut flat.start(env, None).unwrap());
+            let pending = pipeline(Pends(Numbers { batches: 3 }), steps);
+            let (got, pends) = batches_pending(&mut pending.start(env, None).unwrap());
+            // Before each of 3 batches and the end, each batch, and each row.
+            assert_eq!((got, pends), (expected, 4 + 3 + 6));
+
+            let built = pipeline(Pends(Numbers { batches: 2 }), [transform(PendsOnce)]);
+            let mut sinks = Sinks::new(env).unwrap();
+            let total = sinks.add(env, built, Total { builds: &builds }).unwrap();
+            let reads = pipeline(Numbers { batches: 2 }, [operator(WithTotal { total })]);
+            let mut execution = reads.start_with_sinks(env, None, &sinks, None).unwrap();
+            let expected = [[[0, 0, 6], [1, -1, 6]], [[2, -2, 6], [3, -3, 6]]];
+            assert_eq!(
+                batches_pending(&mut execution),
+                (expected.map(|b| b.map(Vec::from).to_vec()).to_vec(), 3 + 2)
+            );
+            assert_eq!(builds.get(), 1);
+        }
     }
 }

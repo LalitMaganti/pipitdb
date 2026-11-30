@@ -328,6 +328,7 @@ mod tests {
     use crate::context::Context;
     use crate::expression::{ExprOp, ExprStep};
     use crate::plan::{ScanColumn, ScanOp, conjuncts_of};
+    use crate::ready::Ready;
     use crate::row_batch::RowBatch;
     use crate::scannable::{DynScannable, Scannable, Summary};
 
@@ -364,8 +365,13 @@ mod tests {
             Ok(())
         }
 
-        fn next(&self, _: &mut Context, (): &mut (), _: &mut RowBatch) -> Result<bool, Error> {
-            Ok(false)
+        fn next(
+            &self,
+            _: &mut Context,
+            (): &mut (),
+            _: &mut RowBatch,
+        ) -> Result<Ready<bool>, Error> {
+            Ok(Ready::Now(false))
         }
 
         fn summary(&self, column: Option<u32>) -> Option<Summary> {

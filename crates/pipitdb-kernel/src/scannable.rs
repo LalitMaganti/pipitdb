@@ -20,6 +20,7 @@ use crate::context::Context;
 use crate::env::Env;
 use crate::erase::{drop_state, state_of, value_of, write_state};
 use crate::error::Error;
+use crate::ready::Ready;
 use crate::row_batch::RowBatch;
 use crate::selection::Selection;
 use crate::step::{DynSource, DynTransform, Name, SourceNext, StepFunctions, TransformProcess};
@@ -73,13 +74,13 @@ pub trait Scannable {
     /// Resets `batch`, which holds the last batch, and fills it with the
     /// next rows of the columns `state` was opened with, or returns false
     /// when no rows are left. Its columns may view what the scannable
-    /// holds.
+    /// holds. Pends, as a `Source` does, before changing `state`.
     fn next<'s>(
         &'s self,
         context: &mut Context,
         state: &mut Self::State<'s>,
         batch: &mut RowBatch<'s>,
-    ) -> Result<bool, Error>;
+    ) -> Result<Ready<bool>, Error>;
 
     /// A source of `columns`, read as `open` would, that may leave out rows
     /// failing `conditions`, which the plan pushed down from filters, or
@@ -130,7 +131,8 @@ pub trait Scannable {
     /// The values of `lazy`, which this wrote, for the rows `selection`
     /// keeps: a column of as many rows, in one of `forms`. The rows
     /// it doesn't keep hold any values. Only called if `forms` says a column
-    /// can be lazy.
+    /// can be lazy. May pend, and is then called again with the same
+    /// arguments.
     fn load<'s>(
         &'s self,
         context: &mut Context,
@@ -138,7 +140,7 @@ pub trait Scannable {
         lazy: &ColumnView,
         selection: &Selection,
         forms: Forms,
-    ) -> Result<ColumnView, Error> {
+    ) -> Result<Ready<ColumnView>, Error> {
         let _ = (context, loader, lazy, selection, forms);
         failed!()
     }
@@ -421,28 +423,29 @@ struct Materialize {
 }
 
 /// Loads a lazy column: the scannable's `load`, with its loader.
-type Load<'l> =
-    dyn FnMut(&mut Context, &ColumnView, &Selection, Forms) -> Result<ColumnView, Error> + 'l;
+type Load<'l> = dyn FnMut(&mut Context, &ColumnView, &Selection, Forms) -> Result<Ready<ColumnView>, Error>
+    + 'l;
 
 impl Materialize {
-    /// Loads `batch`'s lazy columns at `positions` with `load`.
+    /// Loads `batch`'s lazy columns at `positions` with `load`. If a load
+    /// pends, those before it stay loaded, so the next call goes on from it.
     fn process(
         &self,
         context: &mut Context,
         batch: &mut RowBatch,
         load: &mut Load<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<Ready<()>, Error> {
         for (&position, &forms) in self.positions.iter().zip(self.forms.iter()) {
             let lazy = batch.column(position);
             // A scannable may read a column it could have left lazy.
             if !lazy.is_lazy() {
                 continue;
             }
-            let column = load(context, lazy, batch.selection(), forms)?;
+            let column = now!(load(context, lazy, batch.selection(), forms));
             check!(!column.is_lazy() && column.row_count() == batch.row_count());
             batch.set_column(position, column);
         }
-        Ok(())
+        Ok(Ready::Now(()))
     }
 }
 
@@ -453,6 +456,7 @@ mod tests {
     use core::cell::RefCell;
 
     use super::*;
+    use crate::step::ExpectReady;
 
     use crate::buffer::Buffer;
     use crate::column::ColumnView;
@@ -500,10 +504,10 @@ mod tests {
             _: &mut Context,
             (done, columns): &mut (bool, &[(u32, Forms)]),
             batch: &mut RowBatch,
-        ) -> Result<bool, Error> {
+        ) -> Result<Ready<bool>, Error> {
             let env = Env::current();
             if *done {
-                return Ok(false);
+                return Ok(Ready::Now(false));
             }
             batch.reset(2);
             for &(column, _) in *columns {
@@ -526,7 +530,7 @@ mod tests {
                 );
             }
             *done = true;
-            Ok(true)
+            Ok(Ready::Now(true))
         }
     }
 
@@ -551,10 +555,10 @@ mod tests {
         let query = Env::current();
         let mut execution = pipeline.start(query, None).unwrap();
         let mut batch = RowBatch::new();
-        assert!(execution.next(&mut batch).unwrap());
+        assert!(execution.next(&mut batch).expect_ready().unwrap());
         let rows: StdVec<&[i64]> = (0..2).map(|i| batch.column(i).int64s()).collect();
         assert_eq!(rows, [[2, 12], [0, 10]]);
-        assert!(!execution.next(&mut batch).unwrap());
+        assert!(!execution.next(&mut batch).expect_ready().unwrap());
     }
 
     /// Two batches of four rows, of one column, `10 * batch + row`, which can
@@ -599,16 +603,16 @@ mod tests {
             context: &mut Context,
             (batches, columns): &mut (u8, &[(u32, Forms)]),
             batch: &mut RowBatch,
-        ) -> Result<bool, Error> {
+        ) -> Result<Ready<bool>, Error> {
             if *batches == 2 {
-                return Ok(false);
+                return Ok(Ready::Now(false));
             }
             assert!(columns[0].1.contains(Forms::LAZY));
             batch.reset(4);
             let column = ColumnView::lazy(context, DataType::Int64, &[*batches], 4).unwrap();
             assert!(batch.push_column(context.env(), column).is_ok());
             *batches += 1;
-            Ok(true)
+            Ok(Ready::Now(true))
         }
 
         fn forms(&self, _: u32) -> Forms {
@@ -626,7 +630,7 @@ mod tests {
             lazy: &ColumnView,
             selection: &Selection,
             _: Forms,
-        ) -> Result<ColumnView, Error> {
+        ) -> Result<Ready<ColumnView>, Error> {
             let (handle, _) = lazy.handle();
             let rows: StdVec<u16> = match selection.kept() {
                 Kept::Prefix => (0..4).collect(),
@@ -639,7 +643,7 @@ mod tests {
                     10 * i64::from(handle[0]) + i64::from(row);
             }
             self.loads.borrow_mut().push((handle[0], rows));
-            Ok(ColumnView::new(context, DataType::Int64, values, None)?)
+            Ok(Ready::Now(ColumnView::new(context, DataType::Int64, values, None)?))
         }
     }
 
@@ -654,9 +658,14 @@ mod tests {
             Ok(())
         }
 
-        fn process(&self, _: &mut Context, (): &mut (), batch: &mut RowBatch) -> Result<(), Error> {
+        fn process(
+            &self,
+            _: &mut Context,
+            (): &mut (),
+            batch: &mut RowBatch,
+        ) -> Result<Ready<()>, Error> {
             batch.selection_mut().retain(|row| row % 2 == 1);
-            Ok(())
+            Ok(Ready::Now(()))
         }
     }
 
@@ -677,7 +686,7 @@ mod tests {
         let mut execution = pipeline.start(query, None).unwrap();
         let mut batch = RowBatch::new();
         let mut kept = StdVec::new();
-        while execution.next(&mut batch).unwrap() {
+        while execution.next(&mut batch).expect_ready().unwrap() {
             let column = batch.column(0);
             assert!(!column.is_lazy());
             let Kept::Select(rows) = batch.selection().kept() else { panic!() };

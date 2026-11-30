@@ -6,6 +6,7 @@ use crate::column::{Bounds, ColumnView, DataType, Form, Forms};
 use crate::containers::SmallVec;
 use crate::context::Context;
 use crate::error::Error;
+use crate::ready::Ready;
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::scannable::{Key, Scannable, Summary};
 
@@ -206,9 +207,11 @@ impl Scannable for Table {
         context: &mut Context,
         at: &mut ScanState<'s>,
         batch: &mut RowBatch<'s>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Ready<bool>, Error> {
         loop {
-            let Some(row_group) = self.row_groups.get(at.row_group) else { return Ok(false) };
+            let Some(row_group) = self.row_groups.get(at.row_group) else {
+                return Ok(Ready::Now(false));
+            };
             at.row_group += 1;
             // A batch with no rows would be dropped anyway.
             if row_group.row_count == 0 {
@@ -222,7 +225,7 @@ impl Scannable for Table {
                     context.env(),
                     at.columns.iter().map(|&(i, _)| at!(views, i as usize)),
                 )?;
-                return Ok(true);
+                return Ok(Ready::Now(true));
             }
             for &(i, forms) in at.columns {
                 let view = at!(row_group.columns, i as usize);
@@ -236,7 +239,7 @@ impl Scannable for Table {
                     batch.push_column(context.env(), flat)?;
                 }
             }
-            return Ok(true);
+            return Ok(Ready::Now(true));
         }
     }
 }
@@ -252,6 +255,7 @@ mod tests {
     use crate::column::Form;
 
     use super::*;
+    use crate::step::ExpectReady;
 
     fn int64s(values: impl Iterator<Item = i64>) -> ColumnView {
         let values: Vec<i64> = values.collect();
@@ -268,7 +272,7 @@ mod tests {
         let mut state = table.open(&mut context, &columns).unwrap();
         let mut batch = RowBatch::new();
         let mut batches = Vec::new();
-        while table.next(&mut context, &mut state, &mut batch).unwrap() {
+        while table.next(&mut context, &mut state, &mut batch).expect_ready().unwrap() {
             let first = (0..batch.column_count()).map(|i| batch.column(i).int64s()[0]);
             batches.push((batch.row_count(), first.collect()));
         }
@@ -365,7 +369,7 @@ mod tests {
             let read = [(0, forms)];
             let mut state = table.open(&mut context, &read).unwrap();
             let mut batch = RowBatch::new();
-            assert!(table.next(&mut context, &mut state, &mut batch).unwrap());
+            assert!(table.next(&mut context, &mut state, &mut batch).expect_ready().unwrap());
             let mut column = batch.column(0).clone();
             let kept = matches!(column.form(), Form::Dictionary(_));
             assert_eq!(kept, forms.contains(Forms::DICTIONARY));
