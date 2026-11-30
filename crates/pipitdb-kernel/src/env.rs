@@ -209,6 +209,14 @@ impl Drop for OwnedEnv {
 }
 
 impl OwnedEnv {
+    /// The `Env`, kept for the rest of the program: it's never freed, so it
+    /// can be lent for as long.
+    pub fn leak(self) -> &'static Env {
+        let env = core::mem::ManuallyDrop::new(self);
+        // SAFETY: never dropped, so never freed.
+        unsafe { env.0.as_ref() }
+    }
+
     /// Frees the `Env` if nothing allocated from it is held, and keeps it
     /// for good if something is, which can then still use it: for a
     /// thread's `Env`, which may hold what's kept for the whole program.
@@ -438,6 +446,17 @@ mod tests {
         env.release();
         assert_eq!(buffer.as_slice::<u64>(), [0]);
         core::mem::forget(buffer);
+    }
+
+    static LEAKED: Arena = Arena::new();
+
+    #[test]
+    fn lives_for_the_rest_of_the_program_once_leaked() {
+        let env: &'static Env = Env::new(Memory::new(Bump(&LEAKED), usize::MAX)).unwrap().leak();
+        let buffer = Buffer::allocate(env, 8).unwrap();
+        assert!(!env.holds_nothing());
+        drop(buffer);
+        assert!(env.holds_nothing());
     }
 
     #[test]
