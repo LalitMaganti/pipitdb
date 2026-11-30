@@ -10,7 +10,8 @@ pub mod run;
 
 use std::sync::{Mutex, Once, PoisonError};
 
-use pipit_kernel::error::Error;
+use pipitdb::Error::Run;
+use pipitdb::RunError;
 
 use crate::run::Oracle;
 
@@ -58,8 +59,9 @@ pub fn check(bytes: &[u8]) -> bool {
         Ok(rows) => rows,
         // Not taken, or allowed to fail: with laziness unspecified, whether
         // an overflow fails a query depends on what's still being read.
-        Err(pipitdb::Error::Query(_)) => return false,
-        Err(pipitdb::Error::Run(e)) if rejected(e) || e == Error::Overflow => return false,
+        Err(pipitdb::Error::Query(_) | Run(RunError::Unsupported | RunError::Overflow)) => {
+            return false;
+        }
         Err(e) => panic!("pipitdb failed with {e:?}"),
     };
     let theirs = match theirs {
@@ -72,16 +74,4 @@ pub fn check(bytes: &[u8]) -> bool {
     };
     run::compare(&ours, &theirs);
     true
-}
-
-/// Whether `e` is preparing's way of not taking a query.
-fn rejected(e: Error) -> bool {
-    matches!(
-        e,
-        Error::Unsupported
-            | Error::WrongType(_)
-            | Error::TooDeep
-            | Error::TooLarge
-            | Error::NotInScope
-    )
 }

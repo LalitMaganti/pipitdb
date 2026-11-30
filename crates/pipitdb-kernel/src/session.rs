@@ -120,7 +120,7 @@ impl Prepared<'_> {
             return Err(Error::WrongSession);
         }
         let execution = self.plan.start(session.env, &mut session.memory)?;
-        Ok(Rows { execution, session: PhantomData })
+        Ok(Rows { execution, lent: false, session: PhantomData })
     }
 
     /// The columns its runs make, in order. Each says where it is in the
@@ -152,6 +152,8 @@ impl Prepared<'_> {
 pub struct Rows<'r> {
     /// The run's state, and the batch `next` lends.
     execution: Execution<'r>,
+    /// Whether `next` last lent a batch.
+    lent: bool,
     /// The session, borrowed mutably for as long as the run lasts.
     session: PhantomData<&'r mut ()>,
 }
@@ -170,6 +172,14 @@ impl<'r> Rows<'r> {
     /// call after.
     #[expect(clippy::should_implement_trait, reason = "it lends a batch, which `Iterator` can't")]
     pub fn next(&mut self) -> Result<Option<&RowBatch<'r>>, Error> {
-        self.execution.next_batch()
+        self.lent = false;
+        let batch = self.execution.next_batch()?;
+        self.lent = batch.is_some();
+        Ok(batch)
+    }
+
+    /// The batch `next` last lent, if it lent one, lent again.
+    pub fn batch(&self) -> Option<&RowBatch<'r>> {
+        self.lent.then(|| self.execution.batch())
     }
 }
