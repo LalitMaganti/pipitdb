@@ -13,6 +13,9 @@ import duckdb
 
 db = duckdb.connect()
 db.execute("SET threads = 1")
+# Its rewrites take `x * -1` compared with the smallest BIGINT as false, and
+# its fast path for ASCII strings gets `substr` before the start wrong.
+db.execute("SET disabled_optimizers = 'expression_rewriter,statistics_propagation'")
 
 
 def value(v):
