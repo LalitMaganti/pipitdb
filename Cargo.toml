@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pipitdb", "crates/pipitdb-bench", "crates/pipitdb-csv", "crates/pipitdb-dates", "crates/pipitdb-diagnostics", "crates/pipitdb-fuzz", "crates/pipitdb-io", "crates/pipitdb-kernel", "crates/pipitdb-math", "crates/pipitdb-parquet", "crates/pipitdb-pipesql", "crates/pipitdb-strings"]
+members = ["crates/pipitdb", "crates/pipitdb-bench", "crates/pipitdb-csv", "crates/pipitdb-dates", "crates/pipitdb-diagnostics", "crates/pipitdb-fuzz", "crates/pipitdb-io", "crates/pipitdb-kernel", "crates/pipitdb-math", "crates/pipitdb-parquet", "crates/pipitdb-pipesql", "crates/pipitdb-s3", "crates/pipitdb-strings"]
 
 [workspace.package]
 version = "0.0.0"

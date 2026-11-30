@@ -1,0 +1,17 @@
+[package]
+name = "pipitdb-s3"
+description = "Tables pipitdb reads from S3, over pipitdb-io."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pipit_s3"
+
+[dependencies]
+pipitdb-io = { path = "../pipitdb-io", features = ["http"] }
+
+[lints]
+workspace = true
