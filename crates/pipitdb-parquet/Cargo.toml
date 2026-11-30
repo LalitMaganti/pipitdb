@@ -1,0 +1,22 @@
+[package]
+name = "pipitdb-parquet"
+description = "A small Parquet reader for pipitdb."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pipit_parquet"
+
+[dependencies]
+pipitdb-kernel = { path = "../pipitdb-kernel" }
+
+[dev-dependencies]
+# Tests use each thread's `Global`.
+pipitdb-kernel = { path = "../pipitdb-kernel", features = ["std"] }
+pipitdb-file = { path = "../pipitdb-file" }
+
+[lints]
+workspace = true

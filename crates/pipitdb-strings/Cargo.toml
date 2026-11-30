@@ -1,0 +1,22 @@
+[package]
+name = "pipitdb-strings"
+description = "String functions for pipitdb's expressions."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pipit_strings"
+
+[dependencies]
+pipitdb-kernel = { path = "../pipitdb-kernel" }
+pipitdb-pipesql = { path = "../pipitdb-pipesql" }
+
+[dev-dependencies]
+# Tests use each thread's `Global`.
+pipitdb-kernel = { path = "../pipitdb-kernel", features = ["std"] }
+
+[lints]
+workspace = true

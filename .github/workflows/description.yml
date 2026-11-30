@@ -7,7 +7,7 @@ on:
 
 jobs:
   # Fails unless the description gives the numbers this change's files do,
-  # as crates/bench/numbers.py writes them.
+  # as crates/pipitdb-bench/numbers.py writes them.
   numbers:
     runs-on: ubuntu-latest
     steps:
@@ -22,4 +22,4 @@ jobs:
         shell: bash
         run: |
           printf '%s' "$DESCRIPTION" > "$RUNNER_TEMP/description.md"
-          crates/bench/numbers.py "$BASE" "$HEAD" --check "$RUNNER_TEMP/description.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          crates/pipitdb-bench/numbers.py "$BASE" "$HEAD" --check "$RUNNER_TEMP/description.md" | tee -a "$GITHUB_STEP_SUMMARY"

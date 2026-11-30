@@ -1,0 +1,31 @@
+[package]
+name = "pipitdb-pipesql"
+description = "PipeSQL for pipitdb: lexing, parsing and stages."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pipit_pipesql"
+
+[dependencies]
+pipitdb-diagnostics = { path = "../pipitdb-diagnostics", optional = true }
+pipitdb-kernel = { path = "../pipitdb-kernel" }
+
+[dev-dependencies]
+# Tests use each thread's `Global`.
+pipitdb-kernel = { path = "../pipitdb-kernel", features = ["explain", "std"] }
+
+[features]
+# Error messages, and `pipit-explain` to print them.
+diagnostics = ["dep:pipitdb-diagnostics"]
+
+[[bin]]
+name = "pipit-explain"
+path = "src/bin/explain.rs"
+required-features = ["diagnostics"]
+
+[lints]
+workspace = true
