@@ -2,3 +2,10 @@ too-many-lines-threshold = 70
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 doc-valid-idents = ["PipeSQL", "DuckDB", "ClickBench", ".."]
+# A transmute's soundness rests on what it's told, which nothing checks:
+# convert with a lookup table, `from_*_bytes` or a cast instead.
+disallowed-methods = [
+    { path = "core::mem::transmute", reason = "use a lookup table, `from_*_bytes` or a cast" },
+    { path = "core::mem::transmute_copy", reason = "use a lookup table, `from_*_bytes` or a cast" },
+    { path = "core::intrinsics::transmute", reason = "use a lookup table, `from_*_bytes` or a cast" },
+]

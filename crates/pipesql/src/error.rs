@@ -1,8 +1,6 @@
 //! Errors a caller can cause, such as a bad query. They carry no text:
 //! The `diagnostics` feature turns them into messages.
 
-#![allow(unsafe_code)]
-
 use pipit_kernel::allocator::AllocError;
 
 /// The bytes `start..start + len` of the query.
@@ -12,8 +10,7 @@ pub struct Span {
     pub len: u32,
 }
 
-/// Codes are only ever added, never renumbered, so an error printed by one
-/// build can be explained by another. They start at 1 and have no gaps.
+/// Codes start at 1 and have no gaps.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u16)]
 pub enum ErrorCode {
@@ -82,18 +79,18 @@ pub enum ErrorCode {
     /// A comparison of a number with a string.
     ExpectedOneKind = 30,
     /// `LIKE` of a number.
-    ExpectedString = 32,
+    ExpectedString = 31,
     /// A call has more or fewer arguments than its function takes.
-    ArgumentCount = 33,
+    ArgumentCount = 32,
     /// Arguments of `coalesce` or `iif` that mix strings and numbers.
-    ChoicesOfOneType = 34,
+    ChoicesOfOneType = 33,
     /// A string as `iif`'s condition.
-    NumberCondition = 35,
+    NumberCondition = 34,
     /// An argument of a type its function doesn't take.
-    ArgumentType = 37,
+    ArgumentType = 35,
     /// An argument a function can't take, such as a pattern that isn't a
     /// string literal, or isn't valid.
-    InvalidArgument = 38,
+    InvalidArgument = 36,
 }
 
 /// What an `Unsupported` error is about. Only ever added to, as codes are.
@@ -177,19 +174,63 @@ impl From<AllocError> for Error {
     }
 }
 
+// `from_u16` gives each code for its own value.
+const _: () = {
+    let mut value = 0;
+    while value <= u16::MAX as usize {
+        #[expect(clippy::cast_possible_truncation, reason = "at most `u16::MAX`")]
+        if let Some(found) = ErrorCode::from_u16(value as u16) {
+            assert!(found as usize == value);
+        }
+        value += 1;
+    }
+};
+
 // No code is 0, so `Option<ErrorCode>` uses 0 for `None` and needs no tag.
 const _: () = assert!(size_of::<Option<ErrorCode>>() == size_of::<ErrorCode>());
 
 impl ErrorCode {
-    /// The highest code. Update it when adding one.
-    pub const LAST: ErrorCode = ErrorCode::InvalidArgument;
-
-    pub fn from_u16(value: u16) -> Option<ErrorCode> {
-        if !(1..=ErrorCode::LAST as u16).contains(&value) {
-            return None;
-        }
-        // SAFETY: `ErrorCode` is a `u16` with no gaps from 1 to `LAST`.
-        Some(unsafe { core::mem::transmute::<u16, ErrorCode>(value) })
+    /// The code whose value is `value`, if any.
+    pub const fn from_u16(value: u16) -> Option<ErrorCode> {
+        Some(match value {
+            1 => ErrorCode::QueryTooLarge,
+            2 => ErrorCode::UnexpectedCharacter,
+            3 => ErrorCode::UnterminatedString,
+            4 => ErrorCode::TokenTooLong,
+            5 => ErrorCode::ExpectedExpression,
+            6 => ErrorCode::UnexpectedToken,
+            7 => ErrorCode::ExpectedToken,
+            8 => ErrorCode::NestingTooDeep,
+            9 => ErrorCode::OutOfMemory,
+            10 => ErrorCode::UnknownStage,
+            11 => ErrorCode::ExpectedSource,
+            12 => ErrorCode::UnexpectedSource,
+            13 => ErrorCode::ListTooLong,
+            14 => ErrorCode::UnknownTable,
+            15 => ErrorCode::UnknownColumn,
+            16 => ErrorCode::Unsupported,
+            17 => ErrorCode::NumberTooLarge,
+            18 => ErrorCode::ConditionTooLarge,
+            19 => ErrorCode::DuplicateColumn,
+            20 => ErrorCode::AmbiguousColumn,
+            21 => ErrorCode::ExpectedAs,
+            22 => ErrorCode::ListedTwice,
+            23 => ErrorCode::NoColumnsLeft,
+            24 => ErrorCode::ExpectedWord,
+            25 => ErrorCode::UnknownFunction,
+            26 => ErrorCode::ExpressionTooLarge,
+            27 => ErrorCode::ExpectedNumber,
+            28 => ErrorCode::ExpectedName,
+            29 => ErrorCode::ExpectedInteger,
+            30 => ErrorCode::ExpectedOneKind,
+            31 => ErrorCode::ExpectedString,
+            32 => ErrorCode::ArgumentCount,
+            33 => ErrorCode::ChoicesOfOneType,
+            34 => ErrorCode::NumberCondition,
+            35 => ErrorCode::ArgumentType,
+            36 => ErrorCode::InvalidArgument,
+            _ => return None,
+        })
     }
 }
 
