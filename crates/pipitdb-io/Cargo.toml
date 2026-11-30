@@ -13,9 +13,22 @@ name = "pipit_io"
 [dependencies]
 pipitdb-kernel = { path = "../pipitdb-kernel" }
 
+# Wasm has no sockets: a host there brings its own `Transport`.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+ureq = { version = "3.5", default-features = false, features = ["rustls"], optional = true }
+
 [features]
 # `FileSource`, local files, which needs `std`.
 file = []
+# `HttpSource`, files over HTTP(S), sent for through a `Transport`, which
+# needs `std`.
+http = []
+# `Ureq`, a `Transport` over HTTP and HTTPS, with ureq and rustls.
+https = ["http", "dep:ureq"]
+
+[dev-dependencies]
+# Tests use each thread's `Global`.
+pipitdb-kernel = { path = "../pipitdb-kernel", features = ["std"] }
 
 [lints]
 workspace = true

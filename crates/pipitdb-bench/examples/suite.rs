@@ -8,15 +8,19 @@
 //! default. Each file is a table named after it, less a trailing `_N`, so
 //! `hits_0.parquet` and `hits_1.parquet` are both `hits`.
 //!
+//! A file can be an `http://` or `https://` URL, read with `Range` requests
+//! by `pipitdb-io`, as from object storage.
+//!
 //! `QUERY` runs only that query, `REPEAT` runs each that many times and times
-//! the last, and `QUIET` doesn't print rows.
-
-#![allow(unsafe_code)]
+//! the last, `QUIET` doesn't print rows, and `BUDGET` limits each timed
+//! query's memory, in bytes.
 
 use std::cell::Cell;
+use std::sync::Arc;
 use std::time::Instant;
 
 use pipit_io::file::FileSource;
+use pipit_io::http::{HttpSource, Transport, Ureq};
 use pipit_kernel::allocator::Heap;
 use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::column::{ColumnView, DataType, Form};
@@ -103,11 +107,20 @@ fn take_queries(args: &mut Vec<String>) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))
 }
 
+/// A table's files, opened.
+type Files = Vec<Box<dyn ByteSource>>;
+
 /// The files at `paths`, opened, by the table each is part of.
-fn open_files(paths: &[String]) -> Result<Vec<(String, Vec<FileSource>)>, String> {
-    let mut files: Vec<(String, Vec<FileSource>)> = Vec::new();
+fn open_files(paths: &[String]) -> Result<Vec<(String, Files)>, String> {
+    let mut files: Vec<(String, Files)> = Vec::new();
+    let transport: Arc<dyn Transport> = Arc::new(Ureq::new());
     for path in paths {
-        let file = FileSource::open(path).map_err(|e| format!("{path}: {e}"))?;
+        let remote = ["http://", "https://"].iter().any(|scheme| path.starts_with(scheme));
+        let file: Box<dyn ByteSource> = if remote {
+            Box::new(HttpSource::open(transport.clone(), path).map_err(|e| format!("{path}: {e}"))?)
+        } else {
+            Box::new(FileSource::open(path).map_err(|e| format!("{path}: {e}"))?)
+        };
         let name = table_name(path);
         match files.iter_mut().find(|(table, _)| *table == name) {
             Some((_, table)) => table.push(file),
@@ -123,7 +136,7 @@ fn main() -> Result<(), String> {
     let files = open_files(&args)?;
     let sources: Vec<(&str, Vec<&dyn ByteSource>)> = files
         .iter()
-        .map(|(name, table)| (name.as_str(), table.iter().map(|f| f as &dyn ByteSource).collect()))
+        .map(|(name, table)| (name.as_str(), table.iter().map(|f| &**f).collect()))
         .collect();
     let codecs = Counting::default();
     let mut first = true;
@@ -149,7 +162,9 @@ fn main() -> Result<(), String> {
             continue;
         }
         // Counts what the query holds at its peak, for the report.
-        let env = Env::new(Memory::new(Heap, usize::MAX)).map_err(|e| format!("{e:?}"))?;
+        let budget = std::env::var("BUDGET").ok().and_then(|b| b.parse().ok());
+        let env = Env::new(Memory::new(Heap, budget.unwrap_or(usize::MAX)))
+            .map_err(|e| format!("{e:?}"))?;
         codecs.pages.set(0);
         codecs.bytes.set(0);
         // Each query opens its tables, reading their footers, as other
