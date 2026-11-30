@@ -416,7 +416,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "leaks its table, as `plan_and_run` takes a `'static` catalog")]
     fn sorts_by_columns_it_then_drops() {
         let sources: &'static [&dyn ByteSource] = Box::leak(Box::new([&NULLS as &dyn ByteSource]));
         let table = ParquetTable::open(env(), &Uncompressed, sources).unwrap();
@@ -436,7 +435,6 @@ mod tests {
     /// every number, and -0 is 0. DuckDB gets 3074 for `x > 2.5`: it skips
     /// Arrow's group of 2 and NaN, whose max is 2.
     #[test]
-    #[cfg_attr(miri, ignore = "leaks its table, as `plan_and_run` takes a `'static` catalog")]
     fn finds_doubles_in_row_groups_their_statistics_keep() {
         let sources: &'static [&dyn ByteSource] =
             Box::leak(Box::new([&DOUBLES as &dyn ByteSource, &DOUBLES_ARROW]));

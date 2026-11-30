@@ -1,7 +1,7 @@
 name: Miri
 
-# Miri takes far longer than the rest of CI, so it runs once a day on main,
-# and by hand, rather than on every push.
+# Miri runs only the tests of the code that holds the kernel's unsafe, as
+# the rest takes it hours. It runs once a day on main, and by hand.
 on:
   schedule:
     - cron: "0 3 * * *"
@@ -30,4 +30,6 @@ jobs:
         with:
           path: ~/.cache/miri
           key: miri-${{ env.MIRI_NIGHTLY }}
-      - run: cargo +$MIRI_NIGHTLY miri test
+      - run: >-
+          cargo +$MIRI_NIGHTLY miri test -p pipitdb-kernel --lib --
+          containers:: env:: buffer:: allocator::

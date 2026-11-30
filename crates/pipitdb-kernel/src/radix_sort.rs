@@ -287,7 +287,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri")]
     fn sorts_words_of_any_spread() {
         let env = Env::current();
         for (count, mask) in
@@ -311,7 +310,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri")]
     fn sorts_strings_by_their_bytes() {
         let env = Env::current();
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;

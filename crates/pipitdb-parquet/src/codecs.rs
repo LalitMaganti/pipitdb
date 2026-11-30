@@ -68,7 +68,6 @@ mod tests {
     const SNAPPY_FILE: &[u8] = include_bytes!("../tests/data/snappy.parquet");
 
     #[test]
-    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn reads_snappy_pages() {
         let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Codecs, &[&SNAPPY_FILE]).unwrap();

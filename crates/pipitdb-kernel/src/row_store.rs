@@ -947,7 +947,6 @@ mod tests {
     /// Found by fuzzing: columns dropped out of their order keep their
     /// types when scattered, as a sort's keys can be.
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri")]
     fn scatters_dropped_columns_of_their_types() {
         let env = Env::current();
         let mut context = Context::new(env, None);
@@ -987,7 +986,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri")]
     fn scatters_columns_into_an_order() {
         let env = Env::current();
         let mut context = Context::new(env, None);

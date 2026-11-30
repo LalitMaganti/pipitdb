@@ -10,7 +10,6 @@ const SMALL: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../pipitdb-parquet/tests/data/small.parquet");
 
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't use real files or sockets")]
 fn queries_local_and_remote_files() {
     let mut db = Database::builder().transport(pipit_io::http::Ureq::new()).build();
     db.add("local", SMALL).unwrap();

@@ -1074,7 +1074,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn parses_past_the_first_block() {
         let env = pipit_testing::env();
         let long = vec!["a"; crate::ast::BLOCK_NODES].join("+");
@@ -1083,7 +1082,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn reports_running_out_of_blocks() {
         let nodes_max = crate::ast::BLOCK_NODES * crate::ast::BLOCK_SLOTS;
         if nodes_max > 1 << 16 {

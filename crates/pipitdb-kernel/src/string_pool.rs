@@ -403,7 +403,6 @@ mod tests {
     use crate::allocator::Heap;
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri")]
     fn interns_strings() {
         let env = Env::current();
         let mut pool = StringPool::new(env).unwrap();
@@ -434,7 +433,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri")]
     fn interns_a_batch_as_one_at_a_time() {
         let env = Env::current();
         // Small enough to intern a row at a time, then past `CACHED_SLOTS`,
