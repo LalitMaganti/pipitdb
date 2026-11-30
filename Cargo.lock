@@ -429,7 +429,6 @@ dependencies = [
  "pipitdb-math",
  "pipitdb-parquet",
  "pipitdb-pipesql",
- "pipitdb-regex",
  "pipitdb-strings",
 ]
 
@@ -503,21 +502,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "pipitdb-regex"
+name = "pipitdb-strings"
 version = "0.0.0"
 dependencies = [
  "pipitdb-kernel",
  "pipitdb-pipesql",
  "regex",
  "regex-lite",
-]
-
-[[package]]
-name = "pipitdb-strings"
-version = "0.0.0"
-dependencies = [
- "pipitdb-kernel",
- "pipitdb-pipesql",
 ]
 
 [[package]]

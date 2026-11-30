@@ -22,16 +22,18 @@ pipitdb-csv = { path = "../pipitdb-csv", optional = true }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 gungraun = "0.20"
 pipitdb-file = { path = "../pipitdb-file" }
-pipitdb-regex = { path = "../pipitdb-regex", default-features = false, features = ["full"] }
 
 [features]
-default = ["check-lines", "strings", "snappy-cpp"]
+default = ["check-lines", "strings", "regex-full", "snappy-cpp"]
 # Failed checks say their line, as in every build of ours but the size
 # example, which measures what an embedder ships.
 check-lines = ["pipitdb-kernel/check-lines"]
 # The string functions, which ClickBench calls, and the size example
 # measures only if asked, as it does the math and date functions.
 strings = ["dep:pipitdb-strings"]
+# Regular expressions through `regex`, for ClickBench's queries. Not in the
+# size example, which can't take its `std`.
+regex-full = ["strings", "pipitdb-strings/regex-full"]
 math = ["dep:pipitdb-math"]
 dates = ["dep:pipitdb-dates"]
 # Snappy through Google's C++ library, for the benchmarks' compressed files.
@@ -50,7 +52,7 @@ required-features = ["size"]
 
 [[example]]
 name = "suite"
-required-features = ["snappy-cpp"]
+required-features = ["regex-full", "snappy-cpp"]
 
 [[bench]]
 name = "wall_clock"
