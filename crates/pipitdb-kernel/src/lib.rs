@@ -6,6 +6,8 @@ extern crate std;
 
 #[macro_use]
 pub mod check;
+#[macro_use]
+pub mod ready;
 
 pub(crate) mod aggregate;
 mod aggregate_function;

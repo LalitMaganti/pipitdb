@@ -21,6 +21,7 @@ use pipit_pipesql::choices::CHOICES;
 use pipit_pipesql::compile::compile;
 use pipit_pipesql::registry::Registry;
 use pipit_pipesql::stages::{AGGREGATION, JOINS, RELATIONAL};
+use pipit_testing::ExpectReady;
 
 #[path = "common/overrides.rs"]
 mod overrides;
@@ -111,7 +112,7 @@ fn run(
     let mut out = String::new();
     let mut count = 0;
     loop {
-        let batch = match rows.next() {
+        let batch = match rows.poll_next().expect_ready() {
             Ok(Some(batch)) => batch,
             Ok(None) => break,
             Err(e) => return Err(explain(e, &csvs)),

@@ -7,11 +7,12 @@ use core::ptr::NonNull;
 
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, HEADER_BYTES};
-use crate::containers::SmallVec;
+use crate::containers::{Box, SmallVec};
 use crate::env::{Env, MemoryKind};
 use crate::function::DynFunction;
-use crate::pipeline::{SinkPipeline, Sinks};
+use crate::pipeline::{Building, SinkPipeline, Sinks};
 use crate::plan::PLAN_NODES_MAX;
+use crate::ready::{Waited, kept};
 use crate::selection::Selection;
 use crate::slab_allocator::SMALL_BYTES;
 use crate::statement::Statement;
@@ -44,9 +45,19 @@ pub struct Context<'a> {
     cutoffs: Option<SmallVec<Option<i64>>>,
     /// The plan's pipelines that end in sinks, if it has any.
     sinks: Option<&'a Sinks<'a>>,
-    /// By sink id, the sink's state once the run has built it. Made when
-    /// first built: most runs build none.
-    built: Option<SmallVec<Option<OwnedState>>>,
+    /// By sink id, what the run has of the sink. Made when one is first
+    /// built or pends: most runs build none.
+    built: Option<SmallVec<Built<'a>>>,
+}
+
+/// What a run has of a sink.
+pub(crate) enum Built<'a> {
+    /// Nothing: it isn't built.
+    None,
+    /// Its pipeline's run, part way, as building it pended.
+    Building(Waited<Box<Building<'a>>>),
+    /// Its state, built.
+    Done(OwnedState),
 }
 
 impl<'a> Context<'a> {
@@ -87,21 +98,32 @@ impl<'a> Context<'a> {
 
     /// Sink `id`'s state, if the run has built it.
     pub(crate) fn built(&self, id: u32) -> Option<NonNull<u8>> {
-        Some(self.built.as_deref()?.get(id as usize)?.as_ref()?.as_ptr())
+        match self.built.as_deref()?.get(id as usize)? {
+            Built::Done(state) => Some(state.as_ptr()),
+            _ => None,
+        }
     }
 
-    /// Keeps `state`, sink `id`'s, built, until the run ends.
-    pub(crate) fn keep_built(&mut self, id: u32, state: OwnedState) -> Result<(), AllocError> {
-        let built = match &mut self.built {
-            Some(built) => built,
+    /// Sink `id`'s run part way, if building it pended.
+    pub(crate) fn take_building(&mut self, id: u32) -> Option<Box<Building<'a>>> {
+        let slot = self.built.as_deref_mut()?.get_mut(id as usize)?;
+        if !matches!(slot, Built::Building(_)) {
+            return None;
+        }
+        let Built::Building(building) = core::mem::replace(slot, Built::None) else { failed!() };
+        Some(kept(building))
+    }
+
+    /// Keeps `built`, what the run has of sink `id`, until the run ends.
+    pub(crate) fn keep_built(&mut self, id: u32, built: Built<'a>) -> Result<(), AllocError> {
+        let all = match &mut self.built {
+            Some(all) => all,
             None => self.built.insert(SmallVec::new(self.env, PLAN_NODES_MAX)?),
         };
-        while built.len() <= id as usize {
-            built.push(None)?;
+        while all.len() <= id as usize {
+            all.push(Built::None)?;
         }
-        let slot = at_mut!(built, id as usize);
-        check!(slot.is_none());
-        *slot = Some(state);
+        *at_mut!(all, id as usize) = built;
         Ok(())
     }
 

@@ -12,6 +12,7 @@ use pipit_kernel::filter::{
     self,
     Comparison::{GreaterEqual, LessEqual},
 };
+use pipit_kernel::ready::Ready;
 use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use pipit_kernel::scannable::{Scannable, Summary};
 use pipit_kernel::selection::{Kept, Selection};
@@ -255,10 +256,12 @@ impl<'p, 'a, S: Deref<Target = dyn ByteSource + 'a>> Source for Pruned<'p, 'a, S
         context: &mut Context,
         (started, rows): &mut (usize, Rows<'p>),
         batch: &mut RowBatch<'s>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Ready<bool>, Error> {
         loop {
             if !rows.started {
-                let Some(&(file, group)) = self.groups.get(*started) else { return Ok(false) };
+                let Some(&(file, group)) = self.groups.get(*started) else {
+                    return Ok(Ready::Now(false));
+                };
                 *started += 1;
                 if let Some(cutoff) = self.cutoff {
                     let footer = &at!(self.table.files, file).footer;
@@ -279,7 +282,7 @@ impl<'p, 'a, S: Deref<Target = dyn ByteSource + 'a>> Source for Pruned<'p, 'a, S
                 Some((c, cutoff))
             });
             if rows.next(context, &self.columns, cutoff, batch)? {
-                return Ok(true);
+                return Ok(Ready::Now(true));
             }
         }
     }
@@ -494,7 +497,7 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
         lazy: &ColumnView,
         selection: &Selection,
         forms: Forms,
-    ) -> Result<ColumnView, Error> {
+    ) -> Result<Ready<ColumnView>, Error> {
         let (bytes, start) = lazy.handle();
         let handle = Handle::from_bytes(bytes)?;
         let key = (handle.column, handle.file, handle.group);
@@ -535,12 +538,13 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
         let reader = &mut at_mut!(loader.readers, at).1;
         reader.go_to(context, handle.header, handle.row as usize + start as usize)?;
         let rows = lazy.row_count() as usize;
-        match selection.kept() {
+        let column = match selection.kept() {
             Kept::Select(kept) if kept.len() < rows / KEPT_FEW => {
-                reader.read_kept(context, rows, kept, forms)
+                reader.read_kept(context, rows, kept, forms)?
             }
-            _ => reader.read(context, rows, forms),
-        }
+            _ => reader.read(context, rows, forms)?,
+        };
+        Ok(Ready::Now(column))
     }
 
     fn open<'s>(
@@ -558,10 +562,10 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
         context: &mut Context,
         state: &mut ScanState<'s>,
         batch: &mut RowBatch,
-    ) -> Result<bool, Error> {
+    ) -> Result<Ready<bool>, Error> {
         loop {
             if !state.rows.started {
-                let Some(file) = self.files.get(state.file) else { return Ok(false) };
+                let Some(file) = self.files.get(state.file) else { return Ok(Ready::Now(false)) };
                 if state.group == file.footer.row_groups() {
                     (state.file, state.group) = (state.file + 1, 0);
                     continue;
@@ -572,7 +576,7 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
                 state.group += 1;
             }
             if state.rows.next(context, state.columns, None, batch)? {
-                return Ok(true);
+                return Ok(Ready::Now(true));
             }
         }
     }
@@ -629,6 +633,7 @@ mod tests {
 
     use super::*;
     use crate::Uncompressed;
+    use pipit_testing::ExpectReady;
 
     const SMALL: &[u8] = include_bytes!("../tests/data/small.parquet");
     const NULLS: &[u8] = include_bytes!("../tests/data/nulls.parquet");
@@ -641,7 +646,7 @@ mod tests {
         let mut state = table.open(&mut context, &read).unwrap();
         let mut batch = RowBatch::new();
         let (mut rows, mut ids) = (0, Vec::new());
-        while table.next(&mut context, &mut state, &mut batch).unwrap() {
+        while table.next(&mut context, &mut state, &mut batch).expect_ready().unwrap() {
             assert_eq!(batch.column_count() as usize, columns.len());
             rows += batch.row_count() as usize;
             if let Some((i, _)) = (0..).zip(columns).find(|&(_, &c)| c == 0) {
@@ -679,7 +684,7 @@ mod tests {
             let read = [(2, forms), (0, forms), (1, forms)];
             let mut state = table.open(context, &read).unwrap();
             let (mut batch, mut batches) = (RowBatch::new(), Vec::new());
-            while table.next(context, &mut state, &mut batch).unwrap() {
+            while table.next(context, &mut state, &mut batch).expect_ready().unwrap() {
                 batches.push((0..3).map(|i| batch.column(i).clone()).collect::<Vec<_>>());
             }
             batches
@@ -696,8 +701,10 @@ mod tests {
         for b in order {
             for (lazy, eager) in lazy[b].iter().zip(&eager[b]) {
                 let all = Selection::all(lazy.row_count());
-                let column =
-                    table.load(&mut context, &mut loader, lazy, &all, Forms::FLAT).unwrap();
+                let column = table
+                    .load(&mut context, &mut loader, lazy, &all, Forms::FLAT)
+                    .expect_ready()
+                    .unwrap();
                 assert_eq!(cells(&mut context, &column), cells(&mut context, eager), "batch {b}");
             }
         }
@@ -836,7 +843,7 @@ mod tests {
         let read = [(0, Forms::FLAT), (1, Forms::FLAT), (2, Forms::FLAT)];
         let mut state = table.open(&mut context, &read).unwrap();
         let mut batch = RowBatch::new();
-        assert!(table.next(&mut context, &mut state, &mut batch).unwrap());
+        assert!(table.next(&mut context, &mut state, &mut batch).expect_ready().unwrap());
         let bounds = |c: u32| batch.column(c).bounds().map(|b| (b.min, b.max));
         assert_eq!(bounds(0), Some((-2500, -453)));
         assert_eq!(bounds(1), Some((4_000_000_000, 4_000_002_047)));
@@ -851,7 +858,7 @@ mod tests {
         let mut state = table.open(&mut context, &[(1, Forms::FLAT)]).unwrap();
         let mut batch = RowBatch::new();
         let mut values = Vec::new();
-        while table.next(&mut context, &mut state, &mut batch).unwrap() {
+        while table.next(&mut context, &mut state, &mut batch).expect_ready().unwrap() {
             let mut column = batch.column(0).clone();
             column.make_in(&mut context, Forms::FLAT).unwrap();
             values.extend_from_slice(column.int64s());
@@ -872,7 +879,7 @@ mod tests {
         let mut context = Context::new(env, None);
         let mut state = table.open(&mut context, &[(1, Forms::FLAT), (2, Forms::FLAT)]).unwrap();
         let mut batch = RowBatch::new();
-        assert!(table.next(&mut context, &mut state, &mut batch).unwrap());
+        assert!(table.next(&mut context, &mut state, &mut batch).expect_ready().unwrap());
         assert_eq!(cells(&mut context, batch.column(0))[7], "name7");
         assert_eq!(cells(&mut context, batch.column(1))[7], "21");
     }
@@ -893,7 +900,7 @@ mod tests {
         let mut context = Context::new(pipit_testing::env(), None);
         let mut state = pruned.new_state(&mut context).unwrap();
         let (mut batch, mut ids, mut read) = (RowBatch::new(), Vec::new(), 0);
-        while pruned.next(&mut context, &mut state, &mut batch).unwrap() {
+        while pruned.next(&mut context, &mut state, &mut batch).expect_ready().unwrap() {
             let (selection, column) = (batch.selection(), batch.column(0));
             let rows = (0..selection.len()).map(|i| selection.kept().row(i) as usize);
             ids.extend(rows.map(|row| column.int64s()[row]));
@@ -936,7 +943,7 @@ mod tests {
             let (mut context, pruned) = (Context::new(env, None), pruned.unwrap());
             let mut state = pruned.new_state(&mut context).unwrap();
             let (mut batch, mut rows) = (RowBatch::new(), 0);
-            while pruned.next(&mut context, &mut state, &mut batch).unwrap() {
+            while pruned.next(&mut context, &mut state, &mut batch).expect_ready().unwrap() {
                 rows += batch.row_count();
             }
             rows
@@ -1001,7 +1008,7 @@ mod tests {
             let read = [(2, forms)];
             let mut state = table.open(&mut context, &read).unwrap();
             let mut batch = RowBatch::new();
-            assert!(table.next(&mut context, &mut state, &mut batch).unwrap());
+            assert!(table.next(&mut context, &mut state, &mut batch).expect_ready().unwrap());
             let column = batch.column(0).clone();
             let dictionary = matches!(column.form(), pipit_kernel::column::Form::Dictionary(_));
             let mut flat = column;

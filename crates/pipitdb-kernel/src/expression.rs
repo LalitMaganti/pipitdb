@@ -22,6 +22,7 @@ use crate::ordered::float_key;
 use crate::output_properties::{Column, DeriveContext, OutputProperties};
 use crate::plan::{ColumnId, Op, PlanNode, Scope};
 use crate::predicate::{Set, literal};
+use crate::ready::Ready;
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::selection::Selection;
 use crate::step::{DynTransform, Step, Transform};
@@ -237,7 +238,7 @@ impl Transform for Compute {
         context: &mut Context,
         state: &mut ComputeState,
         batch: &mut RowBatch,
-    ) -> Result<(), Error> {
+    ) -> Result<Ready<()>, Error> {
         let mut start = 0;
         for program in self.programs.iter() {
             let len = program.steps.len();
@@ -252,7 +253,7 @@ impl Transform for Compute {
             start += len;
             batch.push_column(context.env(), result)?;
         }
-        Ok(())
+        Ok(Ready::Now(()))
     }
 }
 
@@ -1722,6 +1723,7 @@ mod tests {
     use alloc::vec::Vec as StdVec;
 
     use super::*;
+    use crate::step::ExpectReady;
 
     use crate::env::Env;
 
@@ -1785,7 +1787,7 @@ mod tests {
         let compute = compute([program.program()].into_iter());
         let mut context = Context::new(Env::current(), None);
         let mut state = compute.new_state(&mut context)?;
-        compute.process(&mut context, &mut state, &mut batch)?;
+        compute.process(&mut context, &mut state, &mut batch).expect_ready()?;
         let column = batch.column(batch.column_count() - 1);
         let words = column.values().words();
         let kept = batch.selection().kept();
@@ -2021,7 +2023,7 @@ mod tests {
             let compute = compute([b.program()].into_iter());
             let mut state = compute.new_state(&mut context).unwrap();
             let mut batch = batch(&[column(&N)]);
-            compute.process(&mut context, &mut state, &mut batch).unwrap();
+            compute.process(&mut context, &mut state, &mut batch).expect_ready().unwrap();
             let column = batch.column(1);
             for row in 0..5 {
                 let cell = (!column.is_null(row)).then(|| column.string_values().get(row as usize));
@@ -2045,7 +2047,7 @@ mod tests {
         for _ in 0..2 {
             batch.reset(5);
             assert!(batch.push_column(context.env(), column(&U)).is_ok());
-            compute.process(&mut context, &mut state, &mut batch).unwrap();
+            compute.process(&mut context, &mut state, &mut batch).expect_ready().unwrap();
         }
         assert_eq!(batch.column_count(), 3);
         assert_eq!(batch.column(1).int64s(), [2, 0, 6, 0, 10]);

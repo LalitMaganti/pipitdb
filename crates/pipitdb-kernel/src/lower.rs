@@ -315,6 +315,7 @@ mod tests {
     use alloc::vec::Vec as StdVec;
     use core::cell::RefCell;
 
+    use crate::ready::Ready;
     use crate::row_batch::BATCH_ROWS_MAX;
 
     /// The nodes of `column <comparison> value`.
@@ -351,6 +352,7 @@ mod tests {
     use crate::scannable::{DynScannable, Scannable, Summary};
     use crate::selection::{Kept, Selection};
     use crate::step::DynSource;
+    use crate::step::ExpectReady;
 
     /// How `plan` runs, as it explains it.
     fn explained(plan: &PhysicalPlan<'_>) -> alloc::string::String {
@@ -412,10 +414,10 @@ mod tests {
             _: &mut Context,
             (done, columns): &mut (bool, &[(u32, Forms)]),
             batch: &mut RowBatch,
-        ) -> Result<bool, Error> {
+        ) -> Result<Ready<bool>, Error> {
             let env = Env::current();
             if *done {
-                return Ok(false);
+                return Ok(Ready::Now(false));
             }
             batch.reset(2);
             for &(column, _) in *columns {
@@ -438,7 +440,7 @@ mod tests {
                 );
             }
             *done = true;
-            Ok(true)
+            Ok(Ready::Now(true))
         }
     }
 
@@ -465,11 +467,11 @@ mod tests {
         let mut memory = Array::empty(query);
         let mut execution = physical.start(query, &mut memory).unwrap();
         let mut batch = RowBatch::new();
-        assert!(execution.next(&mut batch).unwrap());
+        assert!(execution.next(&mut batch).expect_ready().unwrap());
         let rows: StdVec<&[i64]> =
             physical.columns().iter().map(|c| batch.column(c.position).int64s()).collect();
         assert_eq!(rows, [[10, 20], [1, 2]]);
-        assert!(!execution.next(&mut batch).unwrap());
+        assert!(!execution.next(&mut batch).expect_ready().unwrap());
     }
 
     /// Keys to group by, and keys to sort by within groups, each with whether
@@ -717,7 +719,7 @@ mod tests {
         let mut memory = Array::empty(query);
         let mut execution = physical.start(query, &mut memory).unwrap();
         let mut batch = RowBatch::new();
-        assert!(execution.next(&mut batch).unwrap());
+        assert!(execution.next(&mut batch).expect_ready().unwrap());
         let first =
             if batch.column_count() == 0 { StdVec::new() } else { batch.column(0).int64s().into() };
         (batch.row_count(), batch.column_count() as usize, first)
@@ -774,10 +776,10 @@ mod tests {
             _: &mut Context,
             (done, columns): &mut (bool, &[(u32, Forms)]),
             batch: &mut RowBatch,
-        ) -> Result<bool, Error> {
+        ) -> Result<Ready<bool>, Error> {
             let env = Env::current();
             if *done {
-                return Ok(false);
+                return Ok(Ready::Now(false));
             }
             batch.reset(4);
             for &(column, _) in *columns {
@@ -799,7 +801,7 @@ mod tests {
                 assert!(batch.push_column(env, column).is_ok());
             }
             *done = true;
-            Ok(true)
+            Ok(Ready::Now(true))
         }
     }
 
@@ -839,7 +841,7 @@ mod tests {
         let mut memory = Array::empty(query);
         let mut execution = physical.start(query, &mut memory).unwrap();
         let mut batch = RowBatch::new();
-        assert!(execution.next(&mut batch).unwrap());
+        assert!(execution.next(&mut batch).expect_ready().unwrap());
         let b = batch.column(physical.columns()[0].position);
         let Kept::Select(rows) = batch.selection().kept() else { panic!("not narrowed") };
         let kept: StdVec<(bool, i64)> = rows
@@ -850,7 +852,7 @@ mod tests {
         assert_eq!(kept, [(false, 20), (true, 0)]);
         // `a` is read by the filter, so it isn't pruned.
         assert_eq!(batch.column_count(), 2);
-        assert!(!execution.next(&mut batch).unwrap());
+        assert!(!execution.next(&mut batch).expect_ready().unwrap());
     }
 
     /// As many columns as it holds, with no rows.
@@ -882,8 +884,13 @@ mod tests {
             Ok(())
         }
 
-        fn next(&self, _: &mut Context, (): &mut (), _: &mut RowBatch) -> Result<bool, Error> {
-            Ok(false)
+        fn next(
+            &self,
+            _: &mut Context,
+            (): &mut (),
+            _: &mut RowBatch,
+        ) -> Result<Ready<bool>, Error> {
+            Ok(Ready::Now(false))
         }
     }
 
@@ -952,9 +959,9 @@ mod tests {
             context: &mut Context,
             (batches, columns): &mut (u8, &[(u32, Forms)]),
             batch: &mut RowBatch,
-        ) -> Result<bool, Error> {
+        ) -> Result<Ready<bool>, Error> {
             if *batches == 3 {
-                return Ok(false);
+                return Ok(Ready::Now(false));
             }
             batch.reset(4);
             for &(column, forms) in *columns {
@@ -971,7 +978,7 @@ mod tests {
                 assert!(batch.push_column(context.env(), column).is_ok());
             }
             *batches += 1;
-            Ok(true)
+            Ok(Ready::Now(true))
         }
 
         /// Notes them, and reads with `open`.
@@ -1003,7 +1010,7 @@ mod tests {
             lazy: &ColumnView,
             selection: &Selection,
             _: Forms,
-        ) -> Result<ColumnView, Error> {
+        ) -> Result<Ready<ColumnView>, Error> {
             let (handle, start) = lazy.handle();
             let (column, batch) = (handle[0], handle[1]);
             let rows: StdVec<u16> = match selection.kept() {
@@ -1018,7 +1025,7 @@ mod tests {
                 out[usize::from(row)] = 100 * i64::from(column) + 10 * i64::from(batch) + at;
             }
             self.loads.borrow_mut().push((column, batch, rows));
-            Ok(ColumnView::new(context, DataType::Int64, values, None).unwrap())
+            Ok(Ready::Now(ColumnView::new(context, DataType::Int64, values, None).unwrap()))
         }
     }
 
@@ -1072,7 +1079,7 @@ mod tests {
         let mut execution = physical.start(query, &mut memory).unwrap();
         let mut batch = RowBatch::new();
         let (mut kept, mut rows) = (StdVec::new(), 0);
-        while execution.next(&mut batch).unwrap() {
+        while execution.next(&mut batch).expect_ready().unwrap() {
             rows += batch.row_count();
             let selected: StdVec<u16> = match batch.selection().kept() {
                 Kept::Prefix => (0..4).collect(),
@@ -1253,9 +1260,9 @@ mod tests {
             context: &mut Context,
             batches: &mut u32,
             batch: &mut RowBatch,
-        ) -> Result<bool, Error> {
+        ) -> Result<Ready<bool>, Error> {
             if *batches == 3 {
-                return Ok(false);
+                return Ok(Ready::Now(false));
             }
             self.seen.borrow_mut().push(self.slot.get().and_then(|slot| context.cutoff(slot)));
             batch.reset(BATCH_ROWS_MAX);
@@ -1267,7 +1274,7 @@ mod tests {
             let column = ColumnView::new(context, DataType::Int64, values, None).unwrap();
             assert!(batch.push_column(context.env(), column).is_ok());
             *batches += 1;
-            Ok(true)
+            Ok(Ready::Now(true))
         }
 
         fn scan_within<'s>(
@@ -1306,7 +1313,7 @@ mod tests {
         let mut memory = Array::empty(env);
         let mut execution = physical.start(env, &mut memory).unwrap();
         let (mut batch, mut rows) = (RowBatch::new(), StdVec::new());
-        while execution.next(&mut batch).unwrap() {
+        while execution.next(&mut batch).expect_ready().unwrap() {
             let (selection, column) = (batch.selection(), batch.column(0));
             let kept = (0..selection.len()).map(|i| selection.kept().row(i) as usize);
             rows.extend(kept.map(|row| column.int64s()[row]));
@@ -1349,8 +1356,13 @@ mod tests {
             Ok(())
         }
 
-        fn next(&self, _: &mut Context, (): &mut (), _: &mut RowBatch) -> Result<bool, Error> {
-            Ok(false)
+        fn next(
+            &self,
+            _: &mut Context,
+            (): &mut (),
+            _: &mut RowBatch,
+        ) -> Result<Ready<bool>, Error> {
+            Ok(Ready::Now(false))
         }
 
         fn summary(&self, column: Option<u32>) -> Option<Summary> {
@@ -1400,7 +1412,7 @@ mod tests {
         let mut execution = physical.start(query, &mut memory).unwrap();
         let mut batch = RowBatch::new();
         let mut row = StdVec::new();
-        if execution.next(&mut batch).unwrap() {
+        if execution.next(&mut batch).expect_ready().unwrap() {
             row = physical.columns().iter().map(|c| batch.column(c.position).int64s()[0]).collect();
         }
         (explained(&physical), row)

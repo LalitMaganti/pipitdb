@@ -15,6 +15,7 @@ use pipit_kernel::containers::{BitSlice, SmallVec};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::Env;
 use pipit_kernel::error::Error as KernelError;
+use pipit_kernel::ready::Ready;
 use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use pipit_kernel::scannable::Scannable;
 
@@ -223,17 +224,19 @@ impl Scannable for CsvTable<'_> {
         context: &mut Context,
         state: &mut ScanState<'s>,
         batch: &mut RowBatch<'s>,
-    ) -> Result<bool, KernelError> {
+    ) -> Result<Ready<bool>, KernelError> {
         let env = context.env();
         let (width, slots) = (self.sniffed.columns.len(), state.columns.len());
         let mut rejected = [0u64; BATCH_ROWS / 64];
         let mut count = 0;
         while count == 0 {
             if state.rows.is_none() {
-                let Some(&source) = self.files.get(state.file) else { return Ok(false) };
+                let Some(&source) = self.files.get(state.file) else {
+                    return Ok(Ready::Now(false));
+                };
                 state.rows = Some(self.start(env, state.file, source)?);
             }
-            let Some(rows) = &mut state.rows else { return Ok(false) };
+            let Some(rows) = &mut state.rows else { return Ok(Ready::Now(false)) };
             rows.compact(env).map_err(kernel)?;
             let mut end = false;
             while count < BATCH_ROWS {
@@ -267,7 +270,8 @@ impl Scannable for CsvTable<'_> {
                     }
                     Step::Unterminated { offset } => {
                         let place = (state.file, offset, rows.row + 1);
-                        return Err(self.fail(env, place, None, RowErrorKind::Unterminated, &[]));
+                        let failed = self.fail(env, place, None, RowErrorKind::Unterminated, &[]);
+                        return Err(failed);
                     }
                 }
             }
@@ -287,7 +291,7 @@ impl Scannable for CsvTable<'_> {
             self.skipped.set(self.skipped.get() + skipped);
             batch.selection_mut().keep_marked(&rejected.map(|w| !w));
         }
-        Ok(true)
+        Ok(Ready::Now(true))
     }
 }
 
@@ -328,7 +332,7 @@ impl Scannable for &CsvTable<'_> {
         context: &mut Context,
         state: &mut ScanState<'s>,
         batch: &mut RowBatch<'s>,
-    ) -> Result<bool, KernelError> {
+    ) -> Result<Ready<bool>, KernelError> {
         (**self).next(context, state, batch)
     }
 }
@@ -552,6 +556,7 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
+    use pipit_testing::ExpectReady;
 
     /// Every row of `table`'s columns, as text, or the error a scan fails with.
     fn scan(table: &CsvTable) -> Result<Vec<Vec<Option<Vec<u8>>>>, KernelError> {
@@ -562,7 +567,7 @@ mod tests {
         let mut state = table.open(&mut context, &columns)?;
         let mut batch = RowBatch::new();
         let mut rows = Vec::new();
-        while table.next(&mut context, &mut state, &mut batch)? {
+        while table.next(&mut context, &mut state, &mut batch).expect_ready()? {
             let selection = batch.selection();
             for i in 0..selection.len() {
                 let row = selection.kept().row(i);

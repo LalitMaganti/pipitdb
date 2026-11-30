@@ -7,6 +7,13 @@
 //!
 //! A step fails, with an `Error`, if it can't allocate what it needs or
 //! read its data, which ends the run. Steps never drop rows instead.
+//!
+//! A source, transform or operator can instead pend, returning
+//! `Ok(Ready::Later(wait))`, when it waits on I/O the host does, which only
+//! a build with `wait` can: the run then pends too, and its next call calls
+//! the step again, a transform with the same batch. So a step pends only
+//! before it changes its state or batch. A sink can't pend: it holds what it
+//! consumed, so it can't stop part way.
 
 #![allow(unsafe_code)]
 
@@ -21,6 +28,7 @@ use crate::context::Context;
 use crate::env::Env;
 use crate::erase::{drop_state, state_of, value_of, write_state};
 use crate::error::Error;
+use crate::ready::Ready;
 use crate::row_batch::RowBatch;
 
 /// Produces the batches a pipeline runs over.
@@ -40,7 +48,7 @@ pub trait Source {
         context: &mut Context,
         state: &mut Self::State,
         batch: &mut RowBatch<'s>,
-    ) -> Result<bool, Error>;
+    ) -> Result<Ready<bool>, Error>;
 }
 
 /// Changes each batch in place, such as by keeping some of its columns.
@@ -57,7 +65,7 @@ pub trait Transform {
         context: &mut Context,
         state: &mut Self::State,
         batch: &mut RowBatch,
-    ) -> Result<(), Error>;
+    ) -> Result<Ready<()>, Error>;
 }
 
 /// Turns input batches into output batches, for steps that hold rows back or
@@ -77,7 +85,7 @@ pub trait Operator {
         state: &mut Self::State,
         input: &RowBatch,
         output: &mut RowBatch,
-    ) -> Result<Progress, Error>;
+    ) -> Result<Ready<Progress>, Error>;
 
     /// Called after the last input, to output the rows held back, if any.
     /// Required, so an operator that holds rows can't drop them by default.
@@ -86,7 +94,7 @@ pub trait Operator {
         context: &mut Context,
         state: &mut Self::State,
         output: &mut RowBatch,
-    ) -> Result<Progress, Error>;
+    ) -> Result<Ready<Progress>, Error>;
 }
 
 /// Holds back every row of its input, then outputs rows made from them, such
@@ -302,7 +310,7 @@ pub type DynOperator<'a> = Erased<'a, OperatorFunctions>;
 pub type DynSink<'a> = Erased<'a, SinkFunctions>;
 
 pub(crate) type TransformProcess =
-    unsafe fn(NonNull<()>, &mut Context, NonNull<u8>, &mut RowBatch) -> Result<(), Error>;
+    unsafe fn(NonNull<()>, &mut Context, NonNull<u8>, &mut RowBatch) -> Result<Ready<()>, Error>;
 
 /// A source's batch: erased, as its columns may view what the source holds,
 /// for as long as the source lives.
@@ -314,9 +322,9 @@ pub(crate) type ErasedBatch = NonNull<RowBatch<'static>>;
 // `enum Next { Batch, End, Failed(Error) }` here, at the function-pointer
 // boundary, would win them back while steps keep `?`.
 pub(crate) type SourceNext =
-    unsafe fn(NonNull<()>, &mut Context, NonNull<u8>, ErasedBatch) -> Result<bool, Error>;
+    unsafe fn(NonNull<()>, &mut Context, NonNull<u8>, ErasedBatch) -> Result<Ready<bool>, Error>;
 
-type Executed = Result<Progress, Error>;
+type Executed = Result<Ready<Progress>, Error>;
 
 pub struct OperatorFunctions {
     execute:
@@ -470,7 +478,7 @@ impl<'a> DynSource<'a> {
         context: &mut Context,
         state: NonNull<u8>,
         batch: &mut RowBatch<'a>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Ready<bool>, Error> {
         let batch = NonNull::from(batch).cast();
         // SAFETY: `run` matches `step`'s type, and the caller upholds the
         // rest.
@@ -494,7 +502,7 @@ impl<'a> DynTransform<'a> {
         context: &mut Context,
         state: NonNull<u8>,
         batch: &mut RowBatch,
-    ) -> Result<(), Error> {
+    ) -> Result<Ready<()>, Error> {
         // SAFETY: as in `DynSource::next`.
         unsafe { (self.functions.run)(self.step.as_ptr(), context, state, batch) }
     }
@@ -670,5 +678,22 @@ impl<F> Erased<'_, F> {
         // SAFETY: `new_state` matches `step`'s type, and the caller upholds
         // the rest.
         unsafe { (self.functions.new_state)(self.step.as_ptr(), context, state) }
+    }
+}
+
+#[cfg(test)]
+/// What a test calls on a step's result that mustn't pend: its value, or
+/// its error.
+pub(crate) trait ExpectReady<T, E> {
+    fn expect_ready(self) -> Result<T, E>;
+}
+
+#[cfg(test)]
+impl<T, E> ExpectReady<T, E> for Result<Ready<T>, E> {
+    fn expect_ready(self) -> Result<T, E> {
+        match self? {
+            Ready::Now(value) => Ok(value),
+            Ready::Later(_) => panic!("pended"),
+        }
     }
 }

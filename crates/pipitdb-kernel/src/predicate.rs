@@ -25,6 +25,7 @@ use crate::lower::LowerError;
 use crate::murmur_hash;
 use crate::output_properties::OutputProperties;
 use crate::plan::ColumnId;
+use crate::ready::Ready;
 use crate::row_batch::RowBatch;
 use crate::selection::Selection;
 use crate::step::Transform;
@@ -128,6 +129,18 @@ impl Transform for Filter {
     }
 
     fn process(
+        &self,
+        context: &mut Context,
+        state: &mut ComputeState,
+        batch: &mut RowBatch,
+    ) -> Result<Ready<()>, Error> {
+        self.apply(context, state, batch).map(Ready::Now)
+    }
+}
+
+impl Filter {
+    /// Keeps `batch`'s rows that pass, as `process`, which can't pend.
+    pub(crate) fn apply(
         &self,
         context: &mut Context,
         state: &mut ComputeState,
@@ -523,6 +536,7 @@ mod tests {
     use alloc::vec::Vec as StdVec;
 
     use super::*;
+    use crate::step::ExpectReady;
 
     use crate::buffer::Buffer;
     use crate::column::{DataType, Forms};
@@ -623,7 +637,7 @@ mod tests {
             for column in *columns {
                 assert!(batch.push_column(env, column.clone()).is_ok());
             }
-            filter.process(&mut context, &mut state, &mut batch).unwrap();
+            filter.process(&mut context, &mut state, &mut batch).expect_ready().unwrap();
             let selection = batch.selection();
             kept.push(match selection.kept() {
                 Kept::Prefix => (0..u16::try_from(selection.len()).unwrap()).collect(),

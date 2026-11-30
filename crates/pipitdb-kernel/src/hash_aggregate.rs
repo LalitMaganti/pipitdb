@@ -434,6 +434,8 @@ impl Breaker for HashAggregate {
 #[cfg(test)]
 mod tests {
     use crate::pipeline::tests::after_breaker;
+    use crate::ready::Ready;
+    use crate::step::ExpectReady;
     use alloc::format;
     use alloc::string::String;
     use alloc::vec::Vec;
@@ -472,8 +474,8 @@ mod tests {
             _: &mut Context,
             i: &mut usize,
             batch: &mut RowBatch,
-        ) -> Result<bool, Error> {
-            let Some(rows) = self.batches.get(*i) else { return Ok(false) };
+        ) -> Result<Ready<bool>, Error> {
+            let Some(rows) = self.batches.get(*i) else { return Ok(Ready::Now(false)) };
             *i += 1;
             batch.reset(u32::try_from(rows.len()).unwrap());
             let keys: Vec<_> = rows.iter().map(|row| row.0).collect();
@@ -481,7 +483,7 @@ mod tests {
             assert!(batch.push_column(Env::current(), column(&keys)).is_ok());
             assert!(batch.push_column(Env::current(), column(&values)).is_ok());
             batch.selection_mut().retain(|row| !self.dropped.contains(&row));
-            Ok(true)
+            Ok(Ready::Now(true))
         }
     }
 
@@ -509,10 +511,10 @@ mod tests {
             context: &mut Context,
             i: &mut usize,
             batch: &mut RowBatch<'s>,
-        ) -> Result<bool, Error> {
+        ) -> Result<Ready<bool>, Error> {
             let env = Env::current();
-            if !self.0.next(context, i, batch)? {
-                return Ok(false);
+            if !now!(self.0.next(context, i, batch)) {
+                return Ok(Ready::Now(false));
             }
             let keys = batch.column(0);
             let digits = |row: u32| format!("{}", keys.int64s()[row as usize]);
@@ -521,7 +523,7 @@ mod tests {
                 .collect();
             let Some(entries) = self.1.get(*i - 1) else {
                 batch.set_column(0, strings(&texts));
-                return Ok(true);
+                return Ok(Ready::Now(true));
             };
             let found = |text: &Option<String>, e: u32| match text {
                 None => entries.is_null(e),
@@ -535,7 +537,7 @@ mod tests {
                 *index = (0..entries.row_count()).find(|&e| found(text, e)).unwrap();
             }
             batch.set_column(0, ColumnView::dictionary(context, entries, indices).unwrap());
-            Ok(true)
+            Ok(Ready::Now(true))
         }
     }
 
@@ -572,7 +574,7 @@ mod tests {
         let mut execution = pipeline.start_with_sinks(env, None, &sinks, None)?;
         let mut batch = RowBatch::new();
         let mut out = Vec::new();
-        while execution.next(&mut batch)? {
+        while execution.next(&mut batch).expect_ready()? {
             for row in 0..batch.row_count() {
                 let values = (0..batch.column_count()).map(|i| {
                     let column = batch.column(i);
@@ -788,9 +790,9 @@ mod tests {
                 context: &mut Context,
                 done: &mut bool,
                 batch: &mut RowBatch,
-            ) -> Result<bool, Error> {
+            ) -> Result<Ready<bool>, Error> {
                 if core::mem::replace(done, true) {
-                    return Ok(false);
+                    return Ok(Ready::Now(false));
                 }
                 let doubles = [-f64::NAN, 1.0, -0.0, -1.0, 0.0];
                 let mut values = Buffer::allocate(context.env(), 8 * doubles.len())?;
@@ -798,7 +800,7 @@ mod tests {
                 batch.reset(5);
                 let column = ColumnView::new(context, DataType::Float64, values, None)?;
                 batch.push_column(context.env(), column)?;
-                Ok(true)
+                Ok(Ready::Now(true))
             }
         }
         let env = Env::current();

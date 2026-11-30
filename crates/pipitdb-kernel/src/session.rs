@@ -4,11 +4,14 @@
 //! which tables. A [`Session`] [prepares](Session::prepare) it once,
 //! choosing how to compute it. The [`Prepared`] query then
 //! [runs](Prepared::run) as many times as wanted, and each run's result
-//! comes out as [`Rows`], a batch at a time.
+//! comes out as [`Rows`], a batch at a time. A run waits on I/O the host
+//! does by pending, never by blocking: its next poll goes on where it
+//! stopped.
 //!
 //! ```
 //! use pipit_kernel::env::Env;
 //! use pipit_kernel::error::Error;
+//! use pipit_kernel::ready::Ready;
 //! use pipit_kernel::query::Query;
 //! use pipit_kernel::session::Session;
 //!
@@ -22,7 +25,8 @@
 //!     let mut counts = [0; 2];
 //!     for count in &mut counts {
 //!         let mut rows = prepared.run(&mut session)?;
-//!         while let Some(batch) = rows.next()? {
+//!         // Its tables never wait, so it never pends.
+//!         while let Ready::Now(Some(batch)) = rows.poll_next()? {
 //!             *count += u64::from(batch.selection().len());
 //!         }
 //!     }
@@ -57,6 +61,7 @@ use crate::lower::PhysicalPlan;
 use crate::pipeline::Execution;
 use crate::plan::check_scopes;
 use crate::query::Query;
+use crate::ready::Ready;
 use crate::row_batch::RowBatch;
 
 /// The next session's id.
@@ -150,9 +155,9 @@ impl Prepared<'_> {
 
 /// One run of a prepared query: its result, a batch at a time.
 pub struct Rows<'r> {
-    /// The run's state, and the batch `next` lends.
+    /// The run's state, and the batch `poll_next` lends.
     execution: Execution<'r>,
-    /// Whether `next` last lent a batch.
+    /// Whether `poll_next` last lent a batch.
     lent: bool,
     /// The session, borrowed mutably for as long as the run lasts.
     session: PhantomData<&'r mut ()>,
@@ -160,7 +165,10 @@ pub struct Rows<'r> {
 
 impl<'r> Rows<'r> {
     /// The next batch of the result, or `None` once the run has made them
-    /// all. The batch is lent until the next call.
+    /// all, or `Later` if a source waits on I/O the host does, such as
+    /// bytes it doesn't have yet: once the host has done it, the next call
+    /// goes on where this one stopped. The batch is lent until the next
+    /// call.
     ///
     /// Only the rows its [selection](RowBatch::selection) keeps are part of
     /// the result. Its columns are where [`Prepared::columns`] says.
@@ -170,15 +178,14 @@ impl<'r> Rows<'r> {
     /// Why the run failed, such as [`Error::OutOfMemory`] if it takes more
     /// memory than the session's `Env` has left. A failed run fails every
     /// call after.
-    #[expect(clippy::should_implement_trait, reason = "it lends a batch, which `Iterator` can't")]
-    pub fn next(&mut self) -> Result<Option<&RowBatch<'r>>, Error> {
+    pub fn poll_next(&mut self) -> Result<Ready<Option<&RowBatch<'r>>>, Error> {
         self.lent = false;
-        let batch = self.execution.next_batch()?;
+        let batch = now!(self.execution.next_batch());
         self.lent = batch.is_some();
-        Ok(batch)
+        Ok(Ready::Now(batch))
     }
 
-    /// The batch `next` last lent, if it lent one, lent again.
+    /// The batch `poll_next` last lent, if it lent one, lent again.
     pub fn batch(&self) -> Option<&RowBatch<'r>> {
         self.lent.then(|| self.execution.batch())
     }

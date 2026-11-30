@@ -33,6 +33,7 @@ use pipit_parquet::codecs::Codecs;
 use pipit_parquet::table::ParquetTable;
 use pipit_pipesql::compile::compile;
 use pipit_pipesql::registry::Registry;
+use pipit_testing::ExpectReady;
 
 static REGISTRY: Registry = Registry::new(&[
     pipit_pipesql::stages::RELATIONAL,
@@ -305,7 +306,7 @@ fn run(tables: &Tables, query: &str, env: &Env) -> Result<Vec<Output>, String> {
     let prepared = session.prepare(query).map_err(|e| format!("{e:?}"))?;
     let mut rows = prepared.run(&mut session).map_err(|e| format!("{e:?}"))?;
     let mut columns: Vec<Output> = prepared.columns().iter().map(|_| Output::new()).collect();
-    while let Some(batch) = rows.next().map_err(|e| format!("{e:?}"))? {
+    while let Some(batch) = rows.poll_next().expect_ready().map_err(|e| format!("{e:?}"))? {
         let kept: Vec<u32> = match batch.selection().kept() {
             Kept::Prefix => (0..batch.selection().len()).collect(),
             Kept::None => Vec::new(),

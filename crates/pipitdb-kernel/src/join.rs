@@ -23,6 +23,7 @@ use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{Arrangements, Column, DeriveContext, OutputProperties};
 use crate::plan::{ColumnId, Conjuncts, Given, Op, PlanNode, Scope};
+use crate::ready::Ready;
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 
 use crate::env::Env;
@@ -1147,7 +1148,7 @@ impl Join {
             gathered.reset(0);
         }
         if let (Some(condition), Some(state)) = (&self.condition, &mut probing.condition) {
-            condition.process(context, state, pairs)?;
+            condition.apply(context, state, pairs)?;
         }
         // Only the condition read the columns after the output's.
         while pairs.column_count() > outputs {
@@ -1186,8 +1187,8 @@ impl Join {
         context: &mut Context,
         probing: &mut Probing,
         f: impl FnOnce(&mut Context, &mut Built, &mut Probing) -> Result<R, Error>,
-    ) -> Result<R, Error> {
-        with_built(context, self.build, |context, _, built| {
+    ) -> Result<Ready<R>, Error> {
+        let done = now!(with_built(context, self.build, |context, _, built| {
             let Some(built) = built else { failed!() };
             if !probing.read_build {
                 probing.read_build = true;
@@ -1196,7 +1197,8 @@ impl Join {
                 }
             }
             f(context, built, probing)
-        })?
+        }));
+        Ok(Ready::Now(done?))
     }
 }
 
@@ -1235,7 +1237,7 @@ impl Operator for Join {
         probing: &mut Probing,
         input: &RowBatch,
         output: &mut RowBatch,
-    ) -> Result<Progress, Error> {
+    ) -> Result<Ready<Progress>, Error> {
         self.with_build(context, probing, |context, built, probing| {
             self.probe(context, built, probing, input, output)
         })
@@ -1248,9 +1250,9 @@ impl Operator for Join {
         context: &mut Context,
         probing: &mut Probing,
         output: &mut RowBatch,
-    ) -> Result<Progress, Error> {
+    ) -> Result<Ready<Progress>, Error> {
         if !self.keeps_build {
-            return Ok(Progress::NeedInput);
+            return Ok(Ready::Now(Progress::NeedInput));
         }
         self.with_build(context, probing, |context, built, probing| {
             self.unmatched(context, built, probing, output)

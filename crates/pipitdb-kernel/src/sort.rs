@@ -59,6 +59,8 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::*;
+    use crate::ready::Ready;
+    use crate::step::ExpectReady;
 
     use crate::buffer::Buffer;
     use crate::column::{ColumnView, DataType};
@@ -112,14 +114,14 @@ mod tests {
             _: &mut Context,
             i: &mut usize,
             batch: &mut RowBatch,
-        ) -> Result<bool, Error> {
-            let Some(rows) = self.batches.get(*i) else { return Ok(false) };
+        ) -> Result<Ready<bool>, Error> {
+            let Some(rows) = self.batches.get(*i) else { return Ok(Ready::Now(false)) };
             *i += 1;
             batch_of(rows, batch);
             if let Some(drop) = self.drop {
                 batch.selection_mut().retain(|row| row % drop != 0);
             }
-            Ok(true)
+            Ok(Ready::Now(true))
         }
     }
 
@@ -142,7 +144,7 @@ mod tests {
         let mut execution = pipeline.start_with_sinks(env, None, &sinks, None).unwrap();
         let mut batch = RowBatch::new();
         let mut out = Vec::new();
-        while execution.next(&mut batch).unwrap() {
+        while execution.next(&mut batch).expect_ready().unwrap() {
             assert!(matches!(batch.selection().kept(), Kept::Prefix));
             let (keys, values, names) = (batch.column(0), batch.column(1), batch.column(2));
             for row in 0..batch.row_count() {
@@ -195,9 +197,9 @@ mod tests {
             context: &mut Context,
             done: &mut bool,
             batch: &mut RowBatch,
-        ) -> Result<bool, Error> {
+        ) -> Result<Ready<bool>, Error> {
             if core::mem::replace(done, true) {
-                return Ok(false);
+                return Ok(Ready::Now(false));
             }
             let (env, n) = (context.env(), self.0.len());
             batch.reset(u32::try_from(n).unwrap());
@@ -209,7 +211,7 @@ mod tests {
             }
             batch.push_column(env, ColumnView::new(context, DataType::Float64, doubles, None)?)?;
             batch.push_column(env, ColumnView::new(context, DataType::Int64, rows, None)?)?;
-            Ok(true)
+            Ok(Ready::Now(true))
         }
     }
 
@@ -229,7 +231,7 @@ mod tests {
         let mut execution = pipeline.start_with_sinks(env, None, &sinks, None).unwrap();
         let mut batch = RowBatch::new();
         let (mut rows, mut zero) = (Vec::new(), None);
-        while execution.next(&mut batch).unwrap() {
+        while execution.next(&mut batch).expect_ready().unwrap() {
             for (i, &row) in batch.column(1).int64s().iter().enumerate() {
                 rows.push(row);
                 if row == 2 {

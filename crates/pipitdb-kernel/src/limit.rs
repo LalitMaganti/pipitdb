@@ -10,6 +10,7 @@ use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{DeriveContext, OutputProperties};
 use crate::plan::{Op, PlanNode};
+use crate::ready::Ready;
 use crate::row_batch::RowBatch;
 use crate::selection::Kept;
 use crate::step::{DynOperator, Operator, Progress, Step};
@@ -92,7 +93,7 @@ impl Operator for Limit {
         counted: &mut Counted,
         input: &RowBatch,
         output: &mut RowBatch,
-    ) -> Result<Progress, Error> {
+    ) -> Result<Ready<Progress>, Error> {
         let size = u64::from(input.selection().len());
         let skip = (self.offset - counted.skipped).min(size);
         counted.skipped += skip;
@@ -113,7 +114,8 @@ impl Operator for Limit {
                 output.selection_mut().keep_range(skip as u32, keep as u32);
             }
         }
-        Ok(if counted.kept == self.count { Progress::Done } else { Progress::NeedInput })
+        let done = counted.kept == self.count;
+        Ok(Ready::Now(if done { Progress::Done } else { Progress::NeedInput }))
     }
 
     fn finish(
@@ -121,8 +123,8 @@ impl Operator for Limit {
         _: &mut Context,
         _: &mut Counted,
         _: &mut RowBatch,
-    ) -> Result<Progress, Error> {
-        Ok(Progress::Done)
+    ) -> Result<Ready<Progress>, Error> {
+        Ok(Ready::Now(Progress::Done))
     }
 }
 
@@ -132,6 +134,7 @@ mod tests {
     use core::cell::Cell;
 
     use super::*;
+    use crate::step::ExpectReady;
 
     use crate::buffer::Buffer;
     use crate::column::{ColumnView, DataType};
@@ -156,10 +159,15 @@ mod tests {
             Ok(0)
         }
 
-        fn next(&self, _: &mut Context, i: &mut i64, batch: &mut RowBatch) -> Result<bool, Error> {
+        fn next(
+            &self,
+            _: &mut Context,
+            i: &mut i64,
+            batch: &mut RowBatch,
+        ) -> Result<Ready<bool>, Error> {
             let env = Env::current();
             if *i == self.batches {
-                return Ok(false);
+                return Ok(Ready::Now(false));
             }
             self.pulled.set(self.pulled.get() + 1);
             batch.reset(2);
@@ -170,7 +178,7 @@ mod tests {
                     .unwrap();
             assert!(batch.push_column(env, column).is_ok());
             *i += 1;
-            Ok(true)
+            Ok(Ready::Now(true))
         }
     }
 
@@ -187,7 +195,7 @@ mod tests {
         let mut execution = pipeline.start(query, None).unwrap();
         let mut batch = RowBatch::new();
         let mut rows = Vec::new();
-        while execution.next(&mut batch).unwrap() {
+        while execution.next(&mut batch).expect_ready().unwrap() {
             let values = batch.column(0).int64s();
             match batch.selection().kept() {
                 Kept::Prefix => rows.extend_from_slice(&values[..batch.selection().len() as usize]),

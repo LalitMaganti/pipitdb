@@ -55,6 +55,7 @@ use pipit_kernel::env::Env;
 #[cfg(feature = "std")]
 use pipit_kernel::env::Memory;
 use pipit_kernel::error::Error as KernelError;
+use pipit_kernel::ready::Ready;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::selection::Kept;
@@ -503,8 +504,11 @@ impl Rows<'_> {
             if self.next < kept {
                 break;
             }
-            if self.run.next()?.is_none() {
-                return Ok(None);
+            // Nothing pends yet.
+            match self.run.poll_next()? {
+                Ready::Now(Some(_)) => {}
+                Ready::Now(None) => return Ok(None),
+                Ready::Later(_) => return Err(KernelError::Unsupported.into()),
             }
             self.next = 0;
         }
