@@ -30,7 +30,8 @@ const BLOCK_BYTES: usize = BLOCK_OFFSET_MASK as usize + 1;
 /// of the budget, not 2 MB.
 const FIRST_BLOCK_BYTES: usize = 4096;
 
-const BLOCKS_MAX: usize = 1 << BLOCK_INDEX_BITS;
+/// Fewer in tests, so they can fill every block.
+const BLOCKS_MAX: usize = if cfg!(test) { 8 } else { 1 << BLOCK_INDEX_BITS };
 
 /// Strings this long or longer aren't put in a block, but stored apart.
 const LARGE_STRING_BYTES_MIN: usize = BLOCK_BYTES / 4;
@@ -354,6 +355,11 @@ impl Store {
         let bytes = str.len() + METADATA_BYTES;
         let Some(block) = self.blocks.last() else { failed!() };
         if self.block_end + bytes > block.size_bytes() {
+            // Once every block is taken, a string is stored apart, as a
+            // large one is, so the pool holds more than its blocks do.
+            if self.blocks.len() == BLOCKS_MAX {
+                return self.insert_large_string(env, str);
+            }
             self.add_block(env, bytes)?;
         }
         Ok(Id::block_string(self.blocks.len() - 1, self.insert_in_current_block(str)))
@@ -418,13 +424,14 @@ mod tests {
             assert_eq!(pool.get(id), str);
         }
         assert_eq!(pool.size(), 4);
-        // Enough to fill more than a block, each found again.
+        // Enough to fill every block, then be stored apart, each found again.
         let mut ids = Vec::new();
         for i in 0..400_000_u32 {
             let str = format!("{i:08}");
             ids.push(pool.intern_string(env, Some(str.as_bytes())).unwrap());
         }
-        assert!(ids.last().unwrap().block_index() > 0);
+        assert!(ids.iter().any(|id| !id.is_large_string() && id.block_index() > 0));
+        assert!(ids.last().unwrap().is_large_string());
         for (i, &id) in ids.iter().enumerate() {
             let str = format!("{i:08}");
             assert_eq!(pool.get(id), Some(str.as_bytes()));
