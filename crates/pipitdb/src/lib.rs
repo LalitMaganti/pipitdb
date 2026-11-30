@@ -29,9 +29,87 @@
 //! takes the caller's, whose budget then bounds them. Without the `std`
 //! feature, which `file`, `http` and `s3` need, this crate is `no_std`, and
 //! `with_env` is the way in.
+//!
+//! A table's files are read through [`ByteSource`]s, whose reads are
+//! either ready or pending. Reading a table, as adding it does, and its
+//! rows, is done by one of two sets of methods, each behind a feature:
+//!
+//! - `std`, for hosts that block on reads: [`Database::add`],
+//!   [`Rows::next`] and [`Database::query`]. They fail with
+//!   [`RunError::Unsupported`] if a read pends, as they can't wait.
+//! - `poll`, for hosts that can't block on a read, such as Wasm in a
+//!   browser, which fetch files' bytes themselves: [`Database::poll_add`]
+//!   and [`Rows::poll_next`], which pend while a read does. Called again
+//!   once the host has fetched the bytes, they go on where they stopped.
+//!
+//! Both can be on. A host that fetches opens its files with a scheme of its
+//! own, as a `ByteSource` whose `read` returns `Ok(Ready::Later(Wait))` for
+//! bytes not fetched yet, once it has noted that it wants them.
+//!
+//! ```
+//! # #[cfg(all(feature = "std", feature = "poll"))] {
+//! use std::cell::RefCell;
+//! use std::rc::Rc;
+//!
+//! use pipitdb::{ByteSource, Database, Ready, ReadError, Wait};
+//!
+//! /// A file whose bytes the host fetches, and the ranges reads want.
+//! #[derive(Clone, Default)]
+//! struct Fetched(Rc<RefCell<(Vec<u8>, Vec<bool>, Vec<(usize, usize)>)>>);
+//!
+//! impl ByteSource for Fetched {
+//!     fn len(&self) -> u64 {
+//!         self.0.borrow().1.len() as u64
+//!     }
+//!
+//!     fn read(&self, offset: u64, into: &mut [u8]) -> Result<Ready<()>, ReadError> {
+//!         let (bytes, fetched, wanted) = &mut *self.0.borrow_mut();
+//!         let range = offset as usize..offset as usize + into.len();
+//!         if !fetched.get(range.clone()).ok_or(ReadError)?.iter().all(|&f| f) {
+//!             wanted.push((range.start, range.end));
+//!             return Ok(Ready::Later(Wait));
+//!         }
+//!         into.copy_from_slice(&bytes[range]);
+//!         Ok(Ready::Now(()))
+//!     }
+//! }
+//!
+//! # let file = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"),
+//! #     "/../pipitdb-parquet/tests/data/small.parquet")).unwrap();
+//! let host = Fetched::default();
+//! *host.0.borrow_mut() = (vec![0; file.len()], vec![false; file.len()], vec![]);
+//! // An async host awaits its fetches here.
+//! let fetch = || {
+//!     let (bytes, fetched, wanted) = &mut *host.0.borrow_mut();
+//!     for (start, end) in wanted.drain(..) {
+//!         bytes[start..end].copy_from_slice(&file[start..end]);
+//!         fetched[start..end].fill(true);
+//!     }
+//! };
+//! let opened = host.clone();
+//! let mut db = Database::builder()
+//!     .source("host", move |_| Ok(vec![Box::new(opened.clone()) as Box<dyn ByteSource>]))
+//!     .build();
+//! while let Ready::Later(_) = db.poll_add("t", "host://t.parquet")? {
+//!     fetch();
+//! }
+//! let mut statement = db.prepare("FROM t |> AGGREGATE count(*) AS n")?;
+//! let mut rows = statement.query()?;
+//! loop {
+//!     match rows.poll_next()? {
+//!         Ready::Now(Some(row)) => assert_eq!(row.get_i64(0)?, Some(5000)),
+//!         Ready::Now(None) => break,
+//!         Ready::Later(_) => fetch(),
+//!     }
+//! }
+//! # }
+//! # Ok::<(), pipitdb::Error>(())
+//! ```
 
 #![no_std]
 #![forbid(unsafe_code)]
+// Without `std` or `poll` nothing reads tables, so what does is unused.
+#![cfg_attr(not(any(feature = "std", feature = "poll")), allow(dead_code, unused_imports))]
 
 extern crate alloc;
 #[cfg(feature = "std")]
@@ -55,13 +133,13 @@ use pipit_kernel::env::Env;
 #[cfg(feature = "std")]
 use pipit_kernel::env::Memory;
 use pipit_kernel::error::Error as KernelError;
-use pipit_kernel::ready::Ready;
+use pipit_kernel::now;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::selection::Kept;
 use pipit_kernel::session::{self, OutputColumn, Prepared, Session};
 #[cfg(feature = "parquet")]
-use pipit_parquet::table::ParquetTable;
+use pipit_parquet::table::{Opening, ParquetTable};
 use pipit_pipesql::compile::compile;
 use pipit_pipesql::diagnostics::render;
 use pipit_pipesql::error::ErrorCode;
@@ -69,7 +147,10 @@ use pipit_pipesql::registry::Registry;
 
 #[cfg(feature = "http")]
 pub use pipit_io::http::Transport;
-pub use pipit_kernel::bytes::ByteSource;
+pub use pipit_kernel::bytes::{ByteSource, ReadError};
+pub use pipit_kernel::ready::Ready;
+#[cfg(feature = "poll")]
+pub use pipit_kernel::ready::Wait;
 pub use pipit_kernel::scannable::Scannable;
 
 /// Every stage and function PipeSQL has, and the string and math functions.
@@ -217,6 +298,18 @@ pub struct Database<'e> {
     /// How remote files are fetched, if there's a way.
     #[cfg(feature = "http")]
     transport: Option<Arc<dyn Transport>>,
+    /// The table `poll_add` pended adding, if any, to go on with.
+    #[cfg(feature = "parquet")]
+    adding: Option<Adding>,
+}
+
+/// A table being added: its name, where it is, and its files' footers read
+/// so far, so a footer isn't read again after a pend.
+#[cfg(feature = "parquet")]
+struct Adding {
+    name: String,
+    location: String,
+    opening: Opening<'static, Box<dyn ByteSource>>,
 }
 
 /// What `Database::new` and `Database::with_env` leave to defaults.
@@ -269,6 +362,8 @@ impl<'e> Builder<'e> {
             openers: self.openers,
             #[cfg(feature = "http")]
             transport: self.transport,
+            #[cfg(feature = "parquet")]
+            adding: None,
         }
     }
 }
@@ -317,12 +412,41 @@ impl<'e> Database<'e> {
 
     /// Names the table at `location`: a path, which may have `*` and `?` in
     /// its file name to name many files, or a URL.
+    ///
+    /// # Errors
+    ///
+    /// Why it couldn't be added. [`RunError::Unsupported`] if a file's
+    /// read pends, which only `poll_add` can wait for.
+    #[cfg(feature = "std")]
     pub fn add(&mut self, name: &str, location: &str) -> Result<(), Error> {
+        blocking(self.add_or_pend(name, location))
+    }
+
+    /// As `add`, but pends, adding nothing, while a file's read does. Once
+    /// the host has fetched what was wanted, call again.
+    ///
+    /// # Errors
+    ///
+    /// Why it couldn't be added.
+    #[cfg(feature = "poll")]
+    pub fn poll_add(&mut self, name: &str, location: &str) -> Result<Ready<()>, Error> {
+        self.add_or_pend(name, location)
+    }
+
+    /// Adds the table at `location` as `name`, or pends while a read does.
+    fn add_or_pend(&mut self, name: &str, location: &str) -> Result<Ready<()>, Error> {
+        #[cfg(feature = "parquet")]
+        if let Some(adding) = self.adding.take()
+            && adding.name == name
+            && adding.location == location
+        {
+            return self.go_on_adding(adding);
+        }
         let files = self.open(location)?;
         let Some(first) = files.first() else {
             return Err(Error::Open(format!("{location}: no files")));
         };
-        match format(location, &**first)? {
+        match now!(format(location, &**first)) {
             #[cfg(not(feature = "parquet"))]
             Format::Parquet => {
                 let _ = name;
@@ -330,30 +454,42 @@ impl<'e> Database<'e> {
             }
             #[cfg(feature = "parquet")]
             Format::Parquet => {
-                let fail = |error| match error {
-                    KernelError::OutOfMemory => Error::Run(RunError::OutOfMemory),
-                    error => Error::Open(format!("{location}: {}", describe(error))),
-                };
                 // Snappy needs `std`.
                 #[cfg(feature = "std")]
                 let codecs = &pipit_parquet::codecs::Codecs;
                 #[cfg(not(feature = "std"))]
                 let codecs = &pipit_parquet::Uncompressed;
-                let table = ParquetTable::open_sources(self.env, codecs, files).map_err(fail)?;
-                let table = match table {
-                    Ready::Now(table) => table,
-                    Ready::Later(_) => return Err(Error::Run(RunError::Unsupported)),
-                };
-                if let Some((file, codec)) = table.missing_codec() {
-                    let codec = pipit_parquet::footer::codec_name(codec);
-                    return Err(Error::Open(format!(
-                        "{location}: file {file} is compressed with {codec}, which this build \
-                         can't decompress"
-                    )));
-                }
-                self.add_table(name, table)
+                let opening = ParquetTable::opening(self.env, codecs, files);
+                let opening = opening.map_err(|error| open_failed(location, error))?;
+                let (name, location) = (name.into(), location.into());
+                self.go_on_adding(Adding { name, location, opening })
             }
         }
+    }
+
+    /// Reads the footers `adding` hasn't yet, then adds its table, or keeps
+    /// it to go on with if a read pends.
+    #[cfg(feature = "parquet")]
+    fn go_on_adding(&mut self, mut adding: Adding) -> Result<Ready<()>, Error> {
+        let location = adding.location.as_str();
+        match adding.opening.poll(self.env).map_err(|error| open_failed(location, error))? {
+            Ready::Now(()) => {}
+            Ready::Later(wait) => {
+                self.adding = Some(adding);
+                return Ok(Ready::Later(wait));
+            }
+        }
+        let Adding { name, location, opening } = adding;
+        let table = opening.table().map_err(|error| open_failed(&location, error))?;
+        if let Some((file, codec)) = table.missing_codec() {
+            let codec = pipit_parquet::footer::codec_name(codec);
+            return Err(Error::Open(format!(
+                "{location}: file {file} is compressed with {codec}, which this build can't \
+                 decompress"
+            )));
+        }
+        self.add_table(&name, table)?;
+        Ok(Ready::Now(()))
     }
 
     /// Names `table`, of any `Scannable`, such as a table in memory.
@@ -380,7 +516,10 @@ impl<'e> Database<'e> {
         Ok(Statement { prepared, session })
     }
 
-    /// Runs `pipesql` and collects its whole result.
+    /// Runs `pipesql` and collects its whole result. Fails with
+    /// [`RunError::Unsupported`] if a file's read pends: read a
+    /// [`Statement`]'s rows with `poll_next` instead.
+    #[cfg(feature = "std")]
     pub fn query(&self, pipesql: &str) -> Result<Output, Error> {
         let mut statement = self.prepare(pipesql)?;
         let columns: Vec<String> = statement.column_names().map(String::from).collect();
@@ -445,23 +584,45 @@ impl Catalog for Database<'_> {
     }
 }
 
+/// The value of `polled`, from a method that can't wait: if it pends, it
+/// fails.
+#[cfg(feature = "std")]
+fn blocking<T>(polled: Result<Ready<T>, Error>) -> Result<T, Error> {
+    match polled? {
+        Ready::Now(value) => Ok(value),
+        Ready::Later(_) => Err(Error::Run(RunError::Unsupported)),
+    }
+}
+
 /// How a table's files are laid out.
 enum Format {
     Parquet,
 }
 
 /// The format of the files at `location`, by its extension or, failing that,
-/// by `first`'s first bytes.
-fn format(location: &str, first: &dyn ByteSource) -> Result<Format, Error> {
+/// by `first`'s first bytes, which may pend.
+/// Why the Parquet files at `location` couldn't be opened.
+#[cfg(feature = "parquet")]
+fn open_failed(location: &str, error: KernelError) -> Error {
+    match error {
+        KernelError::OutOfMemory => Error::Run(RunError::OutOfMemory),
+        error => Error::Open(format!("{location}: {}", describe(error))),
+    }
+}
+
+fn format(location: &str, first: &dyn ByteSource) -> Result<Ready<Format>, Error> {
     let path = location.split(['?', '#']).next().unwrap_or(location);
     let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
-    let is = |extensions: &[&str], magic: &[u8; 4]| {
-        let mut first_bytes = [0; 4];
-        extensions.iter().any(|e| extension.eq_ignore_ascii_case(e))
-            || (first.read(0, &mut first_bytes) == Ok(Ready::Now(())) && &first_bytes == magic)
+    if ["parquet", "parq", "pq"].iter().any(|e| extension.eq_ignore_ascii_case(e)) {
+        return Ok(Ready::Now(Format::Parquet));
+    }
+    let mut first_bytes = [0; 4];
+    let read = match first.read(0, &mut first_bytes) {
+        Ok(Ready::Later(wait)) => return Ok(Ready::Later(wait)),
+        read => read.is_ok(),
     };
-    if is(&["parquet", "parq", "pq"], b"PAR1") {
-        return Ok(Format::Parquet);
+    if read && &first_bytes == b"PAR1" {
+        return Ok(Ready::Now(Format::Parquet));
     }
     Err(Error::Open(format!("{location}: not a format pipitdb reads")))
 }
@@ -500,28 +661,49 @@ pub struct Rows<'s> {
 impl Rows<'_> {
     /// The next row, lent until the next call, or `None` once there are no
     /// more.
+    ///
+    /// # Errors
+    ///
+    /// Why the run failed. [`RunError::Unsupported`] if a file's read
+    /// pends, which only `poll_next` can wait for.
+    #[cfg(feature = "std")]
     #[expect(clippy::should_implement_trait, reason = "it lends a row, which `Iterator` can't")]
     pub fn next(&mut self) -> Result<Option<Row<'_>>, Error> {
+        blocking(self.next_or_pend())
+    }
+
+    /// As `next`, but pends while a file's read does. Once the host has
+    /// fetched what was wanted, the next call goes on where this one
+    /// stopped.
+    ///
+    /// # Errors
+    ///
+    /// Why the run failed.
+    #[cfg(feature = "poll")]
+    pub fn poll_next(&mut self) -> Result<Ready<Option<Row<'_>>>, Error> {
+        self.next_or_pend()
+    }
+
+    /// The next row, or `None` once there are no more, or pends while a
+    /// read does.
+    fn next_or_pend(&mut self) -> Result<Ready<Option<Row<'_>>>, Error> {
         loop {
             let kept = self.run.batch().map_or(0, |batch| batch.selection().len());
             if self.next < kept {
                 break;
             }
-            // Nothing pends yet.
-            match self.run.poll_next()? {
-                Ready::Now(Some(_)) => {}
-                Ready::Now(None) => return Ok(None),
-                Ready::Later(_) => return Err(KernelError::Unsupported.into()),
+            if now!(self.run.poll_next()).is_none() {
+                return Ok(Ready::Now(None));
             }
             self.next = 0;
         }
-        let Some(batch) = self.run.batch() else { return Ok(None) };
+        let Some(batch) = self.run.batch() else { return Ok(Ready::Now(None)) };
         let at = match batch.selection().kept() {
             Kept::Select(rows) => u32::from(rows[self.next as usize]),
             Kept::Prefix | Kept::None => self.next,
         };
         self.next += 1;
-        Ok(Some(Row { batch, columns: self.columns, at }))
+        Ok(Ready::Now(Some(Row { batch, columns: self.columns, at })))
     }
 }
 
@@ -623,6 +805,7 @@ fn wrong(column: usize, cell: &Cell, wanted: &str) -> Error {
 }
 
 #[cfg(test)]
+#[cfg(feature = "std")]
 mod tests {
     use alloc::borrow::ToOwned;
     use alloc::string::ToString;

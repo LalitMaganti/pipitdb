@@ -36,10 +36,14 @@ jobs:
       # it, as embedders that block build them.
       - run: cargo clippy --all-targets -p pipitdb-kernel --features wait -- -D warnings
       - run: cargo clippy --workspace -- -D warnings
+      # pipitdb reads blocking with `std`, polling with `poll`, or both.
+      - run: cargo clippy --all-targets -p pipitdb --no-default-features --features poll,parquet -- -D warnings
+      - run: cargo clippy --all-targets -p pipitdb --features poll -- -D warnings
       - run: cargo test
       - run: cargo test -p pipitdb-pipesql --features diagnostics
       - run: cargo test -p pipitdb-kernel
       - run: cargo test -p pipitdb-kernel --features wait
+      - run: cargo test -p pipitdb --features poll
       # Small blocks, so the tests also cover growing and running out of them,
       # and shallow nesting and plans, so they cover setting them.
       - run: cargo test -p pipitdb-pipesql
