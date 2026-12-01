@@ -2,7 +2,7 @@
 //! run of it.
 //!
 //! A pipeline is also a source, of the batches it outputs, as Perfetto's
-//! is: `into_source` makes one, whose runs are on their caller's `Context`.
+//! is: `as_source` makes one, whose runs are on their caller's `Context`.
 //!
 //! A pipeline can also end in a sink, which consumes what it outputs and
 //! builds what a step of another pipeline reads whole, such as a join's hash
@@ -24,21 +24,15 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::allocator::AllocError;
 use crate::buffer::BUFFER_ALIGNMENT_BYTES;
-#[cfg(test)]
-use crate::containers::Box;
 use crate::containers::{Array, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
-#[cfg(test)]
-use crate::erase::{drop_state, write_state};
 use crate::erase::{state_of, value_of};
 use crate::error::Error;
 use crate::plan::PLAN_NODES_MAX;
 use crate::row_batch::RowBatch;
 use crate::statement::Statement;
 use crate::step::{Breaker, DynSink, DynSource, Progress, Sink, Source, Step};
-#[cfg(test)]
-use crate::step::{ErasedBatch, Name, SourceNext, StepFunctions};
 
 /// Read-only, so it can be run any number of times. Owns its source and steps.
 pub struct Pipeline<'a> {
@@ -86,10 +80,8 @@ impl<'a> Pipeline<'a> {
     /// This pipeline as a source of the batches it outputs. Each run of it
     /// is on the `Context` of the run it's in, so shares its memory, string
     /// pool and statement.
-    pub fn into_source(self, env: &Env) -> Result<DynSource<'a>, AllocError> {
-        let pipeline = Box::new(env, self)?.erase();
-        // SAFETY: each function takes a pipeline and a run of it.
-        Ok(unsafe { DynSource::from_parts(pipeline, &PIPELINE_SOURCE) })
+    pub fn as_source(&'a self, env: &Env) -> Result<DynSource<'a>, AllocError> {
+        DynSource::new(env, AsSource(self))
     }
 
     /// A `Segment` per segment, a `Slot` per step, the source's state, then
@@ -103,11 +95,11 @@ impl<'a> Pipeline<'a> {
         let slots = Layout::array::<Slot>(self.steps.len()).map_err(|_| AllocError)?;
         let (layout, slots) = segments.extend(slots).map_err(|_| AllocError)?;
         let (mut layout, offset) =
-            layout.extend(self.source.functions.state_layout).map_err(|_| AllocError)?;
+            layout.extend(self.source.state_layout()).map_err(|_| AllocError)?;
         state(None, offset);
         for (i, step) in self.steps.iter().enumerate() {
             let offset;
-            (layout, offset) = layout.extend(step.state_layout()).map_err(|_| AllocError)?;
+            (layout, offset) = layout.extend(state_layout(step)).map_err(|_| AllocError)?;
             state(Some(i), offset);
         }
         check!(layout.align() <= BUFFER_ALIGNMENT_BYTES);
@@ -289,7 +281,7 @@ fn built_in(
 ) -> Result<(NonNull<()>, NonNull<u8>), Error> {
     check!(list == context.sinks_list());
     let state = built(context, index)?;
-    Ok((context.sink_pipeline(index).sink.step(), state))
+    Ok((context.sink_pipeline(index).sink.value_ptr(), state))
 }
 
 /// Sink `id`'s state, finalized: built by running its pipeline to its end
@@ -334,7 +326,7 @@ impl Sinks<'_> {
         for SinkPipeline { pipeline, sink } in self.pipelines.iter() {
             pipeline.explain(out)?;
             out.write_str(" | ")?;
-            out.write_str(sink.functions.name.0)?;
+            out.write_str(sink.name().0)?;
             out.write_str(" / ")?;
         }
         then.explain(out)
@@ -346,12 +338,12 @@ impl Pipeline<'_> {
     /// Writes its source's and steps' names, in order, such as
     /// `Scan | Filter`.
     pub(crate) fn explain(&self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
-        out.write_str(self.source.functions.name.0)?;
+        out.write_str(self.source.name().0)?;
         for step in self.steps.iter() {
             out.write_str(" | ")?;
             out.write_str(match step {
-                Step::Transform(transform) => transform.functions.name.0,
-                Step::Operator(operator) => operator.functions.name.0,
+                Step::Transform(transform) => transform.name().0,
+                Step::Operator(operator) => operator.name().0,
             })?;
         }
         Ok(())
@@ -439,50 +431,37 @@ struct Run<'p> {
 }
 
 #[cfg(test)]
-/// A pipeline's functions as a source, whose state is a run of it.
-const PIPELINE_SOURCE: StepFunctions<SourceNext> = StepFunctions {
-    name: Name::new("Pipeline"),
-    state_layout: Layout::new::<Run<'static>>(),
-    new_state: new_run,
-    drop_state: drop_state::<Run<'static>>,
-    run: next_of_run,
-};
+/// A pipeline as a source, whose state is a run of it.
+struct AsSource<'a>(&'a Pipeline<'a>);
 
 #[cfg(test)]
-/// Makes a run of `pipeline`, a `Pipeline`, at `state`, as a source's state.
-///
-/// # Safety
-///
-/// As for `DynSource::from_parts`'s functions.
-unsafe fn new_run(
-    pipeline: NonNull<()>,
-    context: &mut Context,
-    state: NonNull<u8>,
-) -> Result<(), Error> {
-    // SAFETY: a source outlives its states, so `'static` stands in for how
-    // long the pipeline lives, which its run doesn't outlive.
-    let pipeline = unsafe { value_of::<Pipeline<'static>>(pipeline) };
-    let run = Run::new(pipeline, context, None)?;
-    // SAFETY: `state` has room for a run, as the source's layout says.
-    unsafe { write_state(state, run) };
-    Ok(())
+impl<'a> Source for AsSource<'a> {
+    const NAME: &'static str = "Pipeline";
+    type State = Run<'a>;
+
+    fn new_state(&self, context: &mut Context) -> Result<Run<'a>, Error> {
+        Run::new(self.0, context, None)
+    }
+
+    fn next<'s>(
+        &'s self,
+        context: &mut Context,
+        run: &mut Run<'a>,
+        batch: &mut RowBatch<'s>,
+    ) -> Result<bool, Error> {
+        let mut out = RowBatch::new();
+        let more = run.next(context, &mut out)?;
+        *batch = out;
+        Ok(more)
+    }
 }
 
-#[cfg(test)]
-/// Fills `batch` from the run at `state`, as a source's next batch.
-///
-/// # Safety
-///
-/// As for `DynSource::from_parts`'s functions.
-unsafe fn next_of_run(
-    _: NonNull<()>,
-    context: &mut Context,
-    state: NonNull<u8>,
-    batch: ErasedBatch,
-) -> Result<bool, Error> {
-    // SAFETY: `state` holds a run made by `new_run`, and `batch` is the
-    // caller's, erased as the run's is.
-    unsafe { state_of::<Run>(state).next(context, batch.cast().as_mut()) }
+/// A step's state's layout.
+fn state_layout(step: &Step<'_>) -> Layout {
+    match step {
+        Step::Transform(transform) => transform.state_layout(),
+        Step::Operator(operator) => operator.state_layout(),
+    }
 }
 
 impl<'p> Execution<'p> {
@@ -541,8 +520,13 @@ impl<'p> Run<'p> {
                 return;
             }
             let made = match i {
-                None => pipeline.source.new_state(context, memory.add(state)),
-                Some(i) => at!(pipeline.steps, i).new_state(context, memory.add(state)),
+                None => pipeline.source.new_state_at(context, memory.add(state)),
+                Some(i) => match at!(pipeline.steps, i) {
+                    Step::Transform(transform) => {
+                        transform.new_state_at(context, memory.add(state))
+                    }
+                    Step::Operator(operator) => operator.new_state_at(context, memory.add(state)),
+                },
             };
             if let Err(error) = made {
                 failed = Some(error);
@@ -766,9 +750,12 @@ impl Drop for Run<'_> {
         }
         // SAFETY: each was made by `Run::new`, and is dropped once.
         unsafe {
-            (pipeline.source.functions.drop_state)(self.state(None));
+            pipeline.source.drop_state_at(self.state(None));
             for (i, step) in pipeline.steps.iter().enumerate().take(self.made - 1) {
-                step.drop_state(self.state(Some(i)));
+                match step {
+                    Step::Transform(transform) => transform.drop_state_at(self.state(Some(i))),
+                    Step::Operator(operator) => operator.drop_state_at(self.state(Some(i))),
+                }
                 self.slot(i).drop_in_place();
             }
         }
@@ -1304,9 +1291,12 @@ pub(crate) mod tests {
     }
 
     /// `steps` after `inner`, run as a source.
-    fn nested<'a>(inner: Pipeline<'a>, steps: impl IntoIterator<Item = Step<'a>>) -> Pipeline<'a> {
+    fn nested<'a>(
+        inner: &'a Pipeline<'a>,
+        steps: impl IntoIterator<Item = Step<'a>>,
+    ) -> Pipeline<'a> {
         let env = Env::current();
-        with_source(inner.into_source(env).unwrap(), steps)
+        with_source(inner.as_source(env).unwrap(), steps)
     }
 
     fn with_source<'a>(
@@ -1488,7 +1478,7 @@ pub(crate) mod tests {
         // As its steps would run after its source, before the others.
         let flat = pipeline(Numbers { batches: 2 }, [transform(Reverse), operator(Split)]);
         let inner = pipeline(Numbers { batches: 2 }, [transform(Reverse)]);
-        let split = nested(inner, [operator(Split)]);
+        let split = nested(&inner, [operator(Split)]);
         assert_eq!(explained(&split), "Pipeline | Split");
         let query = Env::current();
         let expected = batches(&mut flat.start(query, None).unwrap());
@@ -1502,7 +1492,7 @@ pub(crate) mod tests {
         let steps = [transform(position), transform(Interns { string: b"x", number: 0 })];
         let inner = pipeline(Numbers { batches: 1 }, steps);
         // The outer run's pool already has the inner run's string.
-        let outer = nested(inner, [transform(Interns { string: b"y", number: 1 })]);
+        let outer = nested(&inner, [transform(Interns { string: b"y", number: 1 })]);
         let query = Env::current();
         let mut execution = outer.start(query, None).unwrap();
         assert_eq!(batches(&mut execution).len(), 1);
@@ -1514,7 +1504,7 @@ pub(crate) mod tests {
 
         // A failure within it ends the run it's in.
         let failing = pipeline(Numbers { batches: 3 }, [transform(FailSecond)]);
-        let outer = nested(failing, [operator(Sum)]);
+        let outer = nested(&failing, [operator(Sum)]);
         let mut execution = outer.start(query, None).unwrap();
         assert_eq!(execution.next(&mut RowBatch::new()), Err(Error::Corrupt));
     }

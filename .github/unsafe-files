@@ -22,7 +22,6 @@ crates/pipitdb-kernel/src/erase.rs
 crates/pipitdb-kernel/src/pipeline.rs
 crates/pipitdb-kernel/src/plan.rs
 crates/pipitdb-kernel/src/scannable.rs
-crates/pipitdb-kernel/src/step.rs
 
 # Unchecked indexing in hot operators: to go through core types that check
 # bounds once.

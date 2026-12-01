@@ -9,13 +9,13 @@ use crate::allocator::AllocError;
 use crate::buffer::{Buffer, HEADER_BYTES, Primitive, Unwritten};
 use crate::containers::SmallVec;
 use crate::env::{Env, MemoryKind};
+use crate::erase::OwnedState;
 use crate::function::DynFunction;
 use crate::pipeline::{SinkPipeline, Sinks};
 use crate::plan::PLAN_NODES_MAX;
 use crate::selection::Selection;
 use crate::slab_allocator::SMALL_BYTES;
 use crate::statement::Statement;
-use crate::step::OwnedState;
 use crate::string_pool::StringPool;
 
 /// The most scratch selections a run can have.
