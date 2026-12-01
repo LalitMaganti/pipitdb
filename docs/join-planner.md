@@ -13,9 +13,9 @@ memo, after Graefe's Cascades and Columbia, in `join_planner.rs`.
 2. **Soup.** Every conjunct of the region's joins and filters goes into one
    list, each with the relations it reads. A conjunct that every branch of
    an `OR` has, the same in structure, is factored out as a conjunct of its
-   own; the `OR` stays. Columns that equalities make equal form classes, by
-   union-find, and each two of a class in different relations, of one type,
-   get an equality: any join between them can use it.
+   own; the `OR` stays. For each relation an `OR` of two or more reads, the
+   `OR` of what each branch says of that relation alone is implied, and
+   becomes a filter on it, as DuckDB derives them.
 3. **Groups.** The memo holds a group for each subset of the relations: all
    the ways of joining them. Commuting and associating joins, cross joins
    included, reaches every split of a group in two, so the memo costs each
