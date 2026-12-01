@@ -101,8 +101,33 @@ impl Hybrid {
     /// Fills `values` from the packed run, whose bytes `start_run` checked
     /// are there. The bits stream through a word, topped up 4 bytes at a
     /// time.
-    #[expect(clippy::cast_possible_truncation, reason = "values are at most 32 bits")]
     fn unpack(&mut self, bytes: &[u8], values: &mut [u32]) {
+        // Whole groups of 8 values, byte-aligned, by width; the rest a value
+        // at a time.
+        let width = self.width as usize;
+        // Too few to repay finding the groups, or of width 0, which can't be
+        // divided by.
+        if values.len() < 32 || width == 0 {
+            return self.unpack_each(bytes, values);
+        }
+        let head = (8 - self.bit / width % 8) % 8;
+        let head = head.min(values.len());
+        let (first, rest) = values.split_at_mut(head);
+        self.unpack_each(bytes, first);
+        let mut done = 0;
+        while done + 8 <= rest.len() {
+            let at = self.packed + self.bit / 8;
+            // Near the end, there may be too few bytes for 8-byte loads.
+            let Some(window) = bytes.get(at..at + width + 8) else { break };
+            group(window, at_mut!(rest, done..done + 8), width);
+            (self.bit, done) = (self.bit + 8 * width, done + 8);
+        }
+        self.unpack_each(bytes, at_mut!(rest, done..));
+    }
+
+    /// As `unpack`, a value at a time.
+    #[expect(clippy::cast_possible_truncation, reason = "values are at most 32 bits")]
+    fn unpack_each(&mut self, bytes: &[u8], values: &mut [u32]) {
         let width = self.width;
         let mask = (1_u64 << width) - 1;
         let (mut at, skip) = (self.packed + self.bit / 8, self.bit % 8);
@@ -180,6 +205,18 @@ impl Hybrid {
     }
 }
 
+/// Unpacks 8 values of `width` bits from the start of `bytes`, which has
+/// at least `width + 8` bytes, so each value is one 8-byte load.
+#[expect(clippy::cast_possible_truncation, reason = "values are at most 32 bits")]
+fn group(bytes: &[u8], out: &mut [u32], width: usize) {
+    let mask = (1_u64 << width) - 1;
+    for (i, value) in out.iter_mut().enumerate() {
+        let (byte, shift) = (i * width / 8, i * width % 8);
+        let word = u64::from_le_bytes(*at!(bytes, byte..byte + 8).as_array().unwrap_or(&[0; 8]));
+        *value = ((word >> shift) & mask) as u32;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use pipit_kernel::containers::BitSlice;
@@ -224,17 +261,17 @@ mod tests {
     }
 
     #[test]
-    fn unpacks_wide_values() {
-        for width in [10, 17, 32] {
+    fn unpacks_values_of_each_width() {
+        for width in 1..=32 {
             let values: std::vec::Vec<u32> =
-                (0..48_u32).map(|i| i.wrapping_mul(2_654_435_761) >> (32 - width)).collect();
+                (0..200_u32).map(|i| i.wrapping_mul(2_654_435_761) >> (32 - width)).collect();
             let bytes = packed(&values, width);
-            let mut out = std::vec![0; 48];
+            let mut out = std::vec![0; 200];
             assert_eq!(Hybrid::new(width).take(&bytes, &mut out), Some(()));
             assert_eq!(out, values);
             // From the middle of a value's byte.
             let mut hybrid = Hybrid::new(width);
-            let (mut three, mut rest) = ([0; 3], std::vec![0; 45]);
+            let (mut three, mut rest) = ([0; 3], std::vec![0; 197]);
             assert_eq!(hybrid.take(&bytes, &mut three), Some(()));
             assert_eq!(hybrid.take(&bytes, &mut rest), Some(()));
             assert_eq!((&three[..], &rest[..]), (&values[..3], &values[3..]));
