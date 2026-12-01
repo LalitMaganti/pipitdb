@@ -650,12 +650,12 @@ fn logic(
     let truth = |column: &ColumnView, row: u32| {
         (!column.is_null(row)).then(|| *at!(column.int64s(), row as usize) != 0)
     };
-    let mut values = context.values_buffer(rows as usize * 8)?;
-    let mut validity = context.small_buffer(BitSlice::<u8>::words_for(rows as usize))?;
-    validity.as_mut_slice::<u8>().fill(0);
-    let known = BitSlice::of_mut(validity.as_mut_slice::<u8>());
+    let mut values = context.values::<i64>(rows as usize)?;
+    let mut validity = context.small::<u8>(BitSlice::<u8>::words_for(rows as usize))?;
+    validity.fill(0);
+    let known = BitSlice::of_mut(validity.written_mut());
     let mut unknown = false;
-    for (row, o) in (0..rows).zip(values.as_mut_slice::<i64>()) {
+    values.extend((0..rows).map(|row| {
         let (x, y) = (truth(a, row), b.map(|b| truth(b, row)));
         let value = match (step.op, y) {
             (ExprOp::And, Some(y)) if x == Some(false) || y == Some(false) => Some(false),
@@ -663,11 +663,12 @@ fn logic(
             (ExprOp::And | ExprOp::Or, Some(y)) => x.and(y),
             _ => x.map(|x| !x),
         };
-        *o = i64::from(value == Some(true));
         unknown |= value.is_none();
         known.set_if(row as usize, value.is_some());
-    }
-    ColumnView::new(context, DataType::Int64, values, unknown.then_some(validity))
+        i64::from(value == Some(true))
+    }));
+    let validity = unknown.then(|| validity.finish());
+    ColumnView::new(context, DataType::Int64, values.finish(), validity)
 }
 
 /// The branch `k` of a choice: its condition, or `None` to take the rows
