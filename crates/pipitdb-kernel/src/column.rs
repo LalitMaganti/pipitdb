@@ -11,6 +11,7 @@ use core::ptr::NonNull;
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Primitive, Unwritten};
 use crate::context::Context;
+use crate::env::MemoryKind;
 use crate::row_batch::BATCH_ROWS_MAX;
 
 /// A set of the forms a column may come in: what a plan lets a producer
@@ -565,10 +566,13 @@ impl ColumnView {
         header: Header,
         row_count: u32,
     ) -> Result<ColumnView, AllocError> {
-        let mut block = context.small_buffer(size_of::<Header>())?;
+        // SAFETY: a header is written in it just below, and its bytes are
+        // never read as such.
+        let mut block = unsafe {
+            Buffer::allocate_uninit(context.env(), MemoryKind::Small, size_of::<Header>())?
+        };
         // SAFETY: the block is the size of a `Header`, aligned for any, and
-        // only this view has it; what it held was a header already dropped,
-        // or nothing.
+        // only this view has it.
         unsafe { block.as_mut_non_null().cast::<Header>().write(header) };
         Ok(ColumnView { header: block, start: 0, row_count })
     }
