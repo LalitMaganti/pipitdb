@@ -6,7 +6,7 @@
 use core::ptr::NonNull;
 
 use crate::allocator::AllocError;
-use crate::buffer::{Buffer, HEADER_BYTES};
+use crate::buffer::{Buffer, HEADER_BYTES, Primitive, Unwritten};
 use crate::containers::SmallVec;
 use crate::env::{Env, MemoryKind};
 use crate::function::DynFunction;
@@ -146,6 +146,32 @@ impl<'a> Context<'a> {
         buffer(self.env, MemoryKind::Base, size_bytes)
     }
 
+    /// Room for a batch's column of `len` 8-byte values, at most a batch's,
+    /// written in order before it's read. Steps get all their columns'
+    /// memory from these functions, by kind, so how it's found can change
+    /// in one place.
+    pub fn values<T: Primitive>(&mut self, len: usize) -> Result<Unwritten<T>, AllocError> {
+        Unwritten::new(self.env, kind(MemoryKind::Values, len * size_of::<T>()), len)
+    }
+
+    /// As `values`, for 4-byte values, such as dictionary indices, or string
+    /// offsets, of which there's one more than rows.
+    pub fn indices<T: Primitive>(&mut self, len: usize) -> Result<Unwritten<T>, AllocError> {
+        Unwritten::new(self.env, kind(MemoryKind::Indices, len * size_of::<T>()), len)
+    }
+
+    /// As `values`, for small things a column needs: its header, its
+    /// validity bitmap, a lazy column's handle.
+    pub fn small<T: Primitive>(&mut self, len: usize) -> Result<Unwritten<T>, AllocError> {
+        Unwritten::new(self.env, MemoryKind::Small, len)
+    }
+
+    /// As `values`, for column data of no fixed size, such as strings'
+    /// bytes.
+    pub fn bytes<T: Primitive>(&mut self, len: usize) -> Result<Unwritten<T>, AllocError> {
+        Unwritten::new(self.env, kind(MemoryKind::Base, len * size_of::<T>()), len)
+    }
+
     /// The scratch bytes, if a step made them, for it to work in until it
     /// gives them back.
     pub fn take_scratch(&mut self) -> Option<Buffer> {
@@ -226,11 +252,15 @@ impl<'a> Context<'a> {
 /// `size_bytes` bytes from `env`, not zeroed.
 #[inline(never)]
 fn buffer(env: &Env, kind: MemoryKind, size_bytes: usize) -> Result<Buffer, AllocError> {
-    // A few values, as of a batch of few rows, fit a small slot: a batch's
-    // would take as much memory for each column as a full one.
-    let kind = if HEADER_BYTES + size_bytes <= SMALL_BYTES { MemoryKind::Small } else { kind };
     // SAFETY: whoever fills it writes every byte that's read.
-    unsafe { Buffer::allocate_uninit(env, kind, size_bytes) }
+    unsafe { Buffer::allocate_uninit(env, self::kind(kind, size_bytes), size_bytes) }
+}
+
+/// The allocator of `kind` for `size_bytes`, or the small one if they fit
+/// a small slot: a batch's would take as much memory for each column of a
+/// batch of few rows as a full one.
+fn kind(kind: MemoryKind, size_bytes: usize) -> MemoryKind {
+    if HEADER_BYTES + size_bytes <= SMALL_BYTES { MemoryKind::Small } else { kind }
 }
 
 #[cfg(test)]
