@@ -199,12 +199,10 @@ fn run_query(catalog: &'static dyn Catalog, query: &str) -> u64 {
 #[bench::q5(tpc("tpch", "5"))]
 #[bench::q7(tpc("tpch", "7"))]
 #[bench::q8(tpc("tpch", "8"))]
-#[bench::q9(tpc("tpch", "9"))]
 #[bench::q10(tpc("tpch", "10"))]
 #[bench::q12(tpc("tpch", "12"))]
 #[bench::q13(tpc("tpch", "13"))]
 #[bench::q14(tpc("tpch", "14"))]
-#[bench::q19(tpc("tpch", "19"))]
 fn tpch(query: Option<(&'static dyn Catalog, &'static str)>) -> u64 {
     query.map_or(0, |(catalog, query)| black_box(run_query(catalog, query)))
 }
