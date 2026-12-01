@@ -73,6 +73,7 @@ impl<'a> Pipeline<'a> {
 
     /// As `start`, of a plan whose pipelines that end in sinks are `sinks`,
     /// which its steps read by their ids.
+    #[inline]
     pub fn start_with_sinks<'r>(
         &'r self,
         env: &'r Env,

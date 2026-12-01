@@ -71,6 +71,7 @@ impl<'c> PhysicalPlan<'c> {
 
     /// Starts a run of its statement, in `memory`, which the run grows if
     /// it's too small.
+    #[inline]
     pub(crate) fn start<'r>(
         &'r self,
         env: &'r Env,

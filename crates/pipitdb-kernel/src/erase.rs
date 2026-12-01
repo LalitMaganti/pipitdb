@@ -13,9 +13,11 @@
 
 #![allow(unsafe_code)]
 
+mod plan;
 mod run;
 mod sinks;
 
+pub use plan::OpTable;
 pub(crate) use run::{RunCalls, RunStates};
 #[cfg(any(test, feature = "explain"))]
 pub(crate) use sinks::SinkPipeline;
@@ -38,26 +40,6 @@ use crate::error::Error;
 use crate::row_batch::RowBatch;
 use crate::scannable::{Key, Summary};
 use crate::step::{DynSource, DynTransform, Name, Progress};
-
-/// `value` as the `T` it is.
-///
-/// # Safety
-///
-/// `value` must point to a live `T`, for `'a`.
-pub(crate) unsafe fn value_of<'a, T>(value: NonNull<()>) -> &'a T {
-    // SAFETY: upheld by the caller.
-    unsafe { value.cast().as_ref() }
-}
-
-/// `value` as the `T` it is, to change.
-///
-/// # Safety
-///
-/// `value` must point to a live `T`, not otherwise borrowed, for `'a`.
-pub(crate) unsafe fn value_mut_of<'a, T>(value: NonNull<()>) -> &'a mut T {
-    // SAFETY: upheld by the caller.
-    unsafe { value.cast().as_mut() }
-}
 
 /// Drops the `S` at `state`.
 ///
@@ -102,6 +84,28 @@ impl<V> Deref for ValueRef<'_, V> {
     }
 }
 
+/// A table's value, lent to one of its functions to change, for `'v`. Only
+/// this file makes one, from the value its table was made for, borrowed
+/// mutably.
+#[repr(transparent)]
+pub struct ValueMut<'v, V>(NonNull<V>, PhantomData<&'v mut V>);
+
+impl<V> Deref for ValueMut<'_, V> {
+    type Target = V;
+
+    fn deref(&self) -> &V {
+        // SAFETY: made from a live `V`, which `'v` borrows alone.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl<V> DerefMut for ValueMut<'_, V> {
+    fn deref_mut(&mut self) -> &mut V {
+        // SAFETY: as in `deref`.
+        unsafe { self.0.as_mut() }
+    }
+}
+
 /// A table made for values of type `T`.
 ///
 /// # Safety
@@ -141,6 +145,11 @@ impl<'a, Raw: 'a> Erased<'a, Raw> {
     /// The value, to pass to its table's functions.
     fn value(&self) -> ValueRef<'_, Opaque> {
         ValueRef(self.value.as_ptr().cast(), PhantomData)
+    }
+
+    /// The value, to pass to its table's functions that change it.
+    fn value_mut(&mut self) -> ValueMut<'_, Opaque> {
+        ValueMut(self.value.as_ptr().cast(), PhantomData)
     }
 
     /// Where the value is, which no two live values share.
