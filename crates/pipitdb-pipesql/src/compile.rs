@@ -6,7 +6,7 @@ use core::cell::Cell;
 use pipit_kernel::containers::{Array, SmallVec, SpillVec};
 use pipit_kernel::names::Name;
 
-use pipit_kernel::ops::{Join, JoinKind, Scan};
+use pipit_kernel::ops::{Aggregate, Join, JoinKind, Scan};
 pub use pipit_kernel::query::Named;
 use pipit_kernel::query::{Builder, Column, Expr, Query, Relation};
 use pipit_kernel::query::{PLAN_NODES_MAX, SMALL_VEC_MAX};
@@ -503,7 +503,40 @@ impl<'q, 'c> Compiler<'q, 'c> {
         self.scalars.clear();
     }
 
-    /// The column `add_scalar` added for `query`, if it did.
+    /// Adds to the rows so far, for `node`, `operand IN (query)`, a column
+    /// of `query`'s value equal to `operand`'s, null if it has none: a left
+    /// join of them with its distinct values. `node` is then that column
+    /// `IS NOT NULL`, which a `WHERE` keeps the same rows by, but for `NOT`,
+    /// when `operand` is null or `query` makes a null.
+    pub fn add_in(&mut self, node: Node) -> Result<(), Error> {
+        let (operand, query) = (self.child(node, 0), self.child(node, 1));
+        if self.correlation.is_some() {
+            return Err(Error::unsupported(Unsupported::Subquery, self.span(query)));
+        }
+        let subquery = self.compile_subquery(query)?;
+        let &[value] = &*subquery.columns else {
+            return Err(Error::unsupported(Unsupported::Subquery, self.span(query)));
+        };
+        let mut grouping = self.builder.group(1, 0)?;
+        self.builder.group_by(&mut grouping, value.column).map_err(|e| self.at(e, query))?;
+        let distinct = self.builder.grouped(subquery.rows, grouping)?;
+        let mut columns = SmallVec::new(self.env, SMALL_VEC_MAX)?;
+        for named in self.scope.iter() {
+            columns.push(named.column)?;
+        }
+        for &(_, column) in self.scalars.iter() {
+            columns.push(column)?;
+        }
+        let probe = (self.rows(), columns.iter().copied());
+        let build = (distinct, core::iter::once(value.column));
+        let joining = self.builder.join(JoinKind::Left, probe, build)?;
+        let condition = crate::expression::equals_column(self, operand, value.column)?;
+        let rows = self.builder.joined(joining, Some(condition)).map_err(|e| self.at(e, query))?;
+        self.set_rows(rows);
+        Ok(self.scalars.push((query.first_child(), value.column))?)
+    }
+
+    /// The column `add_scalar` or `add_in` added for `query`, if either did.
     pub fn scalar(&self, query: Node) -> Option<Column> {
         let key = query.first_child();
         self.scalars.iter().find(|&&(at, _)| at == key).map(|&(_, column)| column)
@@ -514,6 +547,23 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// those none does: a semi or anti join of the two, with the rows so
     /// far's columns. Of the `EXISTS` at `node`.
     pub fn exists(&mut self, query: Node, anti: bool, node: Node) -> Result<(), Error> {
+        self.semi_join(query, anti, None, node)
+    }
+
+    /// Keeps the rows so far whose value of `operand` some row of `query`,
+    /// which makes one column, has: `operand IN (query)`, a semi join.
+    pub fn exists_in(&mut self, query: Node, operand: Node, node: Node) -> Result<(), Error> {
+        self.semi_join(query, false, Some(operand), node)
+    }
+
+    /// As `exists`, and with an `operand`, as `exists_in`.
+    fn semi_join(
+        &mut self,
+        query: Node,
+        anti: bool,
+        operand: Option<Node>,
+        node: Node,
+    ) -> Result<(), Error> {
         // An `EXISTS` within another's query.
         if self.correlation.is_some() {
             return Err(Error::unsupported(Unsupported::Subquery, self.span(node)));
@@ -529,6 +579,14 @@ impl<'q, 'c> Compiler<'q, 'c> {
         let compiled = self.compile_subquery(query);
         let Some(correlation) = self.correlation.take() else { failed!() };
         let subquery = compiled?;
+        let mut correlation = correlation;
+        if let Some(operand) = operand {
+            let &[value] = &*subquery.columns else {
+                return Err(Error::unsupported(Unsupported::Subquery, self.span(query)));
+            };
+            let condition = crate::expression::equals_column(self, operand, value.column)?;
+            correlation.lifted.push(condition)?;
+        }
         let kind = if anti { JoinKind::Anti } else { JoinKind::Semi };
         let probe = (self.rows(), self.scope.iter().map(|named| named.column));
         let build = (subquery.rows, subquery.columns.iter().map(|named| named.column));

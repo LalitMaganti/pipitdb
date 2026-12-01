@@ -396,10 +396,15 @@ impl Parser<'_> {
     }
 
     /// `operand IN (1, -2, 'a')`, from the `IN`. The list holds literals
-    /// only.
+    /// only. Or `operand IN (FROM ...)`, of a query's one column.
     fn in_list(&mut self, operand: Node) -> Result<Node, Error> {
         self.advance()?;
         self.expect(TokenKind::LeftParen)?;
+        if self.at_word("from") {
+            let query = self.query()?;
+            self.expect(TokenKind::RightParen)?;
+            return Ok(self.operation(Tag::Binary, Operator::In, &[operand, query]));
+        }
         let list = self.items(Tag::List, TokenKind::Comma, &mut |parser, _| {
             let negative = parser.current().kind == TokenKind::Minus;
             if negative {

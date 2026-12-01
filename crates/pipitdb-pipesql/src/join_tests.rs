@@ -728,3 +728,33 @@ fn compares_with_the_value_of_a_subquery() {
         assert_eq!(compile_error(&tables, query), unsupported, "{query}");
     }
 }
+
+#[test]
+fn keeps_rows_whose_value_a_subquery_makes() {
+    let probe: Vec<Option<i64>> = (0..2100).map(|i| (i % 7 != 3).then_some(i % 40)).collect();
+    let build: Vec<Option<i64>> = (0..300).map(|i| (i % 11 != 0).then_some(i % 25)).collect();
+    let p = table(["pk", "pv"], &probe);
+    let b = table(["bk", "bv"], &build);
+    let tables = Tables(Vec::from([(String::from("p"), &p), (String::from("b"), &b)]));
+    let pvs = |query: &str| -> Vec<i64> {
+        run(&tables, query).into_iter().map(|row| row[0].unwrap()).collect()
+    };
+    let made = |key: Option<i64>| key.is_some_and(|key| build.contains(&Some(key)));
+    let want = |keep: &dyn Fn(i64, Option<i64>) -> bool| -> Vec<i64> {
+        (0..).zip(&probe).filter(|&(p, &k)| keep(p, k)).map(|(p, _)| p).collect()
+    };
+    // Combined with `AND`, a semi join; with `OR`, a left join.
+    let and = "FROM p |> WHERE pk IN (FROM b |> SELECT bk) AND pv < 1000 |> SELECT pv";
+    assert_eq!(pvs(and), want(&|p, k| made(k) && p < 1000));
+    let or = "FROM p |> WHERE pv < 100 OR pk IN (FROM b |> SELECT bk) |> SELECT pv";
+    assert_eq!(pvs(or), want(&|p, k| p < 100 || made(k)));
+    for query in [
+        "FROM p |> WHERE pk NOT IN (FROM b |> SELECT bk)",
+        "FROM p |> WHERE NOT (pv < 100 OR pk IN (FROM b |> SELECT bk))",
+        "FROM p |> WHERE pk IN (FROM b |> SELECT bk, bv)",
+        "FROM p |> SELECT pk IN (FROM b |> SELECT bk) AS found",
+    ] {
+        let unsupported = crate::error::ErrorCode::Unsupported;
+        assert_eq!(compile_error(&tables, query), unsupported, "{query}");
+    }
+}

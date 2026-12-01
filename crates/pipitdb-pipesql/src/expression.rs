@@ -4,7 +4,7 @@
 use pipit_kernel::column::DataType;
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::function::DynFunction;
-use pipit_kernel::query::{Binary, Expr, Unary, Value};
+use pipit_kernel::query::{Binary, Column, Expr, Unary, Value};
 
 use crate::ast::{Node, Operator, Tag};
 use crate::compile::Compiler;
@@ -33,6 +33,18 @@ fn scalar(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Value, Error> {
     }
 }
 
+/// `node = column`, as a condition.
+pub fn equals_column(
+    compiler: &mut Compiler<'_, '_>,
+    node: Node,
+    column: Column,
+) -> Result<Expr, Error> {
+    let a = compile(compiler, node, 0)?;
+    let b = compiler.builder.column_value(column)?;
+    compiler.builder.binary(Binary::Equal, a, b)?;
+    finish_expr(compiler, node)
+}
+
 /// Whether `node` is the literal `NULL`.
 pub fn is_null(compiler: &Compiler<'_, '_>, node: Node) -> bool {
     node.tag() == Tag::Word && *at!(compiler.bytes(node.span()), 0) | 0x20 == b'n'
@@ -43,8 +55,16 @@ pub fn is_null(compiler: &Compiler<'_, '_>, node: Node) -> bool {
 /// With a `NULL` too, it's never false, as in SQL: null where it isn't
 /// true.
 fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
-    let operand = compile(compiler, compiler.child(node, 0), depth + 1)?;
     let list = compiler.child(node, 1);
+    // `IN` a query whose values `add_in` joined.
+    if list.tag() == Tag::Query {
+        let Some(column) = compiler.scalar(list) else {
+            return Err(Error::unsupported(Unsupported::Subquery, compiler.span(list)));
+        };
+        let value = compiler.builder.column_value(column)?;
+        return Ok(compiler.builder.unary(Unary::IsNotNull, value)?);
+    }
+    let operand = compile(compiler, compiler.child(node, 0), depth + 1)?;
     let mut listed = compiler.builder.in_list(operand);
     let (mut nulls, mut values) = (false, false);
     for i in 0..list.child_count() {

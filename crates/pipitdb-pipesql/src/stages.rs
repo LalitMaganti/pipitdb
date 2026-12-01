@@ -222,6 +222,12 @@ fn where_terms(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error>
     if let Some((query, anti)) = exists_of(compiler, node) {
         return compiler.exists(query, anti, node);
     }
+    if node.tag() == Tag::Binary && node.operator() == Operator::In {
+        let query = compiler.child(node, 1);
+        if query.tag() == Tag::Query {
+            return compiler.exists_in(query, compiler.child(node, 0), node);
+        }
+    }
     compiler.clear_scalars();
     add_scalars(compiler, node)?;
     let condition = compile_expr(compiler, node)?;
@@ -254,38 +260,62 @@ fn group_by_lifted(
     Ok(())
 }
 
-/// Adds the value of each scalar subquery in `node` to the rows so far, as
-/// `Compiler::add_scalar` does, so compiling `node` can read it.
+/// Adds the value of each scalar subquery in `node`, a `WHERE`'s condition,
+/// to the rows so far, as `Compiler::add_scalar` does, and of each `IN` a
+/// query, as `Compiler::add_in` does, so compiling `node` can read them.
 fn add_scalars(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
     // A stack, not recursion: a condition nests as deep as the parser lets it.
-    let mut pending = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
-    pending.push(node)?;
-    while let Some(node) = pending.pop() {
-        let children = match node.tag() {
+    // With each node, whether it keeps a row just where it's true, as each of
+    // an `AND`'s or `OR`'s does: only there is `add_in`'s false as good as
+    // null.
+    let env = compiler.env();
+    let (mut pending, mut ins) =
+        (SmallVec::new(env, SMALL_VEC_MAX)?, SmallVec::new(env, SMALL_VEC_MAX)?);
+    pending.push((node, true))?;
+    while let Some((node, kept)) = pending.pop() {
+        let (children, kept) = match node.tag() {
             Tag::Query => {
                 compiler.add_scalar(node)?;
                 continue;
             }
-            Tag::Unary => 1,
-            Tag::Binary => 2,
-            Tag::Call | Tag::Case | Tag::List => node.child_count(),
-            _ => 0,
+            Tag::Binary if matches!(node.operator(), Operator::And | Operator::Or) => (2, kept),
+            Tag::Binary
+                if node.operator() == Operator::In
+                    && compiler.child(node, 1).tag() == Tag::Query =>
+            {
+                if !kept {
+                    return Err(Error::unsupported(Unsupported::Subquery, compiler.span(node)));
+                }
+                // Joined once its operand's subqueries are.
+                ins.push(node)?;
+                (1, false)
+            }
+            Tag::Unary => (1, false),
+            Tag::Binary => (2, false),
+            Tag::Call | Tag::Case | Tag::List => (node.child_count(), false),
+            _ => (0, false),
         };
         for i in 0..children {
-            pending.push(compiler.child(node, i))?;
+            pending.push((compiler.child(node, i), kept))?;
         }
+    }
+    for &node in ins.iter() {
+        compiler.add_in(node)?;
     }
     Ok(())
 }
 
 /// Whether `node`, or a condition it combines with `AND`, is an `EXISTS`
-/// or `NOT EXISTS`.
+/// or `NOT EXISTS`, or `IN` a query.
 fn has_exists(compiler: &Compiler<'_, '_>, node: Node) -> bool {
     if node.tag() == Tag::Binary && node.operator() == Operator::And {
         return has_exists(compiler, compiler.child(node, 0))
             || has_exists(compiler, compiler.child(node, 1));
     }
-    exists_of(compiler, node).is_some()
+    let in_query = node.tag() == Tag::Binary
+        && node.operator() == Operator::In
+        && compiler.child(node, 1).tag() == Tag::Query;
+    in_query || exists_of(compiler, node).is_some()
 }
 
 /// The query of `node`, if it's `EXISTS (query)`, or `NOT EXISTS (query)`,
