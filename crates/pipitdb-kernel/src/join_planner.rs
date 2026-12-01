@@ -247,10 +247,11 @@ fn plan_region(
 }
 
 /// The soup of the region at `root`, of `nodes` nodes: each conjunct of its
-/// joins and filters, and each conjunct every branch of an `OR` requires.
+/// joins and filters, and each conjunct every branch of an `OR` requires,
+/// taken out of the `OR`.
 fn soup(
     env: &Env,
-    plan: &LogicalPlan<'_>,
+    plan: &mut LogicalPlan<'_>,
     marks: &[u32],
     root: PlanNodeId,
     nodes: usize,
@@ -270,26 +271,79 @@ fn soup(
         let mark = node.children.first().map_or(NONE, |&c| mark_of(marks, c));
         let filter = node.op.as_filter().map(|filter| &filter.conjuncts[..]);
         let exprs = node.op.as_join().map(JoinOp::conjuncts).or(filter).unwrap_or(&[]);
+        let mut kept = SmallVec::new(env, SMALL_VEC_MAX)?;
         for &expr in exprs.iter().filter(|&&expr| !is_column(plan, expr, mark)) {
-            soup.push(expr)?;
+            kept.push(expr)?;
+        }
+        for &expr in kept.iter() {
             let nodes = plan.exprs.nodes(expr);
             let mut first = expr.root;
             while at!(nodes, first as usize).op == ExprOp::Or {
                 first = at!(nodes, first as usize).a;
             }
+            let mut parts = SmallVec::new(env, SMALL_VEC_MAX)?;
             let mut full = false;
             let values = plan.exprs.values();
             conjuncts(nodes, first, &mut |part| {
                 if first != expr.root && implied(values, nodes, expr.root, part) {
-                    full |= soup.push(Expr { root: part, ..expr }).is_err();
+                    full |= parts.push(part).is_err();
                 }
             });
             if full {
                 return Err(AllocError);
             }
+            if parts.is_empty() {
+                soup.push(expr)?;
+                continue;
+            }
+            let mut slim = SmallVec::fixed_from(env, nodes.iter().copied())?;
+            if !strip_or(values, nodes, &mut slim, expr.root, &parts) {
+                soup.push(plan.exprs.add(&slim)?)?;
+            }
+            for &part in parts.iter() {
+                soup.push(Expr { root: part, ..expr })?;
+            }
         }
     }
     Ok(soup)
+}
+
+/// Takes `parts` out of each branch of the `OR`s at `node` of `nodes`, in
+/// `slim`, a copy. Returns whether a branch is left empty, so they're true.
+fn strip_or(
+    values: &[i64],
+    nodes: &[ExprStep],
+    slim: &mut [ExprStep],
+    node: u32,
+    parts: &[u32],
+) -> bool {
+    let step = at!(nodes, node as usize);
+    if step.op != ExprOp::Or {
+        return strip_and(values, nodes, slim, node, parts);
+    }
+    let a = strip_or(values, nodes, slim, step.a, parts);
+    strip_or(values, nodes, slim, step.b, parts) || a
+}
+
+/// Takes `parts` out of the conjuncts at `node` of `nodes`, in `slim`, a
+/// copy. Returns whether none is left.
+fn strip_and(
+    values: &[i64],
+    nodes: &[ExprStep],
+    slim: &mut [ExprStep],
+    node: u32,
+    parts: &[u32],
+) -> bool {
+    let step = *at!(nodes, node as usize);
+    if step.op != ExprOp::And {
+        return parts.iter().any(|&part| same(values, nodes, node, part));
+    }
+    let a = strip_and(values, nodes, slim, step.a, parts);
+    let b = strip_and(values, nodes, slim, step.b, parts);
+    if a != b {
+        *at_mut!(slim, node as usize) = *at!(slim, if a { step.b } else { step.a } as usize);
+    }
+    a && b
 }
 
 /// Whether every branch of the `OR`s at `node` of `nodes` has a conjunct

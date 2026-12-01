@@ -18,7 +18,8 @@ memo, after Graefe's Cascades and Columbia, in `join_planner.rs`.
 2. **Soup.** Every conjunct of the region's joins and filters goes into one
    list, each with the relations it reads. A conjunct that every branch of
    an `OR` has, the same in structure, is factored out as a conjunct of its
-   own; the `OR` stays. Columns that equalities make equal form classes, by
+   own and taken out of each branch. A branch left empty makes the `OR`
+   true, so it's dropped. Columns that equalities make equal form classes, by
    union-find, and each two of a class in different relations, of one type,
    get an equality: any join between them can use it.
 3. **Groups.** The memo holds a group for each subset of the relations: all

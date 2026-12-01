@@ -28,6 +28,7 @@ pub fn optimize(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError>
     if plan_regions(env, plan, &estimates)? {
         prune_columns(env, plan)?;
         place_filters(env, plan)?;
+        prune_columns(env, plan)?;
         choose_by_estimates(env, plan)?;
     }
     // After joins choose their build sides, which publish their bounds.
