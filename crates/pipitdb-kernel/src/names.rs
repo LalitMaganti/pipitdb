@@ -51,11 +51,19 @@ impl Names {
         Ok(Name { start, len: len32 })
     }
 
+    /// The name `name` is: checked to start and end where a character
+    /// does, so a `Name` from other `Names` can't cut one in two.
     pub fn get(&self, name: Name) -> &str {
         let start = name.start as usize;
-        let bytes = at!(self.bytes, start..start + name.len as usize);
-        // SAFETY: each name's bytes were copied whole from a `str`.
-        unsafe { core::str::from_utf8_unchecked(bytes) }
+        let Some(name) = self.text().get(start..start + name.len as usize) else { failed!() };
+        name
+    }
+
+    /// Every name, one after another.
+    fn text(&self) -> &str {
+        // SAFETY: the bytes are whole `str`s copied in one after another, as
+        // `add_parts` takes back a name it can't finish.
+        unsafe { core::str::from_utf8_unchecked(&self.bytes) }
     }
 }
 
@@ -77,5 +85,19 @@ mod tests {
         // What doesn't fit isn't added in part.
         assert_eq!(names.add_parts(&["abcd", "efgh"]).err(), Some(AllocError));
         assert_eq!(names.add("abc").map(|d| names.get(d) == "abc"), Ok(true));
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "failed"))]
+    #[cfg_attr(not(debug_assertions), should_panic(expected = "check failed"))]
+    fn stops_at_a_name_from_other_names() {
+        let env = Env::current();
+        let mut accented = Names::new(env, 16).unwrap();
+        accented.add("é").unwrap();
+        let mut plain = Names::new(env, 16).unwrap();
+        plain.add("x").unwrap();
+        let second = plain.add("y").unwrap();
+        // Its range is the second byte of "é".
+        let _ = accented.get(second);
     }
 }
