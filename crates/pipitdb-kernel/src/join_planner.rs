@@ -19,11 +19,14 @@ use crate::scannable::Key;
 const BUILD_COST: f64 = 10.0;
 
 /// The most relations a region has for the memo to plan it: it holds a
-/// group for each subset of them. A bigger one keeps the plan as written.
+/// group for each subset of them. A bigger one is planned greedily.
 const RELATIONS_MAX: usize = 14;
 
-/// The most splits of groups the memo costs: once spent, the region keeps
-/// the plan as written.
+/// The most relations a region has to be planned at all, a bit each.
+const GREEDY_MAX: usize = 31;
+
+/// The most splits of groups the memo costs: once spent, the region is
+/// planned greedily.
 const SPLITS_MAX: u64 = 1 << 23;
 
 /// The share of rows a conjunct that isn't an equality of two relations'
@@ -196,7 +199,7 @@ fn plan_region(
             if inside(plan, marks, id, side) { pending.push(child)? } else { leaves.push(child)? }
         }
     }
-    if leaves.len() < 2 || leaves.len() > RELATIONS_MAX {
+    if leaves.len() < 2 || leaves.len() > GREEDY_MAX {
         return Ok(false);
     }
     let mut relation_of = Array::from_fn(env, plan.columns.len(), |_| NONE)?;
@@ -216,10 +219,11 @@ fn plan_region(
     let Some(memo) = Memo::new(env, &plan.exprs, estimates, &leaves, &relation_of, &soup)? else {
         return Ok(false);
     };
-    let Some(best) = memo.explore(env)? else { return Ok(false) };
+    let splits = memo.splits(env)?;
     let mut slots = joins.iter().copied();
     let mut build = Build { plan, leaves: &leaves, relation_of: &relation_of, memo: &memo };
-    let mut top = build.build(env, &best, &mut slots, (1 << leaves.len()) - 1)?;
+    let all = u32::MAX >> (32 - leaves.len());
+    let mut top = build.build(env, &splits, &mut slots, all)?;
     // Conjuncts of one relation, or none, go in a filter above, for placing
     // filters to move down.
     let rest = |c: &&Conjunct| c.relations.count_ones() <= 1;
@@ -434,8 +438,8 @@ struct Memo {
     domains: SmallVec<f64>,
     /// Each relation's most rows.
     max_rows: SmallVec<f64>,
-    /// Each group's rows, counting every conjunct applied in it.
-    rows: Array<f64>,
+    /// Each relation's rows.
+    leaf_rows: SmallVec<f64>,
 }
 
 impl Memo {
@@ -494,30 +498,22 @@ impl Memo {
             env,
             leaves.iter().map(|&leaf| at!(estimates, leaf as usize).rows.max.max(1) as f64),
         )?;
-        let rows = Array::zeroed(env, 1 << leaves.len())?;
-        let mut memo = Memo { conjuncts, domains, max_rows, rows };
-        let mut stamps = Array::from_fn(env, memo.domains.len(), |_| 0_u32)?;
-        for group in 1..memo.rows.len() {
-            #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX` bits")]
-            let group = group as u32;
-            let leaf = *at!(leaves, group.trailing_zeros() as usize);
-            #[expect(clippy::cast_precision_loss, reason = "an estimate")]
-            let rows = match group & (group - 1) {
-                0 => at!(estimates, leaf as usize).rows.estimated.max(1) as f64,
-                rest => memo.joined(&mut stamps, group & !rest, rest),
-            };
-            *at_mut!(memo.rows, group as usize) = rows;
-        }
-        Ok(Some(memo))
+        #[expect(clippy::cast_precision_loss, reason = "an estimate")]
+        let leaf_rows = SmallVec::fixed_from(
+            env,
+            leaves.iter().map(|&leaf| at!(estimates, leaf as usize).rows.estimated.max(1) as f64),
+        )?;
+        Ok(Some(Memo { conjuncts, domains, max_rows, leaf_rows }))
     }
 
-    /// The rows of group `one`, a single relation, joined to group `rest`,
+    /// The rows of group `one` joined to group `rest`, of `rows` rows each,
     /// by the conjuncts that read both. Each equivalence set divides by its
-    /// domain once. Sets joining `one` to one relation of `rest` divide by
-    /// no more than the fewer rows of the two can have, as a composite key.
-    fn joined(&self, stamps: &mut [u32], one: u32, rest: u32) -> f64 {
+    /// domain once. If `one` is a single relation, sets joining it to one
+    /// relation of `rest` divide by no more than the fewer rows of the two
+    /// can have, as a composite key.
+    fn joined(&self, stamps: &mut [u32], one: u32, rest: u32, rows: [f64; 2]) -> f64 {
         let group = one | rest;
-        let mut rows = at!(self.rows, one as usize) * at!(self.rows, rest as usize);
+        let mut rows = rows[0] * rows[1];
         let (mut product, mut largest, mut sets, mut other) = (1.0, 0.0_f64, 0, 0);
         for c in self.conjuncts.iter() {
             if c.relations & !group != 0 || c.relations & one == 0 || c.relations & rest == 0 {
@@ -533,7 +529,10 @@ impl Memo {
                 (product, largest, sets) = (product * domain, largest.max(domain), sets + 1);
             }
         }
-        let mut cap = *at!(self.max_rows, one.trailing_zeros() as usize);
+        let mut cap = f64::INFINITY;
+        if one.is_power_of_two() {
+            cap = *at!(self.max_rows, one.trailing_zeros() as usize);
+        }
         if other.is_power_of_two() {
             cap = cap.min(*at!(self.max_rows, other.trailing_zeros() as usize));
         }
@@ -548,10 +547,26 @@ impl Memo {
     /// cheapest split: the relations of its first side. `None` once the
     /// budget is spent.
     fn explore(&self, env: &Env) -> Result<Option<Array<u32>>, AllocError> {
-        let groups = self.rows.len();
+        let groups = 1 << self.leaf_rows.len();
         let mut cost = Array::from_fn(env, groups, |_| 0.0_f64)?;
         let mut best = Array::from_fn(env, groups, |_| 0_u32)?;
-        let rows = |group: u32| *at!(self.rows, group as usize);
+        // Each group's rows, counting every conjunct applied in it.
+        let mut all_rows = Array::from_fn(env, groups, |_| 0.0_f64)?;
+        let mut stamps = Array::from_fn(env, self.domains.len(), |_| 0_u32)?;
+        for group in 1..groups {
+            #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX` bits")]
+            let group = group as u32;
+            let low = group.isolate_lowest_one();
+            let rows = match group & !low {
+                0 => *at!(self.leaf_rows, low.trailing_zeros() as usize),
+                rest => {
+                    let sides = [low, rest].map(|side| *at!(all_rows, side as usize));
+                    self.joined(&mut stamps, low, rest, sides)
+                }
+            };
+            *at_mut!(all_rows, group as usize) = rows;
+        }
+        let rows = |group: u32| *at!(all_rows, group as usize);
         // The relations a conjunct joins to some relation of each group,
         // and `CONNECTED` if conjuncts join all of them without a cross join.
         let mut joined = Array::from_fn(env, groups, |_| 0_u32)?;
@@ -605,6 +620,70 @@ impl Memo {
             (*at_mut!(cost, group as usize), *at_mut!(best, group as usize)) = cheapest;
         }
         Ok(Some(best))
+    }
+}
+
+impl Memo {
+    /// Each join of the cheapest plan found: its group and first side.
+    fn splits(&self, env: &Env) -> Result<SmallVec<(u32, u32)>, AllocError> {
+        let count = self.leaf_rows.len();
+        let best = if count <= RELATIONS_MAX { self.explore(env)? } else { None };
+        let Some(best) = best else { return self.greedy(env) };
+        let mut splits = SmallVec::fixed(env, count - 1)?;
+        let mut pending = SmallVec::fixed(env, count)?;
+        pending.push(u32::MAX >> (32 - count))?;
+        while let Some(group) = pending.pop() {
+            if !group.is_power_of_two() {
+                let left = *at!(best, group as usize);
+                splits.push((group, left))?;
+                pending.extend_within([left, group & !left].into_iter());
+            }
+        }
+        Ok(splits)
+    }
+
+    /// Greedy operator ordering (Fegaras 1998), for regions too big for
+    /// `explore`: joins the two groups whose join makes the fewest rows,
+    /// joined by a conjunct if any two are, until one is left. Returns each
+    /// join's group and first side.
+    fn greedy(&self, env: &Env) -> Result<SmallVec<(u32, u32)>, AllocError> {
+        let count = self.leaf_rows.len();
+        let mut groups = SmallVec::fixed(env, count)?;
+        groups.extend_within((0..count).map(|r| (1_u32 << r, *at!(self.leaf_rows, r))));
+        let mut joins = SmallVec::fixed(env, count - 1)?;
+        let mut stamps = Array::from_fn(env, self.domains.len(), |_| 0_u32)?;
+        while groups.len() > 1 {
+            // The fewest rows, joined first, then crossed.
+            let mut cheapest = [(f64::INFINITY, 0, 0); 2];
+            for i in 0..groups.len() {
+                for j in i + 1..groups.len() {
+                    let (x, y) = (*at!(groups, i), *at!(groups, j));
+                    let ((one, one_rows), (rest, rest_rows)) =
+                        if x.0.is_power_of_two() { (x, y) } else { (y, x) };
+                    let rows = self.joined(&mut stamps, one, rest, [one_rows, rest_rows]);
+                    let both = one | rest;
+                    let joins = self.conjuncts.iter().any(|c| {
+                        c.relations & !both == 0
+                            && c.relations & one != 0
+                            && c.relations & rest != 0
+                    });
+                    let best = at_mut!(cheapest, usize::from(!joins));
+                    if rows < best.0 {
+                        *best = (rows, i, j);
+                    }
+                }
+            }
+            let [joined, cross] = cheapest;
+            let (rows, i, j) = if joined.0.is_finite() { joined } else { cross };
+            let (left, right) = (at!(groups, i).0, at!(groups, j).0);
+            joins.push((left | right, left))?;
+            *at_mut!(groups, i) = (left | right, rows);
+            let Some(last) = groups.pop() else { failed!() };
+            if j < groups.len() {
+                *at_mut!(groups, j) = last;
+            }
+        }
+        Ok(joins)
     }
 }
 
@@ -662,22 +741,22 @@ struct Build<'b, 'p, 'c> {
 }
 
 impl Build<'_, '_, '_> {
-    /// Builds `group` split as `best` has it, in the next of `slots`, and
+    /// Builds `group` split as `splits` has it, in the next of `slots`, and
     /// returns its node. Each join takes the conjuncts that read both its
     /// sides and nothing else.
     fn build(
         &mut self,
         env: &Env,
-        best: &[u32],
+        splits: &[(u32, u32)],
         slots: &mut dyn Iterator<Item = PlanNodeId>,
         group: u32,
     ) -> Result<PlanNodeId, AllocError> {
         if group.is_power_of_two() {
             return Ok(*at!(self.leaves, group.trailing_zeros() as usize));
         }
-        let left = *at!(best, group as usize);
+        let Some(&(_, left)) = splits.iter().find(|&&(g, _)| g == group) else { failed!() };
         let right = group & !left;
-        let sides = [self.build(env, best, slots, left)?, self.build(env, best, slots, right)?];
+        let sides = [self.build(env, splits, slots, left)?, self.build(env, splits, slots, right)?];
         let applied = |c: &&Conjunct| {
             c.relations & !group == 0 && c.relations & left != 0 && c.relations & right != 0
         };
