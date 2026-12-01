@@ -268,6 +268,38 @@ fn joins_to_an_empty_build_side() {
 }
 
 #[test]
+fn stops_below_an_empty_join_and_finishes_above_it() {
+    let keys: Vec<Option<i64>> = (0..3 * i64::from(BATCH_ROWS_MAX)).map(Some).collect();
+    let (p, b, e) =
+        (table(["pk", "pv"], &keys), table(["bk", "bv"], &keys), table(["ek", "ev"], &[]));
+    let tables = Tables(std::vec![("p".into(), &p), ("b".into(), &b), ("e".into(), &e)]);
+    // An aggregate above still outputs its one row.
+    let counted = "FROM p |> JOIN e ON pk = ek |> AGGREGATE count(*) AS n";
+    assert_eq!(run(&tables, counted), [[Some(0)]]);
+    // A left join keeps its probe rows: it doesn't stop.
+    let kept = "FROM p |> LEFT JOIN e ON pk = ek |> JOIN b ON pk = bk |> AGGREGATE count(*) AS n";
+    assert_eq!(run(&tables, kept), [[Some(3 * i64::from(BATCH_ROWS_MAX))]]);
+    // Above a join that outputs rows, or below one.
+    for query in [
+        "FROM p |> JOIN b ON pk = bk |> JOIN e ON pk = ek |> AGGREGATE count(*) AS n",
+        "FROM p |> JOIN e ON pk = ek |> JOIN b ON pk = bk |> AGGREGATE count(*) AS n",
+    ] {
+        assert_eq!(run(&tables, query), [[Some(0)]], "{query}");
+    }
+    // Over an empty subquery, a mark or scalar join keeps every probe row.
+    let all = Some(3 * i64::from(BATCH_ROWS_MAX));
+    for query in [
+        "FROM p |> WHERE NOT EXISTS (FROM e) |> AGGREGATE count(*) AS n",
+        "FROM p |> WHERE pk NOT IN (FROM e |> SELECT ek) |> AGGREGATE count(*) AS n",
+        "FROM p |> SELECT (FROM e |> SELECT ek) AS s |> AGGREGATE count(*) AS n",
+    ] {
+        assert_eq!(run(&tables, query), [[all]], "{query}");
+    }
+    let found = "FROM p |> WHERE pk IN (FROM e |> SELECT ek) |> AGGREGATE count(*) AS n";
+    assert_eq!(run(&tables, found), [[Some(0)]]);
+}
+
+#[test]
 fn keeps_a_null_test_on_the_build_side_above_a_left_join() {
     // `bv IS NULL` keeps only the probe rows nothing matched: moved to the
     // build side, it would drop every build row first.

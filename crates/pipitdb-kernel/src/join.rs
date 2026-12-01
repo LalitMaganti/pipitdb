@@ -1065,6 +1065,12 @@ impl Built {
 }
 
 impl Join {
+    /// Whether it outputs no row: no probe row can be joined, nor is output
+    /// without one.
+    fn outputs_nothing(&self, built: &Built) -> bool {
+        built.count == 0 && !self.keeps_probe() && self.kind != JoinKind::Mark
+    }
+
     /// Whether it outputs the probe rows no build row matched.
     fn keeps_probe(&self) -> bool {
         matches!(self.kind, JoinKind::Left | JoinKind::Single) && !self.keeps_build
@@ -1303,6 +1309,13 @@ impl Operator for Join {
         })
     }
 
+    /// Builds its build side, before reading any probe row.
+    fn start(&self, context: &mut Context, probing: &mut Probing) -> Result<Progress, Error> {
+        self.with_build(context, probing, |_, built, _| {
+            Ok(if self.outputs_nothing(built) { Progress::Done } else { Progress::NeedInput })
+        })
+    }
+
     fn execute(
         &self,
         context: &mut Context,
@@ -1345,11 +1358,7 @@ impl Join {
         if self.kind == JoinKind::Single && built.count > 1 {
             return Err(Error::TooManyRows);
         }
-        // No probe row can be joined, nor is output without one.
         let mark = self.kind == JoinKind::Mark;
-        if built.count == 0 && !self.keeps_probe() && !mark {
-            return Ok(Progress::Done);
-        }
         if !probing.started {
             self.start(context, built, probing, input)?;
         }

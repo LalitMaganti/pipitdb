@@ -289,6 +289,8 @@ pub type OperatorExecute<V, S> = for<'v> fn(
     &RowBatch,
     &mut RowBatch,
 ) -> Result<Progress, Error>;
+pub type OperatorStart<V, S> =
+    for<'v> fn(ValueRef<'v, V>, &mut Context, StateRef<'v, S>) -> Result<Progress, Error>;
 pub type OperatorFinish<V, S> = for<'v> fn(
     ValueRef<'v, V>,
     &mut Context,
@@ -336,6 +338,7 @@ pub struct OperatorTable<V, S> {
     pub name: Name,
     pub state: StateInfo<S>,
     pub new_state: NewState<V, S>,
+    pub start: OperatorStart<V, S>,
     pub execute: OperatorExecute<V, S>,
     pub finish: OperatorFinish<V, S>,
 }
@@ -469,6 +472,15 @@ impl Erased<'_, TransformTable<Opaque, Opaque>> {
 }
 
 impl Erased<'_, OperatorTable<Opaque, Opaque>> {
+    /// As `Operator::start`.
+    ///
+    /// # Safety
+    ///
+    /// As for `next`.
+    unsafe fn start(&self, context: &mut Context, state: NonNull<u8>) -> Result<Progress, Error> {
+        (self.table.start)(self.value(), context, StateRef(state.cast(), PhantomData))
+    }
+
     /// As `Operator::execute`.
     ///
     /// # Safety

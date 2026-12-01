@@ -26,11 +26,25 @@ library_benchmark_group!(name = parser_group, benchmarks = [query]);
 /// Finds one row of a small table by its id, from the query's text.
 const POINT: &str = "FROM t |> WHERE id = 42 |> SELECT a, b";
 
+/// Joins a small table to itself: what a join costs besides its rows.
+const JOIN: &str = "FROM t |> JOIN (FROM t |> SELECT id AS k, c AS d) ON b = k |> SELECT a, d";
+
+/// Finds one row by its id, then joins it.
+const POINT_JOIN: &str = "FROM t |> WHERE id = 42 \
+    |> JOIN (FROM t |> SELECT id AS k, c AS d) ON b = k |> SELECT a, d";
+
+/// As `JOIN`, with a build side of no rows.
+const JOIN_EMPTY: &str =
+    "FROM t |> JOIN (FROM t |> WHERE id < 0 |> SELECT id AS k, c AS d) ON b = k |> SELECT a, d";
+
 // `empty` reads every column of a table of no rows: what any query costs
 // before it reads a row.
 #[library_benchmark]
 #[bench::empty(pipitdb_bench::small_table(0), "FROM t")]
 #[bench::point(pipitdb_bench::small_table(100), POINT)]
+#[bench::join(pipitdb_bench::small_table(100), JOIN)]
+#[bench::point_join(pipitdb_bench::small_table(100), POINT_JOIN)]
+#[bench::join_empty(pipitdb_bench::small_table(100), JOIN_EMPTY)]
 fn small(catalog: &'static dyn Catalog, query: &str) -> u64 {
     black_box(pipitdb_bench::plan_and_run(black_box(catalog), black_box(query)))
 }

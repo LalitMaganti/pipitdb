@@ -66,6 +66,14 @@ pub trait Operator {
 
     fn new_state(&self, context: &mut Context) -> Result<Self::State, Error>;
 
+    /// Called once a run's states are made, from its first operator, until
+    /// one returns `Done`: it will output nothing, whatever its input, so
+    /// nothing before it runs. Those after it aren't called, and finish
+    /// with no input. By default, it may output rows.
+    fn start(&self, _: &mut Context, _: &mut Self::State) -> Result<Progress, Error> {
+        Ok(Progress::NeedInput)
+    }
+
     /// `output` is empty when called.
     fn execute(
         &self,
@@ -287,6 +295,7 @@ impl<'a, T: Operator + 'a> Functions<'a, T> {
         name: Name::new(T::NAME),
         state: StateInfo::new(),
         new_state: |operator, context, state| Ok(state.write(operator.new_state(context)?)),
+        start: |operator, context, mut state| operator.start(context, &mut state),
         execute: |operator, context, mut state, input, output| {
             operator.execute(context, &mut state, input, output)
         },
