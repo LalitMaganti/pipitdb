@@ -19,7 +19,6 @@ crates/pipitdb-kernel/src/listed.rs
 
 # Type erasure: to go through one primitive in the core.
 crates/pipitdb-kernel/src/erase.rs
-crates/pipitdb-kernel/src/function.rs
 crates/pipitdb-kernel/src/pipeline.rs
 crates/pipitdb-kernel/src/plan.rs
 crates/pipitdb-kernel/src/scannable.rs

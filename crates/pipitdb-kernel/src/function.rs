@@ -2,17 +2,13 @@
 //! frontend binds one to a statement, with what it needs computed once, such
 //! as a compiled pattern, and fixes the types it takes and gives.
 
-#![allow(unsafe_code)]
-
 use core::marker::PhantomData;
-use core::ptr::NonNull;
 
 use crate::allocator::AllocError;
 use crate::column::ColumnView;
-use crate::containers::{Box, ErasedBox};
 use crate::context::Context;
 use crate::env::Env;
-use crate::erase::value_of;
+use crate::erase::{Erased, FunctionTable, Opaque};
 use crate::error::Error;
 pub use crate::expression::validity_of;
 
@@ -26,34 +22,19 @@ pub trait Function {
 
 /// A `Function` of any type, owned in memory from an `Env`, and its type's
 /// functions.
-pub struct DynFunction {
-    function: ErasedBox,
-    functions: &'static FunctionFunctions,
-}
-
-/// A function type's functions: one table for each type.
-struct FunctionFunctions {
-    run: Run,
-}
-
-type Run = unsafe fn(NonNull<()>, &mut Context, &[&ColumnView]) -> Result<ColumnView, Error>;
+pub struct DynFunction(Erased<'static, FunctionTable<Opaque>>);
 
 /// Holds `T`'s table.
 struct Functions<T>(PhantomData<T>);
 
-impl<T: Function + 'static> Functions<T> {
-    const TABLE: FunctionFunctions = FunctionFunctions {
-        // SAFETY: only called with this function.
-        run: |function, context, arguments| unsafe {
-            value_of::<T>(function).run(context, arguments)
-        },
-    };
+impl<T: Function> Functions<T> {
+    const TABLE: FunctionTable<T> =
+        FunctionTable { run: |function, context, arguments| function.run(context, arguments) };
 }
 
 impl DynFunction {
     pub fn new<T: Function + 'static>(env: &Env, function: T) -> Result<DynFunction, AllocError> {
-        let function = Box::new(env, function)?.erase();
-        Ok(DynFunction { function, functions: &Functions::<T>::TABLE })
+        Ok(DynFunction(Erased::new(env, function, &Functions::<T>::TABLE)?))
     }
 
     pub fn run(
@@ -61,7 +42,6 @@ impl DynFunction {
         context: &mut Context,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, Error> {
-        // SAFETY: the function matches the function's type.
-        unsafe { (self.functions.run)(self.function.as_ptr(), context, arguments) }
+        self.0.run(context, arguments)
     }
 }
