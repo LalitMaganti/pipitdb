@@ -4,7 +4,7 @@
 #![allow(unsafe_code)]
 
 use crate::allocator::AllocError;
-use crate::buffer::Buffer;
+use crate::buffer::{Buffer, Unwritten};
 use crate::column::{ColumnView, DataType, Form, GatherSource, StringRef};
 use crate::containers::{Array, BitSlice, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
@@ -87,6 +87,9 @@ pub(crate) struct RowStore {
     /// The columns `scatter` copied, in output order: by column copied, a
     /// view of each batch's worth.
     copies: SmallVec<ColumnView>,
+    /// By column, its words from the last gather, reused once nothing else
+    /// holds them, so they needn't be written again.
+    spares: Option<SmallVec<Option<Buffer>>>,
     /// By row of a batch gathered, its place: made zeroed on the first
     /// gather, and only read where a gather wrote it, so not zeroed again.
     found: Option<Array<u32>>,
@@ -107,6 +110,7 @@ impl RowStore {
             placeholders: SmallVec::new(env, SMALL_VEC_MAX)?,
             scattered: 0,
             copies: SmallVec::new(env, 1 << 24)?,
+            spares: None,
             found: None,
         })
     }
@@ -167,8 +171,9 @@ impl RowStore {
         // Never read, but of the column's type, which `scatter` decodes it as;
         // one with bytes is never decoded.
         let data_type = if data_type.has_bytes() { DataType::Int64 } else { data_type };
-        let nothing = context.values_buffer(BATCH_ROWS_MAX as usize * 8)?;
-        self.placeholders.push(ColumnView::new(context, data_type, nothing, None)?)?;
+        let mut nothing = context.values::<i64>(BATCH_ROWS_MAX as usize)?;
+        nothing.fill_zeroed();
+        self.placeholders.push(ColumnView::new(context, data_type, nothing.finish(), None)?)?;
         self.dropped |= 1 << column;
         // In order of the columns, as `dropped` finds them, not as dropped.
         let Some(k) = self.dropped(column as usize) else { failed!() };
@@ -226,7 +231,7 @@ impl RowStore {
         }
         let mut batch = RowBatch::new();
         batch.reset(self.packed);
-        for packing in self.packing.iter() {
+        for packing in self.packing.iter_mut() {
             batch.push_column(context.env(), packing.take(context)?)?;
         }
         while self.packing.pop().is_some() {}
@@ -269,6 +274,9 @@ impl RowStore {
         out.reset(count);
         let Some(&first) = rows.first() else { return Ok(0) };
         self.flush(context)?;
+        // Taken while gathering, as `held` borrows the store.
+        let width = self.width as usize;
+        let mut spares = self.spares.take().filter(|spares| spares.len() == width);
         // The rows kept, by their place in `rows`.
         let mut every = [MaybeUninit::<u16>::uninit(); BATCH_ROWS_MAX as usize];
         let kept = match kept {
@@ -312,10 +320,10 @@ impl RowStore {
                 };
                 out.push_column(context.env(), column)?;
             }
+            self.spares = spares;
             return Ok(count);
         }
         // So every place, of a batch held, has its sources: `gather` relies on it.
-        let width = self.width as usize;
         check!(self.held.len() == self.batches as usize * width);
         for c in 0..width {
             let column = match scattered(c) {
@@ -327,11 +335,13 @@ impl RowStore {
                     let data_type = at!(held, c).view().data_type();
                     let source = (&*self.held, width, c);
                     let one = self.batches == 1;
-                    gather(context, data_type, source, (places, kept), (nullable, one))?
+                    let spare = at_mut!(made(&mut spares, context.env(), width)?, c);
+                    gather(context, data_type, source, (places, kept), (nullable, one), spare)?
                 }
             };
             out.push_column(context.env(), column)?;
         }
+        self.spares = spares;
         Ok(count)
     }
 
@@ -409,8 +419,9 @@ impl RowStore {
         // about as many held batches are let go of, whose buffers it reuses.
         let mut next: [usize; 256] = core::array::from_fn(|r| r << REGION_BITS);
         // What's held in place of a column copied, which is never read.
-        let nothing = context.values_buffer(BATCH_ROWS_MAX as usize * 8)?;
-        let empty = ColumnView::new(context, DataType::Int64, nothing, None)?;
+        let mut nothing = context.values::<i64>(BATCH_ROWS_MAX as usize)?;
+        nothing.fill_zeroed();
+        let empty = ColumnView::new(context, DataType::Int64, nothing.finish(), None)?;
         let mut slots = [0_usize; BATCH_ROWS_MAX as usize];
         for b in 0..rows.div_ceil(BATCH_ROWS_MAX as usize) {
             let first = b * BATCH_ROWS_MAX as usize;
@@ -480,6 +491,18 @@ impl RowStore {
     }
 }
 
+/// The spares in `spares`, `width` of them, made the first time.
+fn made<'s>(
+    spares: &'s mut Option<SmallVec<Option<Buffer>>>,
+    env: &Env,
+    width: usize,
+) -> Result<&'s mut SmallVec<Option<Buffer>>, AllocError> {
+    Ok(match spares {
+        Some(spares) => spares,
+        None => spares.insert(SmallVec::fixed_from(env, (0..width).map(|_| None))?),
+    })
+}
+
 /// Writes where in `words`' order each row is into its own word, above
 /// its row's number.
 fn mark_positions(words: &mut [u64], row_of: impl Fn(u64) -> u32) {
@@ -513,7 +536,10 @@ impl Copies {
         for k in 0..self.buffers.len() / self.batches {
             let buffer = at_mut!(self.buffers, k * self.batches + batch);
             if buffer.is_none() {
-                *buffer = Some(context.values_buffer(len * 8)?);
+                // Zeroed, as rows arrive in any order.
+                let mut values = context.values::<i64>(len)?;
+                values.fill_zeroed();
+                *buffer = Some(values.finish());
             }
         }
         Ok(())
@@ -545,11 +571,11 @@ impl Copies {
         mut value: impl FnMut(usize) -> i64,
     ) -> Result<(), Error> {
         for b in 0..self.batches {
-            let len = (self.rows - b * BATCH_ROWS_MAX as usize).min(BATCH_ROWS_MAX as usize);
-            *at_mut!(self.buffers, k * self.batches + b) = Some(context.values_buffer(len * 8)?);
-        }
-        for at in 0..self.rows {
-            self.write(k, at, value(at));
+            let first = b * BATCH_ROWS_MAX as usize;
+            let len = (self.rows - first).min(BATCH_ROWS_MAX as usize);
+            let mut values = context.values::<i64>(len)?;
+            values.extend((first..first + len).map(&mut value));
+            *at_mut!(self.buffers, k * self.batches + b) = Some(values.finish());
         }
         Ok(())
     }
@@ -612,8 +638,9 @@ fn shares(batch: &RowBatch) -> bool {
 struct Packing {
     /// What type the column is.
     data_type: DataType,
-    /// Each row's value: a word, or a string's view into `bytes`.
-    values: Buffer,
+    /// Each row's value: a word, or a string's view into `bytes`, until
+    /// taken.
+    values: Option<Unwritten<i64>>,
     /// A bit for each row, set if it isn't null.
     validity: Buffer,
     /// Whether any row is null.
@@ -626,10 +653,11 @@ struct Packing {
 
 impl Packing {
     fn new(context: &mut Context, data_type: DataType) -> Result<Packing, AllocError> {
-        let values = context.values_buffer(BATCH_ROWS_MAX as usize * 8)?;
+        let values = Some(context.values::<i64>(BATCH_ROWS_MAX as usize)?);
         let mut validity =
-            context.small_buffer(BitSlice::<u8>::words_for(BATCH_ROWS_MAX as usize))?;
-        validity.as_mut_slice::<u8>().fill(0);
+            context.small::<u8>(BitSlice::<u8>::words_for(BATCH_ROWS_MAX as usize))?;
+        validity.fill(0);
+        let validity = validity.finish();
         let mut bytes = None;
         if data_type.has_bytes() {
             // An empty string first, which every null and empty string is.
@@ -642,6 +670,7 @@ impl Packing {
     /// Packs `column`'s rows `rows`, after those packed.
     fn append(&mut self, column: &ColumnView, kept: Kept, rows: Range<u32>) -> Result<(), Error> {
         let values = column.values();
+        let Some(out) = &mut self.values else { failed!() };
         for i in rows {
             let row = kept.row(i);
             let at = self.rows as usize;
@@ -649,13 +678,10 @@ impl Packing {
             BitSlice::of_mut(self.validity.as_mut_slice::<u8>()).set_if(at, valid);
             self.nulls |= !valid;
             match &mut self.bytes {
-                None => {
-                    *at_mut!(self.values.as_mut_slice::<i64>(), at) =
-                        *at!(values.words(), row as usize);
-                }
+                None => out.push(*at!(values.words(), row as usize)),
                 Some(bytes) => {
                     let string = if valid { values.strings().get(row as usize) } else { &[] };
-                    *at_mut!(self.values.as_mut_slice::<u64>(), at) = append(bytes, string)?;
+                    out.push(append(bytes, string)?.cast_signed());
                 }
             }
             self.rows += 1;
@@ -664,14 +690,19 @@ impl Packing {
     }
 
     /// The rows packed, as a flat column.
-    fn take(&self, context: &mut Context) -> Result<ColumnView, Error> {
-        let values = self.values.clone();
+    fn take(&mut self, context: &mut Context) -> Result<ColumnView, Error> {
+        let Some(mut values) = self.values.take() else { failed!() };
+        // The rows not packed, when the last batch isn't full: a batch held
+        // has a batch's worth of words, as `GatherSource::fits` says.
+        values.fill_zeroed();
+        let values = values.finish();
         let validity = self.nulls.then(|| self.validity.clone());
         let column = match &self.bytes {
             None => ColumnView::new(context, self.data_type, values, validity)?,
             Some(packed) => {
-                let mut bytes = context.bytes_buffer(packed.len())?;
-                bytes.as_mut_slice::<u8>().copy_from_slice(packed);
+                let mut bytes = context.bytes::<u8>(packed.len())?;
+                bytes.extend_from_slice(packed);
+                let bytes = bytes.finish();
                 // SAFETY: `append` wrote each word where its string is.
                 unsafe { ColumnView::strings_unchecked(context, values, bytes, validity)? }
             }
@@ -700,13 +731,15 @@ fn append(bytes: &mut SmallVec<u8>, string: &[u8]) -> Result<u64, Error> {
 /// the last below `places`' length. Other rows are unspecified, but a
 /// string's is one of the column's. `nullable` is whether any has nulls,
 /// and `one` whether there's one batch held, whose strings' bytes are then
-/// shared rather than copied.
+/// shared rather than copied. `spare` is the column's words from the last
+/// gather, kept to be reused.
 fn gather(
     context: &mut Context,
     data_type: DataType,
     (held, width, column): (&[GatherSource], usize, usize),
     (places, kept): (&[u32], &[u16]),
     (nullable, one): (bool, bool),
+    spare: &mut Option<Buffer>,
 ) -> Result<ColumnView, Error> {
     let rows = places.len();
     // This column of every batch held is every `width`th from here.
@@ -718,42 +751,33 @@ fn gather(
         // SAFETY: a place is of a batch held, each with `width` sources.
         (unsafe { held.get_unchecked(at) }, place & ROW_MASK)
     };
-    let mut values = context.values_buffer(rows * 8)?;
     let mut validity = None;
     if nullable {
-        let mut buffer = context.small_buffer(BitSlice::<u8>::words_for(rows))?;
-        let bits = buffer.as_mut_slice::<u8>();
+        let mut bits = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
         bits.fill(0);
         let mut nulls = false;
         for &r in kept {
             let (source, row) = found(r);
             let valid = source.is_valid(row);
-            BitSlice::of_mut(&mut *bits).set_if(usize::from(r), valid);
+            BitSlice::of_mut(bits.written_mut()).set_if(usize::from(r), valid);
             nulls |= !valid;
         }
-        validity = nulls.then_some(buffer);
+        validity = nulls.then(|| bits.finish());
     }
-    let words = at_mut!(values.as_mut_slice::<i64>(), ..rows);
     // Strings of one batch held keep its bytes; others are copied to new.
     let shared = one && at!(held, 0).bytes().is_some() && !kept.is_empty();
-    // A row not kept takes a string that's one: the first kept row's if the
-    // bytes are kept, or the empty string, first in new bytes.
-    if kept.len() < rows && data_type.has_bytes() {
-        let first = match kept.first() {
-            Some(&r) if shared => {
-                let (source, row) = found(r);
-                source.word(row)
-            }
-            _ => 0,
-        };
-        words.fill(first);
-    }
-    for &r in kept {
+    let word = |r: u16| {
         let (source, row) = found(r);
-        // SAFETY: as `kept` says.
-        *unsafe { words.get_unchecked_mut(usize::from(r)) } = source.word(row);
-    }
+        source.word(row)
+    };
+    let filler = match kept.first() {
+        Some(&r) if shared && data_type.has_bytes() => word(r),
+        _ => 0,
+    };
+    let reuse = !data_type.has_bytes();
+    let mut values = gather_words(context, (rows, kept), filler, reuse, spare, word)?;
     if !data_type.has_bytes() {
+        *spare = Some(values.clone());
         return Ok(ColumnView::new(context, data_type, values, validity)?);
     }
     if let (true, Some(bytes)) = (shared, at!(held, 0).bytes()) {
@@ -771,25 +795,64 @@ fn gather(
     let total = kept.iter().fold(4_u64, |total, &r| total + 4 + string(r).len() as u64);
     // So no word's offset is past 32 bits.
     let Ok(total) = u32::try_from(total) else { return Err(Error::OutOfMemory) };
-    let mut bytes = context.bytes_buffer(total as usize)?;
-    let out = bytes.as_mut_slice::<u8>();
-    at_mut!(out, ..4).fill(0);
-    let mut at = 4;
+    let mut bytes = context.bytes::<u8>(total as usize)?;
+    bytes.extend_from_slice(&[0; 4]);
     // Each kept row's word is read, then rebased in place; the rest are
-    // the empty string's, 0, as filled above.
+    // the empty string's, 0, as written above.
     for &r in kept {
         let (source, _) = found(r);
         let string = source.string(*at!(words, usize::from(r)));
-        let len = string.len();
+        *at_mut!(words, usize::from(r)) = bytes.written().len() as u64;
         #[expect(clippy::cast_possible_truncation, reason = "below `total`")]
-        at_mut!(out, at..at + 4).copy_from_slice(&(len as u32).to_le_bytes());
-        at_mut!(out, at + 4..at + 4 + len).copy_from_slice(string);
-        *at_mut!(words, usize::from(r)) = at as u64;
-        at += 4 + len;
+        bytes.extend_from_slice(&(string.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(string);
     }
     // SAFETY: each word was written where its string is, just above, or is
     // the empty string's, at 0.
-    Ok(unsafe { ColumnView::strings_unchecked(context, values, bytes, validity)? })
+    Ok(unsafe { ColumnView::strings_unchecked(context, values, bytes.finish(), validity)? })
+}
+
+/// The words of `rows` rows, of which `word(r)` is kept row `r`'s and
+/// `filler` the others': the last gather's, in `spare`, if `reuse` and
+/// nothing else holds them, as a row not kept can hold any word but a
+/// string's, so only the kept rows are written.
+fn gather_words(
+    context: &mut Context,
+    (rows, kept): (usize, &[u16]),
+    filler: i64,
+    reuse: bool,
+    spare: &mut Option<Buffer>,
+    word: impl Fn(u16) -> i64,
+) -> Result<Buffer, AllocError> {
+    let reused = spare.take().filter(|spare| {
+        reuse && spare.is_unique() && spare.size_bytes() == rows * size_of::<i64>()
+    });
+    let scatter = reused.is_some() || kept.len() < rows;
+    let mut values = if let Some(values) = reused {
+        values
+    } else {
+        let mut values = context.values::<i64>(rows)?;
+        if kept.len() == rows {
+            // `kept` increase, below `rows`, so they're every row.
+            values.extend(kept.iter().map(|&r| word(r)));
+        } else if filler == 0 {
+            values.fill_zeroed();
+        } else {
+            values.fill(filler);
+        }
+        values.finish()
+    };
+    if scatter {
+        let words = at_mut!(values.as_mut_slice::<i64>(), ..rows);
+        // `kept` increase, as `RowStore::gather` takes them, so all are
+        // below `rows` if the last is.
+        check!(kept.last().is_none_or(|&r| usize::from(r) < rows));
+        for &r in kept {
+            // SAFETY: as just checked.
+            *unsafe { words.get_unchecked_mut(usize::from(r)) } = word(r);
+        }
+    }
+    Ok(values)
 }
 
 #[cfg(test)]
@@ -808,17 +871,9 @@ mod tests {
     /// `value`s, keeping the rows `keep` says.
     fn batch(context: &mut Context, base: i64, keep: impl FnMut(u16) -> bool) -> RowBatch<'static> {
         let rows = BATCH_ROWS_MAX;
-        let mut ints = context.values_buffer(rows as usize * 8).unwrap();
-        let mut validity = context.small_buffer(BitSlice::<u8>::words_for(rows as usize)).unwrap();
-        validity.as_mut_slice::<u8>().fill(0);
-        let mut strings = Vec::new();
-        for row in 0..rows {
-            let value = value(base, row);
-            ints.as_mut_slice::<i64>()[row as usize] = value.unwrap_or(0);
-            BitSlice::of_mut(validity.as_mut_slice::<u8>()).set_if(row as usize, value.is_some());
-            strings.push(value.map(|value| format!("v{value}")));
-        }
-        let ints = ColumnView::new(context, DataType::Int64, ints, Some(validity)).unwrap();
+        let ints = ColumnView::from_int64s(context, (0..rows).map(|row| value(base, row))).unwrap();
+        let strings: Vec<_> =
+            (0..rows).map(|row| value(base, row).map(|value| format!("v{value}"))).collect();
         let string = |row: usize| strings[row].as_deref().map(str::as_bytes);
         let strings = ColumnView::from_strings(context, rows as usize, string).unwrap();
         let mut batch = RowBatch::new();
@@ -843,14 +898,9 @@ mod tests {
     /// A full batch of the two columns `batch` makes, with no nulls.
     fn batch_without_nulls(context: &mut Context, base: i64) -> RowBatch<'static> {
         let rows = BATCH_ROWS_MAX as usize;
-        let mut ints = context.values_buffer(rows * 8).unwrap();
-        let mut strings = Vec::new();
-        for row in 0..rows {
-            let value = base + i64::try_from(row).unwrap();
-            ints.as_mut_slice::<i64>()[row] = value;
-            strings.push(format!("v{value}"));
-        }
-        let ints = ColumnView::new(context, DataType::Int64, ints, None).unwrap();
+        let values = (0..rows).map(|row| base + i64::try_from(row).unwrap());
+        let ints = ColumnView::from_int64s(context, values.clone().map(Some)).unwrap();
+        let strings: Vec<_> = values.map(|value| format!("v{value}")).collect();
         let strings =
             ColumnView::from_strings(context, rows, |row| Some(strings[row].as_bytes())).unwrap();
         let mut batch = RowBatch::new();
@@ -981,8 +1031,9 @@ mod tests {
         for b in 0..40 {
             let mut batch = batch_without_nulls(&mut context, i64::from(b) * 10_000);
             for data_type in [DataType::Int64, DataType::Float64] {
-                let values = context.values_buffer(BATCH_ROWS_MAX as usize * 8).unwrap();
-                let view = ColumnView::new(&mut context, data_type, values, None).unwrap();
+                let mut values = context.values::<i64>(BATCH_ROWS_MAX as usize).unwrap();
+                values.fill(0);
+                let view = ColumnView::new(&mut context, data_type, values.finish(), None).unwrap();
                 batch.push_column(context.env(), view).ok().unwrap();
             }
             store.append(&mut context, &batch).unwrap();
@@ -1021,11 +1072,8 @@ mod tests {
             // Two more integer columns, so there are enough to copy.
             for k in 1..3 {
                 let column = batch.column(0).clone();
-                let mut values = context.values_buffer(BATCH_ROWS_MAX as usize * 8).unwrap();
-                for (out, &value) in values.as_mut_slice::<i64>().iter_mut().zip(column.int64s()) {
-                    *out = value * 10 + k;
-                }
-                let view = ColumnView::new(&mut context, DataType::Int64, values, None).unwrap();
+                let values = column.int64s().iter().map(|&value| Some(value * 10 + k));
+                let view = ColumnView::from_int64s(&mut context, values).unwrap();
                 batch.push_column(context.env(), view).ok().unwrap();
             }
             store.append(&mut context, &batch).unwrap();
