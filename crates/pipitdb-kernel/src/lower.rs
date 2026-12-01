@@ -11,7 +11,7 @@ use crate::expression::Exprs;
 use crate::names::{Name, Names};
 use crate::optimize::optimize;
 use crate::output_properties::{InputStep, OutputProperties, Planned, plan_nodes};
-use crate::pipeline::{Execution, Pipeline, Serve, SinkId, Sinks, serve};
+use crate::pipeline::{Execution, Pipeline, Served, SinkId, Sinks};
 use crate::plan::{ColumnId, LogicalPlan, PLAN_NAME_BYTES_MAX, PlanNode, PlanNodeId, SortKey};
 use crate::settings::PLAN_DEPTH_MAX;
 use crate::sort::sort;
@@ -181,13 +181,14 @@ impl<'p, 'c> Lowering<'p, 'c> {
     /// with the source that serves what it builds.
     pub fn add_breaker<B: Breaker + 'c>(&mut self, breaker: B) -> Result<(), LowerError> {
         let sink = DynSink::new(self.env, breaker)?;
-        self.add_dyn_breaker(sink, serve::<B>)
+        self.add_dyn_breaker(sink)
     }
 
-    /// As `add_breaker`, of a breaker as `sink`, whose `serve` is `serve`.
-    fn add_dyn_breaker(&mut self, sink: DynSink<'c>, serve: Serve) -> Result<(), LowerError> {
+    /// As `add_breaker`, of a breaker as `sink`.
+    fn add_dyn_breaker(&mut self, sink: DynSink<'c>) -> Result<(), LowerError> {
         let input = self.end_pipeline()?;
-        self.source = Some(self.sinks.add_breaker(self.env, input, sink, serve)?);
+        let breaker = self.sinks.add_breaker(input, sink)?;
+        self.source = Some(DynSource::new(self.env, Served(breaker))?);
         Ok(())
     }
 

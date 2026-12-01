@@ -3,16 +3,12 @@
 
 #![allow(unsafe_code)]
 
-use core::ptr::NonNull;
-
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, HEADER_BYTES, Primitive, Unwritten};
 use crate::containers::SmallVec;
 use crate::env::{Env, MemoryKind};
-use crate::erase::OwnedState;
+use crate::erase::{RunSinks, Sinks};
 use crate::function::DynFunction;
-use crate::pipeline::{SinkPipeline, Sinks};
-use crate::plan::PLAN_NODES_MAX;
 use crate::selection::Selection;
 use crate::slab_allocator::SMALL_BYTES;
 use crate::statement::Statement;
@@ -42,11 +38,9 @@ pub struct Context<'a> {
     /// published one, so its scan can skip rows that sort after it. Made
     /// when first reserved: most runs publish none.
     cutoffs: Option<SmallVec<Option<i64>>>,
-    /// The plan's pipelines that end in sinks, if it has any.
-    sinks: Option<&'a Sinks<'a>>,
-    /// By sink id, the sink's state once the run has built it. Made when
-    /// first built: most runs build none.
-    built: Option<SmallVec<Option<OwnedState>>>,
+    /// The plan's pipelines that end in sinks, if it has any, and their
+    /// states once the run has built them.
+    sinks: Option<RunSinks<'a>>,
 }
 
 impl<'a> Context<'a> {
@@ -61,7 +55,6 @@ impl<'a> Context<'a> {
             functions: statement.map_or(&[], Statement::functions),
             cutoffs: None,
             sinks: None,
-            built: None,
         }
     }
 
@@ -71,38 +64,12 @@ impl<'a> Context<'a> {
         statement: Option<&'a Statement>,
         sinks: &'a Sinks<'a>,
     ) -> Context<'a> {
-        Context { sinks: Some(sinks), ..Context::new(env, statement) }
+        Context { sinks: Some(RunSinks::new(sinks)), ..Context::new(env, statement) }
     }
 
-    /// The pipeline that ends in sink `id`.
-    pub(crate) fn sink_pipeline(&self, id: u32) -> &'a SinkPipeline<'a> {
-        let Some(sinks) = self.sinks else { failed!() };
-        sinks.get(id)
-    }
-
-    /// The number of the plan's list of sinks, or 0 if it has none.
-    pub(crate) fn sinks_list(&self) -> u32 {
-        self.sinks.map_or(0, Sinks::list)
-    }
-
-    /// Sink `id`'s state, if the run has built it.
-    pub(crate) fn built(&self, id: u32) -> Option<NonNull<u8>> {
-        Some(self.built.as_deref()?.get(id as usize)?.as_ref()?.as_ptr())
-    }
-
-    /// Keeps `state`, sink `id`'s, built, until the run ends.
-    pub(crate) fn keep_built(&mut self, id: u32, state: OwnedState) -> Result<(), AllocError> {
-        let built = match &mut self.built {
-            Some(built) => built,
-            None => self.built.insert(SmallVec::new(self.env, PLAN_NODES_MAX)?),
-        };
-        while built.len() <= id as usize {
-            built.push(None)?;
-        }
-        let slot = at_mut!(built, id as usize);
-        check!(slot.is_none());
-        *slot = Some(state);
-        Ok(())
+    /// The plan's sinks, and the run's states of them.
+    pub(crate) fn run_sinks(&mut self) -> Option<&mut RunSinks<'a>> {
+        self.sinks.as_mut()
     }
 
     /// The strings the statement's conditions compare with, if it has any.
