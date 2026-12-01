@@ -750,3 +750,38 @@ fn tests_whether_a_subquery_has_a_row_or_a_value() {
     let compiled = compile(pipit_testing::env(), &REGISTRY, &tables, mixed.as_bytes());
     assert_eq!(compiled.err().unwrap().code, crate::error::ErrorCode::Unsupported);
 }
+
+#[test]
+fn plans_conditions_over_a_region_by_what_they_mean() {
+    let c = table(["ck", "cv"], &[Some(0), Some(1), Some(2), Some(3)]);
+    let o = table(["ok", "ov"], &[Some(1), Some(1), Some(7)]);
+    let n = table(["nk", "nv"], &[Some(0), Some(1), Some(2), Some(3), Some(4)]);
+    let names = ["c", "o", "n"].map(String::from);
+    let tables = Tables(names.into_iter().zip([&c, &o, &n]).collect());
+    let count = |query: &str| run(&tables, &format!("{query} |> AGGREGATE count(*)"));
+    for (query, want) in [
+        // `ck` and `ok` are in one equivalence set, but a left join's
+        // nulls make them differ: `ck = nk` isn't redundant.
+        ("FROM c |> LEFT JOIN o ON ck = ok |> JOIN n ON ok = nk |> WHERE ck = nk", 2),
+        // A condition of each relation, derived from each branch.
+        ("FROM c |> JOIN o ON ck = ok |> WHERE (cv < 2 AND ov > 0) OR (cv > 0 AND ov = 0)", 2),
+        // `ok` repeats, so `IN` can't become an inner join.
+        ("FROM n |> WHERE nk IN (FROM o |> SELECT ok) |> JOIN c ON nk = ck", 1),
+    ] {
+        assert_eq!(count(query), [[Some(want)]], "{query}");
+    }
+}
+
+#[test]
+fn factors_an_or_only_by_conditions_alike() {
+    let groups =
+        [[strings(&["xA", "xB", "xA", "xB"]), int64s(&[Some(1), Some(2), Some(2), Some(1)])]];
+    let groups: Vec<&[ColumnView]> = groups.iter().map(|group| &group[..]).collect();
+    let schema = [("s", DataType::String), ("v", DataType::Int64)];
+    let env = pipit_testing::env();
+    let t = DynScannable::new(env, Table::new(env, &schema, &groups).unwrap()).unwrap();
+    let tables = Tables(Vec::from([(String::from("t"), &t)]));
+    let query = "FROM t |> WHERE (s LIKE '%A' AND v = 1) OR (s LIKE '%B' AND v = 2) \
+                 |> AGGREGATE count(*)";
+    assert_eq!(run(&tables, query), [[Some(2)]]);
+}

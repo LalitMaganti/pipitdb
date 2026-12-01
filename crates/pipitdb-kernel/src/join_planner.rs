@@ -640,6 +640,19 @@ fn merge(
     Ok(set)
 }
 
+/// Makes `columns` equal in the forest `root`. Whether they weren't yet.
+fn union(root: &mut [ColumnId], columns: [ColumnId; 2]) -> bool {
+    let find = |root: &[ColumnId], mut c: ColumnId| {
+        while *at!(root, c as usize) != c {
+            c = *at!(root, c as usize);
+        }
+        c
+    };
+    let [a, b] = columns.map(|c| find(root, c));
+    *at_mut!(root, a as usize) = b;
+    a != b
+}
+
 /// Extracts a memo's cheapest plan into the nodes of its region's joins.
 struct Build<'b, 'p, 'c> {
     plan: &'p mut LogicalPlan<'c>,
@@ -668,13 +681,22 @@ impl Build<'_, '_, '_> {
         let applied = |c: &&Conjunct| {
             c.relations & !group == 0 && c.relations & left != 0 && c.relations & right != 0
         };
-        // One equality of each set is enough: each side has the rest.
-        let conjuncts = self.memo.conjuncts.iter().enumerate().filter(|(i, c)| {
-            let earlier = at!(self.memo.conjuncts, ..*i).iter();
-            applied(c) && (c.set == NONE || !earlier.filter(applied).any(|e| e.set == c.set))
-        });
-        let mut exprs = SmallVec::fixed(env, conjuncts.clone().count())?;
-        exprs.extend_within(conjuncts.map(|(_, c)| c.expr));
+        // An equality is redundant if the sides' joins, or the equalities
+        // kept so far, already make its columns equal.
+        #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
+        let mut root = Array::from_fn(env, self.relation_of.len(), |c| c as ColumnId)?;
+        let mut exprs = SmallVec::fixed(env, self.memo.conjuncts.len())?;
+        let below = |c: &Conjunct| c.relations & !left == 0 || c.relations & !right == 0;
+        let conjuncts = self.memo.conjuncts.iter().filter(|c| c.set != NONE && below(c));
+        for c in conjuncts.chain(self.memo.conjuncts.iter().filter(applied)) {
+            let equal = match equality(self.plan.exprs.nodes(c.expr)).filter(|_| c.set != NONE) {
+                Some(columns) => !union(&mut root, columns),
+                None => false,
+            };
+            if applied(&c) && !equal {
+                exprs.push(c.expr)?;
+            }
+        }
         let columns = [self.columns(env, left)?, self.columns(env, right)?];
         let op = JoinOp::new(env, JoinKind::Inner, exprs, columns)?;
         let Some(slot) = slots.next() else { failed!() };
