@@ -5,7 +5,7 @@ use crate::allocator::AllocError;
 use crate::containers::{Array, SMALL_VEC_MAX, SmallVec};
 use crate::env::Env;
 use crate::estimate::Estimate;
-use crate::expression::{Expr, ExprOp, ExprStep, Exprs, columns_of, conjuncts};
+use crate::expression::{EXPR_NODES_MAX, Expr, ExprOp, ExprStep, Exprs, columns_of, conjuncts};
 use crate::join::{JoinKind, JoinOp, equality};
 use crate::optimize::Needed;
 use crate::plan::{Children, ColumnId, DynOp, FilterOp, LogicalPlan, PLAN_NODES_MAX};
@@ -212,8 +212,7 @@ fn plan_region(
             }
         }
     }
-    let mut soup = soup(env, plan, marks, root, joins.len() + filters)?;
-    imply(env, plan, &relation_of, &mut soup)?;
+    let soup = soup(env, plan, marks, &relation_of, root, joins.len() + filters)?;
     let Some(memo) = Memo::new(env, &plan.exprs, estimates, &leaves, &relation_of, &soup)? else {
         return Ok(false);
     };
@@ -246,17 +245,21 @@ fn plan_region(
     Ok(true)
 }
 
-/// The soup of the region at `root`, of `nodes` nodes: each conjunct of its
-/// joins and filters, and each conjunct every branch of an `OR` requires.
+/// The soup of the region at `root`, of `nodes` nodes, whose columns'
+/// relations are `relation_of`: each conjunct of its joins and filters, each
+/// conjunct every branch of an `OR` requires, and, for each relation an `OR`
+/// reads of two or more, the `OR` of what each branch says of it alone.
 fn soup(
     env: &Env,
-    plan: &LogicalPlan<'_>,
+    plan: &mut LogicalPlan<'_>,
     marks: &[u32],
+    relation_of: &[u32],
     root: PlanNodeId,
     nodes: usize,
 ) -> Result<SmallVec<Expr>, AllocError> {
     let mut soup = SmallVec::new(env, SMALL_VEC_MAX)?;
     let mut pending = SmallVec::new(env, PLAN_NODES_MAX)?;
+    let mut exprs = SmallVec::new(env, SMALL_VEC_MAX)?;
     pending.push(root)?;
     for _ in 0..nodes {
         let Some(id) = pending.pop() else { failed!() };
@@ -269,27 +272,117 @@ fn soup(
         // A semi join's mark is true wherever its rows are kept.
         let mark = node.children.first().map_or(NONE, |&c| mark_of(marks, c));
         let filter = node.op.as_filter().map(|filter| &filter.conjuncts[..]);
-        let exprs = node.op.as_join().map(JoinOp::conjuncts).or(filter).unwrap_or(&[]);
-        for &expr in exprs.iter().filter(|&&expr| !is_column(plan, expr, mark)) {
-            soup.push(expr)?;
-            let nodes = plan.exprs.nodes(expr);
-            let mut first = expr.root;
-            while at!(nodes, first as usize).op == ExprOp::Or {
-                first = at!(nodes, first as usize).a;
-            }
-            let mut full = false;
-            let values = plan.exprs.values();
-            conjuncts(nodes, first, &mut |part| {
-                if first != expr.root && implied(values, nodes, expr.root, part) {
-                    full |= soup.push(Expr { root: part, ..expr }).is_err();
-                }
-            });
-            if full {
-                return Err(AllocError);
-            }
+        let found = node.op.as_join().map(JoinOp::conjuncts).or(filter).unwrap_or(&[]);
+        for &expr in found.iter().filter(|&&expr| !is_column(plan, expr, mark)) {
+            exprs.push(expr)?;
         }
     }
+    for &expr in exprs.iter() {
+        soup.push(expr)?;
+        let nodes = plan.exprs.nodes(expr);
+        if at!(nodes, expr.root as usize).op != ExprOp::Or {
+            continue;
+        }
+        let values = plan.exprs.values();
+        let mut first = expr.root;
+        while at!(nodes, first as usize).op == ExprOp::Or {
+            first = at!(nodes, first as usize).a;
+        }
+        let every = |part| implied(values, nodes, expr.root, part);
+        let mut full = false;
+        conjuncts(nodes, first, &mut |part| {
+            if every(part) {
+                full |= soup.push(Expr { root: part, ..expr }).is_err();
+            }
+        });
+        if full {
+            return Err(AllocError);
+        }
+        derive(env, plan, relation_of, expr, &mut soup)?;
+    }
     Ok(soup)
+}
+
+/// Adds to `soup`, for each relation the `OR` `expr` reads of two or more,
+/// whose columns' relations are `relation_of`, the `OR` of what each branch
+/// says of it alone.
+fn derive(
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+    relation_of: &[u32],
+    expr: Expr,
+    soup: &mut SmallVec<Expr>,
+) -> Result<(), AllocError> {
+    let nodes = plan.exprs.nodes(expr);
+    let values = plan.exprs.values();
+    let every = |part| implied(values, nodes, expr.root, part);
+    let reads = |node| {
+        let mut reads = 0_u32;
+        columns_of(nodes, node, &mut |column| match *at!(relation_of, column as usize) {
+            NONE => reads = u32::MAX,
+            relation => reads |= 1 << relation,
+        });
+        reads
+    };
+    let relations = reads(expr.root);
+    let spread = relations != u32::MAX && relations.count_ones() >= 2;
+    if !spread || nodes.len() * (1 + relations.count_ones() as usize) > EXPR_NODES_MAX {
+        return Ok(());
+    }
+    // Each relation's `OR`, after `expr`'s nodes: a branch's conjuncts
+    // of it alone joined by `AND`s, the branches by `OR`s.
+    let mut built = SmallVec::new(env, EXPR_NODES_MAX)?;
+    built.extend_from_slice(nodes)?;
+    let mut roots = SmallVec::<u32>::new(env, SMALL_VEC_MAX)?;
+    for relation in (0..u32::BITS).filter(|&r| relations >> r & 1 != 0) {
+        let (mut branches, mut all) = (NONE, true);
+        disjuncts(nodes, expr.root, &mut |branch| {
+            let mut parts = NONE;
+            conjuncts(nodes, branch, &mut |part| {
+                if reads(part) == 1 << relation && !every(part) {
+                    parts = join(&mut built, ExprOp::And, parts, part);
+                }
+            });
+            all &= parts != NONE;
+            if all {
+                branches = join(&mut built, ExprOp::Or, branches, parts);
+            }
+        });
+        if all && branches != NONE {
+            roots.push(branches)?;
+        }
+    }
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let derived = plan.exprs.add(&built)?;
+    for &root in roots.iter() {
+        soup.push(Expr { root, ..derived })?;
+    }
+    Ok(())
+}
+
+/// Node `node`'s branches, the parts of its `OR`s, each passed to `each`.
+fn disjuncts(nodes: &[ExprStep], node: u32, each: &mut dyn FnMut(u32)) {
+    let step = at!(nodes, node as usize);
+    if step.op == ExprOp::Or {
+        disjuncts(nodes, step.a, each);
+        disjuncts(nodes, step.b, each);
+    } else {
+        each(node);
+    }
+}
+
+/// Adds to `built` a node of `op` reading `a` and `b`, and returns where it
+/// is: `b` alone if `a` is `NONE`.
+fn join(built: &mut SmallVec<ExprStep>, op: ExprOp, a: u32, b: u32) -> u32 {
+    if a == NONE {
+        return b;
+    }
+    check!(built.push(ExprStep::new(op, a, b, 0)).is_ok());
+    #[expect(clippy::cast_possible_truncation, reason = "at most `EXPR_NODES_MAX`")]
+    let at = built.len() as u32 - 1;
+    at
 }
 
 /// Whether every branch of the `OR`s at `node` of `nodes` has a conjunct
@@ -318,6 +411,7 @@ fn same(values: &[i64], nodes: &[ExprStep], x: u32, y: u32) -> bool {
     let list = |s: &ExprStep| at!(values, s.b as usize..(s.b + s.c) as usize);
     match s.op {
         ExprOp::Column | ExprOp::Constant | ExprOp::Null => (s.a, s.b, s.c) == (t.a, t.b, t.c),
+        ExprOp::Like | ExprOp::Bounded if s.b != t.b => false,
         ExprOp::In => list(s) == list(t) && same(values, nodes, s.a, t.a),
         ExprOp::Eq if same(values, nodes, s.a, t.b) && same(values, nodes, s.b, t.a) => true,
         _ => {
@@ -329,56 +423,6 @@ fn same(values: &[i64], nodes: &[ExprStep], x: u32, y: u32) -> bool {
                 })
         }
     }
-}
-
-/// Adds to `soup` the equality of each two columns of other relations,
-/// alike in type, that its equalities imply but none states.
-fn imply(
-    env: &Env,
-    plan: &mut LogicalPlan<'_>,
-    relation_of: &[u32],
-    soup: &mut SmallVec<Expr>,
-) -> Result<(), AllocError> {
-    let mut parent = Array::from_fn(env, relation_of.len(), |_| NONE)?;
-    let find = |parent: &[u32], mut column: u32| {
-        while *at!(parent, column as usize) != column {
-            column = *at!(parent, column as usize);
-        }
-        column
-    };
-    let mut members = SmallVec::new(env, SMALL_VEC_MAX)?;
-    let mut stated = SmallVec::new(env, SMALL_VEC_MAX)?;
-    for &expr in soup.iter() {
-        let Some([a, b]) = equality(plan.exprs.nodes(expr)) else { continue };
-        let [x, y] = [a, b].map(|c| *at!(relation_of, c as usize));
-        if x == NONE || y == NONE || x == y {
-            continue;
-        }
-        for column in [a, b] {
-            if *at!(parent, column as usize) == NONE {
-                *at_mut!(parent, column as usize) = column;
-                members.push(column)?;
-            }
-        }
-        let (a_root, b_root) = (find(&parent, a), find(&parent, b));
-        *at_mut!(parent, a_root as usize) = b_root;
-        stated.push([a, b])?;
-    }
-    for (i, &a) in members.iter().enumerate() {
-        for &b in at!(members, i + 1..) {
-            let data_type = at!(plan.columns, a as usize).data_type;
-            if find(&parent, a) != find(&parent, b)
-                || at!(relation_of, a as usize) == at!(relation_of, b as usize)
-                || data_type != at!(plan.columns, b as usize).data_type
-                || stated.iter().any(|&pair| pair == [a, b] || pair == [b, a])
-            {
-                continue;
-            }
-            let read = |c| ExprStep { data_type, ..ExprStep::new(ExprOp::Column, c, 0, 0) };
-            soup.push(plan.exprs.add(&[read(a), read(b), ExprStep::new(ExprOp::Eq, 0, 1, 0)])?)?;
-        }
-    }
-    Ok(())
 }
 
 /// The groups of a region: one for each subset of its relations, a bit
