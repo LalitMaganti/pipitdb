@@ -38,7 +38,6 @@ crates/pipitdb-kernel/src/context.rs
 crates/pipitdb-kernel/src/names.rs
 crates/pipitdb-parquet/src/chunk.rs
 crates/pipitdb-parquet/src/codecs.rs
-crates/pipitdb-pipesql/src/ast.rs
 
 # Tests and tools.
 crates/pipitdb-bench/examples/size.rs

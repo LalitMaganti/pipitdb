@@ -592,6 +592,114 @@ impl<T> Drop for SmallVec<T> {
     }
 }
 
+// `BlockList`: values added one at a time, in blocks of `N` that never move.
+
+/// A list that only grows, a value at a time, such as a tree's nodes, in
+/// blocks of `N` values, a power of two, that never move: adding a value is
+/// a write, and nothing is copied as it grows. A block is added only once
+/// every one before it is full, so each value below `len` in a block is
+/// written. A value pushed with no room, as when the next block couldn't be
+/// had, overwrites one of the last block's, all written before it was full,
+/// and reading past the room fails a check.
+pub struct BlockList<T: Copy, const N: usize> {
+    /// The first block, held directly, so reading it is the fast path.
+    first: Array<u8>,
+    /// The blocks after the first.
+    rest: SmallVec<Array<u8>>,
+    /// The last block, which is being filled.
+    current: NonNull<T>,
+    /// How many values were pushed, counting any past the room.
+    len: u32,
+    /// How many values the blocks have room for.
+    room: u32,
+    /// The type of its values, which its blocks hold as bytes.
+    values: PhantomData<T>,
+}
+
+impl<T: Copy, const N: usize> BlockList<T, N> {
+    /// An empty list of up to `blocks` blocks.
+    pub fn new(env: &Env, blocks: usize) -> Result<BlockList<T, N>, AllocError> {
+        const {
+            assert!(N.is_power_of_two() && N >= 2 && size_of::<T>() > 0);
+            assert!(align_of::<T>() <= BUFFER_ALIGNMENT_BYTES);
+        };
+        check!(blocks >= 1 && blocks <= u32::MAX as usize / N);
+        let first = BlockList::<T, N>::block(env)?;
+        let current = first.as_non_null().cast();
+        let rest = SmallVec::new(env, (blocks - 1).max(1).next_power_of_two())?;
+        #[expect(clippy::cast_possible_truncation, reason = "checked above")]
+        let room = N as u32;
+        Ok(BlockList { first, rest, current, len: 0, room, values: PhantomData })
+    }
+
+    /// A block's memory, not written.
+    fn block(env: &Env) -> Result<Array<u8>, AllocError> {
+        // SAFETY: values are read only below `len`, once written.
+        unsafe { Array::uninit(env, N * size_of::<T>()) }
+    }
+
+    pub fn len(&self) -> u32 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// How many blocks it has.
+    pub fn blocks(&self) -> usize {
+        1 + self.rest.len()
+    }
+
+    /// Adds `value` to the last block, at its place masked to within it.
+    #[inline]
+    pub fn push(&mut self, value: T) {
+        // SAFETY: the offset is masked to within the last block.
+        unsafe { self.current.add(self.len as usize & (N - 1)).write(value) };
+        self.len += 1;
+    }
+
+    /// Whether the block being filled just became full, so `grow` must come
+    /// before the next `push`.
+    #[inline]
+    pub fn needs_block(&self) -> bool {
+        self.len as usize & (N - 1) == 0
+    }
+
+    /// Adds a block to fill, from `env`, which the first came from, once
+    /// every block is exactly full: else values below `len` in it would
+    /// never have been written.
+    #[cold]
+    pub fn grow(&mut self, env: &Env) -> Result<(), AllocError> {
+        if self.len != self.room {
+            return Err(AllocError);
+        }
+        let block = BlockList::<T, N>::block(env)?;
+        let current = block.as_non_null().cast();
+        self.rest.push(block)?;
+        // Only once the block is held, so it can't point at one freed.
+        self.current = current;
+        #[expect(clippy::cast_possible_truncation, reason = "at most `u32::MAX`, as `new` checks")]
+        let n = N as u32;
+        self.room += n;
+        Ok(())
+    }
+
+    /// Value `index`.
+    #[inline]
+    pub fn get(&self, index: u32) -> T {
+        check!(index < self.len && index < self.room);
+        let index = index as usize;
+        let block = match index / N {
+            0 => &self.first,
+            block => at!(self.rest, block - 1),
+        };
+        // SAFETY: values below `len` and `room` are written, each in its
+        // block, as a block is added only once the ones before are full.
+        unsafe { block.as_non_null().cast::<T>().add(index & (N - 1)).read() }
+    }
+}
+
 // `InlineVec`: up to `N` values, held in place rather than allocated.
 
 /// A short list with a known most, such as a node's children or a sort's
@@ -1495,6 +1603,53 @@ mod tests {
             let env = Env::current();
             let values = SmallVec::<u64>::fixed(env, 5).unwrap();
             assert_eq!(values.capacity(), 8);
+        }
+    }
+
+    mod block_list {
+        use crate::containers::*;
+
+        #[test]
+        fn keeps_values_across_blocks() {
+            let env = Env::current();
+            let mut list = BlockList::<u32, 4>::new(env, 3).unwrap();
+            for i in 0..9 {
+                list.push(i);
+                if list.needs_block() && list.blocks() < 3 {
+                    list.grow(env).unwrap();
+                }
+            }
+            assert_eq!(
+                (0..9).map(|i| list.get(i)).collect::<alloc::vec::Vec<_>>(),
+                (0..9).collect::<alloc::vec::Vec<_>>()
+            );
+            assert_eq!(list.blocks(), 3);
+        }
+
+        #[test]
+        fn adds_a_block_only_once_the_last_is_full() {
+            let env = Env::current();
+            let mut list = BlockList::<u32, 4>::new(env, 3).unwrap();
+            // Early: the first block isn't full.
+            assert_eq!(list.grow(env), Err(AllocError));
+            for i in 0..6 {
+                list.push(i);
+            }
+            // Late: two values were pushed past the room.
+            assert_eq!(list.grow(env), Err(AllocError));
+            assert_eq!(list.len(), 6);
+        }
+
+        #[test]
+        #[cfg_attr(debug_assertions, should_panic(expected = "room"))]
+        #[cfg_attr(not(debug_assertions), should_panic(expected = "check failed"))]
+        fn fails_to_read_past_the_room() {
+            let env = Env::current();
+            let mut list = BlockList::<u32, 4>::new(env, 3).unwrap();
+            for i in 0..5 {
+                list.push(i);
+            }
+            let _ = list.get(4);
         }
     }
 
