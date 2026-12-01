@@ -9,7 +9,7 @@ use core::cmp::Ordering;
 
 use crate::aggregate::Function;
 use crate::allocator::AllocError;
-use crate::buffer::Buffer;
+use crate::buffer::{Buffer, Unwritten};
 use crate::column::{ColumnView, DataType, Form, Validity};
 use crate::context::Context;
 use crate::env::Env;
@@ -119,9 +119,9 @@ fn valid_rows(
     if column.values().validity().is_none() {
         return Ok(None);
     }
-    let mut words = context.small_buffer(BitSlice::<u64>::words_for(rows) * 8)?;
-    words.as_mut_slice::<u64>().fill(0);
-    let out = BitSlice::of_mut(words.as_mut_slice::<u64>());
+    let mut words = context.small::<u64>(BitSlice::<u64>::words_for(rows))?;
+    words.fill(0);
+    let out = BitSlice::of_mut(words.written_mut());
     let row_of = |i: usize| if select.is_empty() { i } else { usize::from(*at!(select, i)) };
     match column.form() {
         // A flat column's bits are read as they are, as most are.
@@ -138,7 +138,7 @@ fn valid_rows(
             }
         }
     }
-    Ok(Some(words))
+    Ok(Some(words.finish()))
 }
 
 /// Where each group's state for one aggregate is: group g's record is in
@@ -267,7 +267,13 @@ pub(crate) trait AggregateFunction {
     );
     /// Writes the result of each of `groups` to `values`, and to `valid`, a
     /// bit each, whether it holds one.
-    fn finalize(&self, states: GroupStates, groups: &[u32], values: &mut [i64], valid: &mut [u8]);
+    fn finalize(
+        &self,
+        states: GroupStates,
+        groups: &[u32],
+        values: &mut Unwritten<i64>,
+        valid: &mut Unwritten<u8>,
+    );
 }
 
 /// The function that computes `function` of values of `input`.
@@ -302,26 +308,27 @@ pub(crate) fn finalize_to_buffer(
     groups: &[u32],
 ) -> Result<ColumnView, Error> {
     let rows = groups.len();
-    let mut values = context.values_buffer(rows * 8)?;
-    let mut valid = context.small_buffer(BitSlice::<u8>::words_for(rows))?;
-    let bits = valid.as_mut_slice::<u8>();
-    function.finalize(states, groups, values.as_mut_slice(), bits);
+    let mut values = context.values::<i64>(rows)?;
+    let mut valid = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
+    function.finalize(states, groups, &mut values, &mut valid);
+    let bits = valid.written();
     let (whole, last) = (rows / 8, rows % 8);
     let all = at!(bits, ..whole).iter().all(|&byte| byte == u8::MAX)
         && (last == 0 || !*at!(bits, whole) & ((1 << last) - 1) == 0);
-    Ok(ColumnView::new(context, data_type, values, (!all).then_some(valid))?)
+    let validity = (!all).then(|| valid.finish());
+    Ok(ColumnView::new(context, data_type, values.finish(), validity)?)
 }
 
 /// Writes to `valid` a bit for each of `groups`, set if it's seen a value.
-fn write_seen(valid: &mut [u8], groups: &[u32], states: &GroupStates) {
+fn write_seen(valid: &mut Unwritten<u8>, groups: &[u32], states: &GroupStates) {
     if states.seen.is_none() {
         valid.fill(u8::MAX);
         return;
     }
-    for (byte, groups) in valid.iter_mut().zip(groups.chunks(8)) {
+    valid.extend(groups.chunks(8).map(|groups| {
         let bits = groups.iter().enumerate();
-        *byte = bits.fold(0, |byte, (i, &group)| byte | u8::from(states.seen(group)) << i);
-    }
+        bits.fold(0, |byte, (i, &group)| byte | u8::from(states.seen(group)) << i)
+    }));
 }
 
 /// Calls `add` with the first `words` words of the state of each row's
@@ -423,10 +430,14 @@ impl AggregateFunction for CountStar {
         *states.word_mut(group) += i64::try_from(input.rows).unwrap_or(0);
     }
 
-    fn finalize(&self, states: GroupStates, groups: &[u32], values: &mut [i64], valid: &mut [u8]) {
-        for (value, &group) in values.iter_mut().zip(groups) {
-            *value = states.word(group);
-        }
+    fn finalize(
+        &self,
+        states: GroupStates,
+        groups: &[u32],
+        values: &mut Unwritten<i64>,
+        valid: &mut Unwritten<u8>,
+    ) {
+        values.extend(groups.iter().map(|&group| states.word(group)));
         valid.fill(u8::MAX);
     }
 }
@@ -462,7 +473,13 @@ impl AggregateFunction for Count {
         *states.word_mut(group) += i64::try_from(input.count_valid()).unwrap_or(0);
     }
 
-    fn finalize(&self, states: GroupStates, groups: &[u32], values: &mut [i64], valid: &mut [u8]) {
+    fn finalize(
+        &self,
+        states: GroupStates,
+        groups: &[u32],
+        values: &mut Unwritten<i64>,
+        valid: &mut Unwritten<u8>,
+    ) {
         CountStar.finalize(states, groups, values, valid);
     }
 }
@@ -513,10 +530,14 @@ impl AggregateFunction for Sum {
         states.mark(group, input.count_valid() != 0);
     }
 
-    fn finalize(&self, states: GroupStates, groups: &[u32], values: &mut [i64], valid: &mut [u8]) {
-        for (value, &group) in values.iter_mut().zip(groups) {
-            *value = states.word(group);
-        }
+    fn finalize(
+        &self,
+        states: GroupStates,
+        groups: &[u32],
+        values: &mut Unwritten<i64>,
+        valid: &mut Unwritten<u8>,
+    ) {
+        values.extend(groups.iter().map(|&group| states.word(group)));
         write_seen(valid, groups, &states);
     }
 }
@@ -580,10 +601,14 @@ impl AggregateFunction for Extreme {
         states.mark(group, input.count_valid() != 0);
     }
 
-    fn finalize(&self, states: GroupStates, groups: &[u32], values: &mut [i64], valid: &mut [u8]) {
-        for (value, &group) in values.iter_mut().zip(groups) {
-            *value = self.decode(states.word(group));
-        }
+    fn finalize(
+        &self,
+        states: GroupStates,
+        groups: &[u32],
+        values: &mut Unwritten<i64>,
+        valid: &mut Unwritten<u8>,
+    ) {
+        values.extend(groups.iter().map(|&group| self.decode(states.word(group))));
         write_seen(valid, groups, &states);
     }
 }
@@ -602,20 +627,18 @@ pub(crate) struct StringExtreme {
 const BATCH_ROW: i64 = 1 << 32;
 
 /// Writes to `firsts` the first of the `rows` rows `select` keeps, all if
-/// it's empty, that holds each entry `indices` reads from `entries`, and
-/// returns how many there are.
+/// it's empty, that holds each entry `indices` reads from `entries`.
 fn first_rows(
     context: &mut Context,
     indices: &[u32],
     entries: usize,
     select: &[u16],
     rows: usize,
-    firsts: &mut [u32],
-) -> Result<usize, AllocError> {
-    let mut seen = context.small_buffer(entries.div_ceil(8))?;
-    let seen = seen.as_mut_slice::<u8>();
+    firsts: &mut Unwritten<u32>,
+) -> Result<(), AllocError> {
+    let mut seen = context.small::<u8>(entries.div_ceil(8))?;
     seen.fill(0);
-    let mut count = 0;
+    let seen = seen.written_mut();
     for i in 0..rows {
         let row = if select.is_empty() { i } else { usize::from(*at!(select, i)) };
         let entry = *at!(indices, row) as usize;
@@ -624,12 +647,10 @@ fn first_rows(
         if *byte & bit == 0 {
             *byte |= bit;
             #[expect(clippy::cast_possible_truncation, reason = "a batch's row")]
-            let row = row as u32;
-            *at_mut!(firsts, count) = row;
-            count += 1;
+            firsts.push(row as u32);
         }
     }
-    Ok(count)
+    Ok(())
 }
 
 impl StringExtreme {
@@ -668,16 +689,15 @@ impl StringExtreme {
         let rows = match form {
             Form::Dictionary(indices) if groups.is_none() && values.len() as usize <= rows => {
                 let entries = values.len() as usize;
-                let buffer = firsts.insert(context.indices_buffer(rows * 4)?);
-                first_rows(context, indices, entries, select, rows, buffer.as_mut_slice())?
+                let firsts = firsts.insert(context.indices::<u32>(rows)?);
+                first_rows(context, indices, entries, select, rows, firsts)?;
+                firsts.written().len()
             }
             _ => rows,
         };
-        let firsts = firsts.as_ref().map(Buffer::as_slice::<u32>);
+        let firsts = firsts.as_ref().map(Unwritten::written);
         let wanted = if self.max { Ordering::Greater } else { Ordering::Less };
-        let mut touched = context.indices_buffer(rows * 4)?;
-        let touched = touched.as_mut_slice::<u32>();
-        let mut count = 0;
+        let mut touched = context.indices::<u32>(rows)?;
         let env = context.env();
         let pool = context.string_pool()?;
         for i in 0..rows {
@@ -702,15 +722,14 @@ impl StringExtreme {
             let better = best.is_none_or(|best| candidate.cmp(best) == wanted);
             if better {
                 if state & BATCH_ROW == 0 {
-                    *at_mut!(touched, count) = group;
-                    count += 1;
+                    touched.push(group);
                 }
                 #[expect(clippy::cast_possible_wrap, reason = "a batch's row")]
                 let row = row as i64;
                 *states.word_mut(group) = BATCH_ROW | row;
             }
         }
-        for &group in at!(touched, ..count) {
+        for &group in touched.written() {
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a row")]
             let row = (states.word(group) & !BATCH_ROW) as usize;
             *states.word_mut(group) = i64::from(pool.intern_string(env, string(row))?.raw_id());
@@ -724,11 +743,9 @@ impl StringExtreme {
         states: &GroupStates,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
-        let mut ids = context.values_buffer(groups.len() * 8)?;
-        for (id, &group) in ids.as_mut_slice::<i64>().iter_mut().zip(groups) {
-            *id = states.word(group);
-        }
-        write_strings(context, at!(ids.as_slice::<i64>(), ..groups.len()))
+        let mut ids = context.values::<i64>(groups.len())?;
+        ids.extend(groups.iter().map(|&group| states.word(group)));
+        write_strings(context, ids.written())
     }
 }
 
@@ -787,8 +804,14 @@ impl AggregateFunction for Avg {
         *at_mut!(state, AVG_COUNT) += i64::try_from(input.count_valid()).unwrap_or(0);
     }
 
-    fn finalize(&self, states: GroupStates, groups: &[u32], values: &mut [i64], valid: &mut [u8]) {
-        for (value, &group) in values.iter_mut().zip(groups) {
+    fn finalize(
+        &self,
+        states: GroupStates,
+        groups: &[u32],
+        values: &mut Unwritten<i64>,
+        valid: &mut Unwritten<u8>,
+    ) {
+        values.extend(groups.iter().map(|&group| {
             let state = Avg::state(&states, group);
             let (low, high) = (*at!(state, 0), *at!(state, 1));
             // i128 to f64 is a slow library call, and few sums need it.
@@ -796,13 +819,12 @@ impl AggregateFunction for Avg {
             let sum = if high == low >> 63 { low as f64 } else { int128(state) as f64 };
             #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
             let mean = sum / *at!(state, AVG_COUNT) as f64;
-            *value = mean.to_bits().cast_signed();
-        }
-        for (byte, groups) in valid.iter_mut().zip(groups.chunks(8)) {
-            let held = |group| *at!(Avg::state(&states, group), AVG_COUNT) != 0;
-            *byte =
-                (0..).zip(groups).fold(0, |byte, (i, &group)| byte | u8::from(held(group)) << i);
-        }
+            mean.to_bits().cast_signed()
+        }));
+        let held = |group| *at!(Avg::state(&states, group), AVG_COUNT) != 0;
+        valid.extend(groups.chunks(8).map(|groups| {
+            (0..).zip(groups).fold(0, |byte, (i, &group)| byte | u8::from(held(group)) << i)
+        }));
     }
 }
 
@@ -853,20 +875,25 @@ impl AggregateFunction for DoubleSum {
         *at_mut!(state, 1) += i64::try_from(input.count_valid()).unwrap_or(0);
     }
 
-    fn finalize(&self, states: GroupStates, groups: &[u32], values: &mut [i64], valid: &mut [u8]) {
+    fn finalize(
+        &self,
+        states: GroupStates,
+        groups: &[u32],
+        values: &mut Unwritten<i64>,
+        valid: &mut Unwritten<u8>,
+    ) {
         // SAFETY: each group exists, and a `DoubleSum` state is two words.
         let state = |group| unsafe { core::slice::from_raw_parts(states.state(group), 2) };
-        for (value, &group) in values.iter_mut().zip(groups) {
+        values.extend(groups.iter().map(|&group| {
             let state = state(group);
             #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
             let count = if self.mean { *at!(state, 1) as f64 } else { 1.0 };
-            *value = (double(*at!(state, 0), true) / count).to_bits().cast_signed();
-        }
-        for (byte, groups) in valid.iter_mut().zip(groups.chunks(8)) {
-            let held = |group| *at!(state(group), 1) != 0;
-            *byte =
-                (0..).zip(groups).fold(0, |byte, (i, &group)| byte | u8::from(held(group)) << i);
-        }
+            (double(*at!(state, 0), true) / count).to_bits().cast_signed()
+        }));
+        let held = |group| *at!(state(group), 1) != 0;
+        valid.extend(groups.chunks(8).map(|groups| {
+            (0..).zip(groups).fold(0, |byte, (i, &group)| byte | u8::from(held(group)) << i)
+        }));
     }
 }
 
@@ -891,11 +918,9 @@ pub(crate) fn gathered<'a>(
     if select.is_empty() {
         return Ok(column);
     }
-    let copy = copy.insert(context.values_buffer(select.len() * 8)?);
-    for (out, &row) in copy.as_mut_slice::<i64>().iter_mut().zip(select) {
-        *out = *at!(column, usize::from(row));
-    }
-    Ok(copy.as_slice())
+    let mut words = context.values::<i64>(select.len())?;
+    words.extend(select.iter().map(|&row| *at!(column, usize::from(row))));
+    Ok(copy.insert(words.finish()).as_slice())
 }
 
 #[cfg(test)]
