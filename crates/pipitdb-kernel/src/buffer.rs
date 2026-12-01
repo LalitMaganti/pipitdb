@@ -295,6 +295,17 @@ impl<T: Primitive> Unwritten<T> {
         self.written += count;
     }
 
+    /// Writes `f` of each pair of values of `a` and `b` next, as many as the
+    /// shorter has: one loop over slices, which needs no count of its own.
+    #[inline]
+    pub fn extend_zip<A: Copy, B: Copy>(&mut self, a: &[A], b: &[B], mut f: impl FnMut(A, B) -> T) {
+        let len = a.len().min(b.len());
+        for ((slot, &a), &b) in at_mut!(self.rest(), ..len).iter_mut().zip(a).zip(b) {
+            slot.write(f(a, b));
+        }
+        self.written += len;
+    }
+
     /// Lets `write` write values after those written, in place, then counts
     /// as written those it returns. Safe code can only make that slice by
     /// writing them, as `MaybeUninit::write_copy_of_slice` does, so it must
