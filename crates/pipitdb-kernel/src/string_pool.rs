@@ -1,10 +1,8 @@
 //! `StringPool`: interns strings, handing out compact ids that give each one
 //! back in O(1), ported from Perfetto's.
 
-#![allow(unsafe_code)]
-
 use crate::allocator::AllocError;
-use crate::buffer::{Buffer, HEADER_BYTES};
+use crate::buffer::{HEADER_BYTES, Unwritten};
 use crate::containers::{Array, SmallVec};
 use crate::env::{Env, MemoryKind};
 use crate::flat_hash_map::{FlatHashMap, Key, prefetch};
@@ -131,11 +129,10 @@ pub struct StringPool {
 /// Where a pool's strings are, apart from its index, so a string can be
 /// stored while its slot in the index is held.
 struct Store {
-    /// The blocks, each twice as big as the one before up to `BLOCK_BYTES`,
-    /// written up to `block_end` in the last.
-    blocks: SmallVec<Buffer>,
-    /// How many bytes of the last block are written.
-    block_end: usize,
+    /// The blocks, each twice as big as the one before up to `BLOCK_BYTES`.
+    /// Only what's written of each is read, so an id from another pool can't
+    /// reach bytes never written.
+    blocks: SmallVec<Unwritten<u8>>,
     /// Each string too large for a block, with a nul after it.
     large_strings: SmallVec<Array<u8>>,
 }
@@ -162,7 +159,6 @@ impl StringPool {
     pub fn new(env: &Env) -> Result<StringPool, AllocError> {
         let mut store = Store {
             blocks: SmallVec::new(env, BLOCKS_MAX)?,
-            block_end: 0,
             large_strings: SmallVec::new(env, 1 << 31)?,
         };
         store.add_block(env, 0)?;
@@ -302,7 +298,7 @@ impl Store {
             && !id.is_large_string()
             && let Some(block) = self.blocks.get(id.block_index() as usize)
         {
-            prefetch(block.as_slice::<u8>().as_ptr().wrapping_add(id.block_offset() as usize));
+            prefetch(block.written().as_ptr().wrapping_add(id.block_offset() as usize));
         }
     }
 
@@ -321,7 +317,7 @@ impl Store {
     /// be in the block with one comparison, `offset + 4 <= len`.
     #[inline]
     fn block_string(&self, id: Id) -> &[u8] {
-        let block = at!(self.blocks, id.block_index() as usize).as_slice::<u8>();
+        let block = at!(self.blocks, id.block_index() as usize).written();
         let offset = id.block_offset() as usize;
         let start = offset + 4;
         let Some(size) = block.get(offset..start).and_then(<[u8]>::first_chunk::<4>) else {
@@ -334,17 +330,13 @@ impl Store {
     /// biggest.
     #[inline(never)]
     fn add_block(&mut self, env: &Env, bytes: usize) -> Result<(), AllocError> {
-        let last = self.blocks.last().map_or(0, |block| block.size_bytes() + HEADER_BYTES);
+        let last = self.blocks.last().map_or(0, |block| block.capacity() + HEADER_BYTES);
         let mut size = (2 * last).clamp(FIRST_BLOCK_BYTES, BLOCK_BYTES);
         while size - HEADER_BYTES < bytes {
             size *= 2;
         }
         check!(size <= BLOCK_BYTES);
-        // SAFETY: a block's bytes are read only below `block_end`, which
-        // `insert_in_current_block` writes up to.
-        let block = unsafe { Buffer::allocate_uninit(env, MemoryKind::Base, size - HEADER_BYTES) };
-        self.blocks.push(block?)?;
-        self.block_end = 0;
+        self.blocks.push(Unwritten::new(env, MemoryKind::Base, size - HEADER_BYTES)?)?;
         Ok(())
     }
 
@@ -354,7 +346,7 @@ impl Store {
         }
         let bytes = str.len() + METADATA_BYTES;
         let Some(block) = self.blocks.last() else { failed!() };
-        if self.block_end + bytes > block.size_bytes() {
+        if block.written().len() + bytes > block.capacity() {
             // Once every block is taken, a string is stored apart, as a
             // large one is, so the pool holds more than its blocks do.
             if self.blocks.len() == BLOCKS_MAX {
@@ -378,16 +370,12 @@ impl Store {
     /// returns where it starts.
     #[inline(never)]
     fn insert_in_current_block(&mut self, str: &[u8]) -> u32 {
-        let start = self.block_end;
         let Some(block) = self.blocks.last_mut() else { failed!() };
-        let bytes = at_mut!(block.as_mut_slice::<u8>(), start..start + str.len() + METADATA_BYTES);
-        let (size, rest) = bytes.split_at_mut(4);
+        let start = block.written().len();
         #[expect(clippy::cast_possible_truncation, reason = "below `LARGE_STRING_BYTES_MIN`")]
-        size.copy_from_slice(&(str.len() as u32).to_ne_bytes());
-        let (chars, nul) = rest.split_at_mut(str.len());
-        chars.copy_from_slice(str);
-        *at_mut!(nul, 0) = 0;
-        self.block_end = start + str.len() + METADATA_BYTES;
+        block.extend_from_slice(&(str.len() as u32).to_ne_bytes());
+        block.extend_from_slice(str);
+        block.push(0);
         #[expect(clippy::cast_possible_truncation, reason = "below `BLOCK_BYTES`")]
         let start = start as u32;
         start
@@ -407,6 +395,20 @@ mod tests {
 
     use super::*;
     use crate::allocator::Heap;
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "failed"))]
+    #[cfg_attr(not(debug_assertions), should_panic(expected = "check failed"))]
+    fn stops_at_an_id_past_what_its_pool_wrote() {
+        let env = Env::current();
+        let mut short = StringPool::new(env).unwrap();
+        short.intern_string(env, Some(b"a")).unwrap();
+        let mut long = StringPool::new(env).unwrap();
+        long.intern_string(env, Some(b"a")).unwrap();
+        let second = long.intern_string(env, Some(b"b")).unwrap();
+        // Past the one string `short` wrote, in bytes it never wrote.
+        let _ = short.get(second);
+    }
 
     #[test]
     fn interns_strings() {
