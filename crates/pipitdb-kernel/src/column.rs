@@ -5,10 +5,11 @@
 use crate::containers::BitSlice;
 use core::cell::Cell;
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
 use crate::allocator::AllocError;
-use crate::buffer::{Buffer, Primitive};
+use crate::buffer::{Buffer, Primitive, Unwritten};
 use crate::context::Context;
 use crate::row_batch::BATCH_ROWS_MAX;
 
@@ -928,6 +929,91 @@ pub fn strings_valid(words: &[u64], bytes: &[u8]) -> bool {
         let end = (at + 4).checked_add(u32::from_le_bytes(length) as usize);
         end.is_some_and(|end| end <= bytes.len())
     })
+}
+
+/// Builds a string column a string at a time, each written as its length
+/// then its bytes, after an empty string at 0 that empty strings and nulls
+/// point to: its words are valid by how they're written, so it's read
+/// without checks, and no caller need promise it.
+pub struct StringsBuilder {
+    /// A word for each string so far: where its length is in `bytes`.
+    words: Unwritten<u64>,
+    /// The empty string, then each string's length and bytes.
+    bytes: Unwritten<u8>,
+}
+
+impl StringsBuilder {
+    /// Room for `count` strings and `bytes` bytes of them, counting 4 for
+    /// each string's length, and 4 for the empty string.
+    pub fn new(context: &mut Context, count: usize, bytes: usize) -> Result<Self, AllocError> {
+        let words = if count > BATCH_ROWS_MAX as usize {
+            context.bytes::<u64>(count)?
+        } else {
+            context.values::<u64>(count)?
+        };
+        let mut bytes = context.bytes::<u8>(bytes)?;
+        bytes.extend_from_slice(&[0; 4]);
+        Ok(StringsBuilder { words, bytes })
+    }
+
+    /// Adds the empty string, as a null's is.
+    #[inline]
+    pub fn push_empty(&mut self) {
+        self.words.push(0);
+    }
+
+    /// Adds `string`.
+    #[inline]
+    pub fn push(&mut self, string: &[u8]) {
+        self.push_with(|room| at_mut!(room, ..string.len()).write_copy_of_slice(string));
+    }
+
+    /// Adds the string of `bytes`, written as they come.
+    #[inline]
+    pub fn push_iter(&mut self, bytes: impl Iterator<Item = u8>) {
+        let at = self.bytes.written().len();
+        self.bytes.extend_from_slice(&[0; 4]);
+        self.bytes.extend(bytes);
+        self.write_length(at);
+    }
+
+    /// Writes the length of the string at `at`, its bytes written.
+    #[inline]
+    fn write_length(&mut self, at: usize) {
+        let len = self.bytes.written().len() - at - 4;
+        // Words have nothing in their high half, as `strings_valid` says.
+        let (Ok(len32), Ok(at32)) = (u32::try_from(len), u32::try_from(at)) else { failed!() };
+        at_mut!(self.bytes.written_mut(), at..at + 4).copy_from_slice(&len32.to_le_bytes());
+        self.words.push(u64::from(at32));
+    }
+
+    /// Adds the string `write` writes in place, in the room after the
+    /// strings so far, as `Unwritten::write_in_place` lets it.
+    #[inline]
+    pub fn push_with(
+        &mut self,
+        write: impl for<'a> FnOnce(&'a mut [MaybeUninit<u8>]) -> &'a mut [u8],
+    ) {
+        let at = self.bytes.written().len();
+        // Its length, written once its bytes are.
+        self.bytes.extend_from_slice(&[0; 4]);
+        self.bytes.write_in_place(write);
+        self.write_length(at);
+    }
+
+    /// The column, with `validity`, once every string is added. Bytes room
+    /// was made for and not used are zeroed, so every byte is written.
+    pub fn finish(
+        mut self,
+        context: &mut Context,
+        validity: Option<Buffer>,
+    ) -> Result<ColumnView, AllocError> {
+        self.bytes.fill(0);
+        let (words, bytes) = (self.words.finish(), self.bytes.finish());
+        // SAFETY: each word is where a string's length and that many bytes
+        // were written, or the empty string's at 0, as only this writes them.
+        unsafe { ColumnView::strings_unchecked(context, words, bytes, validity) }
+    }
 }
 
 /// Words, and the bytes where each one's string is, as `string_buffers`
