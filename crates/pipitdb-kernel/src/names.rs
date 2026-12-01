@@ -1,13 +1,11 @@
 //! `Names`: names copied into memory of their own, each found by a `Name`.
 
-#![allow(unsafe_code)]
-
 use crate::allocator::AllocError;
-use crate::containers::SmallVec;
+use crate::containers::SmallString;
 use crate::env::Env;
 
 pub struct Names {
-    bytes: SmallVec<u8>,
+    text: SmallString,
 }
 
 /// Where a name is in its `Names`.
@@ -20,12 +18,12 @@ pub struct Name {
 impl Names {
     /// Room for up to `max_bytes` of names, a power of two.
     pub fn new(env: &Env, max_bytes: usize) -> Result<Names, AllocError> {
-        Ok(Names { bytes: SmallVec::new(env, max_bytes)? })
+        Ok(Names { text: SmallString::new(env, max_bytes)? })
     }
 
     /// Room for exactly `bytes` of names, which never grows.
     pub fn fixed(env: &Env, bytes: usize) -> Result<Names, AllocError> {
-        Ok(Names { bytes: SmallVec::fixed(env, bytes)? })
+        Ok(Names { text: SmallString::fixed(env, bytes)? })
     }
 
     /// Copies `name` in.
@@ -35,19 +33,13 @@ impl Names {
 
     /// Copies in the name made of `parts`, one after another. Fails, adding
     /// none of it, if there isn't room.
+    #[inline]
     pub fn add_parts(&mut self, parts: &[&str]) -> Result<Name, AllocError> {
         let len: usize = parts.iter().map(|part| part.len()).sum();
-        let (Ok(start), Ok(len32)) = (u32::try_from(self.bytes.len()), u32::try_from(len)) else {
+        let (Ok(start), Ok(len32)) = (u32::try_from(self.text.len()), u32::try_from(len)) else {
             return Err(AllocError);
         };
-        for part in parts {
-            if self.bytes.extend_from_slice(part.as_bytes()).is_err() {
-                while self.bytes.len() > start as usize {
-                    self.bytes.pop();
-                }
-                return Err(AllocError);
-            }
-        }
+        self.text.push_strs(parts)?;
         Ok(Name { start, len: len32 })
     }
 
@@ -55,15 +47,10 @@ impl Names {
     /// does, so a `Name` from other `Names` can't cut one in two.
     pub fn get(&self, name: Name) -> &str {
         let start = name.start as usize;
-        let Some(name) = self.text().get(start..start + name.len as usize) else { failed!() };
+        let Some(name) = self.text.as_str().get(start..start + name.len as usize) else {
+            failed!()
+        };
         name
-    }
-
-    /// Every name, one after another.
-    fn text(&self) -> &str {
-        // SAFETY: the bytes are whole `str`s copied in one after another, as
-        // `add_parts` takes back a name it can't finish.
-        unsafe { core::str::from_utf8_unchecked(&self.bytes) }
     }
 }
 

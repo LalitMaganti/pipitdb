@@ -563,6 +563,49 @@ impl RawVec {
     }
 }
 
+/// Text in a `SmallVec`, appended a `str` at a time, so it's always whole
+/// `str`s and read as one without checking.
+pub struct SmallString {
+    /// The bytes of the `str`s appended.
+    bytes: SmallVec<u8>,
+}
+
+impl SmallString {
+    /// Room for up to `max` bytes, a power of two.
+    pub fn new(env: &Env, max: usize) -> Result<SmallString, AllocError> {
+        Ok(SmallString { bytes: SmallVec::new(env, max)? })
+    }
+
+    /// Room for exactly `len` bytes, which never grows.
+    pub fn fixed(env: &Env, len: usize) -> Result<SmallString, AllocError> {
+        Ok(SmallString { bytes: SmallVec::fixed(env, len)? })
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Appends `parts`, one after another, or fails, appending none of them.
+    #[inline]
+    pub fn push_strs(&mut self, parts: &[&str]) -> Result<(), AllocError> {
+        let len = parts.iter().map(|part| part.len()).sum();
+        self.bytes.reserve(len)?;
+        for part in parts {
+            self.bytes.extend_from_slice(part.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub fn as_str(&self) -> &str {
+        // SAFETY: the bytes are whole `str`s appended one after another.
+        unsafe { core::str::from_utf8_unchecked(&self.bytes) }
+    }
+}
+
 impl<T> Deref for SmallVec<T> {
     type Target = [T];
 
