@@ -29,8 +29,8 @@ crates/pipitdb-kernel/src/group_table.rs
 crates/pipitdb-kernel/src/row_store.rs
 crates/pipitdb-kernel/src/selection.rs
 
-# To lose their unsafe.
-crates/pipitdb-parquet/src/codecs.rs
+# Calls into C libraries.
+crates/pipitdb-parquet/src/ffi.rs
 
 # Tests and tools.
 crates/pipitdb-bench/examples/size.rs
