@@ -788,17 +788,6 @@ fn header_in(block: &Buffer) -> NonNull<Header> {
     block.as_non_null().cast()
 }
 
-/// Writes the values at `indices` to `out`: checked together, so each row's
-/// gather needn't be.
-pub(crate) fn gather<T: Copy>(out: &mut [T], values: &[T], indices: &[u32]) {
-    let max = indices.iter().fold(0, |max, &i| max.max(i));
-    check!(indices.is_empty() || (max as usize) < values.len());
-    for (out, &i) in out.iter_mut().zip(indices) {
-        // SAFETY: every index is below `values.len()`, checked above.
-        *out = unsafe { *values.get_unchecked(i as usize) };
-    }
-}
-
 impl<'a> Values<'a> {
     pub fn len(self) -> u32 {
         self.len
