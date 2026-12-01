@@ -11,8 +11,9 @@ use pipit_kernel::context::Context;
 use pipit_kernel::env::MemoryKind;
 use pipit_kernel::row_batch::BATCH_ROWS_MAX;
 
+use crate::bits::copy_bits;
 use crate::footer::{Chunk, Column};
-use crate::hybrid::{Hybrid, Run};
+use crate::hybrid::{Hybrid, Packed, Run};
 use crate::thrift::Cursor;
 use crate::{Codec, Error};
 use crate::{bits, bounds, page, plain};
@@ -289,9 +290,7 @@ impl<'s> ChunkReader<'s> {
         let (Some((_, len)), Some(body)) = (self.page, &self.body) else { pipit_kernel::failed!() };
         let page = at!(body.as_slice::<u8>(), ..len);
         let position = &mut self.position;
-        let decoded = scratch(context, slot)?.as_mut_slice();
-        let (validity, valid) =
-            position.validity(context, self.column.optional, page, rows, decoded)?;
+        let (validity, valid) = position.validity(context, self.column.optional, page, rows)?;
         let bits = validity.as_ref().map(Buffer::as_slice::<u8>);
         let dictionary = if position.indexed { self.dictionary.as_ref() } else { None };
         let bounds = match dictionary {
@@ -371,8 +370,7 @@ impl<'s> ChunkReader<'s> {
         let page = at!(body.as_slice::<u8>(), ..len);
         let position = &mut self.position;
         let decoded = scratch(context, slot)?.as_mut_slice();
-        let (validity, valid) =
-            position.validity(context, self.column.optional, page, rows, decoded)?;
+        let (validity, valid) = position.validity(context, self.column.optional, page, rows)?;
         let data_type = self.data_type;
         let column = if position.indexed {
             let Some(dictionary) = &self.dictionary else { pipit_kernel::failed!() };
@@ -787,14 +785,14 @@ impl Position {
 
     /// The next `rows` rows' validity, from their definition levels, or
     /// `None` if they can't be null or none are; and how many aren't null.
-    /// Levels are decoded into `decoded`.
+    /// Levels are 1 bit wide, as an optional column that isn't nested has:
+    /// a packed run of them is copied into the bitmap as it is.
     fn validity(
         &mut self,
         context: &mut Context,
         optional: bool,
         page: &[u8],
         rows: usize,
-        decoded: &mut [u32],
     ) -> Result<(Option<Buffer>, usize), Error> {
         if !optional {
             return Ok((None, rows));
@@ -806,12 +804,11 @@ impl Position {
             if row == rows {
                 return Ok((None, rows));
             }
-            let left = at_mut!(decoded, ..rows - row);
-            let run = self.level.next_run(levels, left).ok_or(Error::Corrupt)?;
-            if run != Run::Repeat(1, run.len()) {
-                break run;
+            let run = self.level.next_packed(levels, rows - row).ok_or(Error::Corrupt)?;
+            match run {
+                Packed::Repeat(1, n) => row += n,
+                _ => break run,
             }
-            row += run.len();
         };
         let mut validity = context.small_buffer(BitSlice::<u8>::words_for(rows))?;
         let bits = validity.as_mut_slice::<u8>();
@@ -820,25 +817,22 @@ impl Position {
         let mut valid = row;
         loop {
             match run {
-                Run::Repeat(level, n) => {
+                Packed::Repeat(level, n) => {
                     if level == 1 {
                         BitSlice::of_mut(&mut *bits).set_run(row, n);
                         valid += n;
                     }
                     row += n;
                 }
-                Run::Packed(n) => {
-                    for &level in at!(decoded, ..n) {
-                        BitSlice::of_mut(&mut *bits).set_if(row, level == 1);
-                        (row, valid) = (row + 1, valid + usize::from(level == 1));
-                    }
+                Packed::Bits { at, n } => {
+                    valid += copy_bits(bits, row, levels, at, n);
+                    row += n;
                 }
             }
             if row == rows {
                 break;
             }
-            let left = at_mut!(decoded, ..rows - row);
-            run = self.level.next_run(levels, left).ok_or(Error::Corrupt)?;
+            run = self.level.next_packed(levels, rows - row).ok_or(Error::Corrupt)?;
         }
         if valid == rows {
             return Ok((None, rows));

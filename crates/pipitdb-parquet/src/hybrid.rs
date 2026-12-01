@@ -10,6 +10,14 @@ pub enum Run {
     Packed(usize),
 }
 
+/// Values read together without unpacking: `n` copies of one value, or `n`
+/// values packed in the bytes from bit `at`, each as wide as the encoding's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Packed {
+    Repeat(u32, usize),
+    Bits { at: usize, n: usize },
+}
+
 impl Run {
     /// How many values it has.
     pub fn len(self) -> usize {
@@ -57,6 +65,23 @@ impl Hybrid {
         }
         self.unpack(bytes, at_mut!(out, ..n));
         Some(Run::Packed(n))
+    }
+
+    /// As `next_run`, at most `max` values, leaving packed ones where they
+    /// are: for 1-bit values, such as most definition levels, they're a
+    /// bitmap already.
+    pub fn next_packed(&mut self, bytes: &[u8], max: usize) -> Option<Packed> {
+        if self.left == 0 {
+            self.start_run(bytes)?;
+        }
+        let n = self.left.min(max);
+        self.left -= n;
+        if let Some(value) = self.rle {
+            return Some(Packed::Repeat(value, n));
+        }
+        let at = self.packed * 8 + self.bit;
+        self.bit += n * self.width as usize;
+        Some(Packed::Bits { at, n })
     }
 
     /// Fills `out` with the next values of `bytes`, or returns `None` if
