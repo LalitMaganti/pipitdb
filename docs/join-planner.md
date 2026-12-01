@@ -15,10 +15,11 @@ memo, after Graefe's Cascades and Columbia, in `join_planner.rs`.
    both drop a row, and it joins on one equality with a column unique in
    its query. Each row then pairs with one row at most, so it's an inner
    join: its query is one relation, and the mark's conjunct is dropped.
-2. **Soup.** Every conjunct of the region's joins and filters goes into one
-   list, each with the relations it reads. A conjunct that every branch of
-   an `OR` has, the same in structure, is factored out as a conjunct of its
-   own; the `OR` stays. For each relation an `OR` of two or more reads, the
+2. **Soup.** Every conjunct of the region's joins and filters goes into
+   one list, each with the relations it reads. A conjunct that every
+   branch of an `OR` has, the same in structure, is factored out as a
+   conjunct of its own and taken out of each branch; a branch left empty
+   drops the `OR`. For each relation an `OR` of two or more reads, the
    `OR` of what each branch says of that relation alone is implied, and
    becomes a filter on it, as DuckDB derives them.
 3. **Groups.** The memo holds a group for each subset of the relations: all
