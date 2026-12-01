@@ -10,6 +10,7 @@ use crate::error::Error;
 use crate::estimate::Estimate;
 use crate::expression::{EXPR_NODES_MAX, Expr, ExprOp, ExprStep, columns_of, conjuncts};
 use crate::join::{JoinKind as Kind, JoinOp, equality};
+use crate::optimize::Needed;
 use crate::plan::{ColumnId, Conjuncts, DynOp, FilterOp, LogicalPlan, PLAN_NODES_MAX, PlanNodeId};
 use crate::scannable::Key;
 
@@ -73,21 +74,94 @@ pub(crate) fn plan_blocks(
             *at_mut!(parents, child as usize) = id;
         }
     }
+    let mut marks = Array::from_fn(env, count, |_| NONE)?;
+    if let Some(estimates) = estimates {
+        for id in 0..count {
+            *at_mut!(marks, id) = semi(env, plan, estimates, &parents, id)?;
+        }
+    }
     let mut changed = false;
     // New nodes are added past `count`, so the ids below it stay.
     for id in 0..count {
         let parent = *at!(parents, id);
         let of_block = |id: u32| {
             let op = &at!(plan.nodes, id as usize).op;
-            op.as_filter().is_some() || op.as_join().is_some_and(|join| join.kind() == Kind::Inner)
+            let inner = op.as_join().is_some_and(|join| join.kind() == Kind::Inner);
+            op.as_filter().is_some() || inner || at!(marks, id as usize) != &NONE
         };
         #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
         let id = id as PlanNodeId;
         if of_block(id) && (parent == NONE || !of_block(parent)) {
-            changed |= plan_block(env, plan, estimates, id, parent)?;
+            changed |= plan_block(env, plan, estimates, &marks, id, parent)?;
         }
     }
     Ok(changed)
+}
+
+/// If node `id` is a mark join used only as a condition of the filter above
+/// it, where null and false both drop a row, on an equality with a unique
+/// column of its second child: its mark. It's then an inner join, as each
+/// row pairs with one row at most. Else `NONE`.
+fn semi(
+    env: &Env,
+    plan: &LogicalPlan<'_>,
+    estimates: &[Estimate],
+    parents: &[u32],
+    id: usize,
+) -> Result<u32, AllocError> {
+    let node = at!(plan.nodes, id);
+    let Some(join) = node.op.as_join().filter(|join| join.kind() == Kind::Mark) else {
+        return Ok(NONE);
+    };
+    let (Some(mark), &[conjunct]) = (join.mark(), join.conjuncts()) else { return Ok(NONE) };
+    let Some(columns) = equality(plan.exprs.nodes(conjunct)) else { return Ok(NONE) };
+    let built = *at!(node.children, 1) as usize;
+    let unique = columns.iter().any(|&column| {
+        join.all_columns(1).contains(&column) && at!(estimates, built).key(column) >= Key::Unique
+    });
+    let parent = *at!(parents, id);
+    let Some(filter) = plan.nodes.get(parent as usize).and_then(|node| node.op.as_filter()) else {
+        return Ok(NONE);
+    };
+    if !unique || plan.output.iter().any(|named| named.column.0 == mark) {
+        return Ok(NONE);
+    }
+    // Only bare in the filter, and read by nothing else.
+    let (mut reads, mut bare) = (0, 0);
+    for &conjunct in filter.conjuncts.iter() {
+        columns_of(plan.exprs.nodes(conjunct), conjunct.root, &mut |c| {
+            reads += u32::from(c == mark);
+        });
+        bare += u32::from(is_column(plan, conjunct, mark));
+    }
+    if bare == 0 || reads != bare {
+        return Ok(NONE);
+    }
+    // Nor by any op above that sees it.
+    let mut needed = Needed::none(env, plan.columns.len(), &plan.exprs)?;
+    let mut above = *at!(parents, parent as usize);
+    while above != NONE {
+        let op = &at!(plan.nodes, above as usize).op;
+        op.reads(&mut needed);
+        let passes = match op.as_join() {
+            Some(join) => (0..2).any(|side| join.all_columns(side).contains(&mark)),
+            None => op.passes_through(mark),
+        };
+        if needed.is_needed(mark) {
+            return Ok(NONE);
+        }
+        if !passes {
+            return Ok(mark);
+        }
+        above = *at!(parents, above as usize);
+    }
+    Ok(mark)
+}
+
+/// Whether `conjunct` is only column `column`.
+fn is_column(plan: &LogicalPlan<'_>, conjunct: Expr, column: ColumnId) -> bool {
+    let step = at!(plan.exprs.nodes(conjunct), conjunct.root as usize);
+    step.op == ExprOp::Column && step.a == column
 }
 
 /// Builds the block whose root is `root` again. Returns whether it did.
@@ -95,10 +169,11 @@ fn plan_block(
     env: &Env,
     plan: &mut LogicalPlan<'_>,
     estimates: Option<&[Estimate]>,
+    marks: &[u32],
     root: PlanNodeId,
     parent: PlanNodeId,
 ) -> Result<bool, AllocError> {
-    let Some(block) = lift(env, plan, root)? else { return Ok(false) };
+    let Some(block) = lift(env, plan, marks, root)? else { return Ok(false) };
     let planned = match estimates {
         None => None,
         Some(estimates) => match super::plan(env, &graph(env, estimates, &block)?) {
@@ -129,6 +204,7 @@ fn plan_block(
 fn lift(
     env: &Env,
     plan: &mut LogicalPlan<'_>,
+    marks: &[u32],
     root: PlanNodeId,
 ) -> Result<Option<Block>, AllocError> {
     let mut block = Block {
@@ -139,7 +215,7 @@ fn lift(
         written: JoinTree::new(env, RELATIONS_MAX)?,
     };
     let mut found = SmallVec::new(env, EXPR_NODES_MAX)?;
-    if walk(plan, root, root, &mut block, &mut found)?.is_none() || block.leaves.len() < 2 {
+    if walk(plan, marks, root, root, &mut block, &mut found)?.is_none() || block.leaves.len() < 2 {
         return Ok(None);
     }
     for &conjunct in found.iter() {
@@ -153,6 +229,7 @@ fn lift(
 /// the block has too many relations.
 fn walk(
     plan: &LogicalPlan<'_>,
+    marks: &[u32],
     id: PlanNodeId,
     top: PlanNodeId,
     block: &mut Block,
@@ -160,15 +237,28 @@ fn walk(
 ) -> Result<Option<u32>, AllocError> {
     let node = at!(plan.nodes, id as usize);
     if let Some(filter) = node.op.as_filter() {
-        found.extend_from_slice(&filter.conjuncts)?;
         let &[child] = &node.children[..] else { failed!() };
-        return walk(plan, child, top, block, found);
+        // A semi join's mark is true wherever its rows are kept.
+        let mark = marks.get(child as usize).copied().unwrap_or(NONE);
+        for &conjunct in filter.conjuncts.iter() {
+            if !is_column(plan, conjunct, mark) {
+                found.push(conjunct)?;
+            }
+        }
+        return walk(plan, marks, child, top, block, found);
     }
-    if let Some(join) = node.op.as_join().filter(|join| join.kind() == Kind::Inner) {
+    let semi = |id: PlanNodeId| marks.get(id as usize).is_some_and(|&mark| mark != NONE);
+    if let Some(join) = node.op.as_join().filter(|join| join.kind() == Kind::Inner || semi(id)) {
         found.extend_from_slice(join.conjuncts())?;
         let mut sides = [0; 2];
         for (side, &child) in node.children.iter().enumerate() {
-            let Some(at) = walk(plan, child, child, block, found)? else { return Ok(None) };
+            // A semi join's subquery is one relation, filters and all.
+            let at = if side == 1 && semi(id) {
+                leaf(block, child, child)?
+            } else {
+                walk(plan, marks, child, child, block, found)?
+            };
+            let Some(at) = at else { return Ok(None) };
             if let JoinNode::Relation(relation) = at!(block.written.nodes, at as usize).kind {
                 for &column in join.all_columns(side) {
                     *at_mut!(block.relation_of, column as usize) = relation;
@@ -179,6 +269,12 @@ fn walk(
         let [left, right] = sides;
         return Ok(Some(block.written.add(JoinNode::Join { left, right }, 0.0)));
     }
+    leaf(block, id, top)
+}
+
+/// Adds node `id`, read from node `top`, to `block` as a relation. Returns
+/// its node of the tree as written, or `None` if `block` is full.
+fn leaf(block: &mut Block, id: PlanNodeId, top: PlanNodeId) -> Result<Option<u32>, AllocError> {
     if block.leaves.len() == RELATIONS_MAX {
         return Ok(None);
     }

@@ -89,6 +89,14 @@ two relations' columns is an edge of the graph and a key of that join.
 So where a query writes a condition doesn't matter: a cross join with an
 equality in the `WHERE` above is planned as a join on it.
 
+A mark join, as `x IN (query)` makes, is part of the block when its mark
+is only a conjunct of the filter above it, where null and false both drop
+a row, and it joins on one equality with a column its query's rows hold
+once each. It's then a semi join, and since each row pairs with one row
+at most, an inner join: its query is a relation of the block, and the
+mark's conjunct is dropped. So a small subquery can filter the biggest
+relation first, as TPC-H 18's does.
+
 ## Estimation
 
 Every rule below follows from one assumption, *containment*: of two

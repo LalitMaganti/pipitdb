@@ -77,7 +77,8 @@ pub fn add_scalar(compiler: &mut Compiler<'_, '_>, query: Node) -> Result<Column
 /// `EXISTS (query)` or `x IN (query)`: a mark join of the rows so far
 /// with the query's, whose column says whether one pairs with each. For
 /// `EXISTS`, its first row, on no condition; for `IN`, on `x` equal to its
-/// one column, `x` computed first, so the join hashes by it.
+/// one column, `x` computed first unless it's a column, so the join
+/// hashes by it.
 pub fn add_mark(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Column, Error> {
     let is_in = node.tag() == Tag::Binary;
     let query = compiler.child(node, u32::from(is_in));
@@ -85,7 +86,11 @@ pub fn add_mark(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Column, E
         return Err(Error::unsupported(Unsupported::Subquery, compiler.span(node)));
     }
     let mut x = None;
-    if is_in {
+    let operand = compiler.child(node, 0);
+    if is_in && matches!(operand.tag(), Tag::Name | Tag::Qualified) {
+        // A column already: the join hashes by it as it is.
+        x = Some(compiler.find_column(operand)?.column);
+    } else if is_in {
         let expr = compile_expr(compiler, compiler.child(node, 0))?;
         let mut extension = compiler.builder.extend(1)?;
         let column = compiler.builder.compute(&mut extension, expr)?;
