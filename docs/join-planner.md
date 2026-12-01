@@ -11,9 +11,11 @@ memo, after Graefe's Cascades and Columbia, in `join_planner.rs`.
    scans or subtrees the planner can't look into, are the *relations*.
    Filters on one relation have already been placed below it.
 2. **Soup.** Every conjunct of the region's joins and filters goes into one
-   list, each with the relations it reads. An equality between two
-   relations' columns that every branch of an `OR` requires is factored out
-   as a conjunct of its own; the `OR` stays.
+   list, each with the relations it reads. A conjunct that every branch of
+   an `OR` has, the same in structure, is factored out as a conjunct of its
+   own; the `OR` stays. Columns that equalities make equal form classes, by
+   union-find, and each two of a class in different relations, of one type,
+   get an equality: any join between them can use it.
 3. **Groups.** The memo holds a group for each subset of the relations: all
    the ways of joining them. Commuting and associating joins, cross joins
    included, reaches every split of a group in two, so the memo costs each
@@ -27,7 +29,8 @@ memo, after Graefe's Cascades and Columbia, in `join_planner.rs`.
 5. **Cost.** A plan costs the rows of all its joins, plus 10 for each row
    of each join's smaller side, the hash table it builds.
 6. **Extract.** The cheapest split of each group rebuilds the region. Each
-   join takes the conjuncts that read both its sides and no other relation.
+   join takes the conjuncts that read both its sides and no other relation,
+   but only one equality of each equivalence set.
    Conjuncts of one relation go in a filter above, which placing filters
    then moves down.
 

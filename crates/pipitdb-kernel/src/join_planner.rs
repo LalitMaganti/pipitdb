@@ -125,7 +125,8 @@ fn plan_region(
             }
         }
     }
-    let soup = soup(env, plan, root, joins.len() + filters)?;
+    let mut soup = soup(env, plan, root, joins.len() + filters)?;
+    imply(env, plan, &relation_of, &mut soup)?;
     let Some(memo) = Memo::new(env, &plan.exprs, estimates, &leaves, &relation_of, &soup)? else {
         return Ok(false);
     };
@@ -159,7 +160,7 @@ fn plan_region(
 }
 
 /// The soup of the region at `root`, of `nodes` nodes: each conjunct of its
-/// joins and filters, and each equality every branch of an `OR` requires.
+/// joins and filters, and each conjunct every branch of an `OR` requires.
 fn soup(
     env: &Env,
     plan: &LogicalPlan<'_>,
@@ -185,9 +186,9 @@ fn soup(
                 first = at!(nodes, first as usize).a;
             }
             let mut full = false;
+            let values = plan.exprs.values();
             conjuncts(nodes, first, &mut |part| {
-                let pair = equality(at!(nodes, ..=part as usize));
-                if first != expr.root && pair.is_some_and(|pair| implied(nodes, expr.root, pair)) {
+                if first != expr.root && implied(values, nodes, expr.root, part) {
                     full |= soup.push(Expr { root: part, ..expr }).is_err();
                 }
             });
@@ -199,19 +200,93 @@ fn soup(
     Ok(soup)
 }
 
-/// Whether every branch of the `OR`s at `node` of `nodes` requires the
-/// columns `pair` equal.
-fn implied(nodes: &[ExprStep], node: u32, pair: [ColumnId; 2]) -> bool {
+/// Whether every branch of the `OR`s at `node` of `nodes` has a conjunct
+/// the same as `part`.
+fn implied(values: &[i64], nodes: &[ExprStep], node: u32, part: u32) -> bool {
     let step = at!(nodes, node as usize);
     if step.op == ExprOp::Or {
-        return implied(nodes, step.a, pair) && implied(nodes, step.b, pair);
+        return implied(values, nodes, step.a, part) && implied(values, nodes, step.b, part);
     }
     let mut found = false;
-    conjuncts(nodes, node, &mut |part| {
-        let columns = equality(at!(nodes, ..=part as usize));
-        found |= columns.is_some_and(|[a, b]| [a, b] == pair || [b, a] == pair);
-    });
+    conjuncts(nodes, node, &mut |other| found |= same(values, nodes, other, part));
     found
+}
+
+/// Whether nodes `x` and `y` of `nodes` compute the same, an equality's
+/// sides either way round. `values` are the `IN` lists'.
+fn same(values: &[i64], nodes: &[ExprStep], x: u32, y: u32) -> bool {
+    let (s, t) = (at!(nodes, x as usize), at!(nodes, y as usize));
+    let fields = |s: &ExprStep| (s.op, s.data_type, s.int_value, s.double_value.to_bits());
+    if x == y {
+        return true;
+    }
+    if fields(s) != fields(t) {
+        return false;
+    }
+    let list = |s: &ExprStep| at!(values, s.b as usize..(s.b + s.c) as usize);
+    match s.op {
+        ExprOp::Column | ExprOp::Constant | ExprOp::Null => (s.a, s.b, s.c) == (t.a, t.b, t.c),
+        ExprOp::In => list(s) == list(t) && same(values, nodes, s.a, t.a),
+        ExprOp::Eq if same(values, nodes, s.a, t.b) && same(values, nodes, s.b, t.a) => true,
+        _ => {
+            let (ours, theirs) = (s.operands(), t.operands());
+            let pairs = ours.iter().zip(theirs.iter());
+            (s.op != ExprOp::Call || s.c == t.c)
+                && pairs.into_iter().all(|(&(i, n), &(j, m))| {
+                    n == m && (0..n).all(|k| same(values, nodes, i + k, j + k))
+                })
+        }
+    }
+}
+
+/// Adds to `soup` the equality of each two columns of other relations,
+/// alike in type, that its equalities imply but none states.
+fn imply(
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+    relation_of: &[u32],
+    soup: &mut SmallVec<Expr>,
+) -> Result<(), AllocError> {
+    let mut parent = Array::from_fn(env, relation_of.len(), |_| NONE)?;
+    let find = |parent: &[u32], mut column: u32| {
+        while *at!(parent, column as usize) != column {
+            column = *at!(parent, column as usize);
+        }
+        column
+    };
+    let mut members = SmallVec::new(env, SMALL_VEC_MAX)?;
+    let mut stated = SmallVec::new(env, SMALL_VEC_MAX)?;
+    for &expr in soup.iter() {
+        let Some([a, b]) = equality(plan.exprs.nodes(expr)) else { continue };
+        let [x, y] = [a, b].map(|c| *at!(relation_of, c as usize));
+        if x == NONE || y == NONE || x == y {
+            continue;
+        }
+        for column in [a, b] {
+            if *at!(parent, column as usize) == NONE {
+                *at_mut!(parent, column as usize) = column;
+                members.push(column)?;
+            }
+        }
+        let (a_root, b_root) = (find(&parent, a), find(&parent, b));
+        *at_mut!(parent, a_root as usize) = b_root;
+        stated.push([a, b])?;
+    }
+    for (i, &a) in members.iter().enumerate() {
+        for &b in at!(members, i + 1..) {
+            let data_type = at!(plan.columns, a as usize).data_type;
+            if find(&parent, a) != find(&parent, b)
+                || at!(relation_of, a as usize) == at!(relation_of, b as usize)
+                || data_type != at!(plan.columns, b as usize).data_type
+                || stated.iter().any(|&pair| pair == [a, b] || pair == [b, a])
+            {
+                continue;
+            }
+            let read = |c| ExprStep { data_type, ..ExprStep::new(ExprOp::Column, c, 0, 0) };
+            soup.push(plan.exprs.add(&[read(a), read(b), ExprStep::new(ExprOp::Eq, 0, 1, 0)])?)?;
+        }
+    }
+    Ok(())
 }
 
 /// The groups of a region: one for each subset of its relations, a bit
@@ -433,9 +508,13 @@ impl Build<'_, '_, '_> {
         let applied = |c: &&Conjunct| {
             c.relations & !group == 0 && c.relations & left != 0 && c.relations & right != 0
         };
-        let conjuncts = self.memo.conjuncts.iter().filter(applied);
+        // One equality of each set is enough: each side has the rest.
+        let conjuncts = self.memo.conjuncts.iter().enumerate().filter(|(i, c)| {
+            let earlier = at!(self.memo.conjuncts, ..*i).iter();
+            applied(c) && (c.set == NONE || !earlier.filter(applied).any(|e| e.set == c.set))
+        });
         let mut exprs = SmallVec::fixed(env, conjuncts.clone().count())?;
-        exprs.extend_within(conjuncts.map(|c| c.expr));
+        exprs.extend_within(conjuncts.map(|(_, c)| c.expr));
         let columns = [self.columns(env, left)?, self.columns(env, right)?];
         let op = JoinOp::new(env, JoinKind::Inner, exprs, columns)?;
         let Some(slot) = slots.next() else { failed!() };
