@@ -644,30 +644,87 @@ fn logic(
     step: &ExprStep,
     registers: &[Option<ColumnView>],
 ) -> Result<ColumnView, AllocError> {
-    let a = register(registers, step.a);
-    let b = (step.op != ExprOp::Not).then(|| register(registers, step.b));
-    let rows = a.row_count();
-    let truth = |column: &ColumnView, row: u32| {
-        (!column.is_null(row)).then(|| *at!(column.int64s(), row as usize) != 0)
+    // Flat, so each row's value and validity are read directly: the form is
+    // looked at once, not once a row.
+    let flat = |context: &mut Context, index| {
+        let mut column = register(registers, index).clone();
+        column.make_in(context, Forms::FLAT).map(|()| column)
     };
-    let mut values = context.values_buffer(rows as usize * 8)?;
-    let mut validity = context.small_buffer(BitSlice::<u8>::words_for(rows as usize))?;
-    validity.as_mut_slice::<u8>().fill(0);
-    let known = BitSlice::of_mut(validity.as_mut_slice::<u8>());
-    let mut unknown = false;
-    for (row, o) in (0..rows).zip(values.as_mut_slice::<i64>()) {
-        let (x, y) = (truth(a, row), b.map(|b| truth(b, row)));
-        let value = match (step.op, y) {
-            (ExprOp::And, Some(y)) if x == Some(false) || y == Some(false) => Some(false),
-            (ExprOp::Or, Some(y)) if x == Some(true) || y == Some(true) => Some(true),
-            (ExprOp::And | ExprOp::Or, Some(y)) => x.and(y),
-            _ => x.map(|x| !x),
-        };
-        *o = i64::from(value == Some(true));
-        unknown |= value.is_none();
-        known.set_if(row as usize, value.is_some());
-    }
+    let a = flat(context, step.a)?;
+    let b = if step.op == ExprOp::Not { a.clone() } else { flat(context, step.b)? };
+    let rows = a.row_count() as usize;
+    let mut values = context.values_buffer(rows * 8)?;
+    let mut validity = context.small_buffer(BitSlice::<u8>::words_for(rows))?;
+    let out = at_mut!(values.as_mut_slice::<i64>(), ..rows);
+    let known = at_mut!(validity.as_mut_slice::<u8>(), ..rows.div_ceil(8));
+    let table = match step.op {
+        ExprOp::And => &TRUTH[0],
+        ExprOp::Or => &TRUTH[1],
+        _ => &TRUTH[2],
+    };
+    let unknown = each_truth(&a, &b, out, known, table);
     ColumnView::new(context, DataType::Int64, values, unknown.then_some(validity))
+}
+
+/// For `AND`, `OR` and `NOT`, by whether each side is known and known true,
+/// bits 3 to 0 of the index: whether the result is known, bit 1, and known
+/// true, bit 0. One side known can decide, as SQL's: `NULL AND 0` is 0.
+static TRUTH: [[u8; 16]; 3] = truth_tables();
+
+const fn truth_tables() -> [[u8; 16]; 3] {
+    let mut tables = [[0; 16]; 3];
+    let mut i = 0;
+    while i < 16 {
+        let (xk, x, yk, y) = (i & 8 != 0, i & 4 != 0, i & 2 != 0, i & 1 != 0);
+        // Known true only if known.
+        let (x, y) = (xk && x, yk && y);
+        let (x_false, y_false) = (xk && !x, yk && !y);
+        let and = ((xk && yk) || x_false || y_false, x && y);
+        let or = ((xk && yk) || x || y, x || y);
+        let not = (xk, xk && !x);
+        tables[0][i] = truth_cell(and);
+        tables[1][i] = truth_cell(or);
+        tables[2][i] = truth_cell(not);
+        i += 1;
+    }
+    tables
+}
+
+/// A `TRUTH` cell: whether it's known, bit 1, and known true, bit 0.
+const fn truth_cell((known, value): (bool, bool)) -> u8 {
+    (known as u8) << 1 | value as u8
+}
+
+/// Writes to `out`, and to `known` a bit a row, `table`'s result for each row
+/// of `a` and `b`, flat, as `TRUTH` gives it. Each is written in order, every
+/// byte. Returns whether any isn't known.
+fn each_truth(
+    a: &ColumnView,
+    b: &ColumnView,
+    out: &mut [i64],
+    known: &mut [u8],
+    table: &[u8; 16],
+) -> bool {
+    let truth = |values: &[i64], valid: Option<Validity>, row: usize| {
+        let known = valid.is_none_or(|valid| is_valid(valid, row));
+        usize::from(known) << 1 | usize::from(known && *at!(values, row) != 0)
+    };
+    let (a_values, b_values) = (a.int64s(), b.int64s());
+    let (a_valid, b_valid) = (a.validity(), b.validity());
+    let mut unknown = false;
+    for ((chunk, outs), bits) in out.chunks_mut(8).enumerate().zip(known.iter_mut()) {
+        let mut byte = 0;
+        for (i, o) in outs.iter_mut().enumerate() {
+            let row = chunk * 8 + i;
+            let cell =
+                *at!(table, truth(a_values, a_valid, row) << 2 | truth(b_values, b_valid, row));
+            *o = i64::from(cell & 1);
+            unknown |= cell >> 1 == 0;
+            byte |= (cell >> 1) << i;
+        }
+        *bits = byte;
+    }
+    unknown
 }
 
 /// The branch `k` of a choice: its condition, or `None` to take the rows
@@ -2004,6 +2061,27 @@ mod tests {
             let n = b.push(ExprOp::Column, INT, 0, 0);
             b.push(op, INT, n, 0);
             assert_eq!(run(b, batch(&[column(&N)])), expected.map(Some), "{op:?}");
+        }
+    }
+
+    /// `AND`, `OR` and `NOT` of every pair of 0, 1 and null, as SQL's: one
+    /// known side can decide, else null. Nine rows, so the nulls cross a byte.
+    #[test]
+    fn logic_is_three_valued() {
+        let (no, yes) = (Some(0), Some(1));
+        let left = [no, no, no, yes, yes, yes, None, None, None];
+        let right = [no, yes, None, no, yes, None, no, yes, None];
+        let cases = [
+            (ExprOp::And, [no, no, no, no, yes, None, no, None, None]),
+            (ExprOp::Or, [no, yes, None, yes, yes, yes, None, yes, None]),
+            (ExprOp::Not, [yes, yes, yes, no, no, no, None, None, None]),
+        ];
+        for (op, expected) in cases {
+            let mut b = Builder(StdVec::new());
+            let (x_at, y_at) =
+                (b.push(ExprOp::Column, INT, 0, 0), b.push(ExprOp::Column, INT, 1, 0));
+            b.push(op, INT, x_at, y_at);
+            assert_eq!(run(b, batch(&[column(&left), column(&right)])), expected, "{op:?}");
         }
     }
 
