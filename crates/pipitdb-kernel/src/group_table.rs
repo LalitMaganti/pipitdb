@@ -8,7 +8,7 @@ use crate::aggregate_function::{gathered, is_valid};
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Unwritten};
 use crate::column::{ColumnView, DataType, Form};
-use crate::containers::{Array, BitSlice, Blocks, SmallVec, address};
+use crate::containers::{Array, BitSlice, Blocks, Records, SmallVec, address};
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
@@ -159,15 +159,10 @@ impl GroupTable {
         self.frozen = true;
     }
 
-    /// Where each block of records starts, as `Blocks::starts`, and where a
-    /// record's payload starts in it.
-    pub(crate) fn payloads(&mut self) -> (&[*mut i64], usize) {
-        (self.records.starts(), self.first + self.keys)
-    }
-
-    /// How many words apart consecutive groups' payloads are.
-    pub(crate) fn row_stride(&self) -> usize {
-        self.stride
+    /// Each group's payload, to read and change by number.
+    pub(crate) fn payloads(&mut self) -> Records<'_, i64> {
+        let start = self.first + self.keys;
+        self.records.records().fields(start, self.stride - start)
     }
 
     /// Writes the group of each row `select` keeps of `columns`, all if it's

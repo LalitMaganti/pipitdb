@@ -9,7 +9,7 @@ use crate::aggregate_function::{
 };
 use crate::buffer::Unwritten;
 use crate::column::{ColumnView, DataType, Forms};
-use crate::containers::{SMALL_VEC_MAX, SmallVec};
+use crate::containers::{Blocks, Records, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::error::Error;
 use crate::flat_hash_map::{FlatHashMap, Key};
@@ -44,7 +44,7 @@ pub struct State {
     /// The groups, by their keys.
     groups: GroupTable,
     /// With no keys, the state of the single group.
-    total: SmallVec<i64>,
+    total: Blocks<i64>,
     /// Whether any input row was read.
     consumed: bool,
     /// For each aggregate, which groups have seen a value.
@@ -65,31 +65,27 @@ impl HashAggregate {
         HashAggregate { spec, state_words }
     }
 
-    /// Where each block of groups' records starts, how many words apart
-    /// records are, and where their states start: `total`'s, a block of one,
+    /// Each group's states: its record's payload, or `total`'s one record,
     /// without keys.
     fn state_base<'s>(
         &self,
         groups: &'s mut GroupTable,
-        total: &'s [*mut i64],
-    ) -> (&'s [*mut i64], usize, usize) {
+        total: &'s mut Blocks<i64>,
+    ) -> Records<'s, i64> {
         if self.spec.key_columns.is_empty() {
-            return (total, self.state_words, 0);
+            return total.records().fields(0, self.state_words);
         }
-        let stride = groups.row_stride();
-        let (blocks, start) = groups.payloads();
-        (blocks, stride, start)
+        groups.payloads()
     }
 
-    /// The states of the aggregate whose words start at `offset` of each
-    /// group's, with `seen`.
+    /// The states of the aggregate whose `words` words start at `offset` of
+    /// each group's, with `seen`.
     fn states<'s>(
-        base: (&'s [*mut i64], usize, usize),
-        offset: usize,
-        seen: Option<&'s [*mut u8]>,
+        base: &'s mut Records<'_, i64>,
+        (offset, words): (usize, usize),
+        seen: Option<Records<'s, u8>>,
     ) -> GroupStates<'s> {
-        let (blocks, stride, start) = base;
-        GroupStates { blocks, stride, offset: start + offset, seen }
+        GroupStates { states: base.reborrow().fields(offset, words), seen }
     }
 
     fn group_count(&self, state: &State) -> usize {
@@ -277,8 +273,8 @@ impl Breaker for HashAggregate {
             self.spec.nullable_keys,
             self.state_words,
         )?;
-        let mut total = SmallVec::new(env, self.state_words.next_power_of_two().max(1))?;
-        total.extend_zeroed(self.state_words)?;
+        // One record, of every aggregate's state, as a group's payload is.
+        let total = Blocks::one(env, self.state_words.max(1))?;
         let mut seen = SmallVec::fixed(env, self.spec.aggregates.len())?;
         for _ in 0..self.spec.aggregates.len() {
             seen.push(SeenBytes::new(env)?)?;
@@ -329,13 +325,12 @@ impl Breaker for HashAggregate {
         let group_count = self.group_count(state);
         let State { groups, total, seen, distinct, numbers, .. } = state;
         let numbers = keyed.then(|| at!(numbers, ..rows));
-        let total = [total.as_mut_ptr()];
-        let base = self.state_base(groups, &total);
+        let mut base = self.state_base(groups, total);
         let mut overflow = false;
         let mut offset = 0;
         for (a, call) in self.spec.aggregates.iter().enumerate() {
             if let Some(extreme) = string_extreme(*call) {
-                let states = Self::states(base, offset, None);
+                let states = Self::states(&mut base, (offset, StringExtreme::STATE_WORDS), None);
                 offset += StringExtreme::STATE_WORDS;
                 let column = input.column(call.column);
                 extreme.update(context, column, input.select(), rows, numbers, states)?;
@@ -352,7 +347,7 @@ impl Breaker for HashAggregate {
             } else {
                 None
             };
-            let states = Self::states(base, offset, seen);
+            let states = Self::states(&mut base, (offset, function.state_words()), seen);
             offset += function.state_words();
             if let Some(Distinct { set, .. }) = at_mut!(distinct, a) {
                 // Only the rows with values their group hasn't had, as if the
@@ -400,12 +395,11 @@ impl Breaker for HashAggregate {
         numbers.extend((first..).map(|group| group as u32));
         let numbers = numbers.written();
         let State { groups: table, total, seen, consumed, .. } = state;
-        let total = [total.as_mut_ptr()];
-        let base = self.state_base(table, &total);
+        let mut base = self.state_base(table, total);
         let mut offset = 0;
         for (a, call) in self.spec.aggregates.iter().enumerate() {
             if string_extreme(*call).is_some() {
-                let states = Self::states(base, offset, None);
+                let states = Self::states(&mut base, (offset, StringExtreme::STATE_WORDS), None);
                 offset += StringExtreme::STATE_WORDS;
                 let column = StringExtreme::finalize(context, &states, numbers)?;
                 output.push_column(context.env(), column)?;
@@ -419,7 +413,7 @@ impl Breaker for HashAggregate {
             } else {
                 None
             };
-            let states = Self::states(base, offset, seen);
+            let states = Self::states(&mut base, (offset, function.state_words()), seen);
             offset += function.state_words();
             let output_type = call.function.output_type(call.input_type);
             let column = finalize_to_buffer(context, function, output_type, states, numbers)?;
