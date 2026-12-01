@@ -292,6 +292,21 @@ impl<T: Primitive> Unwritten<T> {
         self.written += count;
     }
 
+    /// Lets `write` write values after those written, in place, then counts
+    /// as written those it returns. Safe code can only make that slice by
+    /// writing them, as `MaybeUninit::write_copy_of_slice` does, so it must
+    /// start where `write` was given room: as a host fills memory given it.
+    pub fn write_in_place(
+        &mut self,
+        write: impl for<'a> FnOnce(&'a mut [MaybeUninit<T>]) -> &'a mut [T],
+    ) {
+        let rest = self.rest();
+        let (start, room) = (rest.as_ptr().cast::<T>(), rest.len());
+        let written = write(rest);
+        check!(written.is_empty() || (written.as_ptr() == start && written.len() <= room));
+        self.written += written.len();
+    }
+
     /// Writes copies of `values` next.
     #[inline]
     pub fn extend_from_slice(&mut self, values: &[T]) {
@@ -407,6 +422,28 @@ mod tests {
         values.fill(0);
         values.written_mut()[5] = 9;
         assert_eq!(values.finish().as_slice::<i64>(), [1, 2, 3, 4, 0, 9]);
+    }
+
+    #[test]
+    fn counts_what_is_written_in_place() {
+        let env = Env::current();
+        let mut bytes = Unwritten::<u8>::new(env, MemoryKind::Base, 5).unwrap();
+        bytes.push(1);
+        bytes.write_in_place(|room| room.get_mut(..3).unwrap().write_copy_of_slice(&[2, 3, 4]));
+        assert_eq!(bytes.written(), [1, 2, 3, 4]);
+        bytes.write_in_place(|_| &mut []);
+        assert_eq!(bytes.written().len(), 4);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "failed"))]
+    #[cfg_attr(not(debug_assertions), should_panic(expected = "check failed"))]
+    #[cfg_attr(miri, ignore = "leaks on purpose, as only leaked memory lives long enough")]
+    fn counts_only_values_written_where_it_gave_room() {
+        let env = Env::current();
+        let mut bytes = Unwritten::<u8>::new(env, MemoryKind::Base, 4).unwrap();
+        let elsewhere: &'static mut [u8] = alloc::boxed::Box::leak(alloc::boxed::Box::new([7]));
+        bytes.write_in_place(|_| elsewhere);
     }
 
     #[test]
