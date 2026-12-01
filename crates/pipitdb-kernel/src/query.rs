@@ -341,7 +341,26 @@ impl<'e> Builder<'e> {
     ///
     /// [`Error::TooLarge`] if the expression has the most nodes it can.
     pub fn binary(&mut self, op: Binary, a: Value, b: Value) -> Result<Value, Error> {
-        self.push(ExprStep::new(*at!(BINARY, op as usize), a.0, b.0, 0))
+        let op = *at!(BINARY, op as usize);
+        let nodes = self.nodes.nodes();
+        let (x, y) = (at!(nodes, a.0 as usize), at!(nodes, b.0 as usize));
+        let integer = |n: &ExprStep| n.op == ExprOp::Constant && n.data_type == DataType::Int64;
+        // Integers computed now, unless that fails or gives a null.
+        if integer(x) && integer(y) {
+            let (x, y) = (x.int_value, y.int_value);
+            let folded = match op {
+                ExprOp::Add => x.checked_add(y),
+                ExprOp::Sub => x.checked_sub(y),
+                ExprOp::Mul => x.checked_mul(y),
+                ExprOp::Div => x.checked_div(y),
+                ExprOp::Mod => x.checked_rem(y),
+                _ => None,
+            };
+            if let Some(value) = folded {
+                return self.int(value);
+            }
+        }
+        self.push(ExprStep::new(op, a.0, b.0, 0))
     }
 
     /// `op a`.
@@ -580,6 +599,21 @@ mod tests {
         let nullable = |column: Column| builder.plan.columns[column.0 as usize].nullable;
         assert!(!nullable(a) && !nullable(x) && !nullable(count));
         assert!(nullable(y) && nullable(total));
+    }
+
+    #[test]
+    fn folds_integer_arithmetic_that_cant_fail() {
+        let mut builder = Builder::new(Env::current()).unwrap();
+        let mut root = |a: i64, op: Binary, b: i64| {
+            let (a, b) = (builder.int(a).unwrap(), builder.int(b).unwrap());
+            let value = builder.binary(op, a, b).unwrap();
+            builder.nodes.nodes()[value.0 as usize]
+        };
+        let eleven = root(1, Binary::Add, 10);
+        assert_eq!((eleven.op, eleven.int_value), (ExprOp::Constant, 11));
+        // Overflow fails, and division by zero is null, when run.
+        assert_eq!(root(i64::MAX, Binary::Add, 1).op, ExprOp::Add);
+        assert_eq!(root(1, Binary::Divide, 0).op, ExprOp::Div);
     }
 
     /// Sorts the rows of table `a, b` grouped by `a` by `b`, which grouping
