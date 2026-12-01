@@ -1,45 +1,24 @@
 # Join planner
 
-The join planner chooses the order a query joins its relations in, and how
-each join runs. It plans every graph optimally when exact search is cheap,
-and otherwise falls back to greedy ordering improved by exact windows. One
-work budget bounds all of it, so planning always ends with a valid plan.
+The join planner chooses the order a query joins its relations in. It
+plans each block of up to 14 relations with a memo of every subset of them,
+and keeps the order written for bigger blocks.
 
 ## Stages
 
 1. **Block.** The optimizer lifts each block out of the plan as a soup
    (see The soup): its *relations* and its conditions.
-2. **Graph.** Each relation has its estimated rows. Each join condition is
-   an *edge* between the relations its condition reads. A non-inner join's
-   edge also includes on its left the relations it must wait for, its
-   total eligibility set, which makes it a *hyperedge*. Columns joined by
-   equality form an *equivalence set*, with a *domain*: how many distinct
-   values they can take.
-3. **Estimate.** A join's rows follow from its inputs' rows and the domains
-   of the equivalence sets it joins on (see Estimation). A tree's cost is
-   C_out, the rows of all its joins added up, plus 10 for each row of
-   each join's smaller side, the hash table it builds (see Cost).
-4. **Valid join.** Two trees may be joined only if an edge connects them,
-   unless the graph is disconnected. A join must apply every edge whose
-   relations it brings together, so each side of the edge must be on one
-   side of the join.
-5. **Trivial.** One or two relations, or no better plan found: return none,
-   so the optimizer keeps the plan it has.
-6. **Count.** Count the connected sets of relations, and the pairs of them,
-   that exact search would visit, stopping at the exact budget. Graphs too
-   small to exceed it skip the count.
-7. **Exact.** If the count fits, plan with DPhyp: join each connected set
-   to each connected set beside it, smallest first, keeping the cheapest
-   valid tree of each set. The cheapest tree of all relations is the
-   optimum.
-8. **Greedy.** Otherwise, start with one tree per relation and repeatedly
-   join the valid pair whose join makes the fewest rows, until one tree is
-   left.
-9. **Windows.** If they prove to pay (see Open questions): bottom up, take
-   up to 8 subtrees of the greedy plan under each join, and replace the
-   joins between them with the cheapest valid tree of those subtrees.
-10. **Rebuild.** The optimizer builds the block in the planned order,
-    choosing each join's build side.
+2. **Estimate.** Columns joined by equality form an *equivalence set*,
+   with a *domain*: how many distinct values they can take. Each subset's
+   rows are estimated once, joining its lowest relation to the rest (see
+   Estimation). A tree's cost is C_out, the rows of all its joins added
+   up, plus 10 for each row of each join's smaller side, the hash table it
+   builds.
+3. **Memo.** Each subset, smallest first, tries every split into two
+   sides, cross joins included, and keeps the cheapest. The 3^14 splits of
+   14 relations take a few milliseconds.
+4. **Rebuild.** The optimizer builds the block in the planned order,
+   choosing each join's build side.
 
 ## Integration with the optimizer
 
@@ -126,26 +105,6 @@ appear in the other. Each rule names its source.
   of the domains, so a join of two broad tables keeps the product.
 - **Cross products.** left × right, with no division.
 
-## Budgets
-
-Budgets trade planning time against plan quality, so no theorem fixes
-them. Each is set from a planning-time target and measured.
-
-| Budget | Value | Target |
-|---|---|---|
-| Exact visits | 2,048 | Exact search stays within ~10 µs of planning per 1,000 visits; to be measured |
-| Always exact | up to 10 relations | A clique of 10 has fewer visits than the exact budget allows |
-| Work | 2^27 steps | The slowest plan, of 1,000 relations, takes about 1 s; a soft target |
-| Window | 8 subtrees | Measured against windows of 9, 10 and 12 |
-| Greedy candidates | 16 pairs | Pairs whose rows are fewer together than by any one edge |
-
-## Bounds
-
-- Every loop draws on the work budget, or is bounded by the exact count or
-  a fixed window size.
-- Once the budget is spent, greedy joins the first valid pair it finds and
-  windows stop, so a connected graph always gets a valid plan.
-
 ## Coverage
 
 Every function is assumed deterministic, with no side effects, so the
@@ -156,10 +115,9 @@ What it needs of a function is its cost per call and its selectivity.
 |---|---|
 | Inner equi-joins | Planned |
 | Joins on several columns | Planned: one edge per condition, each equivalence set divided once, and those between the same two relations capped as a composite key |
-| Left, semi and anti joins | Planned, conservatively: some legal reorderings aren't tried. The optimizer passes only inner joins so far |
+| Left, semi and anti joins | Next: they end a block |
 | The same table twice | Planned: each use is its own relation |
-| Joins the operator can't run | None so far. Respected, through the executable-join hook |
-| Cross products | Planned in disconnected graphs. A relation of at most one row, by its row bound, may be cross-joined anywhere, and greedy takes the cheapest cross product. Next: any two trees may be cross-joined, within the exact budget, and greedy prices cross products with the other pairs |
+| Cross products | Planned: the memo prices every split, cross joins included |
 | Conditions other than equality, including functions of both sides | Next: an edge with a selectivity in place of a domain, and a cost per pair compared. It runs as a cross product filtered batch by batch. On a join that also has an equality, the equality drives it and the rest are checked only on its matches |
 | Filters calling expensive functions | Next: placed by rank, (selectivity − 1) ÷ cost per row, so an expensive, unselective filter may sit above a join |
 | Table-valued functions | Next: a relation with declared rows, and a hyperedge to the relations its arguments read |
@@ -184,11 +142,9 @@ What it needs of a function is its cost per call and its selectivity.
 
 ## Open questions
 
-- Do windows pay once exact search covers the small graphs? Measure greedy
-  alone against greedy with windows on the graphs exact search can't plan.
-  If they don't clearly improve plans, leave them out.
-- Should the budgets scale with the query's estimated cost, so planning a
-  cheap query stays cheap?
+- Blocks of more than 14 relations keep the order written. Greedy ordering
+  (Fegaras 1998) or adaptive search (Neumann and Radke 2018) would plan
+  them.
 - What should end a region beyond non-join ops, for example a join the
   operator can't run yet?
 
