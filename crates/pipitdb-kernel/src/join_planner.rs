@@ -21,7 +21,8 @@ const NONE: u32 = u32::MAX;
 const RELATIONS_MAX: usize = 64;
 
 /// The most relations a block has for the memo to plan it: it holds a
-/// group for each subset of them. A bigger one keeps the order written.
+/// group for each subset of them. A bigger one, or one of two relations,
+/// keeps the order written.
 const MEMO_MAX: usize = 14;
 
 /// What a join's hash table costs for each row of its smaller side, where
@@ -114,7 +115,7 @@ fn plan_block(
     let all = u64::MAX >> (64 - block.leaves.len());
     let best = match estimates {
         None => None,
-        Some(_) if block.leaves.len() > MEMO_MAX => return Ok(false),
+        Some(_) if !(3..=MEMO_MAX).contains(&block.leaves.len()) => return Ok(false),
         Some(estimates) => Some(memo(env, estimates, &block)?),
     };
     let split = |group: u64| match &best {
@@ -345,7 +346,17 @@ fn memo(env: &Env, estimates: &[Estimate], block: &Block) -> Result<Array<u32>, 
         };
         *at_mut!(rows, group as usize) = joined;
     }
-    explore(env, &rows)
+    let mut adjacent = [0_u32; MEMO_MAX];
+    for condition in block.conditions.iter().filter(|c| c.reads.count_ones() > 1) {
+        #[expect(clippy::cast_possible_truncation, reason = "at most `MEMO_MAX` bits")]
+        let reads = condition.reads as u32;
+        for relation in 0..block.leaves.len() {
+            if reads >> relation & 1 != 0 {
+                *at_mut!(adjacent, relation) |= reads;
+            }
+        }
+    }
+    explore(env, &rows, &adjacent)
 }
 
 /// Each column's equivalence set, and each set's domain.
@@ -401,16 +412,21 @@ fn equivalences(
     Ok((set_of, domains))
 }
 
-/// Each group's cheapest split, given each group's `rows`.
-fn explore(env: &Env, rows: &[f64]) -> Result<Array<u32>, AllocError> {
+/// Each group's cheapest split, given each group's `rows`. A split must be
+/// joined by a condition, by its relations' `adjacent`, or have a side of
+/// at most one row: a cross join only if the group has no other plan.
+fn explore(env: &Env, rows: &[f64], adjacent: &[u32]) -> Result<Array<u32>, AllocError> {
     let groups = rows.len();
     let mut cost = Array::from_fn(env, groups, |_| 0.0_f64)?;
     let mut best = Array::from_fn(env, groups, |_| 0_u32)?;
+    // Whether a group has a plan without cross joins.
+    let mut connected =
+        Array::from_fn(env, groups, |group: usize| u8::from(group.is_power_of_two()))?;
     for group in 1..groups {
         #[expect(clippy::cast_possible_truncation, reason = "at most `MEMO_MAX` bits")]
         let group = group as u32;
         let low = group.isolate_lowest_one();
-        let mut cheapest = (f64::INFINITY, 0);
+        let mut cheapest = (f64::INFINITY, 0, false);
         // Each split once: its left side has the lowest relation.
         let mut left = (group - 1) & group;
         while left != 0 && group != low {
@@ -419,14 +435,26 @@ fn explore(env: &Env, rows: &[f64]) -> Result<Array<u32>, AllocError> {
                 let [l, r] = [left, right].map(|side| *at!(rows, side as usize));
                 let sides = at!(cost, left as usize) + at!(cost, right as usize);
                 let total = sides + at!(rows, group as usize).max(1.0) + BUILD_COST * l.min(r);
-                if total < cheapest.0 {
-                    cheapest = (total, left);
+                let mut near = 0;
+                for relation in 0..adjacent.len() {
+                    if left >> relation & 1 != 0 {
+                        near |= *at!(adjacent, relation);
+                    }
+                }
+                let joined = (near & right != 0 || l.min(r) <= 1.0)
+                    && *at!(connected, left as usize) != 0
+                    && *at!(connected, right as usize) != 0;
+                if (joined, -total) > (cheapest.2, -cheapest.0) {
+                    cheapest = (total, left, joined);
                 }
             }
             left = (left - 1) & group;
         }
         if group != low {
-            (*at_mut!(cost, group as usize), *at_mut!(best, group as usize)) = cheapest;
+            let (total, left, joined) = cheapest;
+            *at_mut!(cost, group as usize) = total;
+            *at_mut!(best, group as usize) = left;
+            *at_mut!(connected, group as usize) = u8::from(joined);
         }
     }
     Ok(best)

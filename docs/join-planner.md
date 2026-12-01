@@ -2,7 +2,7 @@
 
 The join planner chooses the order a query joins its relations in. It
 plans each block of up to 14 relations with a memo of every subset of them,
-and keeps the order written for bigger blocks.
+and keeps the order written for bigger blocks, and for blocks of two.
 
 ## Stages
 
@@ -15,8 +15,10 @@ and keeps the order written for bigger blocks.
    up, plus 10 for each row of each join's smaller side, the hash table it
    builds.
 3. **Memo.** Each subset, smallest first, tries every split into two
-   sides, cross joins included, and keeps the cheapest. The 3^14 splits of
-   14 relations take a few milliseconds.
+   sides and keeps the cheapest. A split must be joined by a condition, or
+   have a side of at most one row, unless the subset has no other plan:
+   pricing cross joins freely made TPC-DS 21 16 times slower and 40 7
+   times. The 3^14 splits of 14 relations take a few milliseconds.
 4. **Rebuild.** The optimizer builds the block in the planned order,
    choosing each join's build side.
 
@@ -117,7 +119,7 @@ What it needs of a function is its cost per call and its selectivity.
 | Joins on several columns | Planned: one edge per condition, each equivalence set divided once, and those between the same two relations capped as a composite key |
 | Left, semi and anti joins | Next: they end a block |
 | The same table twice | Planned: each use is its own relation |
-| Cross products | Planned: the memo prices every split, cross joins included |
+| Cross products | Planned where nothing else joins a subset, or a side has at most one row |
 | Conditions other than equality, including functions of both sides | Next: an edge with a selectivity in place of a domain, and a cost per pair compared. It runs as a cross product filtered batch by batch. On a join that also has an equality, the equality drives it and the rest are checked only on its matches |
 | Filters calling expensive functions | Next: placed by rank, (selectivity − 1) ÷ cost per row, so an expensive, unselective filter may sit above a join |
 | Table-valued functions | Next: a relation with declared rows, and a hyperedge to the relations its arguments read |
