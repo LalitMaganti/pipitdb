@@ -57,32 +57,6 @@ impl<T: Primitive> Array<T> {
         Ok(array)
     }
 
-    /// `len` values, written a chunk of up to `chunk` at a time by
-    /// `write(start, out)`, values `start` on.
-    ///
-    /// # Safety
-    ///
-    /// `write` must write every one of `out`.
-    pub unsafe fn from_chunks(
-        env: &Env,
-        len: usize,
-        chunk: usize,
-        mut write: impl FnMut(usize, &mut [MaybeUninit<T>]),
-    ) -> Result<Array<T>, AllocError> {
-        check!(chunk > 0);
-        let array = Array::<T>::allocate(env, len, false)?;
-        for start in (0..len).step_by(chunk) {
-            let count = chunk.min(len - start);
-            // SAFETY: values `start..start + count` are within the array, and
-            // only reached through this slice until written.
-            let out = unsafe {
-                core::slice::from_raw_parts_mut(array.values.as_ptr().add(start).cast(), count)
-            };
-            write(start, out);
-        }
-        Ok(array)
-    }
-
     /// No values, which allocates nothing.
     pub fn empty(env: &Env) -> Array<T> {
         let values = NonNull::<Aligned>::dangling().cast();
@@ -127,8 +101,7 @@ impl<T: Primitive> Deref for Array<T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
-        // SAFETY: `len` values, all written: zeroed, or by `from_fn` or
-        // `from_chunks`.
+        // SAFETY: `len` values, all written: zeroed, or by `from_fn`.
         unsafe { core::slice::from_raw_parts(self.values.as_ptr(), self.len) }
     }
 }
