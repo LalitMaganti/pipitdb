@@ -26,6 +26,10 @@ memo, after Graefe's Cascades and Columbia, in `join_planner.rs`.
    half the rows.
 5. **Cost.** A plan costs the rows of all its joins, plus 10 for each row
    of each join's smaller side, the hash table it builds.
+   A group takes a cross join only if conjuncts can't join its relations:
+   the cost leaves out the probe side's scan, which a join's bound lets
+   skip row groups, so a cross join of small relations looks cheaper than
+   it runs.
 6. **Extract.** The cheapest split of each group rebuilds the region. Each
    join takes the conjuncts that read both its sides and no other relation.
    Conjuncts of one relation go in a filter above, which placing filters

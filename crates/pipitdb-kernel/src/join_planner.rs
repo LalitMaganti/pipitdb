@@ -29,6 +29,9 @@ const SPLITS_MAX: u64 = 1 << 23;
 /// columns keeps, as a filter's `keep_some` has it.
 const KEPT: f64 = 0.5;
 
+/// A group whose relations conjuncts join without a cross join.
+const CONNECTED: u32 = 1 << 31;
+
 /// No relation, equivalence set or node.
 const NONE: u32 = u32::MAX;
 
@@ -341,6 +344,20 @@ impl Memo {
         let mut cost = Array::from_fn(env, groups, |_| 0.0_f64)?;
         let mut best = Array::from_fn(env, groups, |_| 0_u32)?;
         let rows = |group: u32| *at!(self.rows, group as usize);
+        // The relations a conjunct joins to some relation of each group,
+        // and `CONNECTED` if conjuncts join all of them without a cross join.
+        let mut joined = Array::from_fn(env, groups, |_| 0_u32)?;
+        for group in 1..groups {
+            #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX` bits")]
+            let group = group as u32;
+            let low = group.isolate_lowest_one();
+            let mut reach = *at!(joined, (group & !low) as usize);
+            for c in self.conjuncts.iter().filter(|c| c.relations & low != 0) {
+                reach |= c.relations & !low;
+            }
+            let single = if group == low { CONNECTED } else { 0 };
+            *at_mut!(joined, group as usize) = reach & !CONNECTED | single;
+        }
         let mut splits = 0;
         for group in 1..groups {
             #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX` bits")]
@@ -349,7 +366,9 @@ impl Memo {
             if group == low {
                 continue;
             }
-            let mut cheapest = (f64::INFINITY, 0);
+            // A cross join only where conjuncts can't join the group: its
+            // cost leaves out what the scans below skip by a join's bound.
+            let mut cheapest = [(f64::INFINITY, 0); 2];
             // Each split once: its first side has the lowest relation.
             let mut left = (group - 1) & group;
             while left != 0 {
@@ -357,8 +376,11 @@ impl Memo {
                     let right = group & !left;
                     let sides = at!(cost, left as usize) + at!(cost, right as usize);
                     let total = sides + rows(group) + BUILD_COST * rows(left).min(rows(right));
-                    if total < cheapest.0 {
-                        cheapest = (total, left);
+                    let [l, r] = [left, right].map(|side| *at!(joined, side as usize));
+                    let joins = l & right != 0 && l & r & CONNECTED != 0;
+                    let best = at_mut!(cheapest, usize::from(!joins));
+                    if total < best.0 {
+                        *best = (total, left);
                     }
                     splits += 1;
                 }
@@ -367,6 +389,11 @@ impl Memo {
             if splits > SPLITS_MAX {
                 return Ok(None);
             }
+            let [joins, cross] = cheapest;
+            if joins.0.is_finite() {
+                *at_mut!(joined, group as usize) |= CONNECTED;
+            }
+            let cheapest = if joins.0.is_finite() { joins } else { cross };
             (*at_mut!(cost, group as usize), *at_mut!(best, group as usize)) = cheapest;
         }
         Ok(Some(best))
