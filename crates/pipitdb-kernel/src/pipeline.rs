@@ -16,18 +16,16 @@
 
 #![allow(unsafe_code)]
 
-use core::alloc::Layout;
 use core::cell::Cell;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::allocator::AllocError;
-use crate::buffer::BUFFER_ALIGNMENT_BYTES;
 use crate::containers::{Array, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
-use crate::erase::{state_of, value_of};
+use crate::erase::{RunCalls, RunStates, state_of, value_of};
 use crate::error::Error;
 use crate::plan::PLAN_NODES_MAX;
 use crate::row_batch::RowBatch;
@@ -45,6 +43,20 @@ impl<'a> Pipeline<'a> {
     pub fn new(source: DynSource<'a>, steps: SmallVec<Step<'a>>) -> Pipeline<'a> {
         let operators = steps.iter().filter(|step| matches!(step, Step::Operator(_))).count();
         Pipeline { source, steps, segment_count: operators + 1 }
+    }
+
+    pub(crate) fn source(&self) -> &DynSource<'a> {
+        &self.source
+    }
+
+    pub(crate) fn steps(&self) -> &[Step<'a>] {
+        &self.steps
+    }
+
+    /// How many segments its steps are cut into: one at each operator,
+    /// after the source's.
+    pub(crate) fn segment_count(&self) -> usize {
+        self.segment_count
     }
 
     #[cfg(test)]
@@ -82,28 +94,6 @@ impl<'a> Pipeline<'a> {
     /// pool and statement.
     pub fn as_source(&'a self, env: &Env) -> Result<DynSource<'a>, AllocError> {
         DynSource::new(env, AsSource(self))
-    }
-
-    /// A `Segment` per segment, a `Slot` per step, the source's state, then
-    /// each step's. Calls `state` with each state's step, or `None` for the
-    /// source, and its offset. Returns the slots' offset too.
-    fn layout(
-        &self,
-        mut state: impl FnMut(Option<usize>, usize),
-    ) -> Result<(Layout, usize), AllocError> {
-        let segments = Layout::array::<Segment>(self.segment_count).map_err(|_| AllocError)?;
-        let slots = Layout::array::<Slot>(self.steps.len()).map_err(|_| AllocError)?;
-        let (layout, slots) = segments.extend(slots).map_err(|_| AllocError)?;
-        let (mut layout, offset) =
-            layout.extend(self.source.state_layout()).map_err(|_| AllocError)?;
-        state(None, offset);
-        for (i, step) in self.steps.iter().enumerate() {
-            let offset;
-            (layout, offset) = layout.extend(state_layout(step)).map_err(|_| AllocError)?;
-            state(Some(i), offset);
-        }
-        check!(layout.align() <= BUFFER_ALIGNMENT_BYTES);
-        Ok((layout, slots))
     }
 }
 
@@ -352,6 +342,7 @@ impl Pipeline<'_> {
 
 /// Where a run is with a segment. Kept together, apart from the slots, so
 /// moving between segments touches little memory.
+#[derive(Clone, Copy)]
 struct Segment {
     /// The operator heading it; unused for the source's.
     head: usize,
@@ -388,8 +379,6 @@ const fn next() -> [[Status; 4]; 3] {
 
 /// What a run keeps for a step.
 struct Slot<'p> {
-    /// Where the step's state is in the run's memory.
-    state: usize,
     /// For operators: their input.
     input: RowBatch<'p>,
 }
@@ -411,23 +400,14 @@ pub struct Execution<'p> {
     output: RowBatch<'p>,
 }
 
-/// A run's memory, and where it is in it.
+/// A run's records and states, and how it went.
 struct Run<'p> {
-    /// What's run.
-    pipeline: &'p Pipeline<'p>,
-    /// The segments, steps' slots and states, laid out as `layout` says.
-    memory: NonNull<u8>,
-    /// Where the slots start in `memory`.
-    slots: usize,
-    /// Where the source's state starts in `memory`.
-    source_state: usize,
-    /// How many states are made: the source's, then each step's, in order.
-    made: usize,
+    /// What's run, with its segments, its steps' slots, and its source's
+    /// and steps' states.
+    states: RunStates<'p, Segment, Slot<'p>>,
     /// Why a step failed, if one has. Its segment then reports that it
     /// ended, so the loop pays for failures only where segments end.
     failed: Cell<Option<Error>>,
-    /// Frees `memory`, unless it's lent.
-    _memory: Option<Array<u8>>,
 }
 
 #[cfg(test)]
@@ -453,14 +433,6 @@ impl<'a> Source for AsSource<'a> {
         let more = run.next(context, &mut out)?;
         *batch = out;
         Ok(more)
-    }
-}
-
-/// A step's state's layout.
-fn state_layout(step: &Step<'_>) -> Layout {
-    match step {
-        Step::Transform(transform) => transform.state_layout(),
-        Step::Operator(operator) => operator.state_layout(),
     }
 }
 
@@ -492,77 +464,25 @@ impl<'p> Run<'p> {
         context: &mut Context,
         lent: Option<&'p mut Array<u8>>,
     ) -> Result<Run<'p>, Error> {
-        let Ok((layout, slots)) = pipeline.layout(|_, _| {}) else {
-            failed!();
-        };
-        // In memory lent to it, grown if it's too small, or of its own. What
-        // follows writes every byte it reads, so what an earlier run left in
-        // lent memory is never read.
-        let (memory, owned) = if let Some(lent) = lent {
-            if lent.len() < layout.size() {
-                // SAFETY: as above.
-                *lent = unsafe { Array::<u8>::uninit(context.env(), layout.size())? };
-            }
-            (lent.as_non_null(), None)
-        } else {
-            // SAFETY: as above.
-            let owned = unsafe { Array::<u8>::uninit(context.env(), layout.size())? };
-            (owned.as_non_null(), Some(owned))
-        };
-        let failed = Cell::new(None);
-        let (source_state, made) = (0, 0);
-        let mut run = Run { pipeline, memory, slots, source_state, made, failed, _memory: owned };
-        let mut failed = None;
-        // SAFETY: the memory was allocated with this layout, so it has room
-        // for each state at its offset, and for the slots.
-        let layout = pipeline.layout(|i, state| unsafe {
-            if failed.is_some() {
-                return;
-            }
-            let made = match i {
-                None => pipeline.source.new_state_at(context, memory.add(state)),
-                Some(i) => match at!(pipeline.steps, i) {
-                    Step::Transform(transform) => {
-                        transform.new_state_at(context, memory.add(state))
-                    }
-                    Step::Operator(operator) => operator.new_state_at(context, memory.add(state)),
-                },
-            };
-            if let Err(error) = made {
-                failed = Some(error);
-                return;
-            }
-            match i {
-                None => run.source_state = state,
-                Some(i) => {
-                    let slot = memory.add(slots).cast::<Slot>().add(i);
-                    slot.write(Slot { state, input: RowBatch::new() });
-                }
-            }
-            run.made += 1;
-        });
-        check!(layout.is_ok());
-        if let Some(error) = failed {
-            // Dropping it drops the states made.
-            return Err(error);
-        }
-
         let steps = &pipeline.steps;
-        let mut k = 0;
-        let mut segment = Segment { head: 0, end: 0, status: Status::Ready };
-        for (i, step) in steps.iter().enumerate() {
-            if let Step::Operator(_) = step {
-                segment.end = i;
-                // SAFETY: there is a segment per operator, and one more.
-                unsafe { run.segment(k).write(segment) };
-                k += 1;
-                segment = Segment { head: i, end: 0, status: Status::Waiting };
-            }
-        }
-        segment.end = steps.len();
-        // SAFETY: as above.
-        unsafe { run.segment(k).write(segment) };
-        Ok(run)
+        let mut operators = steps.iter().enumerate().filter_map(|(i, step)| match step {
+            Step::Operator(_) => Some(i),
+            Step::Transform(_) => None,
+        });
+        // The source's segment, then one headed by each operator.
+        let mut head = None;
+        let segment = |_| {
+            let end = operators.next().unwrap_or(steps.len());
+            let segment = match head {
+                None => Segment { head: 0, end, status: Status::Ready },
+                Some(head) => Segment { head, end, status: Status::Waiting },
+            };
+            head = Some(end);
+            segment
+        };
+        let states =
+            RunStates::new(context, pipeline, lent, segment, |_| Slot { input: RowBatch::new() })?;
+        Ok(Run { states, failed: Cell::new(None) })
     }
 
     /// Fills `output` with the next batch, or returns false when there are
@@ -576,7 +496,7 @@ impl<'p> Run<'p> {
         if let Some(error) = self.failed.get() {
             return Err(error);
         }
-        let last = self.pipeline.segment_count - 1;
+        let last = self.states.pipeline().segment_count - 1;
         let mut k = self.ready(last);
         loop {
             match self.make(context, k, output) {
@@ -587,8 +507,7 @@ impl<'p> Run<'p> {
                 made => {
                     k += 1;
                     let status = if made == Made::Batch { Status::Ready } else { Status::Ended };
-                    // SAFETY: `k` is at most `last`.
-                    unsafe { (*self.segment(k)).status = status };
+                    self.segment(k).status = status;
                 }
             }
         }
@@ -597,13 +516,13 @@ impl<'p> Run<'p> {
     /// The nearest segment from `k` back whose head can run: the first whose
     /// operator isn't waiting for input, or the source's.
     #[inline]
-    fn ready(&self, k: usize) -> usize {
+    fn ready(&mut self, k: usize) -> usize {
         if k > 0 && self.waiting(k) { self.ready_before(k) } else { k }
     }
 
     /// As `ready`, for segment `k`, which is waiting.
     #[inline(never)]
-    fn ready_before(&self, mut k: usize) -> usize {
+    fn ready_before(&mut self, mut k: usize) -> usize {
         k -= 1;
         while k > 0 && self.waiting(k) {
             k -= 1;
@@ -611,31 +530,45 @@ impl<'p> Run<'p> {
         k
     }
 
-    fn waiting(&self, k: usize) -> bool {
-        // SAFETY: the segments were written by `Run::new`.
-        unsafe { (*self.segment(k)).status == Status::Waiting }
+    fn waiting(&mut self, k: usize) -> bool {
+        self.segment(k).status == Status::Waiting
+    }
+
+    fn segment(&mut self, k: usize) -> &mut Segment {
+        at_mut!(self.states.split().0, k)
     }
 
     /// Runs segment `k` once. Its batch goes to the next operator's input, or
     /// to `output` if it is the last segment.
-    fn make(&self, context: &mut Context, k: usize, output: &mut RowBatch<'p>) -> Made {
-        // SAFETY: the segments were written by `Run::new`.
-        let segment = unsafe { &mut *self.segment(k) };
+    fn make(&mut self, context: &mut Context, k: usize, output: &mut RowBatch<'p>) -> Made {
+        let (segments, slots, mut calls) = self.states.split();
+        let segment = at_mut!(segments, k);
         let end = segment.end;
-        let batch = if end == self.pipeline.steps.len() {
-            output
-        } else {
-            // SAFETY: the next operator's slot, which nothing else borrows.
-            unsafe { &mut (*self.slot(end)).input }
-        };
+        let (before, after) = slots.split_at_mut(end);
+        let batch = if after.is_empty() { output } else { &mut at_mut!(after, 0).input };
+        let failed = &self.failed;
         let (made, first) = if k == 0 {
-            (self.read_source(context, batch), 0)
+            (Self::read_source(failed, &mut calls, context, batch), 0)
         } else {
-            (self.execute(context, segment, batch), segment.head + 1)
+            let input = &at!(before, segment.head).input;
+            let made = Self::execute(failed, &mut calls, context, segment, input, batch);
+            (made, segment.head + 1)
         };
-        if made != Made::Batch {
-            return made;
+        if made == Made::Batch {
+            Self::transform(failed, &mut calls, context, (first, end), batch)
+        } else {
+            made
         }
+    }
+
+    /// Runs transforms `first` to `end` over `batch`.
+    fn transform(
+        failed: &Cell<Option<Error>>,
+        calls: &mut RunCalls<'_, 'p>,
+        context: &mut Context,
+        (first, end): (usize, usize),
+        batch: &mut RowBatch,
+    ) -> Made {
         let mut i = first;
         // No step gets a batch with no rows: it would do nothing with it, or
         // load values no one reads, and one served empty may have no columns.
@@ -643,25 +576,25 @@ impl<'p> Run<'p> {
             if i == end {
                 return Made::Batch;
             }
-            let Step::Transform(transform) = at!(self.pipeline.steps, i) else {
-                failed!();
-            };
-            // SAFETY: the transform's state was made by `Run::new`.
-            if let Err(error) = unsafe { transform.process(context, self.state(Some(i)), batch) } {
-                return self.fail(error);
+            if let Err(error) = calls.process(i, context, batch) {
+                return Self::fail(failed, error);
             }
             i += 1;
         }
         Made::Nothing
     }
 
-    fn read_source(&self, context: &mut Context, batch: &mut RowBatch<'p>) -> Made {
+    fn read_source(
+        failed: &Cell<Option<Error>>,
+        calls: &mut RunCalls<'_, 'p>,
+        context: &mut Context,
+        batch: &mut RowBatch<'p>,
+    ) -> Made {
         // Not reset here: the source resets it as it fills it.
-        // SAFETY: the source's state was made by `Run::new`.
-        match unsafe { self.pipeline.source.next(context, self.state(None), batch) } {
+        match calls.next(context, batch) {
             Ok(true) => Made::Batch,
             Ok(false) => Self::end(batch),
-            Err(error) => self.fail(error),
+            Err(error) => Self::fail(failed, error),
         }
     }
 
@@ -675,90 +608,40 @@ impl<'p> Run<'p> {
 
     /// Records that a step failed, and ends its segment.
     #[cold]
-    fn fail(&self, error: Error) -> Made {
-        self.failed.set(Some(error));
+    fn fail(failed: &Cell<Option<Error>>, error: Error) -> Made {
+        failed.set(Some(error));
         Made::End
     }
 
-    /// Runs the operator heading `segment` once.
+    /// Runs the operator heading `segment` once, on `input`.
     fn execute(
-        &self,
+        failed: &Cell<Option<Error>>,
+        calls: &mut RunCalls<'_, 'p>,
         context: &mut Context,
         segment: &mut Segment,
+        input: &RowBatch,
         output: &mut RowBatch<'p>,
     ) -> Made {
         let op = segment.head;
-        let Step::Operator(operator) = at!(self.pipeline.steps, op) else {
-            failed!();
-        };
-        // SAFETY: the operator's slot, which nothing else borrows.
-        let input = unsafe { &(*self.slot(op)).input };
-        let state = self.state(Some(op));
-        // SAFETY: the operator's state was made by `Run::new`.
-        let progress = unsafe {
-            match segment.status {
-                Status::Done => return Self::end(output),
-                Status::Ready => {
-                    output.reset(0);
-                    operator.execute(context, state, input, output)
-                }
-                Status::Ended => {
-                    output.reset(0);
-                    operator.finish(context, state, output)
-                }
-                Status::Waiting => failed!(),
+        let progress = match segment.status {
+            Status::Done => return Self::end(output),
+            Status::Ready => {
+                output.reset(0);
+                calls.execute(op, context, input, output)
             }
+            Status::Ended => {
+                output.reset(0);
+                calls.finish(op, context, output)
+            }
+            Status::Waiting => failed!(),
         };
         let progress = match progress {
             Ok(progress) => progress,
-            Err(error) => return self.fail(error),
+            Err(error) => return Self::fail(failed, error),
         };
         segment.status = *at!(at!(NEXT, progress as usize), segment.status as usize);
         // As in Perfetto, the steps after an operator see only batches with rows.
         if output.selection().is_empty() { Made::Nothing } else { Made::Batch }
-    }
-
-    fn segment(&self, k: usize) -> *mut Segment {
-        check!(k < self.pipeline.segment_count);
-        // SAFETY: the segments start the run's memory.
-        unsafe { self.memory.cast::<Segment>().as_ptr().add(k) }
-    }
-
-    fn slot(&self, i: usize) -> *mut Slot<'p> {
-        check!(i < self.pipeline.steps.len());
-        // SAFETY: the slots are at `self.slots`.
-        unsafe { self.memory.add(self.slots).cast::<Slot>().as_ptr().add(i) }
-    }
-
-    /// The state of step `i`, or of the source.
-    fn state(&self, i: Option<usize>) -> NonNull<u8> {
-        let offset = match i {
-            None => self.source_state,
-            // SAFETY: each slot was written by `Run::new`.
-            Some(i) => unsafe { (*self.slot(i)).state },
-        };
-        // SAFETY: offsets come from the run's layout.
-        unsafe { self.memory.add(offset) }
-    }
-}
-
-impl Drop for Run<'_> {
-    fn drop(&mut self) {
-        let pipeline = self.pipeline;
-        if self.made == 0 {
-            return;
-        }
-        // SAFETY: each was made by `Run::new`, and is dropped once.
-        unsafe {
-            pipeline.source.drop_state_at(self.state(None));
-            for (i, step) in pipeline.steps.iter().enumerate().take(self.made - 1) {
-                match step {
-                    Step::Transform(transform) => transform.drop_state_at(self.state(Some(i))),
-                    Step::Operator(operator) => operator.drop_state_at(self.state(Some(i))),
-                }
-                self.slot(i).drop_in_place();
-            }
-        }
     }
 }
 
