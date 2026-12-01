@@ -7,7 +7,7 @@ use core::ops::BitOr;
 
 use crate::aggregate_function::is_valid;
 use crate::allocator::AllocError;
-use crate::buffer::Buffer;
+use crate::buffer::{Buffer, Primitive, Unwritten};
 use crate::column::{ColumnView, DataType, Forms, Validity};
 use crate::context::Context;
 use crate::env::Env;
@@ -326,9 +326,9 @@ pub(crate) fn constant(
     let rows = BATCH_ROWS_MAX as usize;
     let mut validity = None;
     if step.op == ExprOp::Null {
-        let mut none = context.small_buffer(rows / 8)?;
-        none.as_mut_slice::<u8>().fill(0);
-        validity = Some(none);
+        let mut none = context.small::<u8>(rows / 8)?;
+        none.fill(0);
+        validity = Some(none.finish());
     }
     if step.data_type == DataType::String {
         // Every row's word is of one copy of its string: empty for a null.
@@ -342,13 +342,13 @@ pub(crate) fn constant(
         };
         return Ok(Some(ColumnView::repeated_string(context, rows, text, validity)?));
     }
-    let mut values = context.values_buffer(rows * 8)?;
+    let mut values = context.values::<i64>(rows)?;
     let word = match step.data_type {
         DataType::Float64 => step.double_value.to_bits().cast_signed(),
         _ => step.int_value,
     };
-    values.as_mut_slice::<i64>().fill(word);
-    Ok(Some(ColumnView::new(context, step.data_type, values, validity)?))
+    values.fill(word);
+    Ok(Some(ColumnView::new(context, step.data_type, values.finish(), validity)?))
 }
 
 /// Computes `program`'s steps `steps` that `prepared` says it computes,
@@ -386,21 +386,18 @@ pub(crate) fn run(
             }
             ExprOp::ToDouble | ExprOp::Key => {
                 let a = register(registers, step.a);
-                let mut values = context.values_buffer(rows as usize * 8)?;
-                let out = values.as_mut_slice::<i64>();
+                let mut values = context.values::<i64>(rows as usize)?;
                 if step.op == ExprOp::Key {
-                    for (o, &x) in out.iter_mut().zip(a.float64s()) {
-                        *o = float_key(x);
-                    }
+                    values.extend(a.float64s().iter().map(|&x| float_key(x)));
                 } else {
-                    for (o, &x) in out.iter_mut().zip(a.int64s()) {
+                    values.extend(a.int64s().iter().map(|&x| {
                         #[expect(clippy::cast_precision_loss, reason = "as SQLite converts")]
                         let x = x as f64;
-                        *o = x.to_bits().cast_signed();
-                    }
+                        x.to_bits().cast_signed()
+                    }));
                 }
                 let validity = validity(context, a, None, None)?;
-                ColumnView::new(context, step.data_type, values, validity)?
+                ColumnView::new(context, step.data_type, values.finish(), validity)?
             }
             ExprOp::Add | ExprOp::Sub | ExprOp::Mul | ExprOp::Div | ExprOp::Mod => {
                 arithmetic(context, step, registers, selection)?
@@ -473,22 +470,23 @@ fn arithmetic(
     let division = matches!(step.op, ExprOp::Div | ExprOp::Mod);
     let divisor = division.then(|| (b.values().words(), doubles));
     let validity = validity(context, a, Some(b), divisor)?;
-    let mut values = context.values_buffer(rows * 8)?;
     if doubles {
-        double_arithmetic(step.op, a.float64s(), b.float64s(), values.as_mut_slice());
-        return Ok(ColumnView::new(context, step.data_type, values, validity)?);
+        let mut values = context.values::<f64>(rows)?;
+        double_arithmetic(step.op, a.float64s(), b.float64s(), &mut values);
+        return Ok(ColumnView::new(context, step.data_type, values.finish(), validity)?);
     }
+    let mut values = context.values::<i64>(rows)?;
     let (x, y) = (a.int64s(), b.int64s());
-    let all_fit = int_arithmetic(step.op, x, y, values.as_mut_slice());
-    let out = ColumnView::new(context, step.data_type, values, validity)?;
-    if !all_fit && kept_row_fails(step.op, x, y, &out, selection) {
+    let all_fit = int_arithmetic(step.op, x, y, &mut values);
+    let out = ColumnView::new(context, step.data_type, values.finish(), validity)?;
+    if !all_fit && kept_row_fails(context, step.op, (x, y), &out, selection)? {
         return Err(Error::Overflow);
     }
     Ok(out)
 }
 
 /// Computes `op` for every row, returning whether each result fit.
-fn int_arithmetic(op: ExprOp, x: &[i64], y: &[i64], o: &mut [i64]) -> bool {
+fn int_arithmetic(op: ExprOp, x: &[i64], y: &[i64], o: &mut Unwritten<i64>) -> bool {
     // A zero divisor gives null, so any value will do for its row.
     let nonzero = |b: i64| b | i64::from(b == 0);
     match op {
@@ -518,7 +516,7 @@ fn int_arithmetic(op: ExprOp, x: &[i64], y: &[i64], o: &mut [i64]) -> bool {
     }
 }
 
-fn double_arithmetic(op: ExprOp, x: &[f64], y: &[f64], o: &mut [f64]) {
+fn double_arithmetic(op: ExprOp, x: &[f64], y: &[f64], o: &mut Unwritten<f64>) {
     match op {
         ExprOp::Add => each(x, y, o, |a, b| (a + b, false)),
         ExprOp::Sub => each(x, y, o, |a, b| (a - b, false)),
@@ -546,19 +544,18 @@ fn compare(
     };
     let rows = a.row_count() as usize;
     let validity = validity(context, a, Some(b), None)?;
-    let mut values = context.values_buffer(rows * 8)?;
-    let o = values.as_mut_slice::<i64>();
+    let mut values = context.values::<i64>(rows)?;
     // Doubles are compared by their `Key`s.
     if a.data_type() == DataType::String {
-        compare_strings(op, a, b, o);
+        compare_strings(op, a, b, &mut values);
     } else {
-        compare_numbers(op, a.int64s(), b.int64s(), o);
+        compare_numbers(op, a.int64s(), b.int64s(), &mut values);
     }
-    ColumnView::new(context, DataType::Int64, values, validity)
+    ColumnView::new(context, DataType::Int64, values.finish(), validity)
 }
 
 /// `x op y` at every row, as 0 or 1, for `op` `Eq`, `Ne`, `Lt` or `Le`.
-fn compare_numbers(op: ExprOp, x: &[i64], y: &[i64], o: &mut [i64]) {
+fn compare_numbers(op: ExprOp, x: &[i64], y: &[i64], o: &mut Unwritten<i64>) {
     match op {
         ExprOp::Eq => compare_each(x, y, o, |a, b| a == b),
         ExprOp::Ne => compare_each(x, y, o, |a, b| a != b),
@@ -569,23 +566,21 @@ fn compare_numbers(op: ExprOp, x: &[i64], y: &[i64], o: &mut [i64]) {
 
 /// The loop for each comparison and type, kept to the comparison itself.
 #[inline(never)]
-fn compare_each<T: Copy>(x: &[T], y: &[T], o: &mut [i64], f: impl Fn(T, T) -> bool) {
-    check!(x.len() == o.len() && y.len() == o.len());
-    for ((o, &x), &y) in o.iter_mut().zip(x).zip(y) {
-        *o = i64::from(f(x, y));
-    }
+fn compare_each<T: Copy>(x: &[T], y: &[T], o: &mut Unwritten<i64>, f: impl Fn(T, T) -> bool) {
+    check!(x.len() == o.capacity() && y.len() == o.capacity());
+    o.extend(x.iter().zip(y).map(|(&x, &y)| i64::from(f(x, y))));
 }
 
 /// As `compare_numbers`, for strings, by their bytes, at the rows where
 /// neither is null. Every row is compared, a null's too, as a null's view is
 /// of its column's bytes, an empty string's. Equality compares lengths
 /// first, so most unequal strings' bytes aren't read.
-fn compare_strings(op: ExprOp, a: &ColumnView, b: &ColumnView, o: &mut [i64]) {
+fn compare_strings(op: ExprOp, a: &ColumnView, b: &ColumnView, o: &mut Unwritten<i64>) {
     let Some(comparison) = op.comparison() else { failed!() };
     let (left, right) = (a.string_values(), b.string_values());
     let (left_valid, right_valid) = (a.validity(), b.validity());
     let equal = matches!(comparison, Comparison::Equal | Comparison::NotEqual);
-    for (row, o) in o.iter_mut().enumerate() {
+    o.extend((0..o.capacity()).map(|row| {
         let valid = left_valid.is_none_or(|valid| is_valid(valid, row))
             && right_valid.is_none_or(|valid| is_valid(valid, row));
         let (ours, theirs) = (left.get(row), right.get(row));
@@ -594,8 +589,8 @@ fn compare_strings(op: ExprOp, a: &ColumnView, b: &ColumnView, o: &mut [i64]) {
         } else {
             comparison.holds(ours.cmp(theirs))
         };
-        *o = i64::from(valid && holds);
-    }
+        i64::from(valid && holds)
+    }));
 }
 
 /// Whether each row of `step`'s register is null, or isn't, as 0 or 1.
@@ -607,9 +602,9 @@ fn null_test(
 ) -> Result<ColumnView, AllocError> {
     let a = register(registers, step.a);
     let rows = a.row_count() as usize;
-    let mut values = context.values_buffer(rows * 8)?;
-    present(a.validity(), step.op == ExprOp::IsNull, values.as_mut_slice());
-    ColumnView::new(context, DataType::Int64, values, None)
+    let mut values = context.values::<i64>(rows)?;
+    present(a.validity(), step.op == ExprOp::IsNull, &mut values);
+    ColumnView::new(context, DataType::Int64, values.finish(), None)
 }
 
 /// Whether `step`'s test, `IN` or `LIKE`, is true of its operand at every
@@ -626,14 +621,14 @@ fn test(
     let rows = a.row_count();
     let mut listed = Selection::all(rows);
     crate::predicate::test(context, program, prepared, step, a, true, &mut listed)?;
-    let mut values = context.values_buffer(rows as usize * 8)?;
-    let out = values.as_mut_slice::<i64>();
-    out.fill(0);
+    let mut values = context.values::<i64>(rows as usize)?;
+    values.fill(0);
+    let out = values.written_mut();
     for i in 0..listed.len() {
         *at_mut!(out, listed.kept().row(i) as usize) = 1;
     }
     let validity = validity(context, a, None, None)?;
-    ColumnView::new(context, DataType::Int64, values, validity)
+    ColumnView::new(context, DataType::Int64, values.finish(), validity)
 }
 
 /// `step`'s `AND`, `OR` or `NOT` at every row, as 0 or 1, or null where
@@ -692,12 +687,12 @@ fn pick<'r>(
     let nullable =
         otherwise.validity().is_some() || (0..branches).any(|k| branch(k).1.validity().is_some());
     // Each row's value, or for strings the branch it took, the `ELSE` last.
-    let mut out = context.values_buffer(rows * 8)?;
+    let mut out = context.values::<i64>(rows)?;
     if strings {
         #[expect(clippy::cast_possible_wrap, reason = "a step's branches")]
-        out.as_mut_slice::<i64>().fill(branches as i64);
+        out.fill(branches as i64);
     } else {
-        out.as_mut_slice::<i64>().copy_from_slice(at!(otherwise.values().words(), ..rows));
+        out.extend_from_slice(at!(otherwise.values().words(), ..rows));
     }
     // Each row's presence, a bit each.
     let mut present_out = [0_u64; BATCH_ROWS_MAX as usize / 64];
@@ -712,9 +707,7 @@ fn pick<'r>(
         let x = if strings { &[k as i64][..] } else { value.values().words() };
         // 64 rows at a time: the bits of the rows it takes, then its values
         // and presence where they're set.
-        for ((i, o), bits) in
-            out.as_mut_slice::<i64>().chunks_mut(64).enumerate().zip(&mut *present_out)
-        {
+        for ((i, o), bits) in out.written_mut().chunks_mut(64).enumerate().zip(&mut *present_out) {
             let (at, count) = (i * 64, o.len());
             let mut take = word(tested, at, count);
             if let Some(condition) = condition {
@@ -726,6 +719,7 @@ fn pick<'r>(
         }
     }
     let validity = if nullable { Some(pack_words(context, rows, present_out)?) } else { None };
+    let out = out.finish();
     if !strings {
         return ColumnView::new(context, otherwise.data_type(), out, validity);
     }
@@ -736,13 +730,12 @@ fn pick<'r>(
 /// Writes 1 for each of `o`'s rows `validity` has present, else 0, or the
 /// opposite if `null`.
 #[inline(never)]
-fn present(validity: Option<Validity>, null: bool, o: &mut [i64]) {
-    let flip = u64::from(null);
-    for (i, o) in o.chunks_mut(64).enumerate() {
-        let bits = word(validity, i * 64, o.len());
-        for (k, o) in o.iter_mut().enumerate() {
-            *o = (bits >> k & 1 ^ flip).cast_signed();
-        }
+fn present(validity: Option<Validity>, null: bool, o: &mut Unwritten<i64>) {
+    let (flip, rows) = (u64::from(null), o.capacity());
+    for at in (0..rows).step_by(64) {
+        let count = (rows - at).min(64);
+        let bits = word(validity, at, count);
+        o.extend((0..count).map(|k| (bits >> k & 1 ^ flip).cast_signed()));
     }
 }
 
@@ -764,14 +757,22 @@ fn blend_bits(x: &[i64], at: usize, take: u64, o: &mut [i64]) {
     }
 }
 
+/// Writes `word`'s bytes to `buffer`, as many as there's room for: a
+/// validity's last word can be past its rows.
+#[inline(never)]
+fn push_word(buffer: &mut Unwritten<u8>, word: u64) {
+    let room = buffer.capacity() - buffer.written().len();
+    let bytes = word.to_le_bytes();
+    buffer.extend_from_slice(at!(bytes, ..room.min(8)));
+}
+
 /// A validity of `rows` rows from `words`, a bit each.
 fn pack_words(context: &mut Context, rows: usize, words: &[u64]) -> Result<Buffer, AllocError> {
-    let mut buffer = context.small_buffer(BitSlice::<u8>::words_for(rows))?;
-    for (bytes, word) in buffer.as_mut_slice::<u8>().chunks_mut(8).zip(words) {
-        let word = word.to_le_bytes();
-        bytes.copy_from_slice(at!(word, ..bytes.len()));
+    let mut buffer = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
+    for word in words {
+        push_word(&mut buffer, *word);
     }
-    Ok(buffer)
+    Ok(buffer.finish())
 }
 
 /// The strings of a choice, row `r` from `column(which[r])`: the chosen
@@ -799,19 +800,19 @@ fn choose_strings<'r>(
 /// overflowed, as a bool or a word's sign: returns them or'd together, so
 /// that's checked once at the end rather than at each row.
 #[inline(never)]
-fn each<T: Copy, F: Copy + Default + BitOr<Output = F>>(
+fn each<T: Primitive, F: Copy + Default + BitOr<Output = F>>(
     x: &[T],
     y: &[T],
-    o: &mut [T],
+    o: &mut Unwritten<T>,
     f: impl Fn(T, T) -> (T, F),
 ) -> F {
-    check!(x.len() == o.len() && y.len() == o.len());
+    check!(x.len() == o.capacity() && y.len() == o.capacity());
     let mut overflows = F::default();
-    for ((o, &x), &y) in o.iter_mut().zip(x).zip(y) {
+    o.extend(x.iter().zip(y).map(|(&x, &y)| {
         let (value, overflow) = f(x, y);
-        *o = value;
         overflows = overflows | overflow;
-    }
+        value
+    }));
     overflows
 }
 
@@ -820,18 +821,22 @@ fn each<T: Copy, F: Copy + Default + BitOr<Output = F>>(
 /// has overflowed somewhere.
 #[inline(never)]
 fn kept_row_fails(
+    context: &mut Context,
     op: ExprOp,
-    x: &[i64],
-    y: &[i64],
+    (x, y): (&[i64], &[i64]),
     out: &ColumnView,
     selection: &Selection,
-) -> bool {
+) -> Result<bool, AllocError> {
     let kept = selection.kept();
-    (0..selection.len()).any(|i| {
+    for i in 0..selection.len() {
         let row = kept.row(i);
         let one = row as usize..=row as usize;
-        !out.is_null(row) && !int_arithmetic(op, at!(x, one.clone()), at!(y, one), &mut [0])
-    })
+        let mut value = context.small::<i64>(1)?;
+        if !out.is_null(row) && !int_arithmetic(op, at!(x, one.clone()), at!(y, one), &mut value) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Which rows of a step reading `a`, and `b` if any, aren't null: those where
@@ -848,31 +853,27 @@ fn validity(
     if a.is_none() && b.is_none() && divisor.is_none() {
         return Ok(None);
     }
-    let mut buffer = context.small_buffer(BitSlice::<u8>::words_for(rows))?;
+    let len = BitSlice::<u8>::words_for(rows);
+    let mut buffer = context.small::<u8>(len)?;
     let aligned = |validity: Option<Validity>| validity.is_none_or(|v| v.bits().1 == 0);
     if divisor.is_none() && aligned(a) && aligned(b) {
         // Nearly always: only a scan's later batches start mid-byte. The
         // bits past the last row are never read.
-        let len = BitSlice::<u8>::words_for(rows);
-        let out = buffer.as_mut_slice::<u8>();
         match (a.map(|a| at!(a.bits().0, ..len)), b.map(|b| at!(b.bits().0, ..len))) {
-            (Some(x), Some(y)) => {
-                for ((o, &x), &y) in out.iter_mut().zip(x).zip(y) {
-                    *o = x & y;
-                }
-            }
-            (Some(only), None) | (None, Some(only)) => out.copy_from_slice(only),
+            (Some(x), Some(y)) => buffer.extend(x.iter().zip(y).map(|(&x, &y)| x & y)),
+            (Some(only), None) | (None, Some(only)) => buffer.extend_from_slice(only),
             (None, None) => failed!(),
         }
-        return Ok(Some(buffer));
+        return Ok(Some(buffer.finish()));
     }
-    for (i, bytes) in buffer.as_mut_slice::<u8>().chunks_mut(8).enumerate() {
-        let (at, count) = (i * 64, (rows - i * 64).min(64));
-        let word = word(a, at, count) & word(b, at, count) & nonzero(divisor, at, count);
-        let word = word.to_le_bytes();
-        bytes.copy_from_slice(at!(word, ..bytes.len()));
+    for at in (0..rows).step_by(64) {
+        let count = (rows - at).min(64);
+        push_word(
+            &mut buffer,
+            word(a, at, count) & word(b, at, count) & nonzero(divisor, at, count),
+        );
     }
-    Ok(Some(buffer))
+    Ok(Some(buffer.finish()))
 }
 
 /// Which rows of `columns`, of one batch, are null in none of them, or
@@ -886,14 +887,15 @@ pub fn validity_of(
         return Ok(None);
     }
     let rows = first.row_count() as usize;
-    let mut buffer = context.small_buffer(BitSlice::<u8>::words_for(rows))?;
-    for (i, bytes) in buffer.as_mut_slice::<u8>().chunks_mut(8).enumerate() {
-        let (at, count) = (i * 64, (rows - i * 64).min(64));
-        let word = columns.iter().fold(!0, |w, column| w & word(column.validity(), at, count));
-        let word = word.to_le_bytes();
-        bytes.copy_from_slice(at!(word, ..bytes.len()));
+    let mut buffer = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
+    for at in (0..rows).step_by(64) {
+        let count = (rows - at).min(64);
+        push_word(
+            &mut buffer,
+            columns.iter().fold(!0, |w, column| w & word(column.validity(), at, count)),
+        );
     }
-    Ok(Some(buffer))
+    Ok(Some(buffer.finish()))
 }
 
 /// Which of the `count` rows from `at`, a multiple of 64, aren't null, as
