@@ -376,17 +376,16 @@ impl ColumnView {
         count: usize,
         string: impl Fn(usize) -> Option<&'s [u8]>,
     ) -> Result<ColumnView, AllocError> {
-        let mut bits = context.small_buffer(BitSlice::<u8>::words_for(count))?;
-        let valid = bits.as_mut_slice::<u8>();
-        valid.fill(0);
+        let mut bits = context.small::<u8>(BitSlice::<u8>::words_for(count))?;
+        bits.fill(0);
         let mut nulls = false;
         for i in 0..count {
             let value = string(i).is_some();
-            BitSlice::of_mut(&mut *valid).set_if(i, value);
+            BitSlice::of_mut(bits.written_mut()).set_if(i, value);
             nulls |= !value;
         }
         let built = string_buffers(context, count, |i| string(i).unwrap_or_default())?;
-        ColumnView::built_strings(context, built, nulls.then_some(bits))
+        ColumnView::built_strings(context, built, nulls.then(|| bits.finish()))
     }
 
     /// The strings `string_buffers` built.
@@ -406,13 +405,13 @@ impl ColumnView {
         text: &[u8],
         validity: Option<Buffer>,
     ) -> Result<ColumnView, AllocError> {
-        let mut bytes = context.bytes_buffer(4 + text.len())?;
         let Ok(len) = u32::try_from(text.len()) else { return Err(AllocError) };
-        let (length, rest) = bytes.as_mut_slice::<u8>().split_at_mut(4);
-        length.copy_from_slice(&len.to_le_bytes());
-        rest.copy_from_slice(text);
-        let mut words = context.values_buffer(rows * 8)?;
-        words.as_mut_slice::<u64>().fill(0);
+        let mut bytes = context.bytes::<u8>(4 + text.len())?;
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(text);
+        let mut words = context.values::<u64>(rows)?;
+        words.fill(0);
+        let (words, bytes) = (words.finish(), bytes.finish());
         // SAFETY: every word is 0, where the string just written is.
         unsafe { ColumnView::strings_unchecked(context, words, bytes, validity) }
     }
@@ -478,8 +477,9 @@ impl ColumnView {
         first: i64,
         row_count: u32,
     ) -> Result<ColumnView, AllocError> {
-        let mut values = context.small_buffer(8)?;
-        *at_mut!(values.as_mut_slice::<i64>(), 0) = first;
+        let mut values = context.small::<i64>(1)?;
+        values.push(first);
+        let values = values.finish();
         let last = first.checked_add(i64::from(row_count) - 1);
         let bounds = match last {
             Some(last) if row_count > 0 => Bounds { min: first, max: last },
@@ -509,8 +509,9 @@ impl ColumnView {
         row_count: u32,
     ) -> Result<ColumnView, AllocError> {
         let Ok(len) = u32::try_from(handle.len()) else { return Err(AllocError) };
-        let mut values = context.small_buffer(handle.len())?;
-        values.as_mut_slice::<u8>().copy_from_slice(handle);
+        let mut values = context.small::<u8>(handle.len())?;
+        values.extend_from_slice(handle);
+        let values = values.finish();
         let header = Header {
             data_type,
             kind: Kind::Lazy,
@@ -666,11 +667,9 @@ impl ColumnView {
     fn flatten(&self, context: &mut Context) -> Result<ColumnView, AllocError> {
         let form = self.form();
         if let Form::Sequence(first) = form {
-            let mut out = context.values_buffer(self.row_count as usize * 8)?;
-            for (value, row) in out.as_mut_slice::<i64>().iter_mut().zip(0..) {
-                *value = first.wrapping_add(row);
-            }
-            let flat = ColumnView::new(context, DataType::Int64, out, None)?;
+            let mut out = context.values::<i64>(self.row_count as usize)?;
+            out.extend((0..).map(|row| first.wrapping_add(row)));
+            let flat = ColumnView::new(context, DataType::Int64, out.finish(), None)?;
             flat.header().bounds.set(self.header().bounds.get());
             return Ok(flat);
         }
@@ -682,28 +681,27 @@ impl ColumnView {
         let validity = match values.validity() {
             None => None,
             Some(valid) => {
-                let mut bits = context.small_buffer(BitSlice::<u8>::words_for(rows))?;
-                let out = bits.as_mut_slice::<u8>();
-                out.fill(0);
+                let mut bits = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
+                bits.fill(0);
                 for row in 0..self.row_count {
                     let i = index(row);
                     check!(i < values.len);
                     // SAFETY: `i` is one of the values, checked just above.
                     let valid = unsafe { valid.is_valid_unchecked(i) };
-                    BitSlice::of_mut(&mut *out).set_if(row as usize, valid);
+                    BitSlice::of_mut(bits.written_mut()).set_if(row as usize, valid);
                 }
-                Some(bits)
+                Some(bits.finish())
             }
         };
         // A string is a word too: the words are gathered, and keep their
         // bytes, so no string is copied.
         let words = values.slice_of::<i64>();
-        let mut out = context.values_buffer(rows * 8)?;
-        let gathered = at_mut!(out.as_mut_slice::<i64>(), ..rows);
+        let mut out = context.values::<i64>(rows)?;
         match form {
-            Form::Dictionary(indices) => gather(gathered, words, at!(indices, ..rows)),
-            Form::Flat | Form::Constant | Form::Sequence(_) => gathered.fill(*at!(words, 0)),
+            Form::Dictionary(indices) => out.extend_gathered(words, at!(indices, ..rows)),
+            Form::Flat | Form::Constant | Form::Sequence(_) => out.fill(*at!(words, 0)),
         }
+        let out = out.finish();
         if let Some(bytes) = &values.header.bytes {
             // SAFETY: each word is one of the view's, valid when it was made.
             return unsafe { ColumnView::strings_unchecked(context, out, bytes.clone(), validity) };
@@ -951,28 +949,25 @@ pub(crate) fn string_buffers<'s>(
     if u32::try_from(total).is_err() {
         return Err(AllocError);
     }
-    let mut bytes = context.bytes_buffer(total)?;
+    let mut bytes = context.bytes::<u8>(total)?;
     let mut words = if count > BATCH_ROWS_MAX as usize {
-        context.bytes_buffer(count * 8)?
+        context.bytes::<u64>(count)?
     } else {
-        context.values_buffer(count * 8)?
+        context.values::<u64>(count)?
     };
-    let out = bytes.as_mut_slice::<u8>();
-    at_mut!(out, ..4).fill(0);
-    let mut at = 4;
-    for (i, word) in words.as_mut_slice::<u64>().iter_mut().enumerate() {
+    bytes.extend_from_slice(&[0; 4]);
+    for i in 0..count {
         let value = string(i);
-        *word = 0;
-        if !value.is_empty() {
-            #[expect(clippy::cast_possible_truncation, reason = "below `total`")]
-            let len = value.len() as u32;
-            at_mut!(out, at..at + 4).copy_from_slice(&len.to_le_bytes());
-            at_mut!(out, at + 4..at + 4 + value.len()).copy_from_slice(value);
-            *word = at as u64;
-            at += 4 + value.len();
+        if value.is_empty() {
+            words.push(0);
+            continue;
         }
+        words.push(bytes.written().len() as u64);
+        #[expect(clippy::cast_possible_truncation, reason = "below `total`")]
+        bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(value);
     }
-    Ok(Built(words, bytes))
+    Ok(Built(words.finish(), bytes.finish()))
 }
 
 /// The string at `word` of `bytes`, unchecked.
