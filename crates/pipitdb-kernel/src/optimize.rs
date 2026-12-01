@@ -11,7 +11,7 @@ use crate::env::Env;
 use crate::estimate::Estimate;
 use crate::expression::Exprs;
 use crate::expression::{Expr, ExprOp, ExprStep};
-use crate::join_planner::plan_regions;
+use crate::join_planner::plan_blocks;
 use crate::plan::{Children, ColumnId, Given, LogicalPlan, PLAN_NODES_MAX, PlanNode, PlanNodeId};
 use crate::plan::{DynOp, FilterOp};
 
@@ -20,12 +20,16 @@ pub fn optimize(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError>
     prune_columns(env, plan)?;
     answer_from_summaries(env, plan)?;
     place_filters(env, plan)?;
+    // Each block of joins and filters, with each condition at its lowest
+    // point, so relations' estimates count their filters.
+    plan_blocks(env, plan, None)?;
+    prune_columns(env, plan)?;
     push_down_conditions(env, plan)?;
     // Runs after pushdown, which can make scans skip rows, and before
     // forms, which depend on what is chosen here. Joins planned in a new
     // order choose again, and keep only the columns needed.
     let estimates = choose_by_estimates(env, plan)?;
-    if plan_regions(env, plan, &estimates)? {
+    if plan_blocks(env, plan, Some(&estimates))? {
         prune_columns(env, plan)?;
         choose_by_estimates(env, plan)?;
     }

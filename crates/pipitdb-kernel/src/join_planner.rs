@@ -7,15 +7,15 @@ mod graph;
 mod greedy;
 #[cfg(test)]
 mod harness;
-mod region;
 #[cfg(test)]
 mod report;
+mod soup;
 mod tree;
 mod windows;
 
 pub use estimate::Estimator;
 pub use graph::{EquivalenceSet, JoinEdge, QueryGraph, Relation, RelationSet};
-pub(crate) use region::plan_regions;
+pub(crate) use soup::plan_blocks;
 pub use tree::{JoinNode, JoinTree};
 
 use crate::containers::Array;

@@ -7,9 +7,8 @@ work budget bounds all of it, so planning always ends with a valid plan.
 
 ## Stages
 
-1. **Region.** The optimizer finds each maximal tree of joins in the plan.
-   Its leaves, scans or subtrees the planner can't look into, are the
-   *relations*.
+1. **Block.** The optimizer lifts each block out of the plan as a soup
+   (see The soup): its *relations* and its conditions.
 2. **Graph.** Each relation has its estimated rows. Each join condition is
    an *edge* between the relations its condition reads. A non-inner join's
    edge also includes on its left the relations it must wait for, its
@@ -39,7 +38,7 @@ work budget bounds all of it, so planning always ends with a valid plan.
 9. **Windows.** If they prove to pay (see Open questions): bottom up, take
    up to 8 subtrees of the greedy plan under each join, and replace the
    joins between them with the cheapest valid tree of those subtrees.
-10. **Rebuild.** The optimizer replaces the region with the planned tree,
+10. **Rebuild.** The optimizer builds the block in the planned order,
     choosing each join's build side.
 
 ## Integration with the optimizer
@@ -53,11 +52,9 @@ before forms are chosen.
   makes it an inner join (Galindo-Legaria and Rosenthal 1997). It will
   also move an ON condition on one side into that side where the join
   kind allows it.
-- **Region boundaries.** Any op other than a join ends a region: an
-  aggregate, a limit, a sort, a projection that computes a join key. A
-  filter on columns of both sides of a join can't move below it, so for
-  now it ends the region too. So, for now, does a join that isn't inner,
-  or has a condition that isn't an equality of two columns.
+- **Block boundaries.** Any op other than an inner join, a cross join or
+  a filter ends a block: an aggregate, an outer join, a limit, a sort, a
+  projection.
 - **Relation rows** come from the row estimate of the relation's subtree.
 - **Domains** come from what the estimate knows of the join columns. A
   column known to be unique in its relation, such as an id, has a domain
@@ -66,9 +63,6 @@ before forms are chosen.
 - **Executable joins.** The join operator can run any join the planner
   makes, so the optimizer passes no constraint on stage 4. The hook stays
   for an operator that can't.
-- **Rebuild.** The planned tree takes the place of the region's joins,
-  each join taking the equalities whose two relations it brings together,
-  and pruning then orders the plan's nodes inputs first again.
 - **Build side.** Each join chooses its own after planning: a side whose
   key is an id, which is never hashed; otherwise the side whose hash table
   is smaller, its estimated rows times a word for each column it outputs
@@ -76,6 +70,24 @@ before forms are chosen.
   Building on a unique key regardless of size can hash a big side to probe
   a small one, and building costs several times what probing does. DuckDB
   and DataFusion also choose by estimated bytes.
+
+## The soup
+
+A block is a maximal tree of inner joins, cross joins and filters. Its
+leaves, scans or subtrees it can't see through, are its relations. Every
+conjunct of its filters and its joins' conditions is a condition, with the
+relations it reads as a bitmask; one reading a column of no relation, or
+none, reads them all. An `OR` whose every branch requires the same equality
+of two columns adds that equality as a condition of its own.
+
+The optimizer builds each block twice from its soup. First in the order
+written, so each relation's estimate counts the conditions on it alone;
+then in the order planned. Either way each condition goes to the lowest
+point that has every relation it reads: a filter on one relation, or the
+condition of the join that brings its relations together. An equality of
+two relations' columns is an edge of the graph and a key of that join.
+So where a query writes a condition doesn't matter: a cross join with an
+equality in the `WHERE` above is planned as a join on it.
 
 ## Estimation
 
