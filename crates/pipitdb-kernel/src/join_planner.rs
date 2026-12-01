@@ -1,55 +1,458 @@
-//! The join planner: it chooses the order a join region's relations are
-//! joined in. `docs/join-planner.md` describes its stages.
+//! The join planner: a memo of each region of inner joins and the filters
+//! above them. `docs/join-planner.md` describes it.
 
-mod estimate;
-mod exact;
-mod graph;
-mod greedy;
-#[cfg(test)]
-mod harness;
-mod region;
-#[cfg(test)]
-mod report;
-mod tree;
-mod windows;
-
-pub use estimate::Estimator;
-pub use graph::{EquivalenceSet, JoinEdge, QueryGraph, Relation, RelationSet};
-pub(crate) use region::plan_regions;
-pub use tree::{JoinNode, JoinTree};
-
-use crate::containers::Array;
+use crate::allocator::AllocError;
+use crate::containers::{Array, SMALL_VEC_MAX, SmallVec};
 use crate::env::Env;
-use crate::error::Error;
-
-/// The most work greedy ordering and windows do, in edges read. The slowest
-/// plan, of 1,000 relations, takes about 1 s; a soft target.
-const WORK_MAX: usize = 1 << 27;
+use crate::estimate::Estimate;
+use crate::expression::{Expr, ExprOp, ExprStep, Exprs, columns_of, conjuncts};
+use crate::join::{JoinKind, JoinOp, equality};
+use crate::plan::{Children, ColumnId, DynOp, FilterOp, LogicalPlan, PLAN_NODES_MAX};
+use crate::plan::{PlanNode, PlanNodeId};
+use crate::scannable::Key;
 
 /// What a join's hash table costs for each row of its smaller side, where
 /// each row the join makes costs 1. Building a row costs 8 to 15 times what
 /// probing one does on x86-64 and Apple CPUs alike, as
-/// `crates/pipitdb-bench/build_cost.py` measures; plans of TPC-H and TPC-DS are the
-/// same for any value from 1 to 64.
-pub const BUILD_COST: f64 = 10.0;
+/// `crates/pipitdb-bench/build_cost.py` measures.
+const BUILD_COST: f64 = 10.0;
 
-/// Plans the joins of `graph`: exactly if exact search can afford it, or
-/// else greedily, improved by windows. `None` keeps the plan as written: for
-/// one or two relations, which have one plan, or if greedy ordering is
-/// stuck, which hyperedges can cause.
-pub fn plan(env: &Env, graph: &QueryGraph) -> Result<Option<JoinTree>, Error> {
-    if graph.relations.len() <= 2 {
-        return Ok(None);
+/// The most relations a region has for the memo to plan it: it holds a
+/// group for each subset of them. A bigger one keeps the plan as written.
+const RELATIONS_MAX: usize = 14;
+
+/// The most splits of groups the memo costs: once spent, the region keeps
+/// the plan as written.
+const SPLITS_MAX: u64 = 1 << 23;
+
+/// The share of rows a conjunct that isn't an equality of two relations'
+/// columns keeps, as a filter's `keep_some` has it.
+const KEPT: f64 = 0.5;
+
+/// No relation, equivalence set or node.
+const NONE: u32 = u32::MAX;
+
+/// A conjunct of a region's joins and filters.
+#[derive(Clone, Copy)]
+struct Conjunct {
+    /// Its expression.
+    expr: Expr,
+    /// The relations it reads, a bit each.
+    relations: u32,
+    /// For an equality of two relations' columns, the set of columns it
+    /// makes equal; else `NONE`.
+    set: u32,
+}
+
+/// Plans each region of inner joins in `plan`, with the filters above them,
+/// given each node's estimate. Returns whether any changed, which leaves the
+/// plan to order, place filters in and prune again.
+pub(crate) fn plan_regions(
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+    estimates: &[Estimate],
+) -> Result<bool, AllocError> {
+    let count = plan.nodes.len();
+    let mut parents = Array::from_fn(env, count, |_| NONE)?;
+    for (id, node) in (0..).zip(plan.nodes.iter()) {
+        for &child in node.children.iter() {
+            *at_mut!(parents, child as usize) = id;
+        }
     }
-    let mut stamps = Array::zeroed(env, Estimator::stamps(graph.equivalences.len()))?;
-    let mut estimator = Estimator::new(graph, &mut stamps);
-    if let Some(tree) = exact::plan(env, graph, &mut estimator)? {
-        return Ok(Some(tree));
+    let mut changed = false;
+    for id in 0..count {
+        #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
+        let id = id as PlanNodeId;
+        let parent = *at!(parents, id as usize);
+        if in_region(plan, id) && (parent == NONE || !in_region(plan, parent)) {
+            changed |= plan_region(env, plan, estimates, id, parent)?;
+        }
     }
-    let mut work = WORK_MAX;
-    let Some(mut tree) = greedy::plan(env, graph, &mut estimator, &mut work)? else {
-        return Ok(None);
+    Ok(changed)
+}
+
+/// Whether node `id` is of a region: an inner join, or a filter of one.
+fn in_region(plan: &LogicalPlan<'_>, mut id: PlanNodeId) -> bool {
+    loop {
+        let node = at!(plan.nodes, id as usize);
+        if let Some(join) = node.op.as_join() {
+            return join.kind() == JoinKind::Inner;
+        }
+        if node.op.as_filter().is_none() {
+            return false;
+        }
+        id = *at!(node.children, 0);
+    }
+}
+
+/// Plans the region whose root is `root`, read by `parent`, and rebuilds it
+/// as the cheapest plan its memo holds. Returns whether it did.
+fn plan_region(
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+    estimates: &[Estimate],
+    root: PlanNodeId,
+    parent: PlanNodeId,
+) -> Result<bool, AllocError> {
+    let (mut joins, mut filters) = (SmallVec::new(env, PLAN_NODES_MAX)?, 0);
+    let mut leaves = SmallVec::new(env, PLAN_NODES_MAX)?;
+    let mut pending = SmallVec::new(env, PLAN_NODES_MAX)?;
+    pending.push(root)?;
+    while let Some(id) = pending.pop() {
+        let node = at!(plan.nodes, id as usize);
+        if node.op.as_join().is_some() {
+            joins.push(id)?;
+        } else {
+            filters += 1;
+        }
+        for &child in node.children.iter() {
+            if in_region(plan, child) { pending.push(child)? } else { leaves.push(child)? }
+        }
+    }
+    if leaves.len() < 2 || leaves.len() > RELATIONS_MAX {
+        return Ok(false);
+    }
+    let mut relation_of = Array::from_fn(env, plan.columns.len(), |_| NONE)?;
+    for &id in joins.iter() {
+        let node = at!(plan.nodes, id as usize);
+        let Some(join) = node.op.as_join() else { failed!() };
+        for (side, &child) in node.children.iter().enumerate() {
+            let Some(relation) = leaves.iter().position(|&leaf| leaf == child) else { continue };
+            #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX`")]
+            let relation = relation as u32;
+            for &column in join.all_columns(side) {
+                *at_mut!(relation_of, column as usize) = relation;
+            }
+        }
+    }
+    let soup = soup(env, plan, root, joins.len() + filters)?;
+    let Some(memo) = Memo::new(env, &plan.exprs, estimates, &leaves, &relation_of, &soup)? else {
+        return Ok(false);
     };
-    windows::improve(env, graph, &mut estimator, &mut tree, &mut work)?;
-    Ok(Some(tree))
+    let Some(best) = memo.explore(env)? else { return Ok(false) };
+    let mut slots = joins.iter().copied();
+    let mut build = Build { plan, leaves: &leaves, relation_of: &relation_of, memo: &memo };
+    let mut top = build.build(env, &best, &mut slots, (1 << leaves.len()) - 1)?;
+    // Conjuncts of one relation, or none, go in a filter above, for placing
+    // filters to move down.
+    let rest = |c: &&Conjunct| c.relations.count_ones() <= 1;
+    let left = memo.conjuncts.iter().filter(rest).count();
+    if left > 0 {
+        let mut conjuncts = SmallVec::fixed(env, left)?;
+        conjuncts.extend_within(memo.conjuncts.iter().filter(rest).map(|c| c.expr));
+        let op = DynOp::new(env, FilterOp { conjuncts })?;
+        #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
+        let id = plan.nodes.len() as PlanNodeId;
+        plan.nodes.push(PlanNode { op, children: Children::from_slice(&[top])? })?;
+        top = id;
+    }
+    match parent {
+        NONE => plan.root = top,
+        parent => {
+            let children = &mut at_mut!(plan.nodes, parent as usize).children;
+            for child in children.iter_mut().filter(|child| **child == root) {
+                *child = top;
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The soup of the region at `root`, of `nodes` nodes: each conjunct of its
+/// joins and filters, and each equality every branch of an `OR` requires.
+fn soup(
+    env: &Env,
+    plan: &LogicalPlan<'_>,
+    root: PlanNodeId,
+    nodes: usize,
+) -> Result<SmallVec<Expr>, AllocError> {
+    let mut soup = SmallVec::new(env, SMALL_VEC_MAX)?;
+    let mut pending = SmallVec::new(env, PLAN_NODES_MAX)?;
+    pending.push(root)?;
+    for _ in 0..nodes {
+        let Some(id) = pending.pop() else { failed!() };
+        let node = at!(plan.nodes, id as usize);
+        for &child in node.children.iter().filter(|&&child| in_region(plan, child)) {
+            pending.push(child)?;
+        }
+        let filter = node.op.as_filter().map(|filter| &filter.conjuncts[..]);
+        let exprs = node.op.as_join().map(JoinOp::conjuncts).or(filter).unwrap_or(&[]);
+        for &expr in exprs {
+            soup.push(expr)?;
+            let nodes = plan.exprs.nodes(expr);
+            let mut first = expr.root;
+            while at!(nodes, first as usize).op == ExprOp::Or {
+                first = at!(nodes, first as usize).a;
+            }
+            let mut full = false;
+            conjuncts(nodes, first, &mut |part| {
+                let pair = equality(at!(nodes, ..=part as usize));
+                if first != expr.root && pair.is_some_and(|pair| implied(nodes, expr.root, pair)) {
+                    full |= soup.push(Expr { root: part, ..expr }).is_err();
+                }
+            });
+            if full {
+                return Err(AllocError);
+            }
+        }
+    }
+    Ok(soup)
+}
+
+/// Whether every branch of the `OR`s at `node` of `nodes` requires the
+/// columns `pair` equal.
+fn implied(nodes: &[ExprStep], node: u32, pair: [ColumnId; 2]) -> bool {
+    let step = at!(nodes, node as usize);
+    if step.op == ExprOp::Or {
+        return implied(nodes, step.a, pair) && implied(nodes, step.b, pair);
+    }
+    let mut found = false;
+    conjuncts(nodes, node, &mut |part| {
+        let columns = equality(at!(nodes, ..=part as usize));
+        found |= columns.is_some_and(|[a, b]| [a, b] == pair || [b, a] == pair);
+    });
+    found
+}
+
+/// The groups of a region: one for each subset of its relations, a bit
+/// each, standing for every way of joining them.
+struct Memo {
+    /// The region's conjuncts.
+    conjuncts: SmallVec<Conjunct>,
+    /// Each equivalence set's domain: the fewest values its columns take.
+    domains: SmallVec<f64>,
+    /// Each relation's most rows.
+    max_rows: SmallVec<f64>,
+    /// Each group's rows, counting every conjunct applied in it.
+    rows: Array<f64>,
+}
+
+impl Memo {
+    /// The memo of `leaves`, whose columns' relations are `relation_of`,
+    /// and of conjuncts `soup`. `None` if a conjunct reads a column of no
+    /// relation.
+    fn new(
+        env: &Env,
+        exprs: &Exprs,
+        estimates: &[Estimate],
+        leaves: &[PlanNodeId],
+        relation_of: &[u32],
+        soup: &[Expr],
+    ) -> Result<Option<Memo>, AllocError> {
+        let mut set_of = Array::from_fn(env, relation_of.len(), |_| NONE)?;
+        let mut conjuncts = SmallVec::fixed(env, soup.len())?;
+        let mut domains = SmallVec::new(env, SMALL_VEC_MAX)?;
+        for &expr in soup {
+            let nodes = exprs.nodes(expr);
+            let mut relations = 0_u32;
+            columns_of(nodes, expr.root, &mut |column| {
+                let relation = *at!(relation_of, column as usize);
+                relations |= if relation == NONE { 1 << 31 } else { 1 << relation };
+            });
+            if relations >> 31 != 0 {
+                return Ok(None);
+            }
+            let mut set = NONE;
+            if let Some(columns) = equality(nodes).filter(|_| relations.count_ones() == 2) {
+                set = merge(&mut set_of, &mut domains, columns)?;
+                for column in columns {
+                    let relation = *at!(relation_of, column as usize);
+                    let estimate = at!(estimates, *at!(leaves, relation as usize) as usize);
+                    let rows = estimate.rows;
+                    // As many values as within its bounds, or its rows.
+                    let bound = match estimate.span(column) {
+                        Some(span) => span.min(rows.max),
+                        None if estimate.key(column) >= Key::Unique => rows.max,
+                        None => rows.estimated,
+                    };
+                    #[expect(clippy::cast_precision_loss, reason = "an estimate")]
+                    let bound = bound.max(1) as f64;
+                    let domain = at_mut!(domains, set as usize);
+                    *domain = domain.min(bound);
+                }
+            }
+            conjuncts.push(Conjunct { expr, relations, set })?;
+        }
+        // Merging may have moved a conjunct's columns to another set.
+        for conjunct in conjuncts.iter_mut().filter(|c| c.set != NONE) {
+            let Some([column, _]) = equality(exprs.nodes(conjunct.expr)) else { failed!() };
+            conjunct.set = *at!(set_of, column as usize);
+        }
+        #[expect(clippy::cast_precision_loss, reason = "an estimate")]
+        let max_rows = SmallVec::fixed_from(
+            env,
+            leaves.iter().map(|&leaf| at!(estimates, leaf as usize).rows.max.max(1) as f64),
+        )?;
+        let rows = Array::zeroed(env, 1 << leaves.len())?;
+        let mut memo = Memo { conjuncts, domains, max_rows, rows };
+        let mut stamps = Array::from_fn(env, memo.domains.len(), |_| 0_u32)?;
+        for group in 1..memo.rows.len() {
+            #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX` bits")]
+            let group = group as u32;
+            let leaf = *at!(leaves, group.trailing_zeros() as usize);
+            #[expect(clippy::cast_precision_loss, reason = "an estimate")]
+            let rows = match group & (group - 1) {
+                0 => at!(estimates, leaf as usize).rows.estimated.max(1) as f64,
+                rest => memo.joined(&mut stamps, group & !rest, rest),
+            };
+            *at_mut!(memo.rows, group as usize) = rows;
+        }
+        Ok(Some(memo))
+    }
+
+    /// The rows of group `one`, a single relation, joined to group `rest`,
+    /// by the conjuncts that read both. Each equivalence set divides by its
+    /// domain once. Sets joining `one` to one relation of `rest` divide by
+    /// no more than the fewer rows of the two can have, as a composite key.
+    fn joined(&self, stamps: &mut [u32], one: u32, rest: u32) -> f64 {
+        let group = one | rest;
+        let mut rows = at!(self.rows, one as usize) * at!(self.rows, rest as usize);
+        let (mut product, mut largest, mut sets, mut other) = (1.0, 0.0_f64, 0, 0);
+        for c in self.conjuncts.iter() {
+            if c.relations & !group != 0 || c.relations & one == 0 || c.relations & rest == 0 {
+                continue;
+            }
+            if c.set == NONE {
+                rows *= KEPT;
+                continue;
+            }
+            other |= c.relations & rest;
+            if core::mem::replace(at_mut!(stamps, c.set as usize), group) != group {
+                let domain = *at!(self.domains, c.set as usize);
+                (product, largest, sets) = (product * domain, largest.max(domain), sets + 1);
+            }
+        }
+        let mut cap = *at!(self.max_rows, one.trailing_zeros() as usize);
+        if other.is_power_of_two() {
+            cap = cap.min(*at!(self.max_rows, other.trailing_zeros() as usize));
+        }
+        if sets > 1 && cap <= largest * 8.0 {
+            product = cap;
+        }
+        (rows / product).max(1.0)
+    }
+
+    /// Explores every way of joining each group, cross joins included, as
+    /// commuting and associating joins reaches, and returns each group's
+    /// cheapest split: the relations of its first side. `None` once the
+    /// budget is spent.
+    fn explore(&self, env: &Env) -> Result<Option<Array<u32>>, AllocError> {
+        let groups = self.rows.len();
+        let mut cost = Array::from_fn(env, groups, |_| 0.0_f64)?;
+        let mut best = Array::from_fn(env, groups, |_| 0_u32)?;
+        let rows = |group: u32| *at!(self.rows, group as usize);
+        let mut splits = 0;
+        for group in 1..groups {
+            #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX` bits")]
+            let group = group as u32;
+            let low = group.isolate_lowest_one();
+            if group == low {
+                continue;
+            }
+            let mut cheapest = (f64::INFINITY, 0);
+            // Each split once: its first side has the lowest relation.
+            let mut left = (group - 1) & group;
+            while left != 0 {
+                if left & low != 0 {
+                    let right = group & !left;
+                    let sides = at!(cost, left as usize) + at!(cost, right as usize);
+                    let total = sides + rows(group) + BUILD_COST * rows(left).min(rows(right));
+                    if total < cheapest.0 {
+                        cheapest = (total, left);
+                    }
+                    splits += 1;
+                }
+                left = (left - 1) & group;
+            }
+            if splits > SPLITS_MAX {
+                return Ok(None);
+            }
+            (*at_mut!(cost, group as usize), *at_mut!(best, group as usize)) = cheapest;
+        }
+        Ok(Some(best))
+    }
+}
+
+/// Merges the equivalence sets of `columns`, by `set_of`, adding one with
+/// no domain yet if neither has one. Returns the set.
+fn merge(
+    set_of: &mut [u32],
+    domains: &mut SmallVec<f64>,
+    columns: [ColumnId; 2],
+) -> Result<u32, AllocError> {
+    let [a, b] = columns.map(|column| *at!(set_of, column as usize));
+    let set = match (a, b) {
+        (NONE, NONE) => {
+            #[expect(clippy::cast_possible_truncation, reason = "at most a region's conjuncts")]
+            let set = domains.len() as u32;
+            domains.push(f64::INFINITY)?;
+            set
+        }
+        (NONE, set) | (set, NONE) => set,
+        (a, b) => {
+            for set in set_of.iter_mut().filter(|set| **set == b) {
+                *set = a;
+            }
+            let domain = *at!(domains, b as usize);
+            let merged = at_mut!(domains, a as usize);
+            *merged = merged.min(domain);
+            a
+        }
+    };
+    for column in columns {
+        *at_mut!(set_of, column as usize) = set;
+    }
+    Ok(set)
+}
+
+/// Extracts a memo's cheapest plan into the nodes of its region's joins.
+struct Build<'b, 'p, 'c> {
+    plan: &'p mut LogicalPlan<'c>,
+    leaves: &'b [PlanNodeId],
+    relation_of: &'b [u32],
+    memo: &'b Memo,
+}
+
+impl Build<'_, '_, '_> {
+    /// Builds `group` split as `best` has it, in the next of `slots`, and
+    /// returns its node. Each join takes the conjuncts that read both its
+    /// sides and nothing else.
+    fn build(
+        &mut self,
+        env: &Env,
+        best: &[u32],
+        slots: &mut dyn Iterator<Item = PlanNodeId>,
+        group: u32,
+    ) -> Result<PlanNodeId, AllocError> {
+        if group.is_power_of_two() {
+            return Ok(*at!(self.leaves, group.trailing_zeros() as usize));
+        }
+        let left = *at!(best, group as usize);
+        let right = group & !left;
+        let sides = [self.build(env, best, slots, left)?, self.build(env, best, slots, right)?];
+        let applied = |c: &&Conjunct| {
+            c.relations & !group == 0 && c.relations & left != 0 && c.relations & right != 0
+        };
+        let conjuncts = self.memo.conjuncts.iter().filter(applied);
+        let mut exprs = SmallVec::fixed(env, conjuncts.clone().count())?;
+        exprs.extend_within(conjuncts.map(|c| c.expr));
+        let columns = [self.columns(env, left)?, self.columns(env, right)?];
+        let op = JoinOp::new(env, JoinKind::Inner, exprs, columns)?;
+        let Some(slot) = slots.next() else { failed!() };
+        let node = at_mut!(self.plan.nodes, slot as usize);
+        node.op = DynOp::new(env, op)?;
+        node.children = Children::from_slice(&sides)?;
+        Ok(slot)
+    }
+
+    /// The columns of the relations of `group`.
+    fn columns(&self, env: &Env, group: u32) -> Result<SmallVec<ColumnId>, AllocError> {
+        let of = |&relation: &u32| relation != NONE && group >> relation & 1 != 0;
+        let count = self.relation_of.iter().filter(|r| of(r)).count();
+        let mut columns = SmallVec::fixed(env, count)?;
+        let all = 0..self.relation_of.len();
+        #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
+        columns.extend_within(all.filter(|&c| of(at!(self.relation_of, c))).map(|c| c as ColumnId));
+        Ok(columns)
+    }
 }
