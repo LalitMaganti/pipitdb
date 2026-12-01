@@ -8,21 +8,19 @@ use crate::query::{Builder, Column, Expr, Relation};
 
 /// Rows being extended, by computed columns added one at a time.
 pub struct Extension {
-    /// The rows extended.
-    relation: Relation,
     /// The columns, each with what computes it.
     items: SmallVec<ComputeItem>,
 }
 
 /// Computes columns.
 pub trait Compute {
-    /// The rows of `relation`, to be extended by up to `len` columns, which
-    /// [`Compute::compute`] adds.
+    /// Up to `len` columns to extend rows by, which [`Compute::compute`]
+    /// adds.
     ///
     /// # Errors
     ///
     /// [`Error::OutOfMemory`] if `env` has too little left.
-    fn extend(&mut self, relation: Relation, len: usize) -> Result<Extension, Error>;
+    fn extend(&mut self, len: usize) -> Result<Extension, Error>;
 
     /// A column of `extension`, of `expr`, computed for each row.
     ///
@@ -31,17 +29,17 @@ pub trait Compute {
     /// [`Error::OutOfMemory`] if `env` has too little left.
     fn compute(&mut self, extension: &mut Extension, expr: Expr) -> Result<Column, Error>;
 
-    /// The rows of `extension`, with its columns.
+    /// The rows of `relation`, with the columns of `extension`.
     ///
     /// # Errors
     ///
     /// [`Error::OutOfMemory`] if `env` has too little left.
-    fn extended(&mut self, extension: Extension) -> Result<Relation, Error>;
+    fn extended(&mut self, relation: Relation, extension: Extension) -> Result<Relation, Error>;
 }
 
 impl Compute for Builder<'_> {
-    fn extend(&mut self, relation: Relation, len: usize) -> Result<Extension, Error> {
-        Ok(Extension { relation, items: SmallVec::fixed(self.env, len)? })
+    fn extend(&mut self, len: usize) -> Result<Extension, Error> {
+        Ok(Extension { items: SmallVec::fixed(self.env, len)? })
     }
 
     fn compute(&mut self, extension: &mut Extension, expr: Expr) -> Result<Column, Error> {
@@ -53,8 +51,8 @@ impl Compute for Builder<'_> {
         Ok(column)
     }
 
-    fn extended(&mut self, extension: Extension) -> Result<Relation, Error> {
-        let Extension { relation, items } = extension;
+    fn extended(&mut self, relation: Relation, extension: Extension) -> Result<Relation, Error> {
+        let Extension { items } = extension;
         if items.is_empty() {
             return Ok(relation);
         }

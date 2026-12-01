@@ -234,6 +234,7 @@ enum Keyword {
     Null,
     True,
     False,
+    Exists,
     End,
 }
 
@@ -425,6 +426,11 @@ impl Parser<'_> {
     fn in_list(&mut self, operand: Node) -> Result<Node, Error> {
         self.advance()?;
         self.expect(TokenKind::LeftParen)?;
+        if self.at_word("from") {
+            let query = self.query()?;
+            self.expect(TokenKind::RightParen)?;
+            return Ok(self.operation(Tag::Binary, Operator::In, &[operand, query]));
+        }
         let list = self.items(Tag::List, TokenKind::Comma, &mut |parser, _| {
             let negative = parser.current().kind == TokenKind::Minus;
             if negative {
@@ -605,6 +611,12 @@ impl Parser<'_> {
             }
             TokenKind::Quoted => Step::Operand(self.qualified(token)?),
             TokenKind::Minus => Step::Push(Pending::Unary(Operator::Negate), NEGATE),
+            // `(FROM ...)`: a query, whose one value is the operand's.
+            TokenKind::LeftParen if self.at_word("from") => {
+                let query = self.query()?;
+                self.expect(TokenKind::RightParen)?;
+                Step::Operand(query)
+            }
             TokenKind::LeftParen => Step::Push(Pending::Parenthesis, 0),
             TokenKind::Identifier => match self.keyword(token) {
                 // `IS` and `IN` are only keywords after an operand.
@@ -628,6 +640,8 @@ impl Parser<'_> {
                     Step::Operand(Node::leaf(Tag::Word, token.span))
                 }
                 Keyword::Not => Step::Push(Pending::Unary(Operator::Not), NOT),
+                // Of a query, `(FROM ...)`, which compiling checks.
+                Keyword::Exists => Step::Push(Pending::Unary(Operator::Exists), NEGATE),
                 // Over all that follows, as in `count(DISTINCT a)`.
                 Keyword::Distinct => Step::Push(Pending::Unary(Operator::Distinct), 0),
                 Keyword::Case => Step::Push(Pending::Case, 0),
@@ -684,6 +698,7 @@ impl Parser<'_> {
             (4, b'e') => (Keyword::Else, const { packed(b"else") }),
             (4, _) => (Keyword::Like, const { packed(b"like") }),
             (5, _) => (Keyword::False, const { packed(b"false") }),
+            (6, _) => (Keyword::Exists, const { packed(b"exists") }),
             (7, _) => (Keyword::Between, const { packed(b"between") }),
             (8, _) => (Keyword::Distinct, const { packed(b"distinct") }),
             _ => return Keyword::None,

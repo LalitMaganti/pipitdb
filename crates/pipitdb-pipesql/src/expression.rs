@@ -11,10 +11,11 @@ use crate::compile::Compiler;
 use crate::error::{Error, ErrorCode, Unsupported};
 use crate::parser::NESTING_MAX;
 use crate::stages::aggregate;
+use crate::subquery::{self, is_in_subquery};
 
 /// Compiles the expression `node` against the columns in scope.
 pub fn compile_expr(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Expr, Error> {
-    compile(compiler, node, 0)?;
+    compile(compiler, node, compiler.expr_depth)?;
     finish_expr(compiler, node)
 }
 
@@ -93,6 +94,13 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
         Tag::Name | Tag::Qualified => {
             let column = compiler.find_column(node)?.column;
             compiler.builder.column_value(column)?
+        }
+        Tag::Query => return subquery::value(compiler, node, depth, subquery::add_scalar),
+        Tag::Unary if node.operator() == Operator::Exists => {
+            return subquery::value(compiler, node, depth, subquery::add_exists);
+        }
+        Tag::Binary if is_in_subquery(compiler, node) => {
+            return subquery::value(compiler, node, depth, subquery::add_in);
         }
         // As in SQLite, -x is x * -1: an integer overflows only at its
         // smallest.

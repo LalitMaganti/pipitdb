@@ -176,9 +176,10 @@ impl Generator<'_, '_> {
     /// A value of `ty`: a column, a literal, `NULL`, or nested at most
     /// `depth` deep, a `CASE` or, for numbers, `+`, `-` or `*` of two values.
     fn value(&mut self, ty: Ty, depth: usize) -> E {
-        match (ty, self.choices.below(if depth == 0 { 5 } else { 8 })) {
+        match (ty, self.choices.below(if depth == 0 { 5 } else { 9 })) {
             (_, 0 | 1) if let Some(column) = self.column(ty) => column,
             (_, 4) => null(ty),
+            (_, 8) => self.scalar(ty),
             (Ty::Int | Ty::Double, 6) => {
                 let (a, b) = (self.value(ty, depth - 1), self.value(ty, depth - 1));
                 let op = *self.choices.pick(&["+", "-", "*"]);
@@ -232,6 +233,48 @@ impl Generator<'_, '_> {
             sql.push(argument.duck);
         }
         e(format!("{function}({})", pipe.join(", ")), format!("{duck}({})", sql.join(", ")))
+    }
+
+    /// The rows of `t` a condition keeps, as each dialect's query, for a
+    /// subquery: of `t`'s own columns, so it names none of the query it's
+    /// in.
+    fn rows_of_t(&mut self) -> (String, String) {
+        let scope = COLUMNS.iter().map(|&(name, ty)| (name.to_string(), ty)).collect();
+        let mut inner = Generator { choices: &mut *self.choices, scope, named: 0 };
+        let condition = inner.condition(0);
+        (
+            format!("FROM t |> WHERE {}", condition.pipe),
+            format!("SELECT * FROM t WHERE {}", condition.duck),
+        )
+    }
+
+    /// A column of `t` of `ty`.
+    fn column_of_t(&mut self, ty: Ty) -> &'static str {
+        let of: Vec<&str> =
+            COLUMNS.iter().filter(|&&(_, t)| t == ty).map(|&(name, _)| name).collect();
+        self.choices.pick(&of)
+    }
+
+    /// A subquery's value, of `ty`: an aggregate of rows of `t`, so one
+    /// row, or none once a condition on it drops it, which is null.
+    fn scalar(&mut self, ty: Ty) -> E {
+        let (pipe, duck) = self.rows_of_t();
+        let column = self.column_of_t(ty);
+        let call = match (ty, self.choices.below(3)) {
+            (Ty::Int, 0) => "count(*)".to_string(),
+            _ => format!("{}({column})", self.choices.pick(&["min", "max"])),
+        };
+        let (pipe, duck) = (
+            format!("{pipe} |> AGGREGATE {call} AS v"),
+            format!("SELECT {call} AS v FROM ({duck})"),
+        );
+        if self.choices.below(3) == 0 {
+            return e(
+                format!("({pipe} |> WHERE v IS NULL)"),
+                format!("(SELECT v FROM ({duck}) WHERE v IS NULL)"),
+            );
+        }
+        e(format!("({pipe})"), format!("({duck})"))
     }
 
     fn literal(&mut self, ty: Ty) -> E {
