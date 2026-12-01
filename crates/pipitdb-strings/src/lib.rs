@@ -480,6 +480,10 @@ mod tests {
             ("strpos('abc', '')", "1"),
             ("instr('abc', 'z')", "0"),
             ("lower(NULL)", "null"),
+            ("substring('85669x', 1, 5) IN ('85669', '86197')", "1"),
+            ("substring('8566', 1, 5) IN ('85669', '8566_')", "0"),
+            ("substr('8566', 1, 5) IN ('85669', '86197')", "0"),
+            ("substring(NULL, 1, 5) IN ('85669')", "null"),
         ] {
             assert_eq!(value(call), want, "{call}");
         }
