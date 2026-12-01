@@ -48,6 +48,12 @@ pub enum JoinKind {
     /// As `Left` with no condition, but it fails the query if its second
     /// child has more than one row: a subquery used as a value.
     Single,
+    /// Each probe row, once, with its first child's columns and a column of
+    /// whether a row of its second pairs with it, as `x IN (query)` is:
+    /// true if one does; else null if its key is null or a build row's is,
+    /// with any build rows; else false. It outputs none of its second
+    /// child's columns, and its condition is one key, or none.
+    Mark,
 }
 
 /// Outputs the probe side's columns, then the build side's it outputs.
@@ -70,6 +76,8 @@ pub struct JoinOp {
     /// Which child is the build side: the second, unless planning chooses
     /// the first.
     build: u32,
+    /// For a mark join, the column it makes.
+    mark: Option<ColumnId>,
 }
 
 impl JoinOp {
@@ -80,15 +88,22 @@ impl JoinOp {
         conjuncts: Conjuncts,
         columns: [SmallVec<ColumnId>; 2],
     ) -> Result<JoinOp, AllocError> {
-        let all = |columns: &SmallVec<ColumnId>| {
+        // A mark join outputs none of its second child's.
+        let all = |columns: &SmallVec<ColumnId>, output: bool| {
             let mut outputs = Bitmap::new(env, columns.len())?;
-            for i in 0..columns.len() {
+            for i in (0..columns.len()).filter(|_| output) {
                 outputs.set(i);
             }
             Ok::<_, AllocError>(outputs)
         };
-        let outputs = [all(at!(columns, 0))?, all(at!(columns, 1))?];
-        Ok(JoinOp { kind, conjuncts, columns, outputs, dictionaries: 0, build: 1 })
+        let outputs = [all(at!(columns, 0), true)?, all(at!(columns, 1), kind != JoinKind::Mark)?];
+        Ok(JoinOp { kind, conjuncts, columns, outputs, dictionaries: 0, build: 1, mark: None })
+    }
+
+    /// As it is, making `mark`, a mark join's column.
+    pub(crate) fn with_mark(mut self, mark: Option<ColumnId>) -> JoinOp {
+        self.mark = mark;
+        self
     }
 
     pub(crate) fn kind(&self) -> JoinKind {
@@ -227,11 +242,16 @@ impl<'c> Op<'c> for JoinOp {
         for &condition in self.conjuncts.iter() {
             scope.read_expr(condition)?;
         }
-        for (side, columns) in self.columns.iter().enumerate() {
-            for &column in columns.iter() {
+        for (side, (columns, outputs)) in self.columns.iter().zip(&self.outputs).enumerate() {
+            for (i, &column) in columns.iter().enumerate() {
                 scope.read(side, column)?;
-                scope.make(column);
+                if outputs.get(i) {
+                    scope.make(column);
+                }
             }
+        }
+        if let Some(mark) = self.mark {
+            scope.make(mark);
         }
         Ok(())
     }
@@ -289,6 +309,9 @@ impl<'c> Op<'c> for JoinOp {
     /// for a left join's second: the join outputs each row of its first
     /// whatever rows of its second it has.
     fn moves_condition(&self, column: ColumnId) -> Option<u32> {
+        if self.mark == Some(column) {
+            return None;
+        }
         let child = self.child_of(column);
         (self.kind == JoinKind::Inner || child == 0).then_some(child)
     }
@@ -301,8 +324,9 @@ impl<'c> Op<'c> for JoinOp {
     /// its unmatched rows at the end.
     fn choose(&mut self, exprs: &Exprs, inputs: &[Estimate]) {
         let &[first, second] = inputs else { failed!() };
-        // A single join counts its second child's rows as it builds them.
-        if self.kind == JoinKind::Single {
+        // A single join counts its second child's rows as it builds them,
+        // and a mark join only looks for them.
+        if matches!(self.kind, JoinKind::Single | JoinKind::Mark) {
             return;
         }
         let keys = self.side_keys(exprs, inputs);
@@ -342,7 +366,7 @@ impl<'c> Op<'c> for JoinOp {
         _: &Env,
         column: ColumnId,
     ) -> Result<Given, AllocError> {
-        if self.kind != JoinKind::Inner && self.child_of(column) == 1 {
+        if self.kind != JoinKind::Inner && self.child_of(column) == 1 || self.mark == Some(column) {
             return Ok(Given::Stop);
         }
         Ok(Given::Passed(None))
@@ -358,6 +382,9 @@ impl<'c> Op<'c> for JoinOp {
         }
         let outputs = self.build_columns(c.env())?;
         let mut out = self.pairs(c.env(), &out, c.input(build), &outputs)?;
+        if let Some(id) = self.mark {
+            out.push_column(Column { id, data_type: DataType::Int64, nullable: true })?;
+        }
         out.arrangements = Arrangements::NONE;
         out.drop_rows();
         out.scan = None;
@@ -556,6 +583,8 @@ struct Built {
     before: SmallVec<u32>,
     /// With keys, whether any group has more than one build row.
     repeats: bool,
+    /// With keys, whether a build row's key is null.
+    nulls: bool,
     /// With one integer key, unique, of values close enough, how to find
     /// a key's build row by its value, in place of `table`.
     direct: Option<Direct>,
@@ -796,6 +825,7 @@ impl HashBuild {
         let Some(table) = &mut built.table else { failed!() };
         let groups = at_mut!(next_of, ..selection.len() as usize);
         find_groups(context, table, batch, at!(keys.build, ..keys.count), groups)?;
+        built.nulls |= groups.contains(&NONE);
         chain(table, &mut built.before, &mut built.repeats, groups, first)
     }
 
@@ -897,6 +927,7 @@ impl Sink for HashBuild {
             table,
             before: SmallVec::new(env, 1 << 31)?,
             repeats: false,
+            nulls: false,
             direct: None,
             sequence: if self.one_integer() { Sequence::Empty } else { Sequence::Broken },
             keys: SmallVec::new(env, 1 << 31)?,
@@ -1167,21 +1198,57 @@ impl Join {
     /// left join's unmatched rows, and an inner join's none.
     fn finish_input(
         &self,
-        env: &Env,
+        context: &mut Context,
+        built: &Built,
         probing: &mut Probing,
         input: &RowBatch,
         output: &mut RowBatch,
     ) -> Result<(), Error> {
         probing.started = false;
-        output.copy_from(env, input)?;
+        output.copy_from(context.env(), input)?;
+        if self.kind == JoinKind::Mark {
+            let mark = self.mark(context, built, probing, input)?;
+            return Ok(output.push_column(context.env(), mark)?);
+        }
         let matched = &probing.matched;
         let left = self.keeps_probe();
         output.selection_mut().retain(|row| left && !is_matched(matched, row));
         for null in probing.nulls.iter() {
             let null = null.slice(0, input.row_count());
-            output.push_column(env, null)?;
+            output.push_column(context.env(), null)?;
         }
         Ok(())
+    }
+
+    /// A mark join's column for `input`'s rows: 1 for each that matched;
+    /// else, if there are build rows, null for each whose key, its one, is
+    /// null, or for all if a build row's is; else 0.
+    fn mark(
+        &self,
+        context: &mut Context,
+        built: &Built,
+        probing: &Probing,
+        input: &RowBatch,
+    ) -> Result<ColumnView, Error> {
+        // Its null reads its key's, so it tests nothing else.
+        check!(self.condition.is_none());
+        let rows = input.row_count();
+        let matched = BitSlice::of(&probing.matched);
+        let key = self.keys.as_ref().map(|keys| input.column(*at!(keys.probe, 0)));
+        let mut values = context.values_buffer(rows as usize * 8)?;
+        let mut validity = context.small_buffer(BitSlice::<u8>::words_for(rows as usize))?;
+        validity.as_mut_slice::<u8>().fill(0);
+        let known = BitSlice::of_mut(validity.as_mut_slice::<u8>());
+        let mut unknown = false;
+        for (row, value) in (0..rows).zip(values.as_mut_slice::<i64>()) {
+            let found = matched.get(row as usize);
+            let null = key.is_some_and(|key| key.is_null(row));
+            let is_known = found || built.count == 0 || !built.nulls && !null;
+            *value = i64::from(found);
+            unknown |= !is_known;
+            known.set_if(row as usize, is_known);
+        }
+        Ok(ColumnView::new(context, DataType::Int64, values, unknown.then_some(validity))?)
     }
 }
 
@@ -1278,8 +1345,9 @@ impl Join {
         if self.kind == JoinKind::Single && built.count > 1 {
             return Err(Error::TooManyRows);
         }
-        // No probe row can be joined.
-        if built.count == 0 && !self.keeps_probe() {
+        // No probe row can be joined, nor is output without one.
+        let mark = self.kind == JoinKind::Mark;
+        if built.count == 0 && !self.keeps_probe() && !mark {
             return Ok(Progress::Done);
         }
         if !probing.started {
@@ -1287,11 +1355,16 @@ impl Join {
         }
         loop {
             output.copy_from(context.env(), input)?;
+            // A mark join outputs no pairs: a row is done once it has one.
+            if mark {
+                let matched = &probing.matched;
+                output.selection_mut().retain(|row| !is_matched(matched, row));
+            }
             let Some(more) = self.next_round(context, built, probing, output)? else { break };
             self.pair(context, built, probing, output)?;
             let selection = output.selection();
-            // Only a left join outputs rows by whether they matched.
-            for i in (0..selection.len()).filter(|_| self.keeps_probe()) {
+            // Only a left or mark join outputs rows by whether they matched.
+            for i in (0..selection.len()).filter(|_| self.keeps_probe() || mark) {
                 let kept = selection.kept().row(i);
                 BitSlice::of_mut(&mut probing.matched).set(kept as usize);
             }
@@ -1299,7 +1372,7 @@ impl Join {
                 let build_row = *at!(probing.paired, selection.kept().row(i) as usize);
                 probing.build_matched.set(build_row as usize);
             }
-            if selection.is_empty() {
+            if selection.is_empty() || mark {
                 continue;
             }
             // A join that doesn't keep probe rows has nothing to add once no
@@ -1310,7 +1383,7 @@ impl Join {
             }
             return Ok(Progress::MoreOutput);
         }
-        self.finish_input(context.env(), probing, input, output)?;
+        self.finish_input(context, built, probing, input, output)?;
         Ok(Progress::NeedInput)
     }
 

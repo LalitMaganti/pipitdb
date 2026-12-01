@@ -664,3 +664,57 @@ fn takes_the_value_of_a_subquery() {
         assert!(compiled.is_err(), "{query}");
     }
 }
+
+#[test]
+fn tests_whether_a_subquery_has_a_row_or_a_value() {
+    // Keys repeat on both sides, some null, over several batches.
+    let probe: Vec<Option<i64>> = (0..2100).map(|i| (i % 7 != 3).then_some(i % 40)).collect();
+    let build: Vec<Option<i64>> = (0..3000).map(|i| (i % 11 != 0).then_some(i % 25)).collect();
+    let p = table(["pk", "pv"], &probe);
+    let b = table(["bk", "bv"], &build);
+    let tables = Tables(Vec::from([(String::from("p"), &p), (String::from("b"), &b)]));
+    let rows = |keep: &dyn Fn(i64, Option<i64>) -> Option<Option<i64>>| -> Vec<Vec<Option<i64>>> {
+        let mut rows: Vec<_> = (0..)
+            .zip(&probe)
+            .filter_map(|(p, &k)| keep(p, k).map(|v| alloc::vec![Some(p), v]))
+            .collect();
+        rows.sort_unstable();
+        rows
+    };
+    // `x IN (q)` by SQL: of `q`'s values, with nulls, without, and none.
+    let truth = |b: bool| Some(i64::from(b));
+    let found = |x: Option<i64>, values: &[Option<i64>]| match x {
+        _ if values.is_empty() => truth(false),
+        Some(x) if values.contains(&Some(x)) => truth(true),
+        None => None,
+        _ if values.contains(&None) => None,
+        _ => truth(false),
+    };
+    let not = |v: Option<i64>| v.map(|v| 1 - v);
+    let present: Vec<Option<i64>> = build.iter().flatten().map(|&k| Some(k)).collect();
+    for (q, values) in [
+        ("FROM b |> SELECT bk", &build[..]),
+        ("FROM b |> WHERE bk IS NOT NULL |> SELECT bk", &present[..]),
+        ("FROM b |> WHERE bv < 0 |> SELECT bk", &[][..]),
+    ] {
+        let query = format!("FROM p |> SELECT pv, pk IN ({q}) AS f");
+        assert_eq!(run(&tables, &query), rows(&|_, k| Some(found(k, values))), "{query}");
+        let query = format!("FROM p |> SELECT pv, pk + 1 NOT IN ({q}) AS f");
+        let want = rows(&|_, k| Some(not(found(k.map(|k| k + 1), values))));
+        assert_eq!(run(&tables, &query), want, "{query}");
+        let query = format!("FROM p |> WHERE pv < 100 OR pk IN ({q}) |> SELECT pv, pk");
+        let want = rows(&|p, k| (p < 100 || found(k, values) == truth(true)).then_some(k));
+        assert_eq!(run(&tables, &query), want, "{query}");
+    }
+    // `EXISTS (q)`, of rows or none, anywhere.
+    for (q, any) in [("FROM b |> WHERE bk = 3", true), ("FROM b |> WHERE bv < 0", false)] {
+        let query = format!("FROM p |> SELECT pv, EXISTS ({q}) AS e");
+        assert_eq!(run(&tables, &query), rows(&|_, _| Some(truth(any))), "{query}");
+        let query = format!("FROM p |> WHERE pv < 100 OR NOT EXISTS ({q}) |> SELECT pv, pk");
+        assert_eq!(run(&tables, &query), rows(&|p, k| (p < 100 || !any).then_some(k)), "{query}");
+    }
+    // Not `IN` of values of two types, whose nulls the join couldn't find.
+    let mixed = "FROM p |> WHERE pk * 1.5 IN (FROM b |> SELECT bk)";
+    let compiled = compile(pipit_testing::env(), &REGISTRY, &tables, mixed.as_bytes());
+    assert_eq!(compiled.err().unwrap().code, crate::error::ErrorCode::Unsupported);
+}

@@ -314,7 +314,7 @@ impl Generator<'_, '_> {
     /// A comparison, `IS NULL`, `IN`, `LIKE`, or `NOT`, `AND` or `OR` of
     /// conditions nested at most `depth` deep.
     fn condition(&mut self, depth: usize) -> E {
-        match self.choices.below(if depth == 0 { 4 } else { 7 }) {
+        match self.choices.below(if depth == 0 { 4 } else { 9 }) {
             0 => {
                 let ty = *self.choices.pick(TYPES);
                 let (a, b) = (self.value(ty, 1), self.value(ty, 1));
@@ -350,6 +350,20 @@ impl Generator<'_, '_> {
             4 => {
                 let a = self.condition(depth - 1);
                 e(format!("(NOT {})", a.pipe), format!("(NOT {})", a.duck))
+            }
+            7 => {
+                let (pipe, duck) = self.rows_of_t();
+                e(format!("(EXISTS ({pipe}))"), format!("(EXISTS ({duck}))"))
+            }
+            8 => {
+                let ty = *self.choices.pick(TYPES);
+                let a = self.value(ty, 1);
+                let (pipe, duck) = self.rows_of_t();
+                let column = self.column_of_t(ty);
+                e(
+                    format!("({} IN ({pipe} |> SELECT {column}))", a.pipe),
+                    format!("({} IN (SELECT {column} FROM ({duck})))", a.duck),
+                )
             }
             _ => {
                 let (a, b) = (self.condition(depth - 1), self.condition(depth - 1));
