@@ -26,7 +26,6 @@ crates/pipitdb-kernel/src/erase/sinks.rs
 # bounds once.
 crates/pipitdb-kernel/src/aggregate_function.rs
 crates/pipitdb-kernel/src/group_table.rs
-crates/pipitdb-kernel/src/row_blocks.rs
 crates/pipitdb-kernel/src/row_store.rs
 crates/pipitdb-kernel/src/selection.rs
 
