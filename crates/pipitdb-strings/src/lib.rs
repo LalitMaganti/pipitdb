@@ -75,6 +75,13 @@ pub const STRING_FUNCTIONS: &[FunctionRule] = &[
             call_bound(compiler, (node, depth), (&[DataType::String; 3], DataType::String), bind)
         },
     },
+    FunctionRule {
+        name: "concat",
+        compile: |compiler, node, depth| {
+            let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Strings(concat))?);
+            call_bound(compiler, (node, depth), (&[DataType::String; 2], DataType::String), bind)
+        },
+    },
     FunctionRule { name: "instr", compile: instr },
     FunctionRule { name: "strpos", compile: instr },
 ];
@@ -348,6 +355,11 @@ fn trimmed_ends<'a>(
 /// `replace(s, from, to)`: `s` with each `from` in it, from the left, as
 /// `to`. An empty `from` leaves it as it is, and a null `to` makes it null,
 /// as all but SQLite's do.
+fn concat(arguments: &[&ColumnView], row: usize, out: &mut SmallVec<u8>) -> Result<(), AllocError> {
+    out.extend_from_slice(string(arguments, 0, row))?;
+    out.extend_from_slice(string(arguments, 1, row))
+}
+
 fn replace(
     arguments: &[&ColumnView],
     row: usize,
@@ -451,7 +463,8 @@ mod tests {
     }
 
     /// Each function, as DuckDB answers it, but for `ß`, which it uppercases
-    /// to `ẞ`, and `btrim`, which only Postgres has.
+    /// to `ẞ`, `btrim`, which only Postgres has, and `concat` of a null,
+    /// which is null as the SQL standard's `||` is, where DuckDB's skips it.
     #[test]
     fn computes_strings() {
         for (call, want) in [
@@ -476,6 +489,8 @@ mod tests {
             ("rtrim('  hi  ')", "  hi"),
             ("replace('aXbXc', 'X', '--')", "a--b--c"),
             ("replace('abc', '', NULL)", "null"),
+            ("concat('h\u{e9}', 'llo')", "h\u{e9}llo"),
+            ("concat('ab', NULL)", "null"),
             ("instr('h\u{e9}llo', 'l')", "3"),
             ("strpos('abc', '')", "1"),
             ("instr('abc', 'z')", "0"),
