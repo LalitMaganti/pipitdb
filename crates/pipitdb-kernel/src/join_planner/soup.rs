@@ -26,9 +26,6 @@ const RELATIONS_MAX: usize = 64;
 /// have no more.
 const NODES_INLINE: usize = 64;
 
-/// The most equalities found in common to an `OR`'s branches.
-const COMMON_MAX: usize = 8;
-
 /// A conjunct of a block's filters and joins.
 #[derive(Clone, Copy)]
 struct Condition {
@@ -143,7 +140,7 @@ fn lift(
         return Ok(None);
     }
     for &conjunct in found.iter() {
-        add_condition(plan, &mut block, conjunct)?;
+        add_condition(env, plan, &mut block, conjunct)?;
     }
     Ok(Some(block))
 }
@@ -189,78 +186,122 @@ fn walk(
     Ok(Some(block.written.add(JoinNode::Relation(relation), 0.0)))
 }
 
-/// Adds `conjunct` to `block`'s conditions, and, if it's an `OR`, the
-/// equalities of columns every branch requires, which can be join keys.
+/// Adds `conjunct` to `block`'s conditions. If it's an `OR`, also adds what
+/// it implies: each conjunct every branch has, and, for each relation it
+/// reads, the `OR` of what each branch says of that relation alone.
 fn add_condition(
+    env: &Env,
     plan: &mut LogicalPlan<'_>,
     block: &mut Block,
     conjunct: Expr,
 ) -> Result<(), AllocError> {
     let nodes = plan.exprs.nodes(conjunct);
-    let (mut reads, mut unknown) = (0_u64, false);
-    columns_of(
-        nodes,
-        conjunct.root,
-        &mut |column| match *at!(block.relation_of, column as usize) {
+    let reads_of = |node: u32| {
+        let (mut reads, mut unknown) = (0_u64, false);
+        columns_of(nodes, node, &mut |column| match *at!(block.relation_of, column as usize) {
             NONE => unknown = true,
             relation => reads |= 1 << relation,
-        },
-    );
-    if unknown || reads == 0 {
-        reads = u64::MAX >> (64 - block.leaves.len());
-    }
+        });
+        if unknown { None } else { Some(reads) }
+    };
+    let known = reads_of(conjunct.root).filter(|&reads| reads != 0);
+    let reads = known.unwrap_or(u64::MAX >> (64 - block.leaves.len()));
     let equality = equality(nodes)
-        .filter(|_| !unknown && reads.count_ones() == 2)
+        .filter(|_| known.is_some() && reads.count_ones() == 2)
         .map(|columns| (columns, columns.map(|c| *at!(block.relation_of, c as usize))));
     block.conditions.push(Condition { conjunct, reads, equality })?;
-    let (common, count) = common_equalities(nodes, conjunct.root);
-    for &[a, b] in at!(common, ..count) {
-        let column = |column: ColumnId| {
-            let mut read = ExprStep::new(ExprOp::Column, column, 0, 0);
-            read.data_type = at!(plan.columns, column as usize).data_type;
-            read
-        };
-        let eq = ExprStep::new(ExprOp::Eq, 0, 1, 0);
-        let conjunct = plan.exprs.add(&[column(a), column(b), eq])?;
-        add_condition(plan, block, conjunct)?;
+    if at!(nodes, conjunct.root as usize).op != ExprOp::Or {
+        return Ok(());
+    }
+    let values = plan.exprs.values();
+    let in_every = |part: u32| {
+        let mut every = true;
+        disjuncts(nodes, conjunct.root, &mut |branch| {
+            let mut has = false;
+            conjuncts(nodes, branch, &mut |other| has |= same(nodes, values, part, other));
+            every &= has;
+        });
+        every
+    };
+    let (mut common, mut first) = (SmallVec::<u32>::new(env, EXPR_NODES_MAX)?, None);
+    disjuncts(nodes, conjunct.root, &mut |branch| _ = first.get_or_insert(branch));
+    let mut result = Ok(());
+    conjuncts(nodes, first.unwrap_or(conjunct.root), &mut |part| {
+        if in_every(part) {
+            result = common.push(part);
+        }
+    });
+    result?;
+    // Each relation's `OR`, after the nodes of `conjunct`: a branch's
+    // conjuncts of the relation alone joined by `AND`s, the branches by `OR`s.
+    let mut built = SmallVec::new(env, EXPR_NODES_MAX)?;
+    built.extend_from_slice(nodes)?;
+    let mut roots = SmallVec::<u32>::new(env, RELATIONS_MAX)?;
+    // Each relation adds fewer nodes than `conjunct` has.
+    let fits = |known: &u64| nodes.len() * (1 + known.count_ones() as usize) <= EXPR_NODES_MAX;
+    let spread = known.filter(|known| known.count_ones() >= 2 && fits(known)).unwrap_or(0);
+    for relation in (0..block.leaves.len()).filter(|&r| spread >> r & 1 != 0) {
+        let (mut branches, mut every) = (NONE, true);
+        disjuncts(nodes, conjunct.root, &mut |branch| {
+            let mut parts = NONE;
+            conjuncts(nodes, branch, &mut |part| {
+                if reads_of(part) == Some(1 << relation) && !in_every(part) {
+                    parts = join(&mut built, ExprOp::And, parts, part);
+                }
+            });
+            every &= parts != NONE;
+            if every {
+                branches = join(&mut built, ExprOp::Or, branches, parts);
+            }
+        });
+        if every && branches != NONE {
+            roots.push(branches)?;
+        }
+    }
+    let derived = plan.exprs.add(&built)?;
+    for &part in common.iter() {
+        add_condition(env, plan, block, Expr { root: part, ..conjunct })?;
+    }
+    for &root in roots.iter() {
+        add_condition(env, plan, block, Expr { root, ..derived })?;
     }
     Ok(())
 }
 
-/// The equalities of two columns that every branch of node `node`, if it's
-/// an `OR`, has as a conjunct, and how many.
-fn common_equalities(nodes: &[ExprStep], node: u32) -> ([[ColumnId; 2]; COMMON_MAX], usize) {
-    let (mut common, mut count, mut first) = ([[0; 2]; COMMON_MAX], 0, true);
-    if at!(nodes, node as usize).op != ExprOp::Or {
-        return (common, 0);
+/// Adds to `built` a node of `op` reading `a` and `b`, and returns where it
+/// is: `b` alone if `a` is `NONE`.
+fn join(built: &mut SmallVec<ExprStep>, op: ExprOp, a: u32, b: u32) -> u32 {
+    if a == NONE {
+        return b;
     }
-    disjuncts(nodes, node, &mut |branch| {
-        let (mut here, mut found) = ([[0; 2]; COMMON_MAX], 0);
-        conjuncts(nodes, branch, &mut |part| {
-            let step = at!(nodes, part as usize);
-            let column = |i: u32| Some(at!(nodes, i as usize)).filter(|n| n.op == ExprOp::Column);
-            if let (ExprOp::Eq, Some(a), Some(b)) = (step.op, column(step.a), column(step.b))
-                && found < COMMON_MAX
-            {
-                *at_mut!(here, found) = [a.a.min(b.a), a.a.max(b.a)];
-                found += 1;
-            }
-        });
-        if first {
-            (common, count, first) = (here, found, false);
-            return;
+    check!(built.push(ExprStep::new(op, a, b, 0)).is_ok());
+    #[expect(clippy::cast_possible_truncation, reason = "at most `EXPR_NODES_MAX`")]
+    let at = built.len() as u32 - 1;
+    at
+}
+
+/// Whether nodes `a` and `b` of `nodes` compute the same, written alike,
+/// with `In` lists of `values`.
+fn same(nodes: &[ExprStep], values: &[i64], a: u32, b: u32) -> bool {
+    let (x, y) = (at!(nodes, a as usize), at!(nodes, b as usize));
+    let alike = x.op == y.op
+        && x.data_type == y.data_type
+        && x.int_value == y.int_value
+        && x.double_value.to_bits() == y.double_value.to_bits();
+    match x.op {
+        _ if !alike => false,
+        ExprOp::Column => x.a == y.a,
+        ExprOp::In => {
+            let list = |s: &ExprStep| at!(values, s.b as usize..(s.b + s.c) as usize);
+            same(nodes, values, x.a, y.a) && list(x) == list(y)
         }
-        let mut kept = 0;
-        for i in 0..count {
-            let pair = *at!(common, i);
-            if at!(here, ..found).contains(&pair) {
-                *at_mut!(common, kept) = pair;
-                kept += 1;
-            }
+        ExprOp::Call if x.c != y.c => false,
+        _ => {
+            x.operands().iter().zip(y.operands()).all(|(&(p, n), (q, m))| {
+                n == m && (0..n).all(|i| same(nodes, values, p + i, q + i))
+            })
         }
-        count = kept;
-    });
-    (common, count)
+    }
 }
 
 /// Node `node`'s top-level disjuncts, the parts of its `OR`s: each passed to

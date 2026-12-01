@@ -77,8 +77,11 @@ A block is a maximal tree of inner joins, cross joins and filters. Its
 leaves, scans or subtrees it can't see through, are its relations. Every
 conjunct of its filters and its joins' conditions is a condition, with the
 relations it reads as a bitmask; one reading a column of no relation, or
-none, reads them all. An `OR` whose every branch requires the same equality
-of two columns adds that equality as a condition of its own.
+none, reads them all. An `OR` adds what it implies as conditions of their
+own: each conjunct every branch has, compared as written, and, for each
+relation it reads, the `OR` of each branch's conjuncts of that relation
+alone, as DuckDB derives them. TPC-H 19's join key and `lineitem` filters
+come out of its `OR` this way, and `part` is filtered before the join.
 
 The optimizer builds each block twice from its soup. First in the order
 written, so each relation's estimate counts the conditions on it alone;
