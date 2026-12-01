@@ -14,23 +14,20 @@
 //! transforms after it. A segment's transforms run in place on the batches its
 //! head makes, and each segment's batches are the next operator's input.
 
-#![allow(unsafe_code)]
-
 use core::cell::Cell;
-use core::marker::PhantomData;
-use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::allocator::AllocError;
 use crate::containers::{Array, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
-use crate::erase::{RunCalls, RunStates, state_of, value_of};
+#[cfg(any(test, feature = "explain"))]
+use crate::erase::SinkPipeline;
+pub(crate) use crate::erase::with_built;
+use crate::erase::{BreakerId, RunCalls, RunStates, SharedState, serve};
+pub use crate::erase::{SinkId, Sinks};
 use crate::error::Error;
-use crate::plan::PLAN_NODES_MAX;
 use crate::row_batch::RowBatch;
 use crate::statement::Statement;
-use crate::step::{Breaker, DynSink, DynSource, Progress, Sink, Source, Step};
+use crate::step::{DynSink, DynSource, Progress, Source, Step};
 
 /// Read-only, so it can be run any number of times. Owns its source and steps.
 pub struct Pipeline<'a> {
@@ -92,147 +89,14 @@ impl<'a> Pipeline<'a> {
     /// This pipeline as a source of the batches it outputs. Each run of it
     /// is on the `Context` of the run it's in, so shares its memory, string
     /// pool and statement.
-    pub fn as_source(&'a self, env: &Env) -> Result<DynSource<'a>, AllocError> {
+    pub fn as_source(&'a self, env: &Env) -> Result<DynSource<'a>, crate::allocator::AllocError> {
         DynSource::new(env, AsSource(self))
     }
 }
 
-/// A pipeline that ends in a sink: what a step reads whole, such as a
-/// join's build side.
-pub(crate) struct SinkPipeline<'a> {
-    pub(crate) pipeline: Pipeline<'a>,
-    pub(crate) sink: DynSink<'a>,
-}
-
-/// A plan's pipelines that end in sinks, which the steps of its other
-/// pipelines read by id, with `with_built`.
-pub struct Sinks<'a> {
-    pipelines: SmallVec<SinkPipeline<'a>>,
-    /// A number no other list has, which its ids carry, so an id is only
-    /// read in a run of its own list's plan.
-    list: u32,
-}
-
-/// The next list's number. 0 is no list's: a run without sinks has it.
-static LISTS: AtomicU32 = AtomicU32::new(1);
-
-impl<'a> Sinks<'a> {
-    pub fn new(env: &Env) -> Result<Sinks<'a>, AllocError> {
-        let pipelines = SmallVec::new(env, PLAN_NODES_MAX)?;
-        Ok(Sinks { pipelines, list: LISTS.fetch_add(1, Ordering::Relaxed) })
-    }
-
-    /// Ends `pipeline` in `sink`, and returns its id.
-    pub fn add<T: Sink + 'a>(
-        &mut self,
-        env: &Env,
-        pipeline: Pipeline<'a>,
-        sink: T,
-    ) -> Result<SinkId<T>, AllocError> {
-        let index = self.add_dyn(SinkPipeline { pipeline, sink: DynSink::new(env, sink)? })?;
-        Ok(SinkId { index, list: self.list, sink: PhantomData })
-    }
-
-    /// Ends `pipeline` in a breaker, as `sink`, whose `serve` is `serve`,
-    /// and returns the source that serves what it builds: the first of the
-    /// pipeline after it. Not generic, so each breaker type adds only what
-    /// makes its sink.
-    pub(crate) fn add_breaker(
-        &mut self,
-        env: &Env,
-        pipeline: Pipeline<'a>,
-        sink: DynSink<'a>,
-        serve: Serve,
-    ) -> Result<DynSource<'a>, AllocError> {
-        let index = self.add_dyn(SinkPipeline { pipeline, sink })?;
-        DynSource::new(env, Served { index, list: self.list, serve })
-    }
-
-    /// As `add`, of any type, returning where it is.
-    fn add_dyn(&mut self, pipeline: SinkPipeline<'a>) -> Result<u32, AllocError> {
-        #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
-        let index = self.pipelines.len() as u32;
-        self.pipelines.push(pipeline)?;
-        Ok(index)
-    }
-
-    pub(crate) fn get(&self, index: u32) -> &SinkPipeline<'a> {
-        at!(self.pipelines, index as usize)
-    }
-
-    pub(crate) fn list(&self) -> u32 {
-        self.list
-    }
-}
-
-/// The id of a sink of type `T` in a list of `Sinks`, which makes it: so
-/// the state `with_built` gives for it is a `T`'s.
-pub struct SinkId<T> {
-    /// Where it is in its list.
-    index: u32,
-    /// Its list's number.
-    list: u32,
-    /// Its type.
-    sink: PhantomData<fn() -> T>,
-}
-
-impl<T> Clone for SinkId<T> {
-    fn clone(&self) -> SinkId<T> {
-        *self
-    }
-}
-
-impl<T> Copy for SinkId<T> {}
-
-/// Serves the next rows of what breaker `B`, at `breaker`, built, at
-/// `state`, as `Breaker::serve`.
-///
-/// # Safety
-///
-/// `breaker` must be a `B`, and `state` its state, finalized.
-pub(crate) unsafe fn serve<B: Breaker>(
-    breaker: NonNull<()>,
-    context: &mut Context,
-    state: NonNull<u8>,
-    output: &mut RowBatch,
-) -> Result<bool, Error> {
-    // SAFETY: upheld by the caller.
-    let (breaker, state) = unsafe { (value_of::<B>(breaker), state_of::<Option<B::State>>(state)) };
-    let Some(state) = state else { failed!() };
-    breaker.serve(context, state, output)
-}
-
-/// Calls `f` with sink `id`, and its state, finalized, as `built` gives it.
-/// Only the step `id` was made for reads it, so it changes it alone.
-pub(crate) fn with_built<T: Sink, R>(
-    context: &mut Context,
-    id: SinkId<T>,
-    f: impl FnOnce(&mut Context, &T, &mut T::State) -> R,
-) -> Result<R, Error> {
-    let (sink, state) = built_in(context, id.index, id.list)?;
-    // SAFETY: sink `id` is a `T`, as only `Lowering::add_sink` makes ids,
-    // so its state is a `T::State`. The plan holds the sink while the run
-    // lasts. The state is in memory of its own, apart from the context's,
-    // and the one step that reads it isn't running `f` already.
-    let (sink, state) = unsafe { (sink.cast::<T>().as_ref(), state.cast::<T::State>().as_mut()) };
-    Ok(f(context, sink, state))
-}
-
 /// The source of a pipeline after a breaker, which serves what the breaker
-/// built of the pipeline before. One type for every breaker's, which only
-/// its `serve` knows.
-struct Served {
-    /// Where the breaker, the sink of the pipeline before, is in its list.
-    index: u32,
-    /// Its list's number.
-    list: u32,
-    /// The breaker's `serve`.
-    serve: Serve,
-}
-
-/// A breaker's `serve`, given it and its state.
-pub(crate) type Serve =
-    unsafe fn(NonNull<()>, &mut Context, NonNull<u8>, &mut RowBatch) -> Result<bool, Error>;
+/// built of the pipeline before. One type for every breaker's.
+pub(crate) struct Served(pub(crate) BreakerId);
 
 impl Source for Served {
     const NAME: &'static str = "Served";
@@ -253,55 +117,30 @@ impl Source for Served {
             return Ok(false);
         }
         batch.reset(0);
-        let (breaker, state) = built_in(context, self.index, self.list)?;
-        // SAFETY: `served` made this source for its breaker, of its type,
-        // which `built_in` checked is the run's.
-        let more = unsafe { (self.serve)(breaker, context, state, batch)? };
-        *done = !more;
+        *done = !serve(context, self.0, batch)?;
         Ok(true)
     }
 }
 
-/// Sink `index` of list `list`, which must be the run's, and its state,
-/// finalized, as `built` gives it.
-fn built_in(
+/// `sink`'s state, built by running `pipeline` to its end in one run,
+/// consuming into one local state, which it combines, then finalized.
+pub(crate) fn build<'s>(
     context: &mut Context,
-    index: u32,
-    list: u32,
-) -> Result<(NonNull<()>, NonNull<u8>), Error> {
-    check!(list == context.sinks_list());
-    let state = built(context, index)?;
-    Ok((context.sink_pipeline(index).sink.value_ptr(), state))
-}
-
-/// Sink `id`'s state, finalized: built by running its pipeline to its end
-/// the first time the run asks for it. The run keeps it until it ends, so
-/// it outlives the states of the steps that read it.
-pub(crate) fn built(context: &mut Context, id: u32) -> Result<NonNull<u8>, Error> {
-    if let Some(state) = context.built(id) {
-        return Ok(state);
-    }
-    let SinkPipeline { pipeline, sink } = context.sink_pipeline(id);
-    // One run, consuming into one local state, which it combines.
-    let local = sink.new_local(context)?;
+    pipeline: &'s Pipeline<'s>,
+    sink: &'s DynSink<'s>,
+) -> Result<SharedState<'s>, Error> {
+    let mut local = sink.new_local(context)?;
     {
         let mut run = Run::new(pipeline, context, None)?;
         let mut batch = RowBatch::new();
         while run.next(context, &mut batch)? {
-            // SAFETY: `local` is the sink's.
-            unsafe { sink.consume(context, &local, &batch)? };
+            local.consume(context, &batch)?;
         }
     }
-    let state = sink.new_shared(context)?;
-    // SAFETY: both states are the sink's.
-    unsafe {
-        sink.combine(context, &state, &local)?;
-        drop(local);
-        sink.finalize(context, &state)?;
-    }
-    let built = state.as_ptr();
-    context.keep_built(id, state)?;
-    Ok(built)
+    let mut state = sink.new_shared(context)?;
+    state.combine(context, local)?;
+    state.finalize(context)?;
+    Ok(state)
 }
 
 #[cfg(any(test, feature = "explain"))]
@@ -313,7 +152,7 @@ impl Sinks<'_> {
         out: &mut impl core::fmt::Write,
         then: &Pipeline,
     ) -> core::fmt::Result {
-        for SinkPipeline { pipeline, sink } in self.pipelines.iter() {
+        for SinkPipeline { pipeline, sink } in self.pipelines() {
             pipeline.explain(out)?;
             out.write_str(" | ")?;
             out.write_str(sink.name().0)?;
@@ -678,7 +517,8 @@ pub(crate) mod tests {
         let env = Env::current();
         let mut sinks = Sinks::new(env).unwrap();
         let sink = DynSink::new(env, breaker).unwrap();
-        let served = sinks.add_breaker(env, input, sink, serve::<B>).unwrap();
+        let breaker = sinks.add_breaker(input, sink).unwrap();
+        let served = DynSource::new(env, Served(breaker)).unwrap();
         let steps = SmallVec::fixed_from(env, after.into_iter()).unwrap();
         (sinks, Pipeline::new(served, steps))
     }

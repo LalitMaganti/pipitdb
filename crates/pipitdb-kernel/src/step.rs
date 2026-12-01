@@ -157,6 +157,16 @@ impl<B: Breaker> Sink for B {
         let Some(state) = state else { failed!() };
         Breaker::finalize(self, context, state)
     }
+
+    fn serve(
+        &self,
+        context: &mut Context,
+        state: &mut Self::State,
+        output: &mut RowBatch,
+    ) -> Result<bool, Error> {
+        let Some(state) = state else { failed!() };
+        Breaker::serve(self, context, state, output)
+    }
 }
 
 /// Consumes every batch of the pipeline it ends, building what a step of
@@ -194,6 +204,17 @@ pub trait Sink {
 
     /// Called once, after every run is combined.
     fn finalize(&self, context: &mut Context, state: &mut Self::State) -> Result<(), Error>;
+
+    /// As `Breaker::serve`, for a sink that's a breaker.
+    fn serve(
+        &self,
+        context: &mut Context,
+        state: &mut Self::State,
+        output: &mut RowBatch,
+    ) -> Result<bool, Error> {
+        let _ = (context, state, output);
+        failed!()
+    }
 }
 
 /// What an operator did with its input.
@@ -285,6 +306,7 @@ impl<'a, T: Sink + 'a> Functions<'a, T> {
             sink.combine(context, &mut state, &mut local)
         },
         finalize: |sink, context, mut state| sink.finalize(context, &mut state),
+        serve: |sink, context, mut state, output| sink.serve(context, &mut state, output),
     };
 }
 

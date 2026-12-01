@@ -14,8 +14,13 @@
 #![allow(unsafe_code)]
 
 mod run;
+mod sinks;
 
 pub(crate) use run::{RunCalls, RunStates};
+#[cfg(any(test, feature = "explain"))]
+pub(crate) use sinks::SinkPipeline;
+pub(crate) use sinks::{BreakerId, RunSinks, SharedState, serve, with_built};
+pub use sinks::{SinkId, Sinks};
 
 use core::alloc::Layout;
 use core::marker::PhantomData;
@@ -25,7 +30,7 @@ use core::ptr::NonNull;
 use crate::allocator::AllocError;
 use crate::buffer::BUFFER_ALIGNMENT_BYTES;
 use crate::column::ColumnView;
-use crate::containers::{Array, Box, ErasedBox};
+use crate::containers::{Box, ErasedBox};
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
@@ -293,6 +298,12 @@ pub type SinkCombine<V, S, L> = for<'v> fn(
     StateRef<'v, S>,
     StateRef<'v, L>,
 ) -> Result<(), Error>;
+pub type SinkServe<V, S> = for<'v> fn(
+    ValueRef<'v, V>,
+    &mut Context,
+    StateRef<'v, S>,
+    &mut RowBatch,
+) -> Result<bool, Error>;
 pub type SinkFinalize<V, S> =
     for<'v> fn(ValueRef<'v, V>, &mut Context, StateRef<'v, S>) -> Result<(), Error>;
 
@@ -335,6 +346,7 @@ pub struct SinkTable<V, S, L> {
     pub consume: SinkConsume<V, L>,
     pub combine: SinkCombine<V, S, L>,
     pub finalize: SinkFinalize<V, S>,
+    pub serve: SinkServe<V, S>,
 }
 
 // SAFETY: each is the same struct, for `Opaque`.
@@ -398,11 +410,7 @@ impl<Raw: StepTable> Erased<'_, Raw> {
     /// # Safety
     ///
     /// `at` must be valid for writes of the state's layout.
-    pub(crate) unsafe fn new_state_at(
-        &self,
-        context: &mut Context,
-        at: NonNull<u8>,
-    ) -> Result<(), Error> {
+    unsafe fn new_state_at(&self, context: &mut Context, at: NonNull<u8>) -> Result<(), Error> {
         let new_state = self.table.state().1;
         new_state(self.value(), context, Place(at.cast(), PhantomData)).map(|_| ())
     }
@@ -412,7 +420,7 @@ impl<Raw: StepTable> Erased<'_, Raw> {
     /// # Safety
     ///
     /// `at` must hold a state `new_state_at` made, which isn't used again.
-    pub(crate) unsafe fn drop_state_at(&self, at: NonNull<u8>) {
+    unsafe fn drop_state_at(&self, at: NonNull<u8>) {
         // SAFETY: upheld by the caller.
         unsafe { (self.table.state().0.drop)(at) }
     }
@@ -424,7 +432,7 @@ impl<'a> Erased<'a, SourceTable<'static, Opaque, Opaque>> {
     /// # Safety
     ///
     /// `state` must hold a state `new_state_at` made, not otherwise borrowed.
-    pub(crate) unsafe fn next(
+    unsafe fn next(
         &'a self,
         context: &mut Context,
         state: NonNull<u8>,
@@ -445,7 +453,7 @@ impl Erased<'_, TransformTable<Opaque, Opaque>> {
     /// # Safety
     ///
     /// As for `next`.
-    pub(crate) unsafe fn process(
+    unsafe fn process(
         &self,
         context: &mut Context,
         state: NonNull<u8>,
@@ -461,7 +469,7 @@ impl Erased<'_, OperatorTable<Opaque, Opaque>> {
     /// # Safety
     ///
     /// As for `next`.
-    pub(crate) unsafe fn execute(
+    unsafe fn execute(
         &self,
         context: &mut Context,
         state: NonNull<u8>,
@@ -477,7 +485,7 @@ impl Erased<'_, OperatorTable<Opaque, Opaque>> {
     /// # Safety
     ///
     /// As for `next`.
-    pub(crate) unsafe fn finish(
+    unsafe fn finish(
         &self,
         context: &mut Context,
         state: NonNull<u8>,
@@ -485,119 +493,6 @@ impl Erased<'_, OperatorTable<Opaque, Opaque>> {
     ) -> Result<Progress, Error> {
         (self.table.finish)(self.value(), context, StateRef(state.cast(), PhantomData), output)
     }
-}
-
-impl Erased<'_, SinkTable<Opaque, Opaque, Opaque>> {
-    /// A new local state, for a run of its pipeline.
-    pub(crate) fn new_local(&self, context: &mut Context) -> Result<OwnedState, Error> {
-        let table = self.table;
-        OwnedState::new(context, self.value(), &table.local, table.new_local)
-    }
-
-    /// Its new shared state.
-    pub(crate) fn new_shared(&self, context: &mut Context) -> Result<OwnedState, Error> {
-        let (info, new) = self.table.state();
-        OwnedState::new(context, self.value(), info, new)
-    }
-
-    /// As `Sink::consume`.
-    ///
-    /// # Safety
-    ///
-    /// `local` must be one of this sink's local states, from `new_local`.
-    pub(crate) unsafe fn consume(
-        &self,
-        context: &mut Context,
-        local: &OwnedState,
-        input: &RowBatch,
-    ) -> Result<(), Error> {
-        (self.table.consume)(self.value(), context, local.lend(), input)
-    }
-
-    /// As `Sink::combine`.
-    ///
-    /// # Safety
-    ///
-    /// `state` and `local` must be this sink's, from `new_shared` and
-    /// `new_local`.
-    pub(crate) unsafe fn combine(
-        &self,
-        context: &mut Context,
-        state: &OwnedState,
-        local: &OwnedState,
-    ) -> Result<(), Error> {
-        (self.table.combine)(self.value(), context, state.lend(), local.lend())
-    }
-
-    /// As `Sink::finalize`.
-    ///
-    /// # Safety
-    ///
-    /// `state` must be this sink's, from `new_shared`.
-    pub(crate) unsafe fn finalize(
-        &self,
-        context: &mut Context,
-        state: &OwnedState,
-    ) -> Result<(), Error> {
-        (self.table.finalize)(self.value(), context, state.lend())
-    }
-}
-
-/// A step's state outside a run's memory, such as a sink's, in memory of its
-/// own from an `Env`: dropped with it.
-pub(crate) struct OwnedState {
-    /// Where the state is, in `_memory`.
-    state: NonNull<u8>,
-    /// Drops it.
-    drop: unsafe fn(NonNull<u8>),
-    /// Holds it.
-    _memory: Array<u8>,
-}
-
-impl OwnedState {
-    /// A state of `info`'s, which `new` makes for `step`.
-    #[inline(never)]
-    fn new(
-        context: &mut Context,
-        step: ValueRef<'_, Opaque>,
-        info: &StateInfo<Opaque>,
-        new: NewState<Opaque, Opaque>,
-    ) -> Result<OwnedState, Error> {
-        // SAFETY: `new` writes the state, and nothing reads the rest.
-        let memory = unsafe { Array::<u8>::uninit(context.env(), info.layout.size().max(1))? };
-        let state = memory.as_non_null();
-        // The step's own table's, which writes a state of `info`'s layout.
-        new(step, context, Place(state.cast(), PhantomData))?;
-        Ok(OwnedState { state, drop: info.drop, _memory: memory })
-    }
-
-    /// Where the state is.
-    pub(crate) fn as_ptr(&self) -> NonNull<u8> {
-        self.state
-    }
-
-    /// The state, for its step's table, which callers make sure is the one
-    /// that made it.
-    fn lend(&self) -> StateRef<'_, Opaque> {
-        StateRef(self.state.cast(), PhantomData)
-    }
-}
-
-impl Drop for OwnedState {
-    fn drop(&mut self) {
-        // SAFETY: `new` made the state, which is dropped once.
-        unsafe { (self.drop)(self.state) }
-    }
-}
-
-/// `state` as the `S` it is.
-///
-/// # Safety
-///
-/// `state` must point to a live `S`, not otherwise borrowed, for `'a`.
-pub(crate) unsafe fn state_of<'a, S>(state: NonNull<u8>) -> &'a mut S {
-    // SAFETY: upheld by the caller.
-    unsafe { state.cast().as_mut() }
 }
 
 #[cfg(test)]
