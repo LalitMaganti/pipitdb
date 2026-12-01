@@ -4,15 +4,11 @@
 //! index of its first child. Leaves store their token's span instead. See
 //! <https://jhwlr.io/super-flat-ast/>.
 
-#![allow(unsafe_code)]
-
 use crate::error::{ErrorCode, Span};
-use core::ptr::NonNull;
 use pipit_kernel::settings::build_setting;
 
 use pipit_kernel::allocator::AllocError;
-use pipit_kernel::buffer::Primitive;
-use pipit_kernel::containers::{Array, SmallVec};
+use pipit_kernel::containers::BlockList;
 use pipit_kernel::env::Env;
 
 /// Leaves come first, so `tag < Unary` tells them apart.
@@ -209,10 +205,6 @@ pub struct Node {
 
 const _: () = assert!(size_of::<Node>() == 8);
 
-// SAFETY: plain integers, so any bit pattern is a valid `Node`. `tag` and
-// `operator` check their values before converting.
-unsafe impl Primitive for Node {}
-
 /// The size of each block of memory holding the tree's nodes. Set at build
 /// time with `PIPIT_AST_BLOCK_BYTES`.
 pub const BLOCK_BYTES: usize = build_setting(option_env!("PIPIT_AST_BLOCK_BYTES"), 64 * 1024);
@@ -232,8 +224,6 @@ const _: () = assert!(
     BLOCK_SLOTS <= u32::MAX as usize / BLOCK_NODES,
     "a tree can't have more than u32::MAX nodes"
 );
-const BLOCK_SHIFT: u32 = BLOCK_NODES.trailing_zeros();
-const BLOCK_MASK: usize = BLOCK_NODES - 1;
 
 /// The longest token a leaf can hold, and the most children a `Call` can
 /// have, as both are stored in 24 bits.
@@ -357,69 +347,39 @@ impl core::fmt::Debug for Ast {
     }
 }
 
-/// The tree's nodes, in equal-sized blocks. Only nodes below `count` have
-/// been written.
-pub(crate) struct Nodes {
-    /// The first block, held directly, so reading it is the fast path.
-    first: Array<Node>,
-    /// The blocks after the first.
-    rest: SmallVec<Array<Node>>,
-    /// The block being filled. Always a whole block, so writes through it
-    /// stay in bounds even if `grow` fails.
-    current: NonNull<Node>,
-    /// How many nodes there are.
-    count: u32,
-}
+/// The tree's nodes, in equal-sized blocks.
+pub(crate) struct Nodes(BlockList<Node, BLOCK_NODES>);
 
 impl Nodes {
     pub(crate) fn new(env: &Env) -> Result<Nodes, AllocError> {
-        // SAFETY: nodes are read only below `count`, once written.
-        let first = unsafe { Array::uninit(env, BLOCK_NODES)? };
-        let current = first.as_non_null();
-        let rest = SmallVec::new(env, (BLOCK_SLOTS - 1).max(1).next_power_of_two())?;
-        Ok(Nodes { first, rest, current, count: 0 })
+        Ok(Nodes(BlockList::new(env, BLOCK_SLOTS)?))
     }
 
     pub(crate) fn len(&self) -> u32 {
-        self.count
+        self.0.len()
     }
 
     pub(crate) fn push(&mut self, node: Node) {
-        // SAFETY: the offset is masked to within the block.
-        unsafe { self.current.add(self.count as usize & BLOCK_MASK).write(node) };
-        self.count += 1;
+        self.0.push(node);
     }
 
     /// Whether the block being filled just became full, so `grow` must come
     /// before the next `push`.
     pub(crate) fn needs_block(&self) -> bool {
-        self.count as usize & BLOCK_MASK == 0
+        self.0.needs_block()
     }
 
     /// Allocates the next block, from `env`, which the first came from.
     #[cold]
     pub(crate) fn grow(&mut self, env: &Env) -> Result<(), ErrorCode> {
-        if self.rest.len() == BLOCK_SLOTS - 1 {
+        if self.0.blocks() == BLOCK_SLOTS {
             return Err(ErrorCode::QueryTooLarge);
         }
-        // SAFETY: nodes are read only below `count`, once written.
-        let block =
-            unsafe { Array::uninit(env, BLOCK_NODES) }.map_err(|_| ErrorCode::OutOfMemory)?;
-        let current = block.as_non_null();
-        self.rest.push(block).map_err(|_| ErrorCode::OutOfMemory)?;
-        self.current = current;
-        Ok(())
+        self.0.grow(env).map_err(|_| ErrorCode::OutOfMemory)
     }
 
     pub(crate) fn get(&self, index: u32) -> Node {
-        check!(index < self.count);
-        let index = index as usize;
-        let block = match index >> BLOCK_SHIFT {
-            0 => &self.first,
-            block => at!(self.rest, block - 1),
-        };
-        // SAFETY: nodes below `count` have been written.
-        unsafe { block.as_non_null().add(index & BLOCK_MASK).read() }
+        self.0.get(index)
     }
 }
 
