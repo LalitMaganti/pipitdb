@@ -657,6 +657,59 @@ struct Probing {
     probe_nulls: SmallVec<ColumnView>,
     /// The build columns gathered for a round's rows.
     gathered: RowBatch<'static>,
+    /// For a round packed to its rows with a build row, each one's row in
+    /// the input batch.
+    packed: Array<u32>,
+}
+
+/// Packs `pairs`, a round's rows, to those it keeps, if it keeps few: each
+/// column a copy of their values, and `paired` their build rows, in order.
+/// Then the build columns are gathered, the condition tested, and every
+/// step above run, for those rows alone, not the whole batch. Writes each
+/// one's row in the input to `packed`. Returns whether it packed them.
+fn pack(context: &mut Context, probing: &mut Probing, pairs: &mut RowBatch) -> Result<bool, Error> {
+    let selection = pairs.selection();
+    let (kept, rows) = (selection.len(), pairs.row_count());
+    // Kept rows are copied: viewing the batch costs less once they're many.
+    if kept * PACK_BELOW >= rows {
+        return Ok(false);
+    }
+    let mut indices = context.indices_buffer(kept as usize * 4)?;
+    let (packed, paired) = (&mut *probing.packed, &mut *probing.paired);
+    for (i, index) in (0..kept).zip(indices.as_mut_slice::<u32>()) {
+        let row = selection.kept().row(i);
+        *at_mut!(packed, i as usize) = row;
+        *index = row;
+        // A row's place is at most its number, so this reads before writing.
+        *at_mut!(paired, i as usize) = *at!(paired, row as usize);
+    }
+    let mut dense = RowBatch::new();
+    dense.reset(kept);
+    for c in 0..pairs.column_count() {
+        let column = take(context, pairs.column(c), &indices)?;
+        dense.push_column(context.env(), column)?;
+    }
+    *pairs = dense;
+    Ok(true)
+}
+
+/// A round is packed if it keeps fewer than one row in this many.
+const PACK_BELOW: u32 = 4;
+
+/// The rows of `column` at `indices`, a `u32` each, flat, or as a constant.
+fn take(context: &mut Context, column: &ColumnView, indices: &Buffer) -> Result<ColumnView, Error> {
+    #[expect(clippy::cast_possible_truncation, reason = "at most a batch's rows")]
+    let rows = (indices.size_bytes() / 4) as u32;
+    if let Form::Constant = column.form() {
+        return Ok(column.slice(0, rows));
+    }
+    let mut flat = column.clone();
+    flat.make_in(context, Forms::FLAT)?;
+    let mut copy = context.indices_buffer(indices.size_bytes())?;
+    copy.as_mut_slice::<u32>().copy_from_slice(indices.as_slice::<u32>());
+    let mut taken = ColumnView::dictionary(context, &flat, copy)?;
+    taken.make_in(context, Forms::FLAT)?;
+    Ok(taken)
 }
 
 /// Writes to `groups` the group in `table` of the keys at `positions` of
@@ -1226,6 +1279,7 @@ impl Operator for Join {
             unmatched: 0,
             probe_nulls,
             gathered: RowBatch::new(),
+            packed: Array::zeroed(env, BATCH_ROWS_MAX as usize)?,
         })
     }
 
@@ -1278,12 +1332,14 @@ impl Join {
         loop {
             output.copy_from(context.env(), input)?;
             let Some(more) = self.next_round(context, built, probing, output)? else { break };
+            let packed = pack(context, probing, output)?;
             self.pair(context, built, probing, output)?;
             let selection = output.selection();
             // Only a left join outputs rows by whether they matched.
             for i in (0..selection.len()).filter(|_| self.keeps_probe()) {
                 let kept = selection.kept().row(i);
-                BitSlice::of_mut(&mut probing.matched).set(kept as usize);
+                let row = if packed { *at!(probing.packed, kept as usize) } else { kept };
+                BitSlice::of_mut(&mut probing.matched).set(row as usize);
             }
             for i in (0..selection.len()).filter(|_| self.keeps_build) {
                 let build_row = *at!(probing.paired, selection.kept().row(i) as usize);

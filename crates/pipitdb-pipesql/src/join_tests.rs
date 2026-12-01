@@ -144,7 +144,7 @@ enum On {
 }
 
 /// A filter above a join, on the build side's `bv`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Above {
     Nothing,
     IsNull,
@@ -251,6 +251,26 @@ fn hashes_a_build_side_of_many_batches() {
                 expected(&probe, &build_keys, kind, on, Above::Nothing),
                 "{kind:?} {on:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn packs_rounds_that_keep_few_rows() {
+    // Unique build keys that few probe rows have, so each round keeps few
+    // of its batch's rows and they're packed to those alone.
+    let probe: Vec<Option<i64>> = (0..2100).map(|i| (i % 7 != 3).then_some(i % 50)).collect();
+    let build_keys = [Some(4), Some(17), None, Some(60)];
+    let build = table(["bk", "bv"], &build_keys);
+    for kind in KINDS {
+        for on in [On::Equal, On::EqualAndLess] {
+            for above in [Above::Nothing, Above::Positive] {
+                assert_eq!(
+                    join(&probe, &build, kind, on, above),
+                    expected(&probe, &build_keys, kind, on, above),
+                    "{kind:?} {on:?} {above:?}"
+                );
+            }
         }
     }
 }
