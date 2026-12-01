@@ -145,6 +145,9 @@ pub enum Operator {
     In,
     /// `DISTINCT a`, as an aggregate's argument.
     Distinct,
+    /// `a BETWEEN b AND c`, only while parsing: it's written to the tree as
+    /// `a >= b AND a <= c`.
+    Between,
 }
 
 impl Operator {
@@ -171,6 +174,7 @@ impl Operator {
             17 => Operator::IsNotNull,
             18 => Operator::In,
             19 => Operator::Distinct,
+            20 => Operator::Between,
             _ => return None,
         })
     }

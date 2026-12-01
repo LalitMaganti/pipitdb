@@ -210,7 +210,8 @@ const fn keyword_infix() -> [Option<(Operator, u8)>; KEYWORD_COUNT] {
     infix[Keyword::Like as usize] = Some((Operator::Like, COMPARISON));
     infix[Keyword::Is as usize] = Some((Operator::IsNull, COMPARISON));
     infix[Keyword::In as usize] = Some((Operator::In, COMPARISON));
-    // `x NOT IN (...)` and `x NOT LIKE p`.
+    infix[Keyword::Between as usize] = Some((Operator::Between, COMPARISON));
+    // `x NOT IN (...)`, `x NOT LIKE p` and `x NOT BETWEEN a AND b`.
     infix[Keyword::Not as usize] = Some((Operator::Not, COMPARISON));
     infix
 }
@@ -224,6 +225,7 @@ enum Keyword {
     Like,
     Is,
     In,
+    Between,
     Distinct,
     Case,
     When,
@@ -363,6 +365,10 @@ impl Parser<'_> {
                 }
                 stack.truncate(stack.frames().len() - 1);
                 min_power = frame.min_power;
+                if let Pending::Binary(Operator::Between, tested) = frame.pending {
+                    min_power = self.between_and(&mut stack, tested, operand, min_power)?;
+                    continue 'operand;
+                }
                 operand = match frame.pending {
                     Pending::Unary(operator) => self.operation(Tag::Unary, operator, &[operand]),
                     Pending::Binary(operator, left) => {
@@ -383,12 +389,32 @@ impl Parser<'_> {
         }
     }
 
-    /// The `NOT` of `x NOT IN (...)` or `x NOT LIKE p`, which negates the
-    /// test after it: an error if there's none.
+    /// The `AND` of `tested BETWEEN low AND high`, from the `AND`: waits for
+    /// `high` as the right of `tested >= low AND tested <= high`, at the
+    /// binding power it returns.
+    fn between_and(
+        &mut self,
+        stack: &mut Stack<'_>,
+        tested: Node,
+        low: Node,
+        min_power: u8,
+    ) -> Result<u8, Error> {
+        let and = self.advance()?;
+        if self.keyword(and) != Keyword::And {
+            return Err(Error::new(ErrorCode::ExpectedWord, and.span));
+        }
+        let low = self.operation(Tag::Binary, Operator::GreaterEqual, &[tested, low]);
+        stack.push(Pending::Binary(Operator::And, low), min_power, and)?;
+        stack.push(Pending::Binary(Operator::LessEqual, tested), COMPARISON, and)?;
+        Ok(COMPARISON)
+    }
+
+    /// The `NOT` of `x NOT IN (...)`, `x NOT LIKE p` or `x NOT BETWEEN a AND
+    /// b`, which negates the test after it: an error if there's none.
     fn negated_test(&mut self) -> Result<Token, Error> {
         let not = self.advance()?;
         let tested = self.infix(self.current()).map(|(tested, _)| tested);
-        if !matches!(tested, Some(Operator::In | Operator::Like)) {
+        if !matches!(tested, Some(Operator::In | Operator::Like | Operator::Between)) {
             return Err(Error::new(ErrorCode::UnexpectedToken, self.current().span));
         }
         Ok(not)
@@ -608,6 +634,7 @@ impl Parser<'_> {
                 Keyword::And
                 | Keyword::Or
                 | Keyword::Like
+                | Keyword::Between
                 | Keyword::When
                 | Keyword::Then
                 | Keyword::Else
@@ -657,6 +684,7 @@ impl Parser<'_> {
             (4, b'e') => (Keyword::Else, const { packed(b"else") }),
             (4, _) => (Keyword::Like, const { packed(b"like") }),
             (5, _) => (Keyword::False, const { packed(b"false") }),
+            (7, _) => (Keyword::Between, const { packed(b"between") }),
             (8, _) => (Keyword::Distinct, const { packed(b"distinct") }),
             _ => return Keyword::None,
         };
@@ -1033,6 +1061,19 @@ mod tests {
         assert_eq!(error("a IN 1"), (ErrorCode::ExpectedToken, 5));
         // `IN` and `IS` are only keywords after an operand.
         assert_eq!(parse("in IN (1) OR is IS NULL"), "(Or (In in (List 1)) (IsNull is))");
+    }
+
+    #[test]
+    fn parses_between_as_two_comparisons() {
+        assert_eq!(
+            parse("a BETWEEN 1 AND b + 2 AND c"),
+            "(And (And (GreaterEqual a 1) (LessEqual a (Add b 2))) c)"
+        );
+        assert_eq!(
+            parse("a NOT BETWEEN -1 AND 1 OR b"),
+            "(Or (Not (And (GreaterEqual a (Negate 1)) (LessEqual a 1))) b)"
+        );
+        assert_eq!(error("a BETWEEN 1 OR 2"), (ErrorCode::ExpectedWord, 12));
     }
 
     #[test]
