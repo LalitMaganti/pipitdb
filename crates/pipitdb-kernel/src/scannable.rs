@@ -521,13 +521,9 @@ mod tests {
                 Kept::None => StdVec::new(),
                 Kept::Select(rows) => rows.into(),
             };
-            let mut values = context.values_buffer(4 * 8).unwrap();
-            for &row in &rows {
-                values.as_mut_slice::<i64>()[usize::from(row)] =
-                    10 * i64::from(handle[0]) + i64::from(row);
-            }
+            let values = (0..4).map(|row: i32| Some(10 * i64::from(handle[0]) + i64::from(row)));
             self.loads.borrow_mut().push((handle[0], rows));
-            Ok(ColumnView::new(context, DataType::Int64, values, None)?)
+            Ok(ColumnView::from_int64s(context, values)?)
         }
     }
 

@@ -483,11 +483,9 @@ mod tests {
         ) -> Result<ColumnView, pipit_kernel::error::Error> {
             let validity = validity_of(context, arguments)?;
             let x = arguments[0].float64s();
-            let mut values = context.values_buffer(x.len() * 8)?;
-            for (o, &x) in values.as_mut_slice::<f64>().iter_mut().zip(x) {
-                *o = x / 2.0;
-            }
-            Ok(ColumnView::new(context, DataType::Float64, values, validity)?)
+            let mut values = context.values::<f64>(x.len())?;
+            values.extend(x.iter().map(|x| x / 2.0));
+            Ok(ColumnView::new(context, DataType::Float64, values.finish(), validity)?)
         }
     }
 
@@ -511,15 +509,14 @@ mod tests {
         ) -> Result<ColumnView, pipit_kernel::error::Error> {
             let validity = validity_of(context, arguments)?;
             let rows = arguments[0].float64s().len();
-            let mut values = context.values_buffer(rows * 8)?;
-            let out = values.as_mut_slice::<f64>();
-            out.fill(0.0);
+            let mut values = context.values::<f64>(rows)?;
+            values.fill(0.0);
             for argument in arguments {
-                for (o, &x) in out.iter_mut().zip(argument.float64s()) {
+                for (o, &x) in values.written_mut().iter_mut().zip(argument.float64s()) {
                     *o += x;
                 }
             }
-            Ok(ColumnView::new(context, DataType::Float64, values, validity)?)
+            Ok(ColumnView::new(context, DataType::Float64, values.finish(), validity)?)
         }
     }
 
