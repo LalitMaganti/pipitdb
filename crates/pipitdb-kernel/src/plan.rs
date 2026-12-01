@@ -128,21 +128,6 @@ pub trait Op<'c> {
         None
     }
 
-    /// For an op that drops rows by a condition, as a filter does: splits off
-    /// the parts of the condition that `below`, its child, can apply to one
-    /// of its inputs instead (see `moves_condition`), returning them as new
-    /// filters, one per input, and keeping the rest. By default, nothing is
-    /// split off.
-    fn split_below(
-        &mut self,
-        exprs: &Exprs,
-        env: &Env,
-        below: &DynOp<'c>,
-    ) -> Result<Moved<'c>, AllocError> {
-        let _ = (exprs, env, below);
-        Ok(Moved::none())
-    }
-
     /// Whether this makes `column` and takes conditions on it. By default,
     /// no.
     fn takes_condition(&self, column: ColumnId) -> bool {
@@ -255,20 +240,6 @@ pub trait Op<'c> {
     -> Result<(), LowerError>;
 }
 
-/// The filters split off an op's condition, one for each input of the op
-/// below, and whether nothing of the condition is left.
-pub struct Moved<'c> {
-    pub filters: [Option<DynOp<'c>>; 2],
-    pub emptied: bool,
-}
-
-impl<'c> Moved<'c> {
-    /// Nothing split off.
-    pub fn none() -> Moved<'c> {
-        Moved { filters: [None, None], emptied: false }
-    }
-}
-
 /// What an op gives up of its condition on a column.
 pub enum Given {
     /// It passes on other rows than its child's: nothing below can apply a
@@ -311,7 +282,6 @@ impl<'c, T: Op<'c> + 'c> Functions<'c, T> {
         summary: |op, column| op.summary(column),
         answer: |mut op, env, child| op.answer(env, child),
         moves_condition: |op, column| op.moves_condition(column),
-        split_below: |mut op, exprs, env, below| op.split_below(exprs, env, below),
         estimate: |op, exprs, inputs| op.estimate(exprs, inputs),
         choose: |mut op, exprs, inputs| op.choose(exprs, inputs),
         as_join: |op| ValueRef::get(op).as_join(),
@@ -813,55 +783,6 @@ impl<'c> Op<'c> for FilterOp {
     /// its tests gain from them: see `tested_forms` and `Op::accepts`.
     fn accepts(&self, exprs: &Exprs, column: ColumnId) -> Forms {
         tested_forms(exprs, &self.conjuncts, column)
-    }
-
-    /// Splits off the conjuncts that `below` can apply to an input instead:
-    /// those whose columns are all in one of its inputs.
-    fn split_below(
-        &mut self,
-        exprs: &Exprs,
-        env: &Env,
-        below: &DynOp<'c>,
-    ) -> Result<Moved<'c>, AllocError> {
-        // Where `conjunct` goes: 0 to stay, or 1 more than the input all its
-        // columns are in.
-        let part = |conjunct: Expr| {
-            // `None` before any column, then the input all are in, if one.
-            let mut place = None;
-            columns_of(exprs.nodes(conjunct), conjunct.root, &mut |column| {
-                let input = below.moves_condition(column).filter(|&input| input < 2);
-                place = Some(match place {
-                    Some(placed) if placed != input => None,
-                    _ => input,
-                });
-            });
-            match place {
-                Some(Some(input)) => 1 + input,
-                _ => 0,
-            }
-        };
-        // Each conjunct's place, found once.
-        let mut places = SmallVec::fixed(env, self.conjuncts.len())?;
-        places.extend_within(self.conjuncts.iter().map(|&conjunct| part(conjunct)));
-        let place = |conjunct: Expr| {
-            let at = self.conjuncts.iter().position(|&c| c == conjunct).unwrap_or(0);
-            *at!(places, at)
-        };
-        let moves = |to| kept(env, &self.conjuncts, &|conjunct| place(conjunct) == to);
-        let (first, second) = (moves(1)?, moves(2)?);
-        if first.is_none() && second.is_none() {
-            return Ok(Moved::none());
-        }
-        let stay = moves(0)?;
-        let filter = |part: Option<Conjuncts>| {
-            part.map(|conjuncts| DynOp::new(env, FilterOp { conjuncts })).transpose()
-        };
-        let filters = [filter(first)?, filter(second)?];
-        let emptied = stay.is_none();
-        if let Some(stay) = stay {
-            self.conjuncts = stay;
-        }
-        Ok(Moved { filters, emptied })
     }
 
     /// Its conjuncts that read only `column`.

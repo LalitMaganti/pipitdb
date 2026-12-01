@@ -696,6 +696,18 @@ mod tests {
     }
 
     #[test]
+    fn filters_rows_below_aggregates_and_projections() {
+        let (catalog, session) = (catalog(), Session::new(pipit_testing::env()));
+        let query = "FROM t |> EXTEND b * 2 AS d |> AGGREGATE sum(d) AS n GROUP BY a \
+                     |> WHERE a = 2 |> SELECT n";
+        assert_eq!(kept(query), [40.0]);
+        let prepared = prepare(&session, &catalog, query.as_bytes());
+        let mut explained = std::string::String::new();
+        prepared.explain(&mut explained).unwrap();
+        assert!(explained.starts_with("Scan | Filter"), "{explained}");
+    }
+
+    #[test]
     fn explains_how_a_query_runs() {
         let (catalog, session) = (catalog(), Session::new(pipit_testing::env()));
         let prepared = prepare(&session, &catalog, b"FROM t |> ORDER BY a |> LIMIT 1");
