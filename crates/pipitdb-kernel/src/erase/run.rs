@@ -284,6 +284,12 @@ impl<'p> RunCalls<'_, 'p> {
     }
 
     /// As `Operator::finish`, of step `i`, which must be an operator.
+    pub(crate) fn start(&mut self, i: usize, context: &mut Context) -> Result<Progress, Error> {
+        let Step::Operator(operator) = at!(self.pipeline.steps(), i) else { failed!() };
+        // SAFETY: as in `process`.
+        unsafe { operator.start(context, state_at(self.memory, self.offsets, i)) }
+    }
+
     pub(crate) fn finish(
         &mut self,
         i: usize,

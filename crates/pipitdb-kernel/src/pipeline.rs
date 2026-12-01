@@ -320,8 +320,18 @@ impl<'p> Run<'p> {
             head = Some(end);
             segment
         };
-        let states =
+        let mut states =
             RunStates::new(context, pipeline, lent, segment, |_| Slot { input: RowBatch::new() })?;
+        // Each operator, from the first, as each gets input before the next:
+        // once one will output nothing, those before it never run, and those
+        // after get no input.
+        let (segments, _, mut calls) = states.split();
+        for segment in segments.iter_mut().skip(1) {
+            if calls.start(segment.head, context)? == Progress::Done {
+                segment.status = Status::Done;
+                break;
+            }
+        }
         Ok(Run { states, failed: Cell::new(None) })
     }
 
