@@ -8,7 +8,7 @@ use crate::containers::{Array, SmallVec, SpillVec};
 use crate::env::Env;
 use crate::error::Error;
 use crate::estimate::Estimate;
-use crate::expression::{EXPR_NODES_MAX, Expr, ExprOp, ExprStep, columns_of, conjuncts};
+use crate::expression::{EXPR_NODES_MAX, Expr, ExprOp, ExprStep, PRESENT, columns_of, conjuncts};
 use crate::join::{JoinKind as Kind, JoinOp, equality};
 use crate::plan::{ColumnId, Conjuncts, DynOp, FilterOp, LogicalPlan, PLAN_NODES_MAX, PlanNodeId};
 use crate::scannable::Key;
@@ -288,14 +288,20 @@ fn same(nodes: &[ExprStep], values: &[i64], a: u32, b: u32) -> bool {
         && x.data_type == y.data_type
         && x.int_value == y.int_value
         && x.double_value.to_bits() == y.double_value.to_bits();
+    // The fields that aren't nodes: a column, a literal, a slot, a function.
+    let data = match x.op {
+        ExprOp::Column | ExprOp::Constant => x.a == y.a,
+        ExprOp::Like | ExprOp::Bounded => x.b == y.b,
+        ExprOp::Call => x.c == y.c,
+        ExprOp::When => (x.a == PRESENT) == (y.a == PRESENT),
+        _ => true,
+    };
     match x.op {
-        _ if !alike => false,
-        ExprOp::Column => x.a == y.a,
+        _ if !alike || !data => false,
         ExprOp::In => {
             let list = |s: &ExprStep| at!(values, s.b as usize..(s.b + s.c) as usize);
             same(nodes, values, x.a, y.a) && list(x) == list(y)
         }
-        ExprOp::Call if x.c != y.c => false,
         _ => {
             x.operands().iter().zip(y.operands()).all(|(&(p, n), (q, m))| {
                 n == m && (0..n).all(|i| same(nodes, values, p + i, q + i))
