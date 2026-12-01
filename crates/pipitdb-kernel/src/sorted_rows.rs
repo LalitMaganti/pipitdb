@@ -282,27 +282,28 @@ impl SortedRows {
             let (slot, data_type) = (layout.slot(k), at!(columns, k).data_type);
             let in_words = order.slot_in_words(slot);
             let range = start as usize..end as usize;
-            let mut values = context.values_buffer(rows.len() * 8)?;
+            let mut values = context.values::<i64>(rows.len())?;
             if let Some((words, in_words)) = &in_words
-                && in_words.decode_all(at!(words, range.clone()), values.as_mut_slice::<i64>())
+                && in_words.decode_all(at!(words, range.clone()), &mut values)
             {
-                return Ok(ColumnView::new(context, data_type, values, None)?);
+                return Ok(ColumnView::new(context, data_type, values.finish(), None)?);
             }
             let Some(keys) = keys else { failed!() };
             if in_words.is_none() && nullable >> column & 1 == 0 {
                 let value_at = usize::from(slot.offset) + usize::from(slot.nullable);
-                for (out, &row) in values.as_mut_slice::<i64>().iter_mut().zip(rows) {
+                values.extend(rows.iter().map(|&row| {
                     let value = at!(keys.get(row), value_at..value_at + 8);
-                    *out = row_layout::decode_value(slot, value);
-                }
-                return Ok(ColumnView::new(context, data_type, values, None)?);
+                    row_layout::decode_value(slot, value)
+                }));
+                return Ok(ColumnView::new(context, data_type, values.finish(), None)?);
             }
-            let mut validity = context.small_buffer(BitSlice::<u8>::words_for(rows.len()))?;
-            let (out, bits) = (values.as_mut_slice::<i64>(), validity.as_mut_slice::<u8>());
-            bits.fill(0);
+            let mut validity = context.small::<u8>(BitSlice::<u8>::words_for(rows.len()))?;
+            validity.fill(0);
+            let bits = validity.written_mut();
             let mut nulls = false;
+            // Each row's, in order.
             let mut put = |r: usize, value: Option<i64>| {
-                *at_mut!(out, r) = value.unwrap_or(0);
+                values.push(value.unwrap_or(0));
                 BitSlice::of_mut(&mut *bits).set_if(r, value.is_some());
                 nulls |= value.is_none();
             };
@@ -315,7 +316,8 @@ impl SortedRows {
                     put(r, row_layout::decode(slot, keys.get(row)));
                 }
             }
-            Ok(ColumnView::new(context, data_type, values, nulls.then_some(validity))?)
+            let validity = nulls.then(|| validity.finish());
+            Ok(ColumnView::new(context, data_type, values.finish(), validity)?)
         };
         self.rows.gather(context, out, (rows, Kept::Prefix), at, &mut { given })
     }

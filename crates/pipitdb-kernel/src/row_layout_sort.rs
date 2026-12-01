@@ -10,6 +10,7 @@
 use core::cmp::Ordering;
 
 use crate::allocator::AllocError;
+use crate::buffer::Unwritten;
 use crate::containers::{Array, SmallVec};
 use crate::env::Env;
 use crate::ordered::key_value;
@@ -328,7 +329,7 @@ impl SlotInWords {
 
     /// Writes the value of each of `words`' rows into `out`, if none is null
     /// and their bytes are one run in the key, returning whether it did.
-    pub(crate) fn decode_all(&self, words: &[u64], out: &mut [i64]) -> bool {
+    pub(crate) fn decode_all(&self, words: &[u64], out: &mut Unwritten<i64>) -> bool {
         let invert = if self.slot.descending { u64::MAX } else { 0 };
         #[expect(clippy::cast_possible_truncation, reason = "a byte of all ones or none")]
         let present = !self.slot.nullable || self.flag ^ invert as u8 != 0;
@@ -336,10 +337,10 @@ impl SlotInWords {
             return false;
         }
         let (from, to, mask) = *at!(self.runs, 0);
-        for (out, &word) in out.iter_mut().zip(words) {
+        out.extend(words.iter().map(|&word| {
             let value = self.value | (self.packing.key(word) >> from & mask) << to;
-            *out = key_value(value, invert);
-        }
+            key_value(value, invert)
+        }));
         true
     }
 
