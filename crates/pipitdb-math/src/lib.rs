@@ -121,11 +121,9 @@ impl Function for Map {
     fn run(&self, context: &mut Context, arguments: &[&ColumnView]) -> Result<ColumnView, Error> {
         let &[x] = arguments else { pipit_kernel::failed!() };
         let validity = validity_of(context, arguments)?;
-        let mut values = context.values_buffer(x.row_count() as usize * 8)?;
-        for (o, &x) in values.as_mut_slice::<f64>().iter_mut().zip(x.float64s()) {
-            *o = (self.0)(x);
-        }
-        Ok(ColumnView::new(context, DataType::Float64, values, validity)?)
+        let mut values = context.values::<f64>(x.row_count() as usize)?;
+        values.extend(x.float64s().iter().map(|&x| (self.0)(x)));
+        Ok(ColumnView::new(context, DataType::Float64, values.finish(), validity)?)
     }
 }
 
@@ -136,12 +134,9 @@ impl Function for Zip {
     fn run(&self, context: &mut Context, arguments: &[&ColumnView]) -> Result<ColumnView, Error> {
         let &[x, y] = arguments else { pipit_kernel::failed!() };
         let validity = validity_of(context, arguments)?;
-        let mut values = context.values_buffer(x.row_count() as usize * 8)?;
-        let xy = x.float64s().iter().zip(y.float64s());
-        for (o, (&x, &y)) in values.as_mut_slice::<f64>().iter_mut().zip(xy) {
-            *o = (self.0)(x, y);
-        }
-        Ok(ColumnView::new(context, DataType::Float64, values, validity)?)
+        let mut values = context.values::<f64>(x.row_count() as usize)?;
+        values.extend(x.float64s().iter().zip(y.float64s()).map(|(&x, &y)| (self.0)(x, y)));
+        Ok(ColumnView::new(context, DataType::Float64, values.finish(), validity)?)
     }
 }
 

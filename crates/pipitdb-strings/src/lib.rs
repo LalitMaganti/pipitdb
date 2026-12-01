@@ -137,23 +137,23 @@ impl Function for Length {
         let &[text] = arguments else { pipit_kernel::failed!() };
         let rows = text.row_count() as usize;
         let validity = validity_of(context, arguments)?;
-        let mut values = context.values_buffer(rows * 8)?;
+        let mut values = context.values::<i64>(rows)?;
         let strings = text.string_values();
-        for (row, o) in values.as_mut_slice::<i64>().iter_mut().enumerate() {
+        values.extend((0..rows).map(|row| {
             #[expect(clippy::cast_possible_wrap, reason = "a string's length fits")]
             let len = strings.len_of(row) as i64;
             // A null's view may not be of its bytes.
             #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
             let null = text.is_null(row as u32);
-            *o = if self.bytes {
+            if self.bytes {
                 len
             } else if null {
                 0
             } else {
                 characters(strings.get(row))
-            };
-        }
-        Ok(ColumnView::new(context, DataType::Int64, values, validity)?)
+            }
+        }));
+        Ok(ColumnView::new(context, DataType::Int64, values.finish(), validity)?)
     }
 }
 
@@ -175,14 +175,14 @@ impl Function for Strings {
         let Some(&first) = arguments.first() else { pipit_kernel::failed!() };
         let rows = first.row_count() as usize;
         let validity = validity_of(context, arguments)?;
-        let mut words = context.values_buffer(rows * 8)?;
+        let mut words = context.values::<u64>(rows)?;
         // An empty string first, which every null and empty string is.
         let mut out = SmallVec::new(context.env(), 1 << 31)?;
         out.extend_from_slice(&[0; 4])?;
-        for (row, word) in words.as_mut_slice::<u64>().iter_mut().enumerate() {
-            *word = 0;
+        for row in 0..rows {
             #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
             if arguments.iter().any(|argument| argument.is_null(row as u32)) {
+                words.push(0);
                 continue;
             }
             // Its length is written once it's known.
@@ -192,16 +192,17 @@ impl Function for Strings {
             let len = out.len() - start - 4;
             if len == 0 {
                 out.truncate(start);
+                words.push(0);
                 continue;
             }
             #[expect(clippy::cast_possible_truncation, reason = "at most `1 << 31` bytes")]
             pipit_kernel::at_mut!(out, start..start + 4)
                 .copy_from_slice(&(len as u32).to_le_bytes());
-            *word = start as u64;
+            words.push(start as u64);
         }
-        let mut bytes = context.bytes_buffer(out.len())?;
-        bytes.as_mut_slice::<u8>().copy_from_slice(&out);
-        Ok(ColumnView::strings(context, words, bytes, validity)?)
+        let mut bytes = context.bytes::<u8>(out.len())?;
+        bytes.extend_from_slice(&out);
+        Ok(ColumnView::strings(context, words.finish(), bytes.finish(), validity)?)
     }
 }
 
@@ -380,8 +381,8 @@ impl Function for Instr {
         let Some(&first) = arguments.first() else { pipit_kernel::failed!() };
         let rows = first.row_count() as usize;
         let validity = validity_of(context, arguments)?;
-        let mut values = context.values_buffer(rows * 8)?;
-        for (row, o) in values.as_mut_slice::<i64>().iter_mut().enumerate() {
+        let mut values = context.values::<i64>(rows)?;
+        values.extend((0..rows).map(|row| {
             #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
             let null = arguments.iter().any(|argument| argument.is_null(row as u32));
             let (text, sub) = if null {
@@ -389,13 +390,13 @@ impl Function for Instr {
             } else {
                 (string(arguments, 0, row), string(arguments, 1, row))
             };
-            *o = if sub.is_empty() {
+            if sub.is_empty() {
                 1
             } else {
                 find(text, sub).map_or(0, |at| characters(at!(text, ..at)) + 1)
-            };
-        }
-        Ok(ColumnView::new(context, DataType::Int64, values, validity)?)
+            }
+        }));
+        Ok(ColumnView::new(context, DataType::Int64, values.finish(), validity)?)
     }
 }
 

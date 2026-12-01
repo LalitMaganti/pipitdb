@@ -234,11 +234,9 @@ impl Function for Compute {
     fn run(&self, context: &mut Context, arguments: &[&ColumnView]) -> Result<ColumnView, Error> {
         let Some(&t) = arguments.get(1) else { pipit_kernel::failed!() };
         let validity = validity_of(context, arguments)?;
-        let mut values = context.values_buffer(t.row_count() as usize * 8)?;
-        for (o, &t) in values.as_mut_slice::<i64>().iter_mut().zip(t.int64s()) {
-            *o = (self.of)(self.encoding, t);
-        }
-        Ok(ColumnView::new(context, DataType::Int64, values, validity)?)
+        let mut values = context.values::<i64>(t.row_count() as usize)?;
+        values.extend(t.int64s().iter().map(|&t| (self.of)(self.encoding, t)));
+        Ok(ColumnView::new(context, DataType::Int64, values.finish(), validity)?)
     }
 }
 
