@@ -8,11 +8,11 @@ use pipit_kernel::names::Name;
 
 use pipit_kernel::ops::{Join, JoinKind, Scan};
 pub use pipit_kernel::query::Named;
-use pipit_kernel::query::{Builder, Expr, Query, Relation};
+use pipit_kernel::query::{Builder, Column, Expr, Query, Relation};
 use pipit_kernel::query::{PLAN_NODES_MAX, SMALL_VEC_MAX};
 use pipit_kernel::scannable::Catalog;
 
-use crate::ast::{Ast, Node, Tag};
+use crate::ast::{Ast, Node, Operator, Tag};
 use crate::error::{Error, ErrorCode, Span, Unsupported};
 use crate::keywords::{hash, same_word};
 use crate::parser::{QUERIES_NESTED_MAX, parse_query};
@@ -81,6 +81,22 @@ pub struct Compiler<'q, 'c> {
     /// While the query of an `EXISTS` is compiled, what it can name of the
     /// query it's in, and the conditions it lifts out of its `WHERE`s.
     correlation: Option<Correlation>,
+    /// By the first child of its `Query` node, the column a scalar subquery
+    /// added to the rows so far holds its value in.
+    scalars: SmallVec<(u32, Column)>,
+}
+
+/// Whether `query` makes at most one row: its last `AGGREGATE` has no
+/// `GROUP BY`, and no stage after it can add rows.
+fn makes_one_row(compiler: &Compiler<'_, '_>, query: Node) -> bool {
+    let keyword = |i| compiler.registry().rule(compiler.child(query, i).rule()).keyword;
+    let Some(last) = (0..query.child_count()).rev().find(|&i| keyword(i) == "aggregate") else {
+        return false;
+    };
+    let groups = compiler.child(compiler.child(query, last), 1);
+    let keeps = ["where", "select", "extend", "drop", "rename", "set", "limit", "order"];
+    groups.child_count() == 0
+        && (last + 1..query.child_count()).all(|i| keeps.contains(&keyword(i)))
 }
 
 /// What the query of an `EXISTS` can name of the query it's in, which makes
@@ -98,6 +114,9 @@ struct Correlation {
     used: Cell<bool>,
     /// Conditions of its `WHERE`s that name these columns, lifted out.
     lifted: SmallVec<Expr>,
+    /// For a scalar subquery: each lifted condition's column of its own,
+    /// which its `AGGREGATE` groups by, so the join finds each row's group.
+    keys: Option<SmallVec<Column>>,
 }
 
 impl<'q, 'c> Compiler<'q, 'c> {
@@ -336,6 +355,9 @@ impl<'q, 'c> Compiler<'q, 'c> {
         }
         let rows = self.rows.take();
         let scope = core::mem::replace(&mut self.scope, SmallVec::new(self.env, SMALL_VEC_MAX)?);
+        // Its conditions' subqueries are its own.
+        let scalars =
+            core::mem::replace(&mut self.scalars, SmallVec::new(self.env, SMALL_VEC_MAX)?);
         // Its aliases go after the ones in scope, which it can't see, and
         // are dropped once it's compiled.
         let start = core::mem::replace(&mut self.aliases_start, self.aliases.len());
@@ -345,6 +367,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         self.clear_aliases();
         self.aliases_start = start;
         let columns = core::mem::replace(&mut self.scope, scope);
+        self.scalars = scalars;
         let made = core::mem::replace(&mut self.rows, rows);
         compiled?;
         if self.repeats_a_name(&columns)? {
@@ -365,7 +388,10 @@ impl<'q, 'c> Compiler<'q, 'c> {
             let correlated = self.correlation.as_ref().filter(|c| c.depth == self.depth);
             if let Some(correlation) = correlated {
                 correlation.used.set(false);
-                if rule.keyword != "where" && !correlation.lifted.is_empty() {
+                // A scalar subquery's `AGGREGATE` groups by what's lifted.
+                let last = i + 1 == query.child_count();
+                let grouped = rule.keyword == "aggregate" && last && correlation.keys.is_some();
+                if rule.keyword != "where" && !grouped && !correlation.lifted.is_empty() {
                     return Err(Error::unsupported(Unsupported::Subquery, self.span(stage)));
                 }
             }
@@ -392,11 +418,95 @@ impl<'q, 'c> Compiler<'q, 'c> {
         correlated.is_some_and(|c| c.used.replace(false))
     }
 
-    /// Lifts `condition`, which names a column of the query an `EXISTS` is
-    /// in, out of the `EXISTS`'s query, for the join of the two to test.
-    pub fn lift(&mut self, condition: Expr) -> Result<(), Error> {
+    /// Lifts `condition`, compiled from `node`, which names a column of the
+    /// query a subquery is in, out of the subquery, for the join of the two
+    /// to test. A scalar subquery's must be `a = b`, of a column of each,
+    /// and groups by its own.
+    pub fn lift(&mut self, condition: Expr, node: Node) -> Result<(), Error> {
+        let mut key = None;
+        if self.correlation.as_ref().is_some_and(|c| c.keys.is_some()) {
+            let sides = (node.tag() == Tag::Binary && node.operator() == Operator::Equal)
+                .then(|| [self.child(node, 0), self.child(node, 1)]);
+            let own = sides.and_then(|sides| {
+                let inner = sides.map(|side| self.find_inner(side).ok());
+                match inner {
+                    [Some(a), None] | [None, Some(a)] => Some(a.column),
+                    _ => None,
+                }
+            });
+            let Some(own) = own else {
+                return Err(Error::unsupported(Unsupported::Subquery, self.span(node)));
+            };
+            key = Some(own);
+        }
         let Some(correlation) = &mut self.correlation else { failed!() };
+        if let (Some(keys), Some(key)) = (&mut correlation.keys, key) {
+            keys.push(key)?;
+        }
         Ok(correlation.lifted.push(condition)?)
+    }
+
+    /// The columns the `AGGREGATE` of a scalar subquery being compiled
+    /// groups by beyond its own: those its lifted conditions name of it.
+    pub fn scalar_keys(&self) -> Option<SmallVec<Column>> {
+        let correlation = self.correlation.as_ref().filter(|c| c.depth == self.depth)?;
+        let keys = correlation.keys.as_ref()?;
+        SmallVec::fixed_from(self.env, keys.iter().copied()).ok()
+    }
+
+    /// Adds to the rows so far the value of `query`, a scalar subquery, as a
+    /// column, null if it makes no row: a left join of them with it, on no
+    /// condition, which `scalar` then gives. Its query must make at most one
+    /// row of one column, as an `AGGREGATE` without `GROUP BY` does, and
+    /// mustn't name the query it's in.
+    pub fn add_scalar(&mut self, query: Node) -> Result<(), Error> {
+        if self.correlation.is_some() || !makes_one_row(self, query) {
+            return Err(Error::unsupported(Unsupported::Subquery, self.span(query)));
+        }
+        self.correlation = Some(Correlation {
+            scope: SmallVec::fixed_from(self.env, self.scope.iter().copied())?,
+            aliases: (self.aliases_start, self.aliases.len()),
+            depth: self.depth + 1,
+            used: Cell::new(false),
+            lifted: SmallVec::new(self.env, SMALL_VEC_MAX)?,
+            keys: Some(SmallVec::new(self.env, SMALL_VEC_MAX)?),
+        });
+        let compiled = self.compile_subquery(query);
+        let Some(correlation) = self.correlation.take() else { failed!() };
+        let subquery = compiled?;
+        // Its value, after the keys its `AGGREGATE` grouped by.
+        let keys = correlation.keys.as_ref().map_or(0, |keys| keys.len());
+        let &[value] = at!(subquery.columns, keys..) else {
+            return Err(Error::unsupported(Unsupported::Subquery, self.span(query)));
+        };
+        // The rows so far, with the values of the condition's subqueries
+        // added before this one, which it reads too.
+        let mut columns = SmallVec::new(self.env, SMALL_VEC_MAX)?;
+        for named in self.scope.iter() {
+            columns.push(named.column)?;
+        }
+        for &(_, column) in self.scalars.iter() {
+            columns.push(column)?;
+        }
+        let probe = (self.rows(), columns.iter().copied());
+        let build = (subquery.rows, subquery.columns.iter().map(|named| named.column));
+        let joining = self.builder.join(JoinKind::Left, probe, build)?;
+        let lifted = &correlation.lifted;
+        let rows = self.builder.joined_all(joining, lifted).map_err(|e| self.at(e, query))?;
+        self.set_rows(rows);
+        Ok(self.scalars.push((query.first_child(), value.column))?)
+    }
+
+    /// Forgets the scalar subqueries of the last condition: the next adds
+    /// its own.
+    pub fn clear_scalars(&mut self) {
+        self.scalars.clear();
+    }
+
+    /// The column `add_scalar` added for `query`, if it did.
+    pub fn scalar(&self, query: Node) -> Option<Column> {
+        let key = query.first_child();
+        self.scalars.iter().find(|&&(at, _)| at == key).map(|&(_, column)| column)
     }
 
     /// Keeps the rows so far that a row of `query`, the query of an
@@ -414,6 +524,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
             depth: self.depth + 1,
             used: Cell::new(false),
             lifted: SmallVec::new(self.env, SMALL_VEC_MAX)?,
+            keys: None,
         });
         let compiled = self.compile_subquery(query);
         let Some(correlation) = self.correlation.take() else { failed!() };
@@ -511,6 +622,7 @@ pub fn compile<'e>(
         rows: None,
         scope: SmallVec::new(env, SMALL_VEC_MAX)?,
         correlation: None,
+        scalars: SmallVec::new(env, SMALL_VEC_MAX)?,
         aliases: SpillVec::new(env, ALIASES_MAX),
         alias_columns: SmallVec::new(env, SMALL_VEC_MAX)?,
         aliases_start: 0,

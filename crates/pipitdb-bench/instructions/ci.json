@@ -29,7 +29,7 @@
   "perfetto_filter.lt_int64": 3753853,
   "query.typical": 732336,
   "small.empty": 26353,
-  "small.point": 55097,
+  "small.point": 55825,
   "tpcds.q25": 46702069,
   "tpcds.q26": 18068711,
   "tpcds.q29": 40335157,

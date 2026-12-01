@@ -4,9 +4,9 @@
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::names::Name;
 use pipit_kernel::ops::{
-    Aggregate, Compute, Extension, Filter, Function, Join, JoinKind, Limit, Order, Sort,
+    Aggregate, Compute, Extension, Filter, Function, Grouping, Join, JoinKind, Limit, Order, Sort,
 };
-use pipit_kernel::query::{Binary, Expr, SMALL_VEC_MAX};
+use pipit_kernel::query::{Binary, Column, Expr, SMALL_VEC_MAX};
 
 use crate::ast::{Node, Operator, Tag};
 use crate::compile::{Compiler, Named};
@@ -203,6 +203,8 @@ fn compile_where(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Err
     if compiler.is_correlated() || has_exists(compiler, node) {
         return where_terms(compiler, node);
     }
+    compiler.clear_scalars();
+    add_scalars(compiler, node)?;
     let condition = compile_expr(compiler, node)?;
     let rows = compiler.rows();
     let rows = compiler.builder.filter(rows, condition).map_err(|e| compiler.at(e, node))?;
@@ -220,13 +222,59 @@ fn where_terms(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error>
     if let Some((query, anti)) = exists_of(compiler, node) {
         return compiler.exists(query, anti, node);
     }
+    compiler.clear_scalars();
+    add_scalars(compiler, node)?;
     let condition = compile_expr(compiler, node)?;
     if compiler.takes_correlated() {
-        return compiler.lift(condition);
+        return compiler.lift(condition, node);
     }
     let rows = compiler.rows();
     let rows = compiler.builder.filter(rows, condition).map_err(|e| compiler.at(e, node))?;
     compiler.set_rows(rows);
+    Ok(())
+}
+
+/// Groups `grouping` by `keys`, the columns a correlated scalar subquery's
+/// lifted conditions name of it, if any, adding them to `scope` as they're
+/// named in the subquery's.
+fn group_by_lifted(
+    compiler: &mut Compiler<'_, '_>,
+    stage: Node,
+    keys: Option<&[Column]>,
+    grouping: &mut Grouping,
+    scope: &mut SmallVec<Named>,
+) -> Result<(), Error> {
+    for &key in keys.unwrap_or_default() {
+        compiler.builder.group_by(grouping, key).map_err(|e| compiler.at(e, stage))?;
+        let Some(&named) = compiler.scope.iter().find(|named| named.column == key) else {
+            failed!()
+        };
+        scope.push(named)?;
+    }
+    Ok(())
+}
+
+/// Adds the value of each scalar subquery in `node` to the rows so far, as
+/// `Compiler::add_scalar` does, so compiling `node` can read it.
+fn add_scalars(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
+    // A stack, not recursion: a condition nests as deep as the parser lets it.
+    let mut pending = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
+    pending.push(node)?;
+    while let Some(node) = pending.pop() {
+        let children = match node.tag() {
+            Tag::Query => {
+                compiler.add_scalar(node)?;
+                continue;
+            }
+            Tag::Unary => 1,
+            Tag::Binary => 2,
+            Tag::Call | Tag::Case | Tag::List => node.child_count(),
+            _ => 0,
+        };
+        for i in 0..children {
+            pending.push(compiler.child(node, i))?;
+        }
+    }
     Ok(())
 }
 
@@ -616,9 +664,14 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
     let list = compiler.child(stage, 0);
     let by = compiler.child(stage, 1);
     let env = compiler.env();
+    // A correlated scalar subquery's also groups by the columns its lifted
+    // conditions name of it, first.
+    let lifted = compiler.scalar_keys();
+    let extra = lifted.as_ref().map_or(0, |keys| keys.len());
     let (keys, aggregates) = (by.child_count() as usize, list.child_count() as usize);
-    let mut grouping = compiler.builder.group(keys, aggregates)?;
+    let mut grouping = compiler.builder.group(extra + keys, aggregates)?;
     let mut scope = SmallVec::new(env, SMALL_VEC_MAX)?;
+    group_by_lifted(compiler, stage, lifted.as_deref(), &mut grouping, &mut scope)?;
     // Keys and arguments that are expressions are computed first, as an
     // `EXTEND` before the stage would.
     let rows = compiler.rows();
@@ -667,6 +720,11 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
             Some(alias) => compiler.add_name(alias.span())?,
             None => return Err(Error::new(ErrorCode::ExpectedName, span)),
         };
+        // An empty group's `COUNT` is 0, but a scalar subquery's left join
+        // makes it null.
+        if extra > 0 && matches!(function, Function::Count | Function::CountStar) {
+            return Err(Error::unsupported(Unsupported::Subquery, span));
+        }
         let column = compiler.builder.aggregate(&mut grouping, function, input, distinct);
         let column = column.map_err(|e| compiler.at(e, item))?;
         scope.push(Named { name, column: (column) })?;

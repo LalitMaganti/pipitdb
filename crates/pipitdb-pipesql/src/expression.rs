@@ -23,6 +23,16 @@ pub fn finish_expr(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Expr, 
     compiler.builder.expr().map_err(|e| compiler.at(e, node))
 }
 
+/// A scalar subquery's value, which `add_scalar` added as a column. Out of
+/// line, so as not to add to the stack each level of nesting takes.
+#[inline(never)]
+fn scalar(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Value, Error> {
+    match compiler.scalar(node) {
+        Some(column) => Ok(compiler.builder.column_value(column)?),
+        None => Err(Error::unsupported(Unsupported::Subquery, compiler.span(node))),
+    }
+}
+
 /// Whether `node` is the literal `NULL`.
 pub fn is_null(compiler: &Compiler<'_, '_>, node: Node) -> bool {
     node.tag() == Tag::Word && *at!(compiler.bytes(node.span()), 0) | 0x20 == b'n'
@@ -94,6 +104,7 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
             let column = compiler.find_column(node)?.column;
             compiler.builder.column_value(column)?
         }
+        Tag::Query => return scalar(compiler, node),
         // As in SQLite, -x is x * -1: an integer overflows only at its
         // smallest.
         Tag::Unary if node.operator() == Operator::Negate => {

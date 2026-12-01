@@ -679,3 +679,52 @@ fn keeps_every_row_or_none_by_an_uncorrelated_subquery() {
         }
     }
 }
+
+/// The code of the error compiling `query` over `tables`.
+fn compile_error(tables: &Tables<'_>, query: &str) -> crate::error::ErrorCode {
+    compile(pipit_testing::env(), &REGISTRY, tables, query.as_bytes()).err().unwrap().code
+}
+
+#[test]
+fn compares_with_the_value_of_a_subquery() {
+    // `pv` is each probe row's number, `bv` each build row's.
+    let probe: Vec<Option<i64>> = (0..2100).map(|i| (i % 7 != 3).then_some(i % 20)).collect();
+    let build_keys: Vec<Option<i64>> = (0..300).map(|i| (i % 11 != 0).then_some(i % 15)).collect();
+    let p = table(["pk", "pv"], &probe);
+    let b = table(["bk", "bv"], &build_keys);
+    let empty = table(["ek", "ev"], &[]);
+    let tables = Tables(Vec::from([
+        (String::from("p"), &p),
+        (String::from("b"), &b),
+        (String::from("e"), &empty),
+    ]));
+    let pvs = |query: &str| -> Vec<i64> {
+        run(&tables, query).into_iter().map(|row| row[0].unwrap()).collect()
+    };
+    // Uncorrelated: the mean of every `bv`, 149.5; and over no rows, null.
+    let above: Vec<i64> = (150..2100).collect();
+    assert_eq!(pvs("FROM p |> WHERE pv > (FROM b |> AGGREGATE avg(bv) AS m) |> SELECT pv"), above);
+    assert!(pvs("FROM p |> WHERE pv > (FROM e |> AGGREGATE max(ev) AS m) |> SELECT pv").is_empty());
+    // Correlated: the largest `bv` of the build rows of each probe row's key,
+    // and two subqueries in one condition.
+    let most =
+        |key: i64| (0..).zip(&build_keys).filter(|&(_, &k)| k == Some(key)).map(|(b, _)| b).max();
+    let want: Vec<i64> = (0..)
+        .zip(&probe)
+        .filter(|&(p, &k)| k.and_then(most).is_some_and(|m| p < m && p > 100))
+        .map(|(p, _)| p)
+        .collect();
+    let query = "FROM p |> WHERE pv < (FROM b |> WHERE bk = pk |> AGGREGATE max(bv) AS m) \
+                 AND pv > (FROM b |> AGGREGATE min(bv) AS least) + 100 |> SELECT pv";
+    assert_eq!(pvs(query), want);
+    // What it can't run as it should, it doesn't run.
+    for query in [
+        "FROM p |> WHERE pv > (FROM b |> WHERE bk = pk |> AGGREGATE count(*) AS n)",
+        "FROM p |> WHERE pv > (FROM b |> SELECT bv)",
+        "FROM p |> WHERE pv > (FROM b |> AGGREGATE max(bv) AS m GROUP BY bk)",
+        "FROM p |> WHERE pv > (FROM b |> EXTEND pk AS k |> AGGREGATE max(bv) AS m)",
+    ] {
+        let unsupported = crate::error::ErrorCode::Unsupported;
+        assert_eq!(compile_error(&tables, query), unsupported, "{query}");
+    }
+}

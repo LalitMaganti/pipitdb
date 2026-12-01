@@ -580,6 +580,12 @@ impl Parser<'_> {
             }
             TokenKind::Quoted => Step::Operand(self.qualified(token)?),
             TokenKind::Minus => Step::Push(Pending::Unary(Operator::Negate), NEGATE),
+            // `(FROM ...)`: a query whose one value is the operand's.
+            TokenKind::LeftParen if self.at_word("from") => {
+                let query = self.query()?;
+                self.expect(TokenKind::RightParen)?;
+                Step::Operand(query)
+            }
             TokenKind::LeftParen => Step::Push(Pending::Parenthesis, 0),
             TokenKind::Identifier => match self.keyword(token) {
                 // `IS` and `IN` are only keywords after an operand.
