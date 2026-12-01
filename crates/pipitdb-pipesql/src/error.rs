@@ -121,6 +121,10 @@ pub enum Unsupported {
     /// A query `WITH` named, read a second time: each read would run it
     /// again, where it should be built once and read by each.
     ReadTwice = 12,
+    /// A subquery that names a column of the query it's in, or used as a
+    /// value or with `IN` but of more than one column, or in a stage that
+    /// takes none, such as `LIMIT`.
+    Subquery = 13,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

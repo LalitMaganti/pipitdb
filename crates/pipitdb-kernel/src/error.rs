@@ -28,6 +28,8 @@ pub enum Error {
     /// A query reads a column where it isn't: not among the columns of the
     /// rows an operation reads.
     NotInScope,
+    /// A subquery used as a value made more than one row.
+    TooManyRows,
 }
 
 /// How a query's values aren't of the types they're used as.

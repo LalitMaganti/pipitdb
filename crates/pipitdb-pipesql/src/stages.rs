@@ -245,10 +245,7 @@ fn join(
     if let Some(alias) = alias_of(compiler, alias, table)? {
         compiler.add_alias(alias, &build.columns)?;
     }
-    let probe = compiler.rows();
-    let probe = (probe, compiler.scope.iter().map(|named| named.column));
-    let build_columns = build.columns.iter().map(|named| named.column);
-    let joining = compiler.builder.join(kind, probe, (build.rows, build_columns))?;
+    let joining = compiler.join_rows(kind, build.rows, &build.columns)?;
     // The condition, and the node it's of, which a type error is about.
     let (condition, node) = match condition {
         Some((on, using)) if on.child_count() == 0 && using.child_count() == 0 => {
@@ -352,17 +349,17 @@ fn project(compiler: &mut Compiler<'_, '_>, stage: Node, extend: bool) -> Result
         scope.extend_from_slice(&compiler.scope)?;
     }
     let list = compiler.child(stage, 0);
-    let rows = compiler.rows();
-    let mut extension = compiler.builder.extend(rows, list.child_count() as usize)?;
+    let mut extension = compiler.builder.extend(list.child_count() as usize)?;
     for i in 0..list.child_count() {
         let (value, alias) = unalias(compiler, compiler.child(list, i));
         let name = name_of(compiler, alias)?;
         scope.push(value_of(compiler, value, name, &mut extension)?)?;
     }
-    let rows = compiler.builder.extended(extension)?;
+    let rows = compiler.rows();
+    let rows = compiler.builder.extended(rows, extension)?;
     compiler.set_rows(rows);
-    compiler.scope = scope;
     // A new table, as GoogleSQL's `SELECT` makes, which no alias names.
+    compiler.scope = scope;
     if !extend {
         compiler.clear_aliases();
     }
@@ -436,8 +433,7 @@ fn change_in_place(
     let list = compiler.child(stage, 0);
     let mut scope = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
     scope.extend_from_slice(&compiler.scope)?;
-    let rows = compiler.rows();
-    let mut extension = compiler.builder.extend(rows, list.child_count() as usize)?;
+    let mut extension = compiler.builder.extend(list.child_count() as usize)?;
     let target = u32::from(!renames);
     for i in 0..list.child_count() {
         let listed = listed_once(compiler, list, i, target)?;
@@ -457,7 +453,8 @@ fn change_in_place(
             column.column = value_of(compiler, value, Some(found.name), &mut extension)?.column;
         }
     }
-    let rows = compiler.builder.extended(extension)?;
+    let rows = compiler.rows();
+    let rows = compiler.builder.extended(rows, extension)?;
     compiler.set_rows(rows);
     compiler.scope = scope;
     Ok(())
@@ -513,8 +510,7 @@ fn compile_order_by(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), 
     let list = compiler.child(stage, 0);
     let count = list.child_count() as usize;
     let mut sorting = compiler.builder.sort(count)?;
-    let rows = compiler.rows();
-    let mut extension = compiler.builder.extend(rows, count)?;
+    let mut extension = compiler.builder.extend(count)?;
     for i in 0..list.child_count() {
         let key = compiler.child(list, i);
         let value = compiler.child(key, 0);
@@ -525,7 +521,8 @@ fn compile_order_by(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), 
         let column = value_of(compiler, value, Some(Name::default()), &mut extension)?.column;
         sorting.by(column, if key.descending() { Order::Descending } else { Order::Ascending })?;
     }
-    let rows = compiler.builder.extended(extension)?;
+    let rows = compiler.rows();
+    let rows = compiler.builder.extended(rows, extension)?;
     let rows = compiler.builder.sorted(rows, sorting)?;
     compiler.set_rows(rows);
     Ok(())
@@ -570,8 +567,7 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
     let mut scope = SmallVec::new(env, SMALL_VEC_MAX)?;
     // Keys and arguments that are expressions are computed first, as an
     // `EXTEND` before the stage would.
-    let rows = compiler.rows();
-    let mut extension = compiler.builder.extend(rows, keys + aggregates)?;
+    let mut extension = compiler.builder.extend(keys + aggregates)?;
     for i in 0..by.child_count() {
         let (key, alias) = unalias(compiler, compiler.child(by, i));
         let name = name_of(compiler, alias)?;
@@ -620,7 +616,8 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
         let column = column.map_err(|e| compiler.at(e, item))?;
         scope.push(Named { name, column: (column) })?;
     }
-    let rows = compiler.builder.extended(extension)?;
+    let rows = compiler.rows();
+    let rows = compiler.builder.extended(rows, extension)?;
     let rows = compiler.builder.grouped(rows, grouping)?;
     compiler.set_rows(rows);
     compiler.scope = scope;

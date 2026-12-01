@@ -155,6 +155,9 @@ pub struct InList {
 #[derive(Debug)]
 pub struct Relation(pub(crate) PlanNodeId);
 
+/// An expression being built, set aside by [`Builder::suspend`].
+pub struct Suspended(usize);
+
 /// A column of a relation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Column(pub(crate) ColumnId);
@@ -265,6 +268,20 @@ impl<'e> Builder<'e> {
         #[expect(clippy::cast_possible_truncation, reason = "at most `EXPR_NODES_MAX`")]
         let root = expr.root as u16;
         Ok(Expr { start: expr.start, root, data_type })
+    }
+
+    /// Sets the expression being built aside, so another can be built, such
+    /// as a subquery's, until [`Builder::resume`] puts it back. Both count
+    /// towards the most nodes one expression can have.
+    pub fn suspend(&mut self) -> Suspended {
+        Suspended(self.nodes.set_aside())
+    }
+
+    /// Goes on building the expression `suspended` set aside, dropping any
+    /// built since, as by one that failed.
+    #[expect(clippy::needless_pass_by_value, reason = "it's resumed once")]
+    pub fn resume(&mut self, suspended: Suspended) {
+        self.nodes.take_back(suspended.0);
     }
 
     /// The value of `column` in each row.
@@ -542,7 +559,7 @@ mod tests {
         let mut builder = Builder::new(env).unwrap();
         let (rows, columns) = builder.scan(&table).unwrap();
         let [a, b] = columns.iter().collect::<Vec<_>>()[..] else { panic!() };
-        let mut extension = builder.extend(rows, 2).unwrap();
+        let mut extension = builder.extend(2).unwrap();
         // Dividing by a constant that isn't zero can't make a null, but
         // dividing by a column may.
         let (value, sixty) = (builder.column_value(a).unwrap(), builder.int(60).unwrap());
@@ -553,7 +570,7 @@ mod tests {
         builder.binary(Binary::Divide, value, by).unwrap();
         let expr = builder.expr().unwrap();
         let y = builder.compute(&mut extension, expr).unwrap();
-        let rows = builder.extended(extension).unwrap();
+        let rows = builder.extended(rows, extension).unwrap();
         // A count is never null, but a sum of no values is.
         let mut grouping = builder.group(1, 2).unwrap();
         builder.group_by(&mut grouping, x).unwrap();

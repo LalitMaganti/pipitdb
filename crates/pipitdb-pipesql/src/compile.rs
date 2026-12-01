@@ -4,7 +4,7 @@
 
 use pipit_kernel::containers::{Array, SmallVec, SpillVec};
 use pipit_kernel::names::Name;
-use pipit_kernel::ops::Scan;
+use pipit_kernel::ops::{Join, JoinKind, Joining, Scan};
 pub use pipit_kernel::query::Named;
 use pipit_kernel::query::{Builder, Query, Relation};
 use pipit_kernel::query::{PLAN_NODES_MAX, SMALL_VEC_MAX};
@@ -76,6 +76,10 @@ pub struct Compiler<'q, 'c> {
     named_read: u64,
     /// How many queries are being compiled, each within the last.
     depth: usize,
+    /// How deep the expression a subquery being compiled is in nests: its
+    /// own expressions nest from there, so all of them take no more stack
+    /// than one expression can.
+    pub(crate) expr_depth: usize,
 }
 
 impl<'q, 'c> Compiler<'q, 'c> {
@@ -85,6 +89,11 @@ impl<'q, 'c> Compiler<'q, 'c> {
         rows
     }
 
+    /// Whether the stages so far make rows the next stage hasn't taken.
+    pub fn has_rows(&self) -> bool {
+        self.rows.is_some()
+    }
+
     /// Makes `rows` those the stages so far make.
     pub fn set_rows(&mut self, rows: Relation) {
         self.rows = Some(rows);
@@ -92,6 +101,11 @@ impl<'q, 'c> Compiler<'q, 'c> {
 
     pub fn node(&self, index: u32) -> Node {
         self.ast.node(index)
+    }
+
+    /// How many nodes the query's tree has.
+    pub fn node_count(&self) -> u32 {
+        self.ast.node_count()
     }
 
     /// Child `i` of `node`.
@@ -273,7 +287,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// The query `query`, a `Query`, compiled into the plan in a scope of its
     /// own, as Perfetto's `CompileSubpipeline` does: its root and its columns.
     #[inline(never)]
-    fn compile_subquery(&mut self, query: Node) -> Result<Scanned, Error> {
+    pub(crate) fn compile_subquery(&mut self, query: Node) -> Result<Scanned, Error> {
         if self.depth == QUERIES_NESTED_MAX {
             return Err(Error::new(ErrorCode::NestingTooDeep, self.span(query)));
         }
@@ -304,6 +318,22 @@ impl<'q, 'c> Compiler<'q, 'c> {
             (self.registry.rule(stage.rule()).compile)(self, stage)?;
         }
         Ok(())
+    }
+
+    /// Starts a join by `kind` of the rows so far, of every column they
+    /// have, named or not, such as a subquery's value or a sort key, with
+    /// `rows`, whose columns are `columns`.
+    #[inline(never)]
+    pub fn join_rows(
+        &mut self,
+        kind: JoinKind,
+        rows: Relation,
+        columns: &[Named],
+    ) -> Result<Joining, Error> {
+        let so_far = self.rows();
+        let carried = self.builder.columns(&so_far)?;
+        let build = (rows, columns.iter().map(|named| named.column));
+        Ok(self.builder.join(kind, (so_far, carried.iter().copied()), build)?)
     }
 
     /// Adds the alias `name`, a name, for `columns`.
@@ -395,6 +425,7 @@ pub fn compile<'e>(
         named_visible: named.map_or(0, Node::child_count),
         named_read: 0,
         depth: 0,
+        expr_depth: 0,
         env,
     };
     compiler.compile_query(query)?;

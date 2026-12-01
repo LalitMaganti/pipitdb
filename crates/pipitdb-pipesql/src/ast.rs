@@ -141,13 +141,16 @@ pub enum Operator {
     IsNull,
     /// `a IS NOT NULL`.
     IsNotNull,
-    /// `a IN (1, 2)`: its second child is a `List` of literals.
+    /// `a IN (1, 2)`: its second child is a `List` of literals, or a
+    /// `Query`.
     In,
     /// `DISTINCT a`, as an aggregate's argument.
     Distinct,
     /// `a BETWEEN b AND c`, only while parsing: it's written to the tree as
     /// `a >= b AND a <= c`.
     Between,
+    /// `EXISTS (query)`: its child is the `Query`.
+    Exists,
 }
 
 impl Operator {
@@ -175,6 +178,7 @@ impl Operator {
             18 => Operator::In,
             19 => Operator::Distinct,
             20 => Operator::Between,
+            21 => Operator::Exists,
             _ => return None,
         })
     }

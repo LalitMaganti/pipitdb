@@ -45,6 +45,9 @@ pub enum JoinKind {
     /// As `Inner`, and each probe row it's true for with no build row, with
     /// nulls for the build side's columns.
     Left,
+    /// As `Left` with no condition, but it fails the query if its second
+    /// child has more than one row: a subquery used as a value.
+    Single,
 }
 
 /// Outputs the probe side's columns, then the build side's it outputs.
@@ -114,7 +117,7 @@ impl JoinOp {
     /// Whether it outputs the probe rows no build row matched: a left join
     /// that builds its second child.
     fn keeps_probe(&self) -> bool {
-        self.kind == JoinKind::Left && self.build == 1
+        matches!(self.kind, JoinKind::Left | JoinKind::Single) && self.build == 1
     }
 
     /// Whether it outputs the build rows no probe row matched: a left join
@@ -298,6 +301,10 @@ impl<'c> Op<'c> for JoinOp {
     /// its unmatched rows at the end.
     fn choose(&mut self, exprs: &Exprs, inputs: &[Estimate]) {
         let &[first, second] = inputs else { failed!() };
+        // A single join counts its second child's rows as it builds them.
+        if self.kind == JoinKind::Single {
+            return;
+        }
         let keys = self.side_keys(exprs, inputs);
         let rank = |side: usize, input: &Estimate| {
             let key = *at!(keys, side);
@@ -335,7 +342,7 @@ impl<'c> Op<'c> for JoinOp {
         _: &Env,
         column: ColumnId,
     ) -> Result<Given, AllocError> {
-        if self.kind == JoinKind::Left && self.child_of(column) == 1 {
+        if self.kind != JoinKind::Inner && self.child_of(column) == 1 {
             return Ok(Given::Stop);
         }
         Ok(Given::Passed(None))
@@ -1029,7 +1036,7 @@ impl Built {
 impl Join {
     /// Whether it outputs the probe rows no build row matched.
     fn keeps_probe(&self) -> bool {
-        self.kind == JoinKind::Left && !self.keeps_build
+        matches!(self.kind, JoinKind::Left | JoinKind::Single) && !self.keeps_build
     }
 
     /// Starts joining `input`: no row matched, and with keys, each row's
@@ -1268,6 +1275,9 @@ impl Join {
         input: &RowBatch,
         output: &mut RowBatch,
     ) -> Result<Progress, Error> {
+        if self.kind == JoinKind::Single && built.count > 1 {
+            return Err(Error::TooManyRows);
+        }
         // No probe row can be joined.
         if built.count == 0 && !self.keeps_probe() {
             return Ok(Progress::Done);

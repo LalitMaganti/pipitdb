@@ -111,6 +111,8 @@ pub enum RunError {
     Unsupported,
     /// An integer result didn't fit in 64 bits.
     Overflow,
+    /// A subquery used as a value made more than one row.
+    TooManyRows,
 }
 
 impl fmt::Display for Error {
@@ -125,6 +127,7 @@ impl fmt::Display for Error {
                     "data or a query uses something pipitdb doesn't support yet"
                 }
                 RunError::Overflow => "an integer result didn't fit in 64 bits",
+                RunError::TooManyRows => "a subquery used as a value made more than one row",
             }),
         }
     }
@@ -142,6 +145,7 @@ impl From<KernelError> for Error {
             KernelError::Corrupt => RunError::Corrupt,
             KernelError::Unsupported => RunError::Unsupported,
             KernelError::Overflow => RunError::Overflow,
+            KernelError::TooManyRows => RunError::TooManyRows,
             KernelError::WrongSession
             | KernelError::WrongType(_)
             | KernelError::TooDeep
@@ -170,6 +174,7 @@ fn describe(error: KernelError) -> &'static str {
         KernelError::TooDeep => "the query nests too deeply",
         KernelError::TooLarge => "the query is too large",
         KernelError::NotInScope => "the query reads a column where it isn't",
+        KernelError::TooManyRows => "a subquery used as a value made more than one row",
     }
 }
 

@@ -11,6 +11,8 @@ It starts small, and grows as each part earns its place:
   `min` and `max`, of all values or `DISTINCT` ones;
 - columns, literals, `NULL`, `+`, `-`, `*`, `CASE`, comparisons, `IS NULL`,
   `IN`, `LIKE`, `NOT`, `AND` and `OR`;
+- subqueries of the table, naming none of the query they're in: one
+  aggregate's value, perhaps of no row;
 - `length`, `octet_length`, `instr`, `lower`, `upper`, `substr`, `trim`
   and `replace`;
 - rows compared in any order.

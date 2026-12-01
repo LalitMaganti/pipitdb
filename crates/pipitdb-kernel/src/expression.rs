@@ -969,14 +969,28 @@ pub const PLAN_EXPR_VALUES_MAX: usize = 1 << 20;
 
 /// An expression's nodes, added one at a time, each reading only those
 /// before it: the last is its root. Each method that adds a node returns
-/// where it is, and is out of line, as building runs once a query.
+/// where it is, and is out of line, as building runs once a query. Ones
+/// set aside, to build another meanwhile, are kept below it.
 pub struct ExprBuilder {
     nodes: SmallVec<ExprStep>,
+    start: usize,
 }
 
 impl ExprBuilder {
     pub fn new(env: &Env) -> Result<ExprBuilder, AllocError> {
-        Ok(ExprBuilder { nodes: SmallVec::new(env, EXPR_NODES_MAX)? })
+        Ok(ExprBuilder { nodes: SmallVec::new(env, EXPR_NODES_MAX)?, start: 0 })
+    }
+
+    /// Sets the expression being built aside, returning where it starts.
+    pub fn set_aside(&mut self) -> usize {
+        core::mem::replace(&mut self.start, self.nodes.len())
+    }
+
+    /// Goes on building the expression set aside that starts at `start`,
+    /// dropping any built since, as by one that failed.
+    pub fn take_back(&mut self, start: usize) {
+        self.nodes.truncate(self.start);
+        self.start = start;
     }
 
     /// Adds `node`. Fails if there are `EXPR_NODES_MAX` already.
@@ -988,7 +1002,7 @@ impl ExprBuilder {
     /// Where the last node added is.
     pub fn last(&self) -> u32 {
         #[expect(clippy::cast_possible_truncation, reason = "at most `EXPR_NODES_MAX`")]
-        let last = self.nodes.len() as u32 - 1;
+        let last = (self.nodes.len() - self.start) as u32 - 1;
         last
     }
 
@@ -997,13 +1011,13 @@ impl ExprBuilder {
         self.nodes.len() == EXPR_NODES_MAX
     }
 
-    /// Takes every node off.
+    /// Takes every node of the expression being built off.
     pub fn clear(&mut self) {
-        self.nodes.truncate(0);
+        self.nodes.truncate(self.start);
     }
 
     pub fn nodes(&self) -> &[ExprStep] {
-        &self.nodes
+        at!(self.nodes, self.start..)
     }
 }
 

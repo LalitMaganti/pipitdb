@@ -588,3 +588,79 @@ fn groups_by_small_dictionaries_of_more_build_rows_than_a_batch() {
         }
     }
 }
+
+/// The error running `query` over `tables` fails with.
+fn run_error(tables: &Tables<'_>, query: &str) -> pipit_kernel::error::Error {
+    let mut session = Session::new(pipit_testing::env());
+    let query = compile(pipit_testing::env(), &REGISTRY, tables, query.as_bytes()).unwrap();
+    let prepared = session.prepare(query).unwrap();
+    let mut out = prepared.run(&mut session).unwrap();
+    loop {
+        if let Err(error) = out.next() {
+            return error;
+        }
+    }
+}
+
+#[test]
+fn takes_the_value_of_a_subquery() {
+    // `pv` is each probe row's number, `bv` each build row's.
+    let probe: Vec<Option<i64>> = (0..2100).map(|i| (i % 7 != 3).then_some(i % 20)).collect();
+    let build: Vec<Option<i64>> = (0..3000).map(|i| Some(i % 15)).collect();
+    let p = table(["pk", "pv"], &probe);
+    let b = table(["bk", "bv"], &build);
+    let tables = Tables(Vec::from([(String::from("p"), &p), (String::from("b"), &b)]));
+    let rows = |query: &str| run(&tables, query);
+    let some = |values: &[i64]| -> Vec<Vec<Option<i64>>> {
+        values.iter().map(|&v| alloc::vec![Some(v)]).collect()
+    };
+    // One row, or none: null.
+    let one = "FROM p |> WHERE pv = (FROM b |> WHERE bv = 7 |> SELECT bv) |> SELECT pv";
+    assert_eq!(rows(one), some(&[7]));
+    let none = "FROM p |> WHERE pv < 2 |> SELECT pv, (FROM b |> WHERE bv < 0 |> SELECT bv) AS v";
+    assert_eq!(rows(none), [[Some(0), None], [Some(1), None]]);
+    // Its value, as a sort key's, is no column of the query's or of a
+    // subquery's.
+    let kept = "FROM p |> WHERE pv = (FROM b |> WHERE bv = (FROM b |> AGGREGATE min(bv)) + 14 \
+                |> LIMIT 1 |> SELECT bv) |> ORDER BY pv * 2 |> LIMIT 1";
+    assert_eq!(rows(kept), [[Some(14), Some(14)]]);
+    // More than one fails, but only if a row reads it.
+    let many = "FROM p |> SELECT (FROM b |> SELECT bv) AS v";
+    assert_eq!(run_error(&tables, many), pipit_kernel::error::Error::TooManyRows);
+    assert!(rows("FROM p |> WHERE pv < 0 |> SELECT (FROM b |> SELECT bv) AS v").is_empty());
+    // In other stages, in `CASE`, and within another subquery.
+    let total: i64 = (0..2100).sum();
+    let sum = "FROM p |> AGGREGATE sum(pv * (FROM b |> AGGREGATE count(*) AS n)) AS s";
+    assert_eq!(rows(sum), some(&[total * 3000]));
+    let nested = "FROM p |> WHERE pv < 2 |> SET pv = CASE WHEN pv = 0 THEN (FROM b |> WHERE bv = \
+                  (FROM b |> AGGREGATE min(bv) AS m) + 5 |> SELECT bv |> LIMIT 1) ELSE pv END \
+                  |> SELECT pv";
+    assert_eq!(rows(nested), some(&[1, 5]));
+    let ordered = "FROM p |> WHERE pv < 3 |> ORDER BY pv * (FROM b |> AGGREGATE max(bv)) DESC \
+                   |> SELECT pv";
+    assert_eq!(rows(ordered), some(&[0, 1, 2]));
+    // Not one that names the query it's in, which is unsupported, unlike a
+    // name of nothing.
+    let code = |query: &str| {
+        compile(pipit_testing::env(), &REGISTRY, &tables, query.as_bytes()).err().unwrap().code
+    };
+    let unsupported = crate::error::ErrorCode::Unsupported;
+    for query in [
+        "FROM p |> WHERE pv = (FROM b |> WHERE bk = pk |> AGGREGATE max(bv))",
+        "FROM p AS x |> WHERE pv = (FROM b |> WHERE bk = x.pk |> AGGREGATE max(bv))",
+    ] {
+        assert_eq!(code(query), unsupported, "{query}");
+    }
+    let typo = "FROM p |> WHERE pv = (FROM b |> WHERE bk = pz |> AGGREGATE max(bv))";
+    assert_eq!(code(typo), crate::error::ErrorCode::UnknownColumn);
+    // Nor of two columns.
+    for query in [
+        "FROM p |> WHERE pv = (FROM b |> WHERE bk = pk |> AGGREGATE max(bv))",
+        "FROM p |> WHERE pv = (FROM b |> SELECT bk, bv |> LIMIT 1)",
+        "FROM p |> LIMIT (FROM b |> AGGREGATE count(*))",
+        "FROM p |> JOIN b ON bk = (FROM b |> AGGREGATE max(bk))",
+    ] {
+        let compiled = compile(pipit_testing::env(), &REGISTRY, &tables, query.as_bytes());
+        assert!(compiled.is_err(), "{query}");
+    }
+}
