@@ -3,11 +3,14 @@
 //! are optimized too.
 
 use crate::allocator::AllocError;
+use crate::column::DataType;
 use crate::column::Forms;
 use crate::containers::{Bitmap, SMALL_VEC_MAX, SmallVec, SpillVec};
+use crate::context::BOUNDS_MAX;
 use crate::env::Env;
 use crate::estimate::Estimate;
 use crate::expression::Exprs;
+use crate::expression::{Expr, ExprOp, ExprStep};
 use crate::join_planner::plan_regions;
 use crate::plan::{Children, ColumnId, Given, LogicalPlan, PLAN_NODES_MAX, PlanNode, PlanNodeId};
 
@@ -25,6 +28,8 @@ pub fn optimize(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError>
         prune_columns(env, plan)?;
         choose_by_estimates(env, plan)?;
     }
+    // After joins choose their build sides, which publish their bounds.
+    give_bounds(env, plan)?;
     choose_forms(env, plan)
 }
 
@@ -201,6 +206,56 @@ pub fn place_filters(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocE
     while move_one_filter(env, plan)? {}
     remove_unreachable_nodes(env, plan)?;
     Ok(())
+}
+
+/// Asks each op whether it publishes a `Bound`, as it runs, on a column of
+/// an input, giving each that does a slot of its own, and gives the scan
+/// that makes the column, if a condition on it reaches one, a `Bounded`
+/// conjunct on it: the scan skips and drops by it once it's published.
+fn give_bounds(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
+    let mut slot = 0;
+    for id in 0..plan.nodes.len() {
+        if slot >= BOUNDS_MAX {
+            break;
+        }
+        // A bound is of numbers, or doubles' keys.
+        let (columns, exprs) = (&plan.columns, &plan.exprs);
+        let bounded =
+            |column: ColumnId| at!(columns, column as usize).data_type != DataType::String;
+        let given = at_mut!(plan.nodes, id).op.give_bound(exprs, slot, &bounded);
+        let Some((input, column)) = given else { continue };
+        let data_type = at!(plan.columns, column as usize).data_type;
+        let mut read = ExprStep::new(ExprOp::Column, column, 0, 0);
+        read.data_type = data_type;
+        let bound = plan.exprs.add(&[read, ExprStep::new(ExprOp::Bounded, 0, slot, 0)])?;
+        let child = *at!(at!(plan.nodes, id).children, input as usize);
+        give_to_scan(env, plan, child, column, bound)?;
+        slot += 1;
+    }
+    Ok(())
+}
+
+/// Gives `condition`, a conjunct on `column`, to the scan below node `id`
+/// that makes the column, if it reaches one: past each op a condition on it
+/// moves below, and filters.
+fn give_to_scan(
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+    mut id: PlanNodeId,
+    column: ColumnId,
+    condition: Expr,
+) -> Result<(), AllocError> {
+    loop {
+        let node = at_mut!(plan.nodes, id as usize);
+        if node.op.takes_condition(column) {
+            let conjuncts = SmallVec::fixed_from(env, core::iter::once(condition))?;
+            return node.op.take_condition(&plan.exprs, env, column, conjuncts);
+        }
+        let below =
+            if node.op.as_filter().is_some() { Some(0) } else { node.op.moves_condition(column) };
+        let Some(input) = below else { return Ok(()) };
+        id = *at!(node.children, input as usize);
+    }
 }
 
 /// Moves the conditions of the first filter that can move any. Returns

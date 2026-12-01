@@ -5,6 +5,7 @@
 use core::cmp::Ordering;
 
 use crate::column::{DataType, Values};
+use crate::condition::Bound;
 use crate::containers::SmallVec;
 use crate::context::Context;
 use crate::env::Env;
@@ -73,7 +74,7 @@ impl Breaker for TopK {
 
     fn new_state(&self, context: &mut Context) -> Result<Kept, Error> {
         if let Some(slot) = self.publish {
-            context.reserve_cutoff(slot)?;
+            context.reserve_bound(slot)?;
         }
         let env = context.env();
         let rows = SortedRows::new(env)?;
@@ -195,7 +196,15 @@ impl TopK {
         let env = context.env();
         let keys = SmallVec::fixed_from(env, first.keys_of(last).iter().copied())?;
         if let Some(slot) = self.publish {
-            context.set_cutoff(slot, decode(first.layout().slot(0), &keys));
+            // Later rows must come no later than this one on the first key.
+            // Nulls come first, so they're kept ascending.
+            let slot0 = first.layout().slot(0);
+            let descending = slot0.descending;
+            let bound = decode(slot0, &keys).map(|key| {
+                let (lo, hi) = if descending { (key, i64::MAX) } else { (i64::MIN, key) };
+                Bound::between(lo, hi, !descending)
+            });
+            context.set_bound(slot, bound);
         }
         let mut strings = SmallVec::fixed(env, self.keys.len())?;
         let mut bytes = SmallVec::new(env, 1 << 31)?;

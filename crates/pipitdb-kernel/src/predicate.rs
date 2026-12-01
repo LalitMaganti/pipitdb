@@ -199,7 +199,7 @@ fn tested(steps: &[ExprStep], step: u32) -> Option<u32> {
     let constant = |i: u32| at!(steps, i as usize).op == ExprOp::Constant;
     let comparison = test.op.comparison().is_some();
     let read = match test.op {
-        ExprOp::In | ExprOp::Like | ExprOp::IsNull | ExprOp::IsNotNull => test.a,
+        ExprOp::In | ExprOp::Like | ExprOp::IsNull | ExprOp::IsNotNull | ExprOp::Bounded => test.a,
         _ if comparison && constant(test.b) => test.a,
         _ if comparison && constant(test.a) => test.b,
         _ => return None,
@@ -351,6 +351,16 @@ pub(crate) fn test(
         }
         ExprOp::In if column.data_type() == DataType::String => {
             in_strings(env, literals, program, prepared, step, column, want, selection)
+        }
+        ExprOp::Bounded => {
+            // Only planning makes it, a conjunct of its own.
+            check!(want);
+            if let Some(bound) = context.bound(step.b)
+                && bound.worth_testing(column.bounds())
+            {
+                bound.keep(column, selection);
+            }
+            Ok(())
         }
         ExprOp::In => {
             let values = listed(program, prepared.keys.as_ref(), step);

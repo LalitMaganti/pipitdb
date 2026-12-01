@@ -675,12 +675,33 @@ mod tests {
     }
 
     #[test]
+    fn bounds_the_scan_under_a_top_k_through_joins_and_projections() {
+        let explained = |query: &str| {
+            let (catalog, session) = (catalog(), Session::new(pipit_testing::env()));
+            let prepared = prepare(&session, &catalog, query.as_bytes());
+            let mut explained = std::string::String::new();
+            prepared.explain(&mut explained).unwrap();
+            explained
+        };
+        let joined = "FROM t |> JOIN ids ON t.a = ids.v |> EXTEND t.b * 2 AS d \
+                      |> ORDER BY t.b DESC |> LIMIT 1 |> SELECT d";
+        assert_eq!(kept(joined), [40.0]);
+        // The bound on `b` reaches `t`'s scan, past the projection and the join.
+        assert!(explained(joined).contains("Scan | Filter"), "{}", explained(joined));
+        // A double key is bounded too.
+        let doubles = "FROM t |> ORDER BY f DESC |> LIMIT 1 |> SELECT f";
+        assert_eq!(kept(doubles), [2.5]);
+        assert_eq!(explained(doubles), "Scan | Filter | TopK / Served");
+    }
+
+    #[test]
     fn explains_how_a_query_runs() {
         let (catalog, session) = (catalog(), Session::new(pipit_testing::env()));
         let prepared = prepare(&session, &catalog, b"FROM t |> ORDER BY a |> LIMIT 1");
         let mut explained = std::string::String::new();
         prepared.explain(&mut explained).unwrap();
-        assert_eq!(explained, "Scan | TopK / Served");
+        // The filter drops rows past the bound the `TopK` publishes.
+        assert_eq!(explained, "Scan | Filter | TopK / Served");
     }
 
     #[test]

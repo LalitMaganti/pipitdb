@@ -6,7 +6,6 @@
 use crate::allocator::AllocError;
 use crate::column::DataType;
 use crate::containers::{SMALL_VEC_MAX, SmallVec};
-use crate::context::CUTOFFS_MAX;
 use crate::env::Env;
 use crate::expression::Exprs;
 use crate::lower::LowerError;
@@ -280,6 +279,9 @@ pub struct Type {
 pub struct Arranged<'a> {
     pub grouped_by: &'a [ColumnId],
     pub sorted_by: &'a [SortKey],
+    /// The slot a `TopK` sorting them, if one does, publishes a `Bound` on
+    /// the first key in, for a filter below.
+    pub publish: Option<u32>,
 }
 
 /// What a node needs of the rows of one of its inputs. All of it is
@@ -299,8 +301,8 @@ impl InputNeeds<'_> {
 /// before the node reads the input.
 pub enum InputStep {
     /// Sorts the rows by `keys`. Only the first `keep` rows in order are
-    /// read, if given; if `publish`, a cutoff on the first key is published
-    /// for a scan below to skip by. `unsorted` and `scan` are what was known
+    /// read, if given; if then `publish`, a `Bound` on the first key is
+    /// published in that slot, for a filter below. `unsorted` and `scan` are what was known
     /// of the rows before it, to undo it.
     Sort {
         keys: SmallVec<SortKey>,
@@ -326,9 +328,6 @@ pub struct PlannedNode {
     pub inputs: SmallVec<PlannedInput>,
     /// What is known of the rows it outputs.
     pub output: OutputProperties,
-    /// For a scan: the column, and whether descending, a `TopK` above sorts
-    /// by first and publishes a cutoff on, and the slot it publishes in.
-    pub cutoff: Option<(SortKey, u32)>,
 }
 
 /// By node, what's decided about it.
@@ -377,33 +376,11 @@ impl<'p> DeriveContext<'p, '_> {
     }
 
     /// Makes the open sort `sort` output only its first `rows` rows, so it
-    /// is lowered as a `TopK`. If the rows it sorts are of a scan, and its
-    /// first key is an `Int64` the scan reads, the `TopK` publishes a cutoff
-    /// on it for the scan to skip by.
+    /// is lowered as a `TopK`, which publishes a bound in its slot if it has
+    /// one.
     pub fn limit_sort(&mut self, sort: OpenSort, rows: u32) {
-        // Each publishing `TopK` has a slot of its own, so one in another
-        // pipeline never cuts off this scan.
-        let slots = self.planned.iter().filter(|node| node.cutoff.is_some()).count();
-        let Some(InputStep::Sort { keys, keep, scan, .. }) = self.sort_step(sort) else {
-            failed!()
-        };
+        let Some(InputStep::Sort { keep, .. }) = self.sort_step(sort) else { failed!() };
         *keep = Some(rows);
-        let (first, scan) = (*at!(keys, 0), *scan);
-        let Some(scan) = scan else { return };
-        if at!(self.plan.columns, first.column as usize).data_type != DataType::Int64 {
-            return;
-        }
-        // A key computed above the scan can't cut it off.
-        if at!(self.planned, scan as usize).output.position_of(first.column).is_none() {
-            return;
-        }
-        let Ok(slot) = u32::try_from(slots) else { return };
-        if slot >= CUTOFFS_MAX {
-            return;
-        }
-        let Some(InputStep::Sort { publish, .. }) = self.sort_step(sort) else { failed!() };
-        *publish = Some(slot);
-        at_mut!(self.planned, scan as usize).cutoff = Some((first, slot));
     }
 
     /// The step of the open sort `sort`.
@@ -424,7 +401,7 @@ struct InputPlanner<'p> {
 impl InputPlanner<'_> {
     fn meet(&mut self, planned: &mut Planned, needs: &InputNeeds) -> Result<(), LowerError> {
         if let Some(arranged) = needs.arranged {
-            self.arrange(planned, arranged.grouped_by, arranged.sorted_by)?;
+            self.arrange(planned, arranged.grouped_by, arranged.sorted_by, arranged.publish)?;
         }
         self.types(needs.types_then)
     }
@@ -448,6 +425,7 @@ impl InputPlanner<'_> {
         planned: &mut Planned,
         keys: &[ColumnId],
         sorted_by: &[SortKey],
+        publish: Option<u32>,
     ) -> Result<(), AllocError> {
         if self.out.rows.is_arranged(keys, sorted_by)
             || (self.drop_open_sort(planned) && self.out.rows.is_arranged(keys, sorted_by))
@@ -456,7 +434,7 @@ impl InputPlanner<'_> {
         }
         // Grouping isn't ported: no op needs its input grouped yet.
         check!(keys.is_empty());
-        self.sort(sorted_by)
+        self.sort(sorted_by, publish)
     }
 
     fn drop_open_sort(&mut self, planned: &mut Planned) -> bool {
@@ -471,7 +449,7 @@ impl InputPlanner<'_> {
         true
     }
 
-    fn sort(&mut self, keys: &[SortKey]) -> Result<(), AllocError> {
+    fn sort(&mut self, keys: &[SortKey], publish: Option<u32>) -> Result<(), AllocError> {
         let rows = &mut self.out.rows;
         // Only one step fits, as a full list fails.
         if self.out.step.is_some() {
@@ -482,7 +460,7 @@ impl InputPlanner<'_> {
         self.out.step = Some(InputStep::Sort {
             keys: keys_copy,
             keep: None,
-            publish: None,
+            publish,
             unsorted: rows.arrangements,
             scan: rows.scan.take(),
         });
@@ -523,7 +501,7 @@ fn plan_node_inputs(
         let mut input = InputPlanner { env, node: id, input: i, out };
         input.meet(planned, &node.op.needs(i))?;
     }
-    planned.push(PlannedNode { inputs, output: OutputProperties::none(env), cutoff: None })?;
+    planned.push(PlannedNode { inputs, output: OutputProperties::none(env) })?;
     let mut derive = DeriveContext { env, plan, planned, self_: id };
     let output = node.op.derive(&mut derive)?;
     at_mut!(planned, id as usize).output = output;

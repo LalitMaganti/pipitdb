@@ -9,7 +9,7 @@ use core::marker::PhantomData;
 
 use crate::allocator::AllocError;
 use crate::column::{Bounds, ColumnView, DataType, Forms};
-use crate::condition::{CONDITIONS_MAX, Condition, Cutoff};
+use crate::condition::{CONDITIONS_MAX, Condition};
 use crate::containers::SmallVec;
 use crate::context::Context;
 use crate::env::Env;
@@ -82,9 +82,9 @@ pub trait Scannable {
     ) -> Result<bool, Error>;
 
     /// A source of `columns`, read as `open` would, that may leave out rows
-    /// failing `conditions`, which the plan pushed down from filters, or
-    /// sorting after the `cutoff` a `TopK` above publishes: the filters and
-    /// the `TopK` still test every row. It's of whatever type suits, such as
+    /// failing `conditions`, which the plan pushed down from filters, some
+    /// of them `Bound`s steps publish as the run goes on: the filters still
+    /// test every row. It's of whatever type suits, such as
     /// one that skips what statistics rule out, or `None` to read with
     /// `open`. Its lazy columns are loaded by this, as `open`'s are. By
     /// default, `None`.
@@ -93,9 +93,8 @@ pub trait Scannable {
         env: &Env,
         columns: &[(u32, Forms)],
         conditions: &[Condition],
-        cutoff: Option<Cutoff>,
     ) -> Result<Option<DynSource<'s>>, AllocError> {
-        let _ = (env, columns, conditions, cutoff);
+        let _ = (env, columns, conditions);
         Ok(None)
     }
 
@@ -192,8 +191,8 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
         forms: |scannable, column| scannable.forms(column),
         summary: |scannable, column| scannable.summary(column),
         sorted_by: |scannable| ValueRef::get(scannable).sorted_by(),
-        scan_within: |scannable, env, columns, conditions, cutoff| {
-            ValueRef::get(scannable).scan_within(env, columns, conditions, cutoff)
+        scan_within: |scannable, env, columns, conditions| {
+            ValueRef::get(scannable).scan_within(env, columns, conditions)
         },
         scan: SourceTable::of_reads(&Self::SCAN),
         materialize: TransformTable::of_reads(&Self::MATERIALIZE),
@@ -276,13 +275,12 @@ impl<'a> DynScannable<'a> {
 
     /// A source of `columns` of this, in that order, each written in one of
     /// the forms with it, maybe skipping rows failing `conditions`, on those
-    /// columns, or sorting after `cutoff`'s.
+    /// columns.
     pub fn scan(
         &self,
         env: &Env,
         columns: impl ExactSizeIterator<Item = (u32, Forms)>,
         conditions: &[Condition],
-        cutoff: Option<Cutoff>,
     ) -> Result<DynSource<'_>, AllocError> {
         let columns = SmallVec::fixed_from(env, columns)?;
         let column_count = self.column_count();
@@ -295,9 +293,8 @@ impl<'a> DynScannable<'a> {
         check!(conditions.len() <= CONDITIONS_MAX);
         let read = |condition: &Condition| columns.iter().any(|&(c, _)| c == condition.column());
         check!(conditions.iter().all(read));
-        check!(cutoff.is_none_or(|cutoff| columns.iter().any(|&(c, _)| c == cutoff.column)));
-        if (!conditions.is_empty() || cutoff.is_some())
-            && let Some(source) = self.0.scan_within(env, &columns, conditions, cutoff)?
+        if !conditions.is_empty()
+            && let Some(source) = self.0.scan_within(env, &columns, conditions)?
         {
             return Ok(source);
         }
@@ -439,7 +436,7 @@ mod tests {
         let scannable = DynScannable::new(env, Columns).unwrap();
         let columns = [(2, Forms::FLAT), (0, Forms::FLAT)].into_iter();
         let pipeline = Pipeline::new(
-            scannable.scan(env, columns, &[], None).unwrap(),
+            scannable.scan(env, columns, &[]).unwrap(),
             SmallVec::new(env, 1).unwrap(),
         );
         let query = Env::current();
@@ -557,7 +554,7 @@ mod tests {
         let loads = RefCell::new(StdVec::new());
         let scannable = DynScannable::new(env, Counted { loads: &loads }).unwrap();
         let source =
-            scannable.scan(env, [(0, Forms::FLAT | Forms::LAZY)].into_iter(), &[], None).unwrap();
+            scannable.scan(env, [(0, Forms::FLAT | Forms::LAZY)].into_iter(), &[]).unwrap();
         let keep = Step::Transform(DynTransform::new(env, KeepOdd).unwrap());
         let positions = SmallVec::fixed_from(env, [0].into_iter()).unwrap();
         let flat = SmallVec::fixed_from(env, [Forms::FLAT].into_iter()).unwrap();

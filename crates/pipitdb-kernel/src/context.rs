@@ -5,6 +5,7 @@
 
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, HEADER_BYTES, Primitive, Unwritten};
+use crate::condition::Bound;
 use crate::containers::SmallVec;
 use crate::env::{Env, MemoryKind};
 use crate::erase::{RunSinks, Sinks};
@@ -17,8 +18,8 @@ use crate::string_pool::StringPool;
 /// The most scratch selections a run can have.
 pub const SCRATCH_SELECTIONS_MAX: usize = 1 << 10;
 
-/// The most cutoffs a run's `TopK`s can publish: more are not published.
-pub const CUTOFFS_MAX: u32 = 1 << 6;
+/// The most bounds a run's steps can publish: more are not published.
+pub const BOUNDS_MAX: u32 = 1 << 6;
 
 pub struct Context<'a> {
     /// What states, other metadata and column buffers allocate from.
@@ -37,7 +38,7 @@ pub struct Context<'a> {
     /// By slot, the first key of the last row a `TopK` keeps, once it has
     /// published one, so its scan can skip rows that sort after it. Made
     /// when first reserved: most runs publish none.
-    cutoffs: Option<SmallVec<Option<i64>>>,
+    bounds: Option<SmallVec<Option<Bound>>>,
     /// The plan's pipelines that end in sinks, if it has any, and their
     /// states once the run has built them.
     sinks: Option<RunSinks<'a>>,
@@ -53,7 +54,7 @@ impl<'a> Context<'a> {
             string_pool: None,
             literals: statement.and_then(Statement::literals),
             functions: statement.map_or(&[], Statement::functions),
-            cutoffs: None,
+            bounds: None,
             sinks: None,
         }
     }
@@ -179,30 +180,30 @@ impl<'a> Context<'a> {
         self.selections = selections;
     }
 
-    /// Makes sure there is a cutoff in `slot`, below `CUTOFFS_MAX`, for a
-    /// `TopK` to publish in. `TopK`s call this when making their states, so
+    /// Makes sure there is a bound in `slot`, below `BOUNDS_MAX`, for a step
+    /// to publish in. Steps call this when making their states, so
     /// publishing doesn't allocate.
-    pub fn reserve_cutoff(&mut self, slot: u32) -> Result<(), AllocError> {
-        check!(slot < CUTOFFS_MAX);
-        let cutoffs = match &mut self.cutoffs {
-            Some(cutoffs) => cutoffs,
-            None => self.cutoffs.insert(SmallVec::new(self.env, CUTOFFS_MAX as usize)?),
+    pub fn reserve_bound(&mut self, slot: u32) -> Result<(), AllocError> {
+        check!(slot < BOUNDS_MAX);
+        let bounds = match &mut self.bounds {
+            Some(bounds) => bounds,
+            None => self.bounds.insert(SmallVec::new(self.env, BOUNDS_MAX as usize)?),
         };
-        while cutoffs.len() <= slot as usize {
-            cutoffs.push(None)?;
+        while bounds.len() <= slot as usize {
+            bounds.push(None)?;
         }
         Ok(())
     }
 
-    /// The cutoff a `TopK` published in `slot`, if any.
-    pub fn cutoff(&self, slot: u32) -> Option<i64> {
-        self.cutoffs.as_deref()?.get(slot as usize).copied().flatten()
+    /// The bound a step published in `slot`, if any.
+    pub fn bound(&self, slot: u32) -> Option<Bound> {
+        self.bounds.as_deref()?.get(slot as usize).copied().flatten()
     }
 
-    /// Publishes `cutoff` in `slot`, which must be reserved.
-    pub fn set_cutoff(&mut self, slot: u32, cutoff: Option<i64>) {
-        let cutoffs = self.cutoffs.as_deref_mut().unwrap_or_default();
-        *at_mut!(cutoffs, slot as usize) = cutoff;
+    /// Publishes `bound` in `slot`, which must be reserved.
+    pub fn set_bound(&mut self, slot: u32, bound: Option<Bound>) {
+        let bounds = self.bounds.as_deref_mut().unwrap_or_default();
+        *at_mut!(bounds, slot as usize) = bound;
     }
 
     /// The run's string pool, so the ids of strings interned anywhere in it

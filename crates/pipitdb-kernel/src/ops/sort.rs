@@ -57,6 +57,6 @@ impl Sort for Builder<'_> {
 
     fn sorted(&mut self, relation: Relation, sorting: Sorting) -> Result<Relation, Error> {
         let Sorting { keys } = sorting;
-        self.add(DynOp::new(self.env, OrderByOp { keys })?, [relation])
+        self.add(DynOp::new(self.env, OrderByOp { keys, publish: None })?, [relation])
     }
 }

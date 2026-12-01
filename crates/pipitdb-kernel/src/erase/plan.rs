@@ -12,7 +12,7 @@ use crate::join::JoinOp;
 use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{DeriveContext, InputNeeds, OutputProperties};
-use crate::plan::{ColumnId, Conjuncts, DynOp, Given, Moved, PlanNode, Scope};
+use crate::plan::{Bounded, ColumnId, Conjuncts, DynOp, FilterOp, Given, Moved, PlanNode, Scope};
 use crate::scannable::Summary;
 
 /// An `Op` type's table, for ops that live for `'c`.
@@ -35,6 +35,8 @@ pub struct OpTable<'c, V> {
     pub estimate: for<'v> fn(ValueRef<'v, V>, &Exprs, &[Estimate]) -> Option<Estimate>,
     pub choose: for<'v> fn(ValueMut<'v, V>, &Exprs, &[Estimate]),
     pub as_join: for<'v> fn(ValueRef<'v, V>) -> Option<&'v JoinOp>,
+    pub as_filter: for<'v> fn(ValueMut<'v, V>) -> Option<&'v mut FilterOp>,
+    pub give_bound: GiveBound<V>,
     pub needs: for<'v> fn(ValueRef<'v, V>, u32) -> InputNeeds<'v>,
     pub derive: Derive<'c, V>,
     pub lower: Lower<'c, V>,
@@ -43,6 +45,10 @@ pub struct OpTable<'c, V> {
 /// As `Op::give_condition`.
 pub type GiveCondition<V> =
     for<'v> fn(ValueMut<'v, V>, &Exprs, &Env, ColumnId) -> Result<Given, AllocError>;
+
+/// As `Op::give_bound`.
+pub type GiveBound<V> =
+    for<'v> fn(ValueMut<'v, V>, &Exprs, u32, Bounded<'_>) -> Option<(u32, ColumnId)>;
 
 /// As `Op::take_condition`.
 pub type TakeCondition<V> =
@@ -176,6 +182,21 @@ impl<'c> Erased<'c, OpTable<'c, Opaque>> {
     #[inline]
     pub(crate) fn as_join(&self) -> Option<&JoinOp> {
         (self.table.as_join)(self.value())
+    }
+
+    #[inline]
+    pub(crate) fn as_filter(&mut self) -> Option<&mut FilterOp> {
+        (self.table.as_filter)(self.value_mut())
+    }
+
+    #[inline]
+    pub(crate) fn give_bound(
+        &mut self,
+        exprs: &Exprs,
+        slot: u32,
+        bounded: Bounded<'_>,
+    ) -> Option<(u32, ColumnId)> {
+        (self.table.give_bound)(self.value_mut(), exprs, slot, bounded)
     }
 
     #[inline]
