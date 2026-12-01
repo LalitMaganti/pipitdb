@@ -20,7 +20,6 @@ esac
 cargo rustc -q --release --target "$target" -p pipitdb-bench --example size --no-default-features --features size -- $link
 case $target in
   wasm32-*) file=size.wasm ;;
-  *-apple-*) file=libsize.dylib ;;
   *) file=libsize.so ;;
 esac
 
