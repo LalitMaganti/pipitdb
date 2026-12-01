@@ -5,11 +5,11 @@ results/MACHINE/SUITE/pipitdb.tsv with the commit, and prints them beside
 every other result saved for that machine and suite: the engines engines.py
 ran, one thread and N, and spike.tsv, the prototype pipitdb grew from.
 
-Each is scored as ClickBench scores, over the queries it got right: the
-geometric mean of (t + 10) / (best + 10), where best is the fastest of
-those compared that got the query right, so 1.0 is best on every query it
-ran. A query an engine fails, gets wrong, or can't run isn't in its score,
-so each score comes with how many queries it covers.
+Each is scored as ClickBench scores, over the queries every one compared got
+right: the geometric mean of (t + 10) / (best + 10), where best is the
+fastest of them, so 1.0 is best on every query. Each score comes with how
+many queries that engine failed, got wrong, or can't run, which aren't in
+any score.
 
 The machine's load changes times, so run this on an idle machine, or with
 --quiet LOAD to wait until the load average stays below LOAD. Each file says
@@ -92,20 +92,20 @@ def load(path):
 
 
 def score(times, columns, names):
-    """ClickBench's score for each column over the queries it got right,
-    and how many those are."""
+    """ClickBench's score for each column over the queries every column got
+    right, how many those are, and how many each column didn't get right."""
+    ran = lambda column, name: isinstance(times[column].get(name), float)
+    common = [name for name in names if all(ran(c, name) for c in columns)]
     scores = {}
     for column in columns:
         logs = []
-        for name in names:
-            ms = times[column].get(name)
-            if not isinstance(ms, float):
-                continue
-            best = min(t for c in columns if isinstance(t := times[c].get(name), float))
-            logs.append(math.log((ms + 10) / (best + 10)))
+        for name in common:
+            best = min(times[c][name] for c in columns)
+            logs.append(math.log((times[column][name] + 10) / (best + 10)))
+        missed = sum(not ran(column, name) for name in names)
         if logs:
-            scores[column] = (math.exp(sum(logs) / len(logs)), len(logs))
-    return scores
+            scores[column] = (math.exp(sum(logs) / len(logs)), missed)
+    return scores, len(common)
 
 
 def main():
@@ -174,11 +174,11 @@ def main():
     for label, chosen in (("one thread", [c for c in columns if not c.endswith("-N")]),
                           ("pipitdb on one thread, engines on N",
                            [c for c in columns if c in ("pipitdb",) or c.endswith("-N")])):
-        scores = score(times, chosen, names)
+        scores, common = score(times, chosen, names)
         if len(scores) < 2:
             continue
-        ranked = ", ".join(f"{c} {s:.2f} over {n}" for c, (s, n) in sorted(scores.items(), key=lambda x: x[1][0]))
-        print(f"\nScore, {label}, of {len(names)} queries: {ranked}")
+        ranked = ", ".join(f"{c} {s:.2f} ({m} not run)" for c, (s, m) in sorted(scores.items(), key=lambda x: x[1][0]))
+        print(f"\nScore, {label}, over the {common} of {len(names)} queries all ran: {ranked}")
 
 
 if __name__ == "__main__":
