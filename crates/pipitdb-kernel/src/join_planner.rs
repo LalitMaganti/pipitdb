@@ -7,6 +7,7 @@ use crate::env::Env;
 use crate::estimate::Estimate;
 use crate::expression::{Expr, ExprOp, ExprStep, Exprs, columns_of, conjuncts};
 use crate::join::{JoinKind, JoinOp, equality};
+use crate::optimize::Needed;
 use crate::plan::{Children, ColumnId, DynOp, FilterOp, LogicalPlan, PLAN_NODES_MAX};
 use crate::plan::{PlanNode, PlanNodeId};
 use crate::scannable::Key;
@@ -62,24 +63,106 @@ pub(crate) fn plan_regions(
             *at_mut!(parents, child as usize) = id;
         }
     }
+    let mut marks = Array::from_fn(env, count, |_| NONE)?;
+    for id in 0..count {
+        *at_mut!(marks, id) = semi(env, plan, estimates, &parents, id)?;
+    }
     let mut changed = false;
     for id in 0..count {
         #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
         let id = id as PlanNodeId;
         let parent = *at!(parents, id as usize);
-        if in_region(plan, id) && (parent == NONE || !in_region(plan, parent)) {
-            changed |= plan_region(env, plan, estimates, id, parent)?;
+        if in_region(plan, &marks, id) && (parent == NONE || !in_region(plan, &marks, parent)) {
+            changed |= plan_region(env, plan, estimates, &marks, id, parent)?;
         }
     }
     Ok(changed)
 }
 
-/// Whether node `id` is of a region: an inner join, or a filter of one.
-fn in_region(plan: &LogicalPlan<'_>, mut id: PlanNodeId) -> bool {
+/// If node `id` is a mark join whose mark only a filter right above it
+/// reads, as a bare conjunct, on one equality with a unique column of its
+/// second side: its mark, else `NONE`. Its rows are then those of an inner
+/// join, as each pairs with one row at most.
+fn semi(
+    env: &Env,
+    plan: &LogicalPlan<'_>,
+    estimates: &[Estimate],
+    parents: &[u32],
+    id: usize,
+) -> Result<u32, AllocError> {
+    let node = at!(plan.nodes, id);
+    let Some(join) = node.op.as_join().filter(|join| join.kind() == JoinKind::Mark) else {
+        return Ok(NONE);
+    };
+    let (Some(mark), &[conjunct]) = (join.mark(), join.conjuncts()) else { return Ok(NONE) };
+    let Some(columns) = equality(plan.exprs.nodes(conjunct)) else { return Ok(NONE) };
+    let built = at!(estimates, *at!(node.children, 1) as usize);
+    let unique =
+        columns.iter().any(|&c| join.all_columns(1).contains(&c) && built.key(c) >= Key::Unique);
+    let parent = *at!(parents, id);
+    let Some(filter) = plan.nodes.get(parent as usize).and_then(|node| node.op.as_filter()) else {
+        return Ok(NONE);
+    };
+    if !unique || plan.output.iter().any(|named| named.column.0 == mark) {
+        return Ok(NONE);
+    }
+    let (mut reads, mut bare) = (0, 0);
+    for &conjunct in filter.conjuncts.iter() {
+        columns_of(plan.exprs.nodes(conjunct), conjunct.root, &mut |c| {
+            reads += u32::from(c == mark);
+        });
+        bare += u32::from(is_column(plan, conjunct, mark));
+    }
+    if bare == 0 || reads != bare {
+        return Ok(NONE);
+    }
+    // Nor read by any node above that sees it.
+    let mut needed = Needed::none(env, plan.columns.len(), &plan.exprs)?;
+    let mut above = *at!(parents, parent as usize);
+    while above != NONE {
+        let op = &at!(plan.nodes, above as usize).op;
+        op.reads(&mut needed);
+        if needed.is_needed(mark) {
+            return Ok(NONE);
+        }
+        let passes = match op.as_join() {
+            Some(join) => (0..2).any(|side| join.all_columns(side).contains(&mark)),
+            None => op.passes_through(mark),
+        };
+        if !passes {
+            break;
+        }
+        above = *at!(parents, above as usize);
+    }
+    Ok(mark)
+}
+
+/// Whether `conjunct` is only column `column`.
+fn is_column(plan: &LogicalPlan<'_>, conjunct: Expr, column: ColumnId) -> bool {
+    let step = at!(plan.exprs.nodes(conjunct), conjunct.root as usize);
+    step.op == ExprOp::Column && step.a == column
+}
+
+/// Whether side `side` of node `id` is of its region: not a semi join's
+/// subquery, which is one relation.
+fn inside(plan: &LogicalPlan<'_>, marks: &[u32], id: PlanNodeId, side: usize) -> bool {
+    let child = *at!(at!(plan.nodes, id as usize).children, side);
+    (side == 0 || mark_of(marks, id) == NONE) && in_region(plan, marks, child)
+}
+
+/// Node `id`'s mark if it's a semi join, else `NONE`, as nodes added
+/// since `marks` was made are.
+fn mark_of(marks: &[u32], id: PlanNodeId) -> u32 {
+    marks.get(id as usize).copied().unwrap_or(NONE)
+}
+
+/// Whether node `id` is of a region: an inner or semi join, or a filter of
+/// one.
+fn in_region(plan: &LogicalPlan<'_>, marks: &[u32], mut id: PlanNodeId) -> bool {
     loop {
         let node = at!(plan.nodes, id as usize);
         if let Some(join) = node.op.as_join() {
-            return join.kind() == JoinKind::Inner;
+            return join.kind() == JoinKind::Inner || mark_of(marks, id) != NONE;
         }
         if node.op.as_filter().is_none() {
             return false;
@@ -94,6 +177,7 @@ fn plan_region(
     env: &Env,
     plan: &mut LogicalPlan<'_>,
     estimates: &[Estimate],
+    marks: &[u32],
     root: PlanNodeId,
     parent: PlanNodeId,
 ) -> Result<bool, AllocError> {
@@ -108,8 +192,8 @@ fn plan_region(
         } else {
             filters += 1;
         }
-        for &child in node.children.iter() {
-            if in_region(plan, child) { pending.push(child)? } else { leaves.push(child)? }
+        for (side, &child) in node.children.iter().enumerate() {
+            if inside(plan, marks, id, side) { pending.push(child)? } else { leaves.push(child)? }
         }
     }
     if leaves.len() < 2 || leaves.len() > RELATIONS_MAX {
@@ -128,7 +212,7 @@ fn plan_region(
             }
         }
     }
-    let mut soup = soup(env, plan, root, joins.len() + filters)?;
+    let mut soup = soup(env, plan, marks, root, joins.len() + filters)?;
     imply(env, plan, &relation_of, &mut soup)?;
     let Some(memo) = Memo::new(env, &plan.exprs, estimates, &leaves, &relation_of, &soup)? else {
         return Ok(false);
@@ -167,6 +251,7 @@ fn plan_region(
 fn soup(
     env: &Env,
     plan: &LogicalPlan<'_>,
+    marks: &[u32],
     root: PlanNodeId,
     nodes: usize,
 ) -> Result<SmallVec<Expr>, AllocError> {
@@ -176,12 +261,16 @@ fn soup(
     for _ in 0..nodes {
         let Some(id) = pending.pop() else { failed!() };
         let node = at!(plan.nodes, id as usize);
-        for &child in node.children.iter().filter(|&&child| in_region(plan, child)) {
-            pending.push(child)?;
+        for (side, &child) in node.children.iter().enumerate() {
+            if inside(plan, marks, id, side) {
+                pending.push(child)?;
+            }
         }
+        // A semi join's mark is true wherever its rows are kept.
+        let mark = node.children.first().map_or(NONE, |&c| mark_of(marks, c));
         let filter = node.op.as_filter().map(|filter| &filter.conjuncts[..]);
         let exprs = node.op.as_join().map(JoinOp::conjuncts).or(filter).unwrap_or(&[]);
-        for &expr in exprs {
+        for &expr in exprs.iter().filter(|&&expr| !is_column(plan, expr, mark)) {
             soup.push(expr)?;
             let nodes = plan.exprs.nodes(expr);
             let mut first = expr.root;

@@ -10,6 +10,11 @@ memo, after Graefe's Cascades and Columbia, in `join_planner.rs`.
    or without conditions, and the filters above any of them. Its leaves,
    scans or subtrees the planner can't look into, are the *relations*.
    Filters on one relation have already been placed below it.
+   A mark join, as `x IN (query)` makes, is of the region when its mark is
+   only a bare conjunct of the filter right above it, where null and false
+   both drop a row, and it joins on one equality with a column unique in
+   its query. Each row then pairs with one row at most, so it's an inner
+   join: its query is one relation, and the mark's conjunct is dropped.
 2. **Soup.** Every conjunct of the region's joins and filters goes into one
    list, each with the relations it reads. A conjunct that every branch of
    an `OR` has, the same in structure, is factored out as a conjunct of its

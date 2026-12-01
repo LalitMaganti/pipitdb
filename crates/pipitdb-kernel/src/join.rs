@@ -119,6 +119,10 @@ impl JoinOp {
         self
     }
 
+    pub(crate) fn mark(&self) -> Option<ColumnId> {
+        self.mark
+    }
+
     pub(crate) fn kind(&self) -> JoinKind {
         self.kind
     }
