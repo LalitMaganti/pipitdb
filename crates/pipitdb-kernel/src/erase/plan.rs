@@ -12,7 +12,7 @@ use crate::join::JoinOp;
 use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{DeriveContext, InputNeeds, OutputProperties};
-use crate::plan::{Bounded, ColumnId, Conjuncts, DynOp, FilterOp, Given, Moved, PlanNode, Scope};
+use crate::plan::{Bounded, ColumnId, Conjuncts, DynOp, FilterOp, Moved, PlanNode, Scope};
 use crate::scannable::Summary;
 
 /// An `Op` type's table, for ops that live for `'c`.
@@ -24,7 +24,6 @@ pub struct OpTable<'c, V> {
     pub accepts: for<'v> fn(ValueRef<'v, V>, &Exprs, ColumnId) -> Forms,
     pub passes_through: for<'v> fn(ValueRef<'v, V>, ColumnId) -> bool,
     pub allow: for<'v> fn(ValueMut<'v, V>, ColumnId, Forms) -> Forms,
-    pub give_condition: GiveCondition<V>,
     pub takes_condition: for<'v> fn(ValueRef<'v, V>, ColumnId) -> bool,
     pub take_condition: TakeCondition<V>,
     pub materialize: Materialize<'c, V>,
@@ -42,10 +41,6 @@ pub struct OpTable<'c, V> {
     pub derive: Derive<'c, V>,
     pub lower: Lower<'c, V>,
 }
-
-/// As `Op::give_condition`.
-pub type GiveCondition<V> =
-    for<'v> fn(ValueMut<'v, V>, &Exprs, &Env, ColumnId) -> Result<Given, AllocError>;
 
 /// As `Op::give_bound`.
 pub type GiveBound<V> =
@@ -107,16 +102,6 @@ impl<'c> Erased<'c, OpTable<'c, Opaque>> {
     #[inline]
     pub(crate) fn allow(&mut self, column: ColumnId, allowed: Forms) -> Forms {
         (self.table.allow)(self.value_mut(), column, allowed)
-    }
-
-    #[inline]
-    pub(crate) fn give_condition(
-        &mut self,
-        exprs: &Exprs,
-        env: &Env,
-        column: ColumnId,
-    ) -> Result<Given, AllocError> {
-        (self.table.give_condition)(self.value_mut(), exprs, env, column)
     }
 
     #[inline]

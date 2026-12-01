@@ -105,20 +105,6 @@ pub trait Op<'c> {
         Forms::FLAT
     }
 
-    /// If this passes on its child's rows as they are but for leaving some
-    /// out, as a filter does: a copy of the part of its condition that reads
-    /// only `column`, for what makes the rows to skip by. By default, it
-    /// passes on other rows, so nothing below can use its condition.
-    fn give_condition(
-        &mut self,
-        exprs: &Exprs,
-        env: &Env,
-        column: ColumnId,
-    ) -> Result<Given, AllocError> {
-        let _ = (exprs, env, column);
-        Ok(Given::Stop)
-    }
-
     /// Which input, if any, a condition from above on `column` can be
     /// applied to instead, with the same result. For example, a condition on
     /// a column one side of a join makes can be applied to that side. By
@@ -269,17 +255,6 @@ impl<'c> Moved<'c> {
     }
 }
 
-/// What an op gives up of its condition on a column.
-pub enum Given {
-    /// It passes on other rows than its child's: nothing below can apply a
-    /// condition of it, or of anything above it.
-    Stop,
-    /// It passes on its child's rows: a copy of the part of its condition
-    /// that reads only the column, if any, and any above may give theirs
-    /// too.
-    Passed(Option<Conjuncts>),
-}
-
 /// The parts of a condition, all of which must be true: the top-level
 /// conjuncts of an expression, or of several.
 pub type Conjuncts = SmallVec<Expr>;
@@ -302,7 +277,6 @@ impl<'c, T: Op<'c> + 'c> Functions<'c, T> {
         accepts: |op, exprs, column| op.accepts(exprs, column),
         passes_through: |op, column| op.passes_through(column),
         allow: |mut op, column, allowed| op.allow(column, allowed),
-        give_condition: |mut op, exprs, env, column| op.give_condition(exprs, env, column),
         takes_condition: |op, column| op.takes_condition(column),
         take_condition: |mut op, exprs, env, column, condition| {
             op.take_condition(exprs, env, column, condition)
@@ -748,6 +722,24 @@ pub(crate) fn is_bounded(exprs: &Exprs, conjunct: Expr) -> bool {
 }
 
 impl FilterOp {
+    /// Its conjuncts that read only `column`.
+    pub fn give_condition(
+        &self,
+        exprs: &Exprs,
+        env: &Env,
+        column: ColumnId,
+    ) -> Result<Option<Conjuncts>, AllocError> {
+        let reads_only = |conjunct: Expr| {
+            let (mut read, mut other) = (false, false);
+            columns_of(exprs.nodes(conjunct), conjunct.root, &mut |read_column| {
+                read |= read_column == column;
+                other |= read_column != column;
+            });
+            read && !other
+        };
+        kept(env, &self.conjuncts, &reads_only)
+    }
+
     /// Whether it tests only bounds.
     pub(crate) fn only_bounds(&self, exprs: &Exprs) -> bool {
         self.conjuncts.iter().all(|&c| is_bounded(exprs, c))
@@ -862,24 +854,6 @@ impl<'c> Op<'c> for FilterOp {
             self.conjuncts = stay;
         }
         Ok(Moved { filters, emptied })
-    }
-
-    /// Its conjuncts that read only `column`.
-    fn give_condition(
-        &mut self,
-        exprs: &Exprs,
-        env: &Env,
-        column: ColumnId,
-    ) -> Result<Given, AllocError> {
-        let reads_only = |conjunct: Expr| {
-            let (mut read, mut other) = (false, false);
-            columns_of(exprs.nodes(conjunct), conjunct.root, &mut |read_column| {
-                read |= read_column == column;
-                other |= read_column != column;
-            });
-            read && !other
-        };
-        Ok(Given::Passed(kept(env, &self.conjuncts, &reads_only)?))
     }
 
     /// Its input's estimate, less the rows its conjuncts are expected to

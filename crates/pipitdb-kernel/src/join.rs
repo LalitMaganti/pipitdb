@@ -23,7 +23,7 @@ use crate::group_table::{GroupTable, NONE};
 use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{Arrangements, Column, DeriveContext, OutputProperties};
-use crate::plan::{Bounded, ColumnId, Conjuncts, Given, Op, PlanNode, Scope};
+use crate::plan::{Bounded, ColumnId, Conjuncts, Op, PlanNode, Scope};
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 
 use crate::env::Env;
@@ -391,22 +391,6 @@ impl<'c> Op<'c> for JoinOp {
     /// of neither side's it doesn't output.
     fn passes_through(&self, column: ColumnId) -> bool {
         at!(self.columns, self.probe() as usize).contains(&column)
-    }
-
-    /// Nothing of its own. A condition above only drops rows it would
-    /// output, but for one on a left join's build column: skipping build
-    /// rows by it could leave a probe row with none, whose nulls it may be
-    /// true for.
-    fn give_condition(
-        &mut self,
-        _: &Exprs,
-        _: &Env,
-        column: ColumnId,
-    ) -> Result<Given, AllocError> {
-        if self.kind != JoinKind::Inner && self.child_of(column) == 1 || self.mark == Some(column) {
-            return Ok(Given::Stop);
-        }
-        Ok(Given::Passed(None))
     }
 
     /// The probe side's columns, less some rows, then the build columns of

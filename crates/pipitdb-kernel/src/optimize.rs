@@ -12,7 +12,7 @@ use crate::estimate::Estimate;
 use crate::expression::Exprs;
 use crate::expression::{Expr, ExprOp, ExprStep};
 use crate::join_planner::plan_regions;
-use crate::plan::{Children, ColumnId, Given, LogicalPlan, PLAN_NODES_MAX, PlanNode, PlanNodeId};
+use crate::plan::{Children, ColumnId, LogicalPlan, PLAN_NODES_MAX, PlanNode, PlanNodeId};
 use crate::plan::{DynOp, FilterOp};
 
 /// Runs every pass over `plan`, with scratch memory from `env`.
@@ -379,9 +379,8 @@ fn parents(
 }
 
 /// Pushes conditions down: for each column a node makes and takes
-/// conditions on, copies of the parts of filters' predicates above it that
-/// read only that column, up to the first op that passes on other rows, so
-/// it can skip rows failing them. The filters still test every row.
+/// conditions on, copies of the parts of the predicates of the filters just
+/// above it that read only that column, so it can skip rows failing them. The filters still test every row.
 pub fn push_down_conditions(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
     let parents = parents(env, plan)?;
     for maker in 0..plan.nodes.len() {
@@ -391,9 +390,9 @@ pub fn push_down_conditions(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(),
             }
             let mut at = *at!(parents, maker);
             while let Some((parent, _)) = at {
-                let parent_op = &mut at_mut!(plan.nodes, parent as usize).op;
-                let given = parent_op.give_condition(&plan.exprs, env, column)?;
-                let Given::Passed(condition) = given else { break };
+                let parent_op = &at!(plan.nodes, parent as usize).op;
+                let Some(filter) = parent_op.as_filter() else { break };
+                let condition = filter.give_condition(&plan.exprs, env, column)?;
                 if let Some(condition) = condition {
                     let maker = &mut at_mut!(plan.nodes, maker).op;
                     maker.take_condition(&plan.exprs, env, column, condition)?;
@@ -579,10 +578,10 @@ mod tests {
 
     use crate::column::DataType;
     use crate::estimate::Estimate;
-    use crate::expression::{Expr, ExprOp, ExprStep, Exprs};
+    use crate::expression::{ExprOp, ExprStep, Exprs};
     use crate::lower::{LowerError, Lowering};
     use crate::output_properties::{DeriveContext, OutputProperties};
-    use crate::plan::{Conjuncts, DynOp, Given, LogicalPlan, Op, PlanNode};
+    use crate::plan::{Conjuncts, DynOp, FilterOp, LogicalPlan, Op, PlanNode};
 
     /// Makes column 0, and records the forms it's allowed in.
     struct Maker<'a>(&'a Cell<Forms>);
@@ -668,9 +667,6 @@ mod tests {
     /// Takes conditions on column 0, and records that it took one.
     struct Taker<'a>(&'a Cell<bool>);
 
-    /// Gives the ops below it its condition, `IS NULL` on column 0.
-    struct Giver(Expr);
-
     /// Records, when it chooses, whether `taken` was set by then.
     struct Chooser<'a> {
         taken: &'a Cell<bool>,
@@ -691,25 +687,6 @@ mod tests {
         ) -> Result<(), AllocError> {
             self.0.set(true);
             Ok(())
-        }
-
-        fn derive(&self, _: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
-            failed!()
-        }
-
-        fn lower(&self, _: &PlanNode<'c>, _: &mut Lowering<'_, 'c>) -> Result<(), LowerError> {
-            failed!()
-        }
-    }
-
-    impl<'c> Op<'c> for Giver {
-        fn give_condition(
-            &mut self,
-            _: &Exprs,
-            env: &Env,
-            _: ColumnId,
-        ) -> Result<Given, AllocError> {
-            Ok(Given::Passed(Some(SmallVec::fixed_from(env, [self.0].into_iter())?)))
         }
 
         fn derive(&self, _: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
@@ -763,7 +740,8 @@ mod tests {
         let mut node =
             plan.add_node(DynOp::new(Env::current(), Taker(&taken)).unwrap(), &[]).unwrap();
         for op in [
-            DynOp::new(Env::current(), Giver(null)).unwrap(),
+            DynOp::new(Env::current(), FilterOp::new(Env::current(), &plan.exprs, null).unwrap())
+                .unwrap(),
             DynOp::new(Env::current(), Chooser { taken: &taken, seen: &seen }).unwrap(),
         ] {
             node = plan.add_node(op, &[node]).unwrap();

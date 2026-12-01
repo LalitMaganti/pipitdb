@@ -761,7 +761,7 @@ mod tests {
 
     #[test]
     fn tests_what_a_filter_gives_a_column() {
-        use crate::plan::{FilterOp, Given, Op};
+        use crate::plan::FilterOp;
         const A2: Condition = Condition::Greater(0, 2);
         const A4_OR_NULL: Condition =
             Condition::Or(&Condition::Greater(0, 4), &Condition::IsNull(0));
@@ -775,11 +775,8 @@ mod tests {
         let mut exprs = Exprs::new(env).unwrap();
         let mut given = |condition: &Condition, column| {
             let condition = exprs.add(plan_of(condition).0.nodes()).unwrap();
-            let mut filter = FilterOp::new(env, &exprs, condition).unwrap();
-            let given = filter.give_condition(&exprs, env, column).unwrap();
-            let Given::Passed(condition) = given else {
-                panic!("a filter passes on its child's rows")
-            };
+            let filter = FilterOp::new(env, &exprs, condition).unwrap();
+            let condition = filter.give_condition(&exprs, env, column).unwrap();
             let batch: &[ColumnView] = &[column_of(&A), column_of(&B)];
             condition.map(|condition| run(&exprs, &condition, None, &[batch]).remove(0))
         };
