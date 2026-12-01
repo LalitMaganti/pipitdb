@@ -249,6 +249,14 @@ impl<T: Primitive> Unwritten<T> {
         Ok(Unwritten { bytes, written: 0, capacity: len, values: PhantomData })
     }
 
+    /// Room for `len` values in `bytes`, from the first, to write again:
+    /// every byte of a `Buffer` is written, so reusing one reads none that
+    /// aren't. Nothing else may hold it.
+    pub fn reuse(bytes: Buffer, len: usize) -> Unwritten<T> {
+        check!(bytes.is_unique() && len <= bytes.size_bytes() / size_of::<T>());
+        Unwritten { bytes, written: 0, capacity: len, values: PhantomData }
+    }
+
     /// How many values it has room for.
     pub fn capacity(&self) -> usize {
         self.capacity

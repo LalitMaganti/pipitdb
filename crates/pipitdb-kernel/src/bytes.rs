@@ -6,6 +6,7 @@
 //! A reader tells its source what it will read, as a `Plan`, and each source
 //! fetches as suits it: a local file as it's read, a remote one ahead.
 
+use crate::buffer::Unwritten;
 use crate::env::Env;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,6 +21,20 @@ pub struct ByteRange {
 pub trait ByteSource {
     /// How many bytes there are.
     fn len(&self) -> u64;
+
+    /// Writes `len` bytes from `offset` next in `into`, or fails if there
+    /// aren't that many. By default the room is zeroed and then `read`
+    /// fills it; a source with the bytes in memory copies them in directly.
+    fn read_into(
+        &self,
+        offset: u64,
+        len: usize,
+        into: &mut Unwritten<u8>,
+    ) -> Result<(), ReadError> {
+        let at = into.written().len();
+        into.extend(core::iter::repeat_n(0, len));
+        self.read(offset, at_mut!(into.written_mut(), at..))
+    }
 
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -62,6 +77,18 @@ impl ByteSource for &[u8] {
         let start = usize::try_from(offset).map_err(|_| ReadError)?;
         let end = start.checked_add(into.len()).ok_or(ReadError)?;
         into.copy_from_slice(self.get(start..end).ok_or(ReadError)?);
+        Ok(())
+    }
+
+    fn read_into(
+        &self,
+        offset: u64,
+        len: usize,
+        into: &mut Unwritten<u8>,
+    ) -> Result<(), ReadError> {
+        let start = usize::try_from(offset).map_err(|_| ReadError)?;
+        let end = start.checked_add(len).ok_or(ReadError)?;
+        into.extend_from_slice(self.get(start..end).ok_or(ReadError)?);
         Ok(())
     }
 }

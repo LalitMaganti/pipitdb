@@ -6,6 +6,8 @@
 #[macro_use]
 extern crate pipit_kernel;
 
+use pipit_kernel::buffer::Unwritten;
+
 mod bits;
 mod bounds;
 pub mod chunk;
@@ -26,6 +28,21 @@ pub trait Codec {
     /// Decompresses `input`, compressed with Parquet's codec `codec`, into all
     /// of `output`.
     fn decompress(&self, codec: u8, input: &[u8], output: &mut [u8]) -> Result<(), Error>;
+
+    /// As `decompress`, writing `len` bytes next in `into`. By default the
+    /// room is zeroed and then `decompress` fills it; a codec that can write
+    /// into memory not yet written does so directly.
+    fn decompress_into(
+        &self,
+        codec: u8,
+        input: &[u8],
+        len: usize,
+        into: &mut Unwritten<u8>,
+    ) -> Result<(), Error> {
+        let at = into.written().len();
+        into.extend(core::iter::repeat_n(0, len));
+        self.decompress(codec, input, at_mut!(into.written_mut(), at..))
+    }
 
     /// Whether it decompresses Parquet's codec `codec`.
     fn has(&self, codec: u8) -> bool;

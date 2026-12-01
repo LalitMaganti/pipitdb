@@ -47,29 +47,6 @@ pub(crate) fn word(column: Column, bytes: &[u8], at: usize) -> Result<i64, Error
     })
 }
 
-/// Finds the first `valid` plain strings in `bytes` from `at`, a length and
-/// then its bytes each, writing where each is next to `words`, and returns
-/// where they end.
-pub(crate) fn string_words(
-    bytes: &[u8],
-    mut at: usize,
-    words: &mut Unwritten<u64>,
-    valid: usize,
-) -> Result<usize, Error> {
-    for _ in 0..valid {
-        let len = length(bytes, at)?;
-        // `length` found `at + 4` in `bytes`, and a sum could overflow on
-        // 32-bit targets.
-        if len > bytes.len() - at - 4 {
-            return Err(Error::Corrupt);
-        }
-        let Ok(start) = u32::try_from(at) else { return Err(Error::Unsupported) };
-        words.push(u64::from(start));
-        at += 4 + len;
-    }
-    Ok(at)
-}
-
 /// How many bytes a plain fixed-width value takes.
 pub(crate) fn width(physical: Physical) -> usize {
     if matches!(physical, Physical::Int32 | Physical::Float) { 4 } else { 8 }

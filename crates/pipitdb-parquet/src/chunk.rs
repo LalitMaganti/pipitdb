@@ -1,11 +1,9 @@
 //! `ChunkReader`: a column chunk's values, a page at a time, decoded into
 //! columns a batch at a time.
 
-#![allow(unsafe_code)]
-
-use pipit_kernel::buffer::Buffer;
+use pipit_kernel::buffer::{Buffer, Unwritten};
 use pipit_kernel::bytes::ByteSource;
-use pipit_kernel::column::{Bounds, ColumnView, DataType, Forms};
+use pipit_kernel::column::{Bounds, ColumnView, DataType, Forms, PlainStrings};
 use pipit_kernel::containers::BitSlice;
 use pipit_kernel::context::Context;
 use pipit_kernel::env::MemoryKind;
@@ -389,20 +387,28 @@ impl<'s> ChunkReader<'s> {
                 DataType::String => {
                     // Words into the page, so no string is copied: the column
                     // holds the page. A null's is the empty string after it.
-                    let mut words = context.values::<u64>(rows)?;
-                    let at = position.value;
-                    position.value = plain::string_words(page, at, &mut words, valid)?;
-                    words.fill(0);
-                    let mut words = words.finish();
-                    if let Some(bits) = bits {
-                        let Ok(end) = u32::try_from(len) else { return Err(Error::Unsupported) };
-                        bits::spread(words.as_mut_slice::<u64>(), valid, bits, u64::from(end));
+                    let words = context.values::<u64>(rows)?;
+                    let with_empty = at!(body.as_slice::<u8>(), ..len + 4);
+                    let mut strings = PlainStrings::new(words, with_empty);
+                    let mut at = position.value;
+                    match bits {
+                        None => {
+                            for _ in 0..valid {
+                                at = strings.push(at).ok_or(Error::Corrupt)?;
+                            }
+                        }
+                        Some(bits) => {
+                            for row in 0..rows {
+                                if BitSlice::of(bits).get(row) {
+                                    at = strings.push(at).ok_or(Error::Corrupt)?;
+                                } else {
+                                    strings.push(len).ok_or(Error::Corrupt)?;
+                                }
+                            }
+                        }
                     }
-                    // SAFETY: `string_words` checked each word, and a null's
-                    // is the empty string after the page.
-                    unsafe {
-                        ColumnView::strings_unchecked(context, words, body.clone(), validity)?
-                    }
+                    position.value = at;
+                    ColumnView::built_strings(context, strings.finish(body.clone()), validity)?
                 }
                 DataType::Int64 | DataType::Float64 => {
                     let mut words = context.values::<i64>(rows)?;
@@ -529,19 +535,17 @@ impl<'s> ChunkReader<'s> {
             DataType::String => {
                 // Words into the page, then the empty string after it, for
                 // nulls.
-                let mut words = context.bytes::<u64>(count + 1)?;
-                plain::string_words(page, 0, &mut words, count)?;
-                let Ok(end) = u32::try_from(len) else { return Err(Error::Unsupported) };
-                words.push(u64::from(end));
-                let words = words.finish();
-                // SAFETY: as above, the null's being the empty string after
-                // the page.
-                let values = unsafe {
-                    ColumnView::strings_unchecked(context, words.clone(), body.clone(), None)?
-                };
-                // SAFETY: as just above.
-                let nullable =
-                    unsafe { ColumnView::strings_unchecked(context, words, body, Some(nulls))? };
+                let words = context.bytes::<u64>(count + 1)?;
+                let with_empty = at!(body.as_slice::<u8>(), ..len + 4);
+                let mut strings = PlainStrings::new(words, with_empty);
+                let mut at = 0;
+                for _ in 0..count {
+                    at = strings.push(at).ok_or(Error::Corrupt)?;
+                }
+                strings.push(len).ok_or(Error::Corrupt)?;
+                let built = strings.finish(body.clone());
+                let values = ColumnView::built_strings(context, built.clone(), None)?;
+                let nullable = ColumnView::built_strings(context, built, Some(nulls))?;
                 (values, nullable, None, None)
             }
             DataType::Int64 | DataType::Float64 => {
@@ -579,28 +583,26 @@ impl<'s> ChunkReader<'s> {
         let len = usize::try_from(body.len).map_err(|_| Error::Corrupt)?;
         if self.codec == 0 {
             let mut page = reusable(context, into, len + 4)?;
-            self.source.read(body.at, at_mut!(page.as_mut_slice::<u8>(), ..len))?;
-            empty_after(&mut page, len);
-            return Ok((page, len));
+            self.source.read_into(body.at, len, &mut page)?;
+            return Ok((empty_after(page), len));
         }
         let mut stored = reusable(context, self.stored.take(), len)?;
-        self.source.read(body.at, at_mut!(stored.as_mut_slice::<u8>(), ..len))?;
+        self.source.read_into(body.at, len, &mut stored)?;
+        let stored = stored.finish();
         let size = usize::try_from(body.size).map_err(|_| Error::Corrupt)?;
         let mut page = reusable(context, into, size + 4)?;
-        let (from, to) = (at!(stored.as_slice(), ..len), at_mut!(page.as_mut_slice(), ..size));
-        self.codecs.decompress(self.codec, from, to)?;
+        let from = at!(stored.as_slice(), ..len);
+        self.codecs.decompress_into(self.codec, from, size, &mut page)?;
         self.stored = Some(stored);
-        empty_after(&mut page, size);
-        Ok((page, size))
+        Ok((empty_after(page), size))
     }
 
     /// `len` bytes of the chunk from `at`.
     fn read_bytes(&self, context: &Context, at: u64, len: u64) -> Result<Buffer, Error> {
         let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
-        // SAFETY: reading fills every byte, or fails.
-        let mut bytes = unsafe { Buffer::allocate_uninit(context.env(), MemoryKind::Base, len)? };
-        self.source.read(at, bytes.as_mut_slice::<u8>())?;
-        Ok(bytes)
+        let mut bytes = Unwritten::new(context.env(), MemoryKind::Base, len)?;
+        self.source.read_into(at, len, &mut bytes)?;
+        Ok(bytes.finish())
     }
 
     /// The header of the page at `next`, and where its body starts.
@@ -622,19 +624,21 @@ impl<'s> ChunkReader<'s> {
     }
 }
 
-/// Writes an empty string's length after the `len` bytes of `page`, for a
+/// `page`, its body written, with an empty string's length after it, for a
 /// null string's word.
-fn empty_after(page: &mut Buffer, len: usize) {
-    at_mut!(page.as_mut_slice::<u8>(), len..len + 4).fill(0);
+fn empty_after(mut page: Unwritten<u8>) -> Buffer {
+    page.extend_from_slice(&[0; 4]);
+    page.finish()
 }
 
-/// `buffer` if nothing else holds it and it has `len` bytes, else a new one
-/// of `len`.
-fn reusable(context: &Context, buffer: Option<Buffer>, len: usize) -> Result<Buffer, Error> {
+/// Room for `len` bytes: in `buffer` if nothing else holds it and it has
+/// that many, else new.
+fn reusable(context: &Context, buffer: Option<Buffer>, len: usize) -> Result<Unwritten<u8>, Error> {
     match buffer {
-        Some(buffer) if buffer.is_unique() && buffer.size_bytes() >= len => Ok(buffer),
-        // SAFETY: what's read from it is written first, or fails.
-        _ => Ok(unsafe { Buffer::allocate_uninit(context.env(), MemoryKind::Base, len)? }),
+        Some(buffer) if buffer.is_unique() && buffer.size_bytes() >= len => {
+            Ok(Unwritten::reuse(buffer, len))
+        }
+        _ => Ok(Unwritten::new(context.env(), MemoryKind::Base, len)?),
     }
 }
 
