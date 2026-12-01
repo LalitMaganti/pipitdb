@@ -6,7 +6,7 @@ pub use crate::join::JoinKind;
 use crate::join::JoinOp;
 use crate::ops::check_condition;
 use crate::plan::{ColumnId, DynOp, conjuncts_of};
-use crate::query::{Builder, Column, Expr, Relation};
+use crate::query::{Builder, Column, Expr, Relation, SMALL_VEC_MAX};
 
 /// Two relations being joined, until their condition is built.
 pub struct Joining {
@@ -42,6 +42,14 @@ pub trait Join {
     /// [`Error::WrongType`] if `condition` isn't an integer, and
     /// [`Error::OutOfMemory`] if `env` has too little left.
     fn joined(&mut self, joining: Joining, condition: Option<Expr>) -> Result<Relation, Error>;
+
+    /// As [`Join::joined`], of the pairs every one of `conditions` is true
+    /// for, as an `EXISTS` lifts them out of its query one at a time.
+    ///
+    /// # Errors
+    ///
+    /// As [`Join::joined`].
+    fn joined_all(&mut self, joining: Joining, conditions: &[Expr]) -> Result<Relation, Error>;
 }
 
 impl Join for Builder<'_> {
@@ -69,15 +77,18 @@ impl Join for Builder<'_> {
     }
 
     fn joined(&mut self, joining: Joining, condition: Option<Expr>) -> Result<Relation, Error> {
+        self.joined_all(joining, condition.as_slice())
+    }
+
+    fn joined_all(&mut self, joining: Joining, conditions: &[Expr]) -> Result<Relation, Error> {
         let env = self.env;
         let Joining { kind, inputs, columns } = joining;
-        let conjuncts = match condition {
-            Some(condition) => {
-                check_condition(condition.data_type)?;
-                conjuncts_of(env, &self.plan.exprs, condition.plan_expr())?
-            }
-            None => SmallVec::fixed(env, 0)?,
-        };
+        let mut conjuncts = SmallVec::new(env, SMALL_VEC_MAX)?;
+        for condition in conditions {
+            check_condition(condition.data_type)?;
+            let of = conjuncts_of(env, &self.plan.exprs, condition.plan_expr())?;
+            conjuncts.extend_from_slice(&of)?;
+        }
         let op = JoinOp::new(env, kind, conjuncts, columns)?;
         self.add(DynOp::new(env, op)?, inputs)
     }

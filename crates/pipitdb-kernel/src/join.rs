@@ -45,6 +45,12 @@ pub enum JoinKind {
     /// As `Inner`, and each probe row it's true for with no build row, with
     /// nulls for the build side's columns.
     Left,
+    /// Each row of its first child that some row of its second pairs with,
+    /// once, with only its first child's columns: `EXISTS`.
+    Semi,
+    /// Each row of its first child that no row of its second pairs with,
+    /// with only its first child's columns: `NOT EXISTS`.
+    Anti,
 }
 
 /// Outputs the probe side's columns, then the build side's it outputs.
@@ -84,7 +90,11 @@ impl JoinOp {
             }
             Ok::<_, AllocError>(outputs)
         };
-        let outputs = [all(at!(columns, 0))?, all(at!(columns, 1))?];
+        let mut outputs = [all(at!(columns, 0))?, all(at!(columns, 1))?];
+        // A semi or anti join outputs its first child's columns alone.
+        if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+            outputs[1] = Bitmap::new(env, at!(columns, 1).len())?;
+        }
         Ok(JoinOp { kind, conjuncts, columns, outputs, dictionaries: 0, build: 1 })
     }
 
@@ -121,6 +131,12 @@ impl JoinOp {
     /// that builds its first child.
     fn keeps_build(&self) -> bool {
         self.kind == JoinKind::Left && self.build == 0
+    }
+
+    /// Whether it outputs rows of its first child by whether they matched,
+    /// with no pairs: a semi or anti join.
+    fn marks(&self) -> bool {
+        matches!(self.kind, JoinKind::Semi | JoinKind::Anti)
     }
 
     /// The build side's columns it outputs.
@@ -299,9 +315,13 @@ impl<'c> Op<'c> for JoinOp {
     fn choose(&mut self, exprs: &Exprs, inputs: &[Estimate]) {
         let &[first, second] = inputs else { failed!() };
         let keys = self.side_keys(exprs, inputs);
+        // A semi or anti join outputs none of its second child's columns,
+        // but holds what its condition reads of whichever it builds: so by
+        // rows alone, the smaller side built.
+        let marks = self.marks();
         let rank = |side: usize, input: &Estimate| {
             let key = *at!(keys, side);
-            let outputs = at!(self.outputs, side).count_ones();
+            let outputs = if marks { 0 } else { at!(self.outputs, side).count_ones() };
             let bytes = input.rows.estimated.saturating_mul(u64::from(outputs) + 1);
             (key == Key::Id, u64::MAX - bytes, key)
         };
@@ -313,7 +333,9 @@ impl<'c> Op<'c> for JoinOp {
     /// as rows may be dropped. Not the build side's: one build row may be
     /// joined to many.
     fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
-        let mut out = at!(inputs, self.probe() as usize).after_filters();
+        // A semi or anti join outputs rows of its first child, at most.
+        let side = if self.marks() { 0 } else { self.probe() };
+        let mut out = at!(inputs, side as usize).after_filters();
         out.demote_ids();
         Some(out)
     }
@@ -322,6 +344,10 @@ impl<'c> Op<'c> for JoinOp {
     /// still hold them. The build side's it outputs are copies, and a column
     /// of neither side's it doesn't output.
     fn passes_through(&self, column: ColumnId) -> bool {
+        // Built, a semi or anti join's first child's columns are copies.
+        if self.marks() && self.build == 0 {
+            return false;
+        }
         at!(self.columns, self.probe() as usize).contains(&column)
     }
 
@@ -345,7 +371,12 @@ impl<'c> Op<'c> for JoinOp {
     /// an inner or left join, whose rows come out by build row, in no order.
     fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
         let (probe, build) = (self.probe(), self.build);
-        let mut out = c.input(probe).try_clone(c.env())?;
+        // Building its first child, a semi or anti join outputs its rows.
+        let mut out = if self.marks() && build == 0 {
+            OutputProperties::none(c.env())
+        } else {
+            c.input(probe).try_clone(c.env())?
+        };
         if self.keeps_build() {
             out.make_nullable();
         }
@@ -395,6 +426,11 @@ impl<'c> Op<'c> for JoinOp {
         }
         let (held, outputs) = (held.len(), outputs.len());
         let mut probe_types = SmallVec::fixed(env, probe.column_count() as usize)?;
+        let marks = match self.kind {
+            JoinKind::Semi | JoinKind::Anti if self.build == 0 => Marks::Build,
+            JoinKind::Semi | JoinKind::Anti => Marks::Probe,
+            JoinKind::Inner | JoinKind::Left => Marks::No,
+        };
         if self.keeps_build() {
             probe_types.extend_within(probe.types());
         }
@@ -407,8 +443,10 @@ impl<'c> Op<'c> for JoinOp {
             outputs,
             condition,
             keys,
-            keeps_build: self.keeps_build(),
+            keeps_build: self.keeps_build() || marks == Marks::Build,
             probe_types,
+            marks,
+            anti: self.kind == JoinKind::Anti,
         };
         lowering.add_operator(Step::Operator(DynOperator::new(env, join)?))
     }
@@ -511,6 +549,22 @@ struct Join {
     keeps_build: bool,
     /// The types of the probe side's columns.
     probe_types: SmallVec<DataType>,
+    /// For a semi or anti join, which side's rows it outputs by whether they
+    /// matched, rather than pairs.
+    marks: Marks,
+    /// Whether it outputs the rows that didn't match, not those that did.
+    anti: bool,
+}
+
+/// Which side's rows a semi or anti join outputs by whether they matched.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Marks {
+    /// It's neither: it outputs pairs.
+    No,
+    /// The probe side's, when it built its second child.
+    Probe,
+    /// The build side's, when it built its first child.
+    Build,
 }
 
 /// Holds every row of a join's build side, and with keys, finds each one's
@@ -1086,6 +1140,12 @@ impl Join {
         self.kind == JoinKind::Left && !self.keeps_build
     }
 
+    /// Whether it tracks which probe rows matched: to output those that
+    /// didn't, or those that did or didn't for a semi or anti join.
+    fn marks_probe(&self) -> bool {
+        self.keeps_probe() || self.marks == Marks::Probe
+    }
+
     /// Starts joining `input`: no row matched, and with keys, each row's
     /// first build row of its keys.
     fn start(
@@ -1223,7 +1283,14 @@ impl Join {
         output.copy_from(env, input)?;
         let matched = &probing.matched;
         let left = self.keeps_probe();
-        output.selection_mut().retain(|row| left && !is_matched(matched, row));
+        let (marks, anti) = (self.marks == Marks::Probe, self.anti);
+        // An inner join keeps none, without testing a row.
+        output.selection_mut().retain(|row| {
+            (left || marks) && {
+                let found = is_matched(matched, row);
+                (left && !found) || (marks && found != anti)
+            }
+        });
         for null in probing.nulls.iter() {
             let null = null.slice(0, input.row_count());
             output.push_column(env, null)?;
@@ -1323,8 +1390,9 @@ impl Join {
         input: &RowBatch,
         output: &mut RowBatch,
     ) -> Result<Progress, Error> {
-        // No probe row can be joined.
-        if built.count == 0 && !self.keeps_probe() {
+        // No probe row can be joined, nor is output for having none.
+        let anti_probe = self.marks == Marks::Probe && self.anti;
+        if built.count == 0 && !self.keeps_probe() && !anti_probe {
             return Ok(Progress::Done);
         }
         if !probing.started {
@@ -1339,8 +1407,9 @@ impl Join {
             let packed = pack(context, probing, output)?;
             self.pair(context, built, probing, output)?;
             let selection = output.selection();
-            // Only a left join outputs rows by whether they matched.
-            for i in (0..selection.len()).filter(|_| self.keeps_probe()) {
+            // Only a left, semi or anti join outputs rows by whether they
+            // matched.
+            for i in (0..selection.len()).filter(|_| self.marks_probe()) {
                 let kept = selection.kept().row(i);
                 let row = if packed { *at!(probing.packed, kept as usize) } else { kept };
                 BitSlice::of_mut(&mut probing.matched).set(row as usize);
@@ -1349,7 +1418,8 @@ impl Join {
                 let build_row = *at!(probing.paired, selection.kept().row(i) as usize);
                 probing.build_matched.set(build_row as usize);
             }
-            if selection.is_empty() {
+            // A semi or anti join outputs no pairs, only marked rows.
+            if selection.is_empty() || self.marks != Marks::No {
                 continue;
             }
             // A join that doesn't keep probe rows has nothing to add once no
@@ -1407,7 +1477,7 @@ impl Join {
             }
             self.pair(context, built, probing, output)?;
             let selection = output.selection();
-            for i in (0..selection.len()).filter(|_| self.keeps_probe()) {
+            for i in (0..selection.len()).filter(|_| self.marks_probe()) {
                 let row = *at!(probing.packed, selection.kept().row(i) as usize);
                 BitSlice::of_mut(&mut probing.matched).set(row as usize);
             }
@@ -1415,7 +1485,7 @@ impl Join {
                 let build_row = *at!(probing.paired, selection.kept().row(i) as usize);
                 probing.build_matched.set(build_row as usize);
             }
-            if selection.is_empty() {
+            if selection.is_empty() || self.marks != Marks::No {
                 continue;
             }
             // Once every pair is out, only a left join has rows left.
@@ -1439,7 +1509,9 @@ impl Join {
         while probing.unmatched < built.count && count < BATCH_ROWS_MAX {
             let row = probing.unmatched;
             probing.unmatched += 1;
-            if !probing.build_matched.get(row as usize) {
+            // A semi join wants those matched; a left or anti join those not.
+            let wanted = self.marks == Marks::Build && !self.anti;
+            if probing.build_matched.get(row as usize) == wanted {
                 *at_mut!(probing.paired, count as usize) = row;
                 count += 1;
             }
