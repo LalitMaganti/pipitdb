@@ -4,13 +4,11 @@
 //! drops the rest: those it's false for, and for a comparison the null rows,
 //! for which SQL's condition is neither true nor false.
 
-#![allow(unsafe_code)]
-
 use crate::containers::{Array, BitSlice};
 use core::cmp::Ordering;
 
 use crate::allocator::AllocError;
-use crate::column::{ColumnView, DataType, Form, Forms};
+use crate::column::{ColumnView, DataType, Form, Forms, Strings};
 use crate::eight;
 use crate::env::Env;
 use crate::flat_hash_map::{FlatHashMap, Key};
@@ -126,11 +124,11 @@ pub(crate) fn keep_within(column: &ColumnView, range: Range, selection: &mut Sel
         let cells = at!(cells, ..selection.len() as usize);
         let kept = |eight| eight::in_range(eight, range.lo, range.span);
         let eights = cells.as_chunks::<8>().0;
-        #[expect(clippy::cast_possible_truncation, reason = "a batch's row")]
         let one = |row: usize| {
-            // SAFETY: `row` is below `len()`, a row of `column`.
-            let valid =
-                validity.is_none_or(|validity| unsafe { validity.is_valid_unchecked(row as u32) });
+            let valid = validity.is_none_or(|validity| {
+                let (bits, start) = validity.bits();
+                BitSlice::of(bits).get(start as usize + row)
+            });
             valid & range.contains(*at!(cells, row))
         };
         let Some(validity) = validity else {
@@ -196,14 +194,12 @@ pub fn is_in(
         // Only string conditions take dictionaries: see `FilterOp::accepts`.
         Form::Dictionary(_) | Form::Sequence(_) => failed!(),
     }
-    // SAFETY: checked above that every row is a row of `column`.
-    let at = |row| unsafe { cell(cells, row) };
     if values.len() > IN_SCAN_MAX {
         let Some(set) = set else { failed!() };
         let listed = |cell: i64| {
             set.find_by(murmur_hash::mix(cell.cast_unsigned()), |held| held.value == cell).is_some()
         };
-        retain_valid(column, selection, |row| listed(at(row)) == want);
+        retain_valid(column, selection, cells, |cell| listed(cell) == want);
     } else {
         // Each row is compared with all of a list of fixed length at once:
         // 4 values, or 16, padded with copies of the first.
@@ -225,12 +221,8 @@ fn scan<const N: usize>(
     list: [i64; N],
     want: bool,
 ) {
-    let listed = move |row| {
-        // SAFETY: `is_in` checked every row is a row of `column`.
-        let cell = unsafe { cell(cells, row) };
-        crate::listed::listed(&list, cell) == want
-    };
-    retain_valid(column, selection, listed);
+    let listed = move |cell| crate::listed::listed(&list, cell) == want;
+    retain_valid(column, selection, cells, listed);
 }
 
 /// As `is_in`, for `column`, a sequence from `first`: each listed value is
@@ -301,11 +293,9 @@ pub fn compare_string(
     // One test for both `=` and `<>`, so the loop isn't copied.
     let equal = comparison == Comparison::Equal;
     let len = string.len();
-    retain_valid(column, selection, |row| {
-        let at = usize::from(row);
-        // SAFETY: every kept row is below `rows()`, which `strings` covers.
-        let same = unsafe { strings.len_of_unchecked(at) } == len
-            && (len == 0 || strings.get(at) == string);
+    keep_valid(column, false, selection);
+    retain_strings(selection, strings, |cell| {
+        let same = cell.len() == len && (len == 0 || cell == string);
         same == equal
     });
 }
@@ -329,7 +319,8 @@ pub fn keep_strings(column: &ColumnView, holds: &dyn Fn(&[u8]) -> bool, selectio
         // see `FilterOp::accepts`. Sequences are integers.
         Form::Dictionary(_) | Form::Sequence(_) => failed!(),
     }
-    retain_valid(column, selection, |row| holds(strings.get(usize::from(row))));
+    keep_valid(column, false, selection);
+    keep(selection, |row| holds(strings.get(usize::from(row))));
 }
 
 /// What `Entries::find` sets an entry's bit for.
@@ -428,23 +419,12 @@ pub fn keep_entries(column: &ColumnView, entries: &Entries, selection: &mut Sele
             indices.as_chunks::<8>().0.iter().map(|eight| eight::equal(eight, entries.only));
         return selection.keep_prefix(eights, |row| *at!(indices, row) == entries.only);
     }
-    // Checked together, so each row's lookup needn't be.
-    let rows = at!(indices, ..selection.rows() as usize);
-    check!(rows.iter().fold(0, |max, &e| max.max(e)) < column.values().len());
-    let bits = BitSlice::of(bits);
-    keep(selection, |row| {
-        // SAFETY: `check_covers` checked every row is a row of `column`, one
-        // index each.
-        let e = unsafe { cell(indices, row) };
-        // One entry, as an equality's, is tested as Perfetto tests an interned
-        // string: by comparing each row's index with it.
-        if only {
-            return e == entries.only;
-        }
-        // SAFETY: every index is below the entries, checked above, and there
-        // is a bit for each entry.
-        unsafe { bits.get_unchecked(e as usize) }
-    });
+    // One entry, as an equality's, is tested as Perfetto tests an interned
+    // string: by comparing each row's index with it.
+    if only {
+        return keep_cells(selection, indices, |e| e == entries.only);
+    }
+    keep_bits_at(selection, indices, bits);
 }
 
 /// `compare` for any form of `column`, whose values `cells` reads.
@@ -549,17 +529,19 @@ fn compare_cells<T: Copy>(
     range: Range,
     selection: &mut Selection,
 ) {
-    // SAFETY: `compare` checked every row is a row of `column`, whose values
-    // `cells` are.
-    let at = move |row: u16| key(unsafe { cell(cells, row) });
-    retain_valid(column, selection, move |row| range.contains(at(row)));
+    retain_valid(column, selection, cells, move |cell| range.contains(key(cell)));
 }
 
-/// As `retain`, but first drops the null rows of `column`, in one loop
+/// As `keep_cells`, but first drops the null rows of `column`, in one loop
 /// every test shares, so `test` reads only rows that aren't null.
-fn retain_valid(column: &ColumnView, selection: &mut Selection, test: impl FnMut(u16) -> bool) {
+fn retain_valid<T: Copy>(
+    column: &ColumnView,
+    selection: &mut Selection,
+    cells: &[T],
+    test: impl FnMut(T) -> bool,
+) {
     keep_valid(column, false, selection);
-    keep(selection, test);
+    keep_cells(selection, cells, test);
 }
 
 /// Narrows `selection` to the null rows of `column`, a flat column, if
@@ -571,11 +553,10 @@ fn keep_valid(column: &ColumnView, nulls: bool, selection: &mut Selection) {
         // No row is null.
         None if nulls => drop_all(selection),
         None => {}
-        Some(validity) => selection.retain(|row| {
-            // SAFETY: callers check with `check_covers` first.
-            let valid = unsafe { validity.is_valid_unchecked(u32::from(row)) };
-            valid != nulls
-        }),
+        Some(validity) => {
+            let (bits, start) = validity.bits();
+            selection.retain_bits(bits, start, |valid| valid != nulls);
+        }
     }
 }
 
@@ -592,21 +573,30 @@ fn keep(selection: &mut Selection, test: impl FnMut(u16) -> bool) {
     selection.retain(test);
 }
 
-/// Checks every row `selection` may keep is a row of `column`, so the rows
-/// can then be read without checking each.
-fn check_covers(column: &ColumnView, selection: &Selection) {
-    check!(selection.rows() <= column.row_count());
+/// As `keep`, giving `test` each row's value of `cells`, read without
+/// checking each, as `Selection::retain_cells` checks once.
+#[inline(never)]
+fn keep_cells<T: Copy>(selection: &mut Selection, cells: &[T], test: impl FnMut(T) -> bool) {
+    selection.retain_cells(cells, test);
 }
 
-/// `cells[row]`, without checking it's there.
-///
-/// # Safety
-///
-/// `row` must be below `cells.len()`.
-#[inline]
-unsafe fn cell<T: Copy>(cells: &[T], row: u16) -> T {
-    // SAFETY: upheld by the caller.
-    unsafe { *cells.get_unchecked(usize::from(row)) }
+/// Keeps the rows whose entry in `indices` has its bit in `bits` set. Never
+/// inlined, as `keep` isn't.
+#[inline(never)]
+fn keep_bits_at(selection: &mut Selection, indices: &[u32], bits: &[u64]) {
+    selection.retain_bits_at(indices, bits);
+}
+
+/// As `keep`, giving `test` each row's string of `strings`, read without
+/// checking each, as `Strings::retain` checks once.
+#[inline(never)]
+fn retain_strings(selection: &mut Selection, strings: Strings, test: impl FnMut(&[u8]) -> bool) {
+    strings.retain(selection, test);
+}
+
+/// Checks every row `selection` may keep is a row of `column`.
+fn check_covers(column: &ColumnView, selection: &Selection) {
+    check!(selection.rows() <= column.row_count());
 }
 
 #[cfg(test)]

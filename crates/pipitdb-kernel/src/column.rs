@@ -13,6 +13,7 @@ use crate::buffer::{Buffer, Primitive, Unwritten};
 use crate::context::Context;
 use crate::env::MemoryKind;
 use crate::row_batch::BATCH_ROWS_MAX;
+use crate::selection::Selection;
 
 /// A set of the forms a column may come in: what a plan lets a producer
 /// make a column in, and what a consumer takes it in. Every producer can
@@ -880,6 +881,15 @@ impl<'a> Strings<'a> {
         // SAFETY: guaranteed by the caller, and the column's words were
         // valid when it was made.
         unsafe { length_at(self.bytes, *self.words.get_unchecked(row)) }
+    }
+
+    /// Narrows `selection` to the rows whose string `keep` is true for:
+    /// checked once that the words cover every row it can keep, so each
+    /// row's string is read without checking.
+    #[inline]
+    pub fn retain(self, selection: &mut Selection, mut keep: impl FnMut(&[u8]) -> bool) {
+        // SAFETY: each word is one of the column's, valid when it was made.
+        selection.retain_cells(self.words, |word| keep(unsafe { string_at(self.bytes, word) }));
     }
 
     #[inline]
