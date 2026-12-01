@@ -7,7 +7,7 @@ use crate::aggregate_function::{
     AggregateInput, AggregateInputLoader, GroupStates, SeenBytes, StringExtreme,
     finalize_to_buffer, make_aggregate_function,
 };
-use crate::buffer::Buffer;
+use crate::buffer::{Buffer, Unwritten};
 use crate::column::{ColumnView, DataType, Forms};
 use crate::containers::{SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
@@ -170,7 +170,7 @@ const SLOT_AHEAD: usize = 16;
 
 /// The values of `input`'s rows that aren't null and that their group, in
 /// `groups`, all 0 if `None`, hadn't had before, adding them to `set`; and
-/// each one's group, and how many there are. If `float`, the values are
+/// each one's group, both as far as written. If `float`, the values are
 /// doubles' bits, which are made `canonical` first, so -0 is 0 and every NaN
 /// is one value.
 fn first_values(
@@ -179,36 +179,31 @@ fn first_values(
     input: &AggregateInput,
     groups: Option<&[u32]>,
     float: bool,
-) -> Result<(Buffer, Buffer, usize), Error> {
+) -> Result<(Unwritten<i64>, Unwritten<u32>), Error> {
     // A set too big for the cache misses it a row, so each row's slot is
     // fetched ahead. `prefetch` does nothing on other targets, so they don't.
     let ahead = cfg!(target_arch = "x86_64") && set.capacity() > CACHED_SLOTS;
-    let mut values = context.values_buffer(input.rows * 8)?;
-    let mut firsts = context.indices_buffer(input.rows * 4)?;
-    let (kept_values, kept_groups) = (values.as_mut_slice::<i64>(), firsts.as_mut_slice::<u32>());
+    let mut values = context.values::<i64>(input.rows)?;
+    let mut firsts = context.indices::<u32>(input.rows)?;
     let mut all = at!(input.values, ..input.rows);
     let mut canonicals = None;
     if float {
-        let words = canonicals.insert(context.values_buffer(input.rows * 8)?);
-        for (word, &value) in words.as_mut_slice::<i64>().iter_mut().zip(all) {
-            *word = canonical(value);
-        }
-        all = at!(words.as_slice::<i64>(), ..input.rows);
+        let words = canonicals.insert(context.values::<i64>(input.rows)?);
+        words.extend(all.iter().map(|&value| canonical(value)));
+        all = words.written();
     }
     let group_of = |row: usize| groups.map_or(0, |groups| *at!(groups, row));
-    let mut kept = 0;
     for (row, &value) in all.iter().enumerate() {
         if ahead && let Some(&next) = all.get(row + SLOT_AHEAD) {
             set.prefetch(GroupValue { group: group_of(row + SLOT_AHEAD), value: next }.hash());
         }
         let group = group_of(row);
         if input.is_valid(row) && set.insert(context.env(), GroupValue { group, value }, ())?.1 {
-            *at_mut!(kept_values, kept) = value;
-            *at_mut!(kept_groups, kept) = group;
-            kept += 1;
+            values.push(value);
+            firsts.push(group);
         }
     }
-    Ok((values, firsts, kept))
+    Ok((values, firsts))
 }
 
 /// A batch whose columns this reads are flat, but for string keys'
@@ -356,10 +351,9 @@ impl Breaker for HashAggregate {
                 // Only the rows with values their group hasn't had, as if the
                 // batch were only those.
                 let float = call.input_type == DataType::Float64;
-                let (values, firsts, rows) = first_values(context, set, &loaded, numbers, float)?;
-                let kept = at!(values.as_slice::<i64>(), ..rows);
-                let values = AggregateInput { values: kept, valid: None, rows };
-                let firsts = at!(firsts.as_slice::<u32>(), ..rows);
+                let (values, firsts) = first_values(context, set, &loaded, numbers, float)?;
+                let (kept, firsts) = (values.written(), firsts.written());
+                let values = AggregateInput { values: kept, valid: None, rows: kept.len() };
                 match numbers {
                     Some(_) => function.update(&values, firsts, states, &mut overflow),
                     None => function.update_group(&values, 0, states, &mut overflow),
@@ -394,12 +388,10 @@ impl Breaker for HashAggregate {
             let column = state.groups.write_keys(context, k, first..first + count)?;
             output.push_column(context.env(), column)?;
         }
-        let mut numbers = context.indices_buffer(count * 4)?;
-        let numbers = numbers.as_mut_slice::<u32>();
+        let mut numbers = context.indices::<u32>(count)?;
         #[expect(clippy::cast_possible_truncation, reason = "below `GROUPS_MAX`")]
-        for (number, group) in numbers.iter_mut().zip(first..) {
-            *number = group as u32;
-        }
+        numbers.extend((first..).map(|group| group as u32));
+        let numbers = numbers.written();
         let State { groups: table, total, seen, consumed, .. } = state;
         let total = [total.as_mut_ptr()];
         let base = self.state_base(table, &total);
