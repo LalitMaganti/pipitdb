@@ -376,7 +376,7 @@ mod tests {
 
     impl Scannable for Ab {
         type State<'s>
-            = (bool, &'s [(u32, Forms)])
+            = bool
         where
             Self: 's;
         type Loader<'s>
@@ -400,18 +400,15 @@ mod tests {
             DataType::Int64
         }
 
-        fn open<'s>(
-            &'s self,
-            _: &mut Context,
-            columns: &'s [(u32, Forms)],
-        ) -> Result<(bool, &'s [(u32, Forms)]), Error> {
-            Ok((false, columns))
+        fn open(&self, _: &mut Context, _: &[(u32, Forms)]) -> Result<bool, Error> {
+            Ok(false)
         }
 
         fn next(
             &self,
             _: &mut Context,
-            (done, columns): &mut (bool, &[(u32, Forms)]),
+            columns: &[(u32, Forms)],
+            done: &mut bool,
             batch: &mut RowBatch,
         ) -> Result<bool, Error> {
             let env = Env::current();
@@ -419,7 +416,7 @@ mod tests {
                 return Ok(false);
             }
             batch.reset(2);
-            for &(column, _) in *columns {
+            for &(column, _) in columns {
                 let mut values = Buffer::allocate(env, 16).unwrap();
                 let first = [1, 10][column as usize];
                 values.as_mut_slice::<i64>().copy_from_slice(&[first, first * 2]);
@@ -742,7 +739,7 @@ mod tests {
 
     impl Scannable for Nullable {
         type State<'s>
-            = (bool, &'s [(u32, Forms)])
+            = bool
         where
             Self: 's;
         type Loader<'s>
@@ -762,18 +759,15 @@ mod tests {
             DataType::Int64
         }
 
-        fn open<'s>(
-            &'s self,
-            _: &mut Context,
-            columns: &'s [(u32, Forms)],
-        ) -> Result<(bool, &'s [(u32, Forms)]), Error> {
-            Ok((false, columns))
+        fn open(&self, _: &mut Context, _: &[(u32, Forms)]) -> Result<bool, Error> {
+            Ok(false)
         }
 
         fn next(
             &self,
             _: &mut Context,
-            (done, columns): &mut (bool, &[(u32, Forms)]),
+            columns: &[(u32, Forms)],
+            done: &mut bool,
             batch: &mut RowBatch,
         ) -> Result<bool, Error> {
             let env = Env::current();
@@ -781,7 +775,7 @@ mod tests {
                 return Ok(false);
             }
             batch.reset(4);
-            for &(column, _) in *columns {
+            for &(column, _) in columns {
                 let cells =
                     [[Some(1), Some(2), None, Some(0)], [Some(10), Some(20), Some(30), None]];
                 let mut values = Buffer::allocate(env, 32).unwrap();
@@ -883,7 +877,13 @@ mod tests {
             Ok(())
         }
 
-        fn next(&self, _: &mut Context, (): &mut (), _: &mut RowBatch) -> Result<bool, Error> {
+        fn next(
+            &self,
+            _: &mut Context,
+            _: &[(u32, Forms)],
+            (): &mut (),
+            _: &mut RowBatch,
+        ) -> Result<bool, Error> {
             Ok(false)
         }
     }
@@ -920,7 +920,7 @@ mod tests {
 
     impl Scannable for Counted<'_> {
         type State<'s>
-            = (u8, &'s [(u32, Forms)])
+            = u8
         where
             Self: 's;
         type Loader<'s>
@@ -940,25 +940,22 @@ mod tests {
             DataType::Int64
         }
 
-        fn open<'s>(
-            &'s self,
-            _: &mut Context,
-            columns: &'s [(u32, Forms)],
-        ) -> Result<(u8, &'s [(u32, Forms)]), Error> {
-            Ok((0, columns))
+        fn open(&self, _: &mut Context, _: &[(u32, Forms)]) -> Result<u8, Error> {
+            Ok(0)
         }
 
         fn next(
             &self,
             context: &mut Context,
-            (batches, columns): &mut (u8, &[(u32, Forms)]),
+            columns: &[(u32, Forms)],
+            batches: &mut u8,
             batch: &mut RowBatch,
         ) -> Result<bool, Error> {
             if *batches == 3 {
                 return Ok(false);
             }
             batch.reset(4);
-            for &(column, forms) in *columns {
+            for &(column, forms) in columns {
                 let column = if forms.contains(Forms::LAZY) {
                     let handle = [u8::try_from(column).unwrap(), *batches];
                     ColumnView::lazy(context, DataType::Int64, &handle, 4).unwrap()
@@ -1252,6 +1249,7 @@ mod tests {
         fn next(
             &self,
             context: &mut Context,
+            _: &[(u32, Forms)],
             batches: &mut u32,
             batch: &mut RowBatch,
         ) -> Result<bool, Error> {
@@ -1350,7 +1348,13 @@ mod tests {
             Ok(())
         }
 
-        fn next(&self, _: &mut Context, (): &mut (), _: &mut RowBatch) -> Result<bool, Error> {
+        fn next(
+            &self,
+            _: &mut Context,
+            _: &[(u32, Forms)],
+            (): &mut (),
+            _: &mut RowBatch,
+        ) -> Result<bool, Error> {
             Ok(false)
         }
 

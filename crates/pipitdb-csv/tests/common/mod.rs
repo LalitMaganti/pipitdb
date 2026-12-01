@@ -43,7 +43,7 @@ pub fn read(bytes: &[u8], options: &Options, budget: usize) -> Result<(String, S
     let scanned = (|| {
         let mut state = table.open(&mut context, &columns)?;
         let mut batch = RowBatch::new();
-        while table.next(&mut context, &mut state, &mut batch)? {
+        while table.next(&mut context, &columns, &mut state, &mut batch)? {
             let selection = batch.selection();
             for i in 0..selection.len() {
                 let row = selection.kept().row(i);

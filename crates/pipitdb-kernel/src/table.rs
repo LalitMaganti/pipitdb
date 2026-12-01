@@ -109,9 +109,7 @@ impl RowGroup {
 }
 
 /// Where a scan of a table is.
-pub struct ScanState<'s> {
-    /// The columns read, in order, each checked to be one of the table's.
-    columns: &'s [(u32, Forms)],
+pub struct ScanState {
     /// Whether each column read is stored only in forms allowed, so all are
     /// lent as they are; known when opened.
     lend: bool,
@@ -122,7 +120,7 @@ pub struct ScanState<'s> {
 /// Reads each row group as one batch. Nothing is copied, and the batch
 /// borrows the table's views, so nothing is counted.
 impl Scannable for Table {
-    type State<'s> = ScanState<'s>;
+    type State<'s> = ScanState;
     type Loader<'s>
         = ()
     where
@@ -191,20 +189,17 @@ impl Scannable for Table {
         Key::Id
     }
 
-    fn open<'s>(
-        &'s self,
-        _: &mut Context,
-        columns: &'s [(u32, Forms)],
-    ) -> Result<ScanState<'s>, Error> {
+    fn open(&self, _: &mut Context, columns: &[(u32, Forms)]) -> Result<ScanState, Error> {
         check!(columns.iter().all(|&(column, _)| column < self.column_count()));
         let lend = columns.iter().all(|&(column, forms)| forms.contains(self.forms(column)));
-        Ok(ScanState { columns, lend, row_group: 0 })
+        Ok(ScanState { lend, row_group: 0 })
     }
 
     fn next<'s>(
         &'s self,
         context: &mut Context,
-        at: &mut ScanState<'s>,
+        columns: &[(u32, Forms)],
+        at: &mut ScanState,
         batch: &mut RowBatch<'s>,
     ) -> Result<bool, Error> {
         loop {
@@ -220,11 +215,11 @@ impl Scannable for Table {
                 let views: &[ColumnView] = &row_group.columns;
                 batch.push_borrowed(
                     context.env(),
-                    at.columns.iter().map(|&(i, _)| at!(views, i as usize)),
+                    columns.iter().map(|&(i, _)| at!(views, i as usize)),
                 )?;
                 return Ok(true);
             }
-            for &(i, forms) in at.columns {
+            for &(i, forms) in columns {
                 let view = at!(row_group.columns, i as usize);
                 if view.is_in(forms) {
                     // Borrowed: the table outlives the batch.
@@ -268,7 +263,7 @@ mod tests {
         let mut state = table.open(&mut context, &columns).unwrap();
         let mut batch = RowBatch::new();
         let mut batches = Vec::new();
-        while table.next(&mut context, &mut state, &mut batch).unwrap() {
+        while table.next(&mut context, &columns, &mut state, &mut batch).unwrap() {
             let first = (0..batch.column_count()).map(|i| batch.column(i).int64s()[0]);
             batches.push((batch.row_count(), first.collect()));
         }
@@ -365,7 +360,7 @@ mod tests {
             let read = [(0, forms)];
             let mut state = table.open(&mut context, &read).unwrap();
             let mut batch = RowBatch::new();
-            assert!(table.next(&mut context, &mut state, &mut batch).unwrap());
+            assert!(table.next(&mut context, &read, &mut state, &mut batch).unwrap());
             let mut column = batch.column(0).clone();
             let kept = matches!(column.form(), Form::Dictionary(_));
             assert_eq!(kept, forms.contains(Forms::DICTIONARY));
