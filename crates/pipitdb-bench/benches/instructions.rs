@@ -212,7 +212,6 @@ fn tpch(query: Option<(&'static dyn Catalog, &'static str)>) -> u64 {
 #[bench::q7(tpc("tpcds", "7"))]
 #[bench::q25(tpc("tpcds", "25"))]
 #[bench::q26(tpc("tpcds", "26"))]
-#[bench::q29(tpc("tpcds", "29"))]
 #[bench::q42(tpc("tpcds", "42"))]
 #[bench::q43(tpc("tpcds", "43"))]
 #[bench::q50(tpc("tpcds", "50"))]
