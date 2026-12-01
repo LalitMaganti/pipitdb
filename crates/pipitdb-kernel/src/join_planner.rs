@@ -226,11 +226,11 @@ fn plan_region(
     let mut top = build.build(env, &splits, &mut slots, all)?;
     // Conjuncts of one relation, or none, go in a filter above, for placing
     // filters to move down.
-    let rest = |c: &&Conjunct| c.relations.count_ones() <= 1;
-    let left = memo.conjuncts.iter().filter(rest).count();
-    if left > 0 {
-        let mut conjuncts = SmallVec::fixed(env, left)?;
-        conjuncts.extend_within(memo.conjuncts.iter().filter(rest).map(|c| c.expr));
+    let mut conjuncts = SmallVec::new(env, SMALL_VEC_MAX)?;
+    for c in memo.conjuncts.iter().filter(|c| c.relations.count_ones() <= 1) {
+        conjuncts.push(c.expr)?;
+    }
+    if !conjuncts.is_empty() {
         let op = DynOp::new(env, FilterOp { conjuncts })?;
         #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
         let id = plan.nodes.len() as PlanNodeId;
@@ -520,7 +520,7 @@ impl Memo {
             }
             let mut set = NONE;
             if let Some(columns) = equality(nodes).filter(|_| relations.count_ones() == 2) {
-                set = merge(&mut set_of, &mut domains, columns)?;
+                set = merge(&mut set_of, &mut domains, &mut conjuncts, columns)?;
                 for column in columns {
                     let relation = *at!(relation_of, column as usize);
                     let estimate = at!(estimates, *at!(leaves, relation as usize) as usize);
@@ -538,11 +538,6 @@ impl Memo {
                 }
             }
             conjuncts.push(Conjunct { expr, relations, set })?;
-        }
-        // Merging may have moved a conjunct's columns to another set.
-        for conjunct in conjuncts.iter_mut().filter(|c| c.set != NONE) {
-            let Some([column, _]) = equality(exprs.nodes(conjunct.expr)) else { failed!() };
-            conjunct.set = *at!(set_of, column as usize);
         }
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
         let max_rows = SmallVec::fixed_from(
@@ -599,11 +594,11 @@ impl Memo {
     /// budget is spent.
     fn explore(&self, env: &Env) -> Result<Option<Array<u32>>, AllocError> {
         let groups = 1 << self.leaf_rows.len();
-        let mut cost = Array::from_fn(env, groups, |_| 0.0_f64)?;
-        let mut best = Array::from_fn(env, groups, |_| 0_u32)?;
+        let mut cost = Array::<f64>::zeroed(env, groups)?;
+        let mut best = Array::<u32>::zeroed(env, groups)?;
         // Each group's rows, counting every conjunct applied in it.
-        let mut all_rows = Array::from_fn(env, groups, |_| 0.0_f64)?;
-        let mut stamps = Array::from_fn(env, self.domains.len(), |_| 0_u32)?;
+        let mut all_rows = Array::<f64>::zeroed(env, groups)?;
+        let mut stamps = Array::<u32>::zeroed(env, self.domains.len())?;
         for group in 1..groups {
             #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX` bits")]
             let group = group as u32;
@@ -620,7 +615,7 @@ impl Memo {
         let rows = |group: u32| *at!(all_rows, group as usize);
         // The relations a conjunct joins to some relation of each group,
         // and `CONNECTED` if conjuncts join all of them without a cross join.
-        let mut joined = Array::from_fn(env, groups, |_| 0_u32)?;
+        let mut joined = Array::<u32>::zeroed(env, groups)?;
         for group in 1..groups {
             #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX` bits")]
             let group = group as u32;
@@ -702,7 +697,7 @@ impl Memo {
         let mut groups = SmallVec::fixed(env, count)?;
         groups.extend_within((0..count).map(|r| (1_u32 << r, *at!(self.leaf_rows, r))));
         let mut joins = SmallVec::fixed(env, count - 1)?;
-        let mut stamps = Array::from_fn(env, self.domains.len(), |_| 0_u32)?;
+        let mut stamps = Array::<u32>::zeroed(env, self.domains.len())?;
         while groups.len() > 1 {
             // The fewest rows, joined first, then crossed.
             let mut cheapest = [(f64::INFINITY, 0, 0); 2];
@@ -738,11 +733,13 @@ impl Memo {
     }
 }
 
-/// Merges the equivalence sets of `columns`, by `set_of`, adding one with
-/// no domain yet if neither has one. Returns the set.
+/// Merges the equivalence sets of `columns`, by `set_of`, and those of
+/// `conjuncts`, adding one with no domain yet if neither has one. Returns
+/// the set.
 fn merge(
     set_of: &mut [u32],
     domains: &mut SmallVec<f64>,
+    conjuncts: &mut [Conjunct],
     columns: [ColumnId; 2],
 ) -> Result<u32, AllocError> {
     let [a, b] = columns.map(|column| *at!(set_of, column as usize));
@@ -757,6 +754,9 @@ fn merge(
         (a, b) => {
             for set in set_of.iter_mut().filter(|set| **set == b) {
                 *set = a;
+            }
+            for c in conjuncts.iter_mut().filter(|c| c.set == b) {
+                c.set = a;
             }
             let domain = *at!(domains, b as usize);
             let merged = at_mut!(domains, a as usize);
@@ -838,12 +838,12 @@ impl Build<'_, '_, '_> {
 
     /// The columns of the relations of `group`.
     fn columns(&self, env: &Env, group: u32) -> Result<SmallVec<ColumnId>, AllocError> {
-        let of = |&relation: &u32| relation != NONE && group >> relation & 1 != 0;
-        let count = self.relation_of.iter().filter(|r| of(r)).count();
-        let mut columns = SmallVec::fixed(env, count)?;
-        let all = 0..self.relation_of.len();
-        #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
-        columns.extend_within(all.filter(|&c| of(at!(self.relation_of, c))).map(|c| c as ColumnId));
+        let mut columns = SmallVec::new(env, SMALL_VEC_MAX)?;
+        for (column, &relation) in (0..).zip(self.relation_of.iter()) {
+            if relation != NONE && group >> relation & 1 != 0 {
+                columns.push(column)?;
+            }
+        }
         Ok(columns)
     }
 }
