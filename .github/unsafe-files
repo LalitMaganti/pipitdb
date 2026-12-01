@@ -36,7 +36,6 @@ crates/pipitdb-kernel/src/selection.rs
 crates/pipitdb-csv/src/table.rs
 crates/pipitdb-kernel/src/context.rs
 crates/pipitdb-kernel/src/names.rs
-crates/pipitdb-kernel/src/row_layout_sort.rs
 crates/pipitdb-parquet/src/chunk.rs
 crates/pipitdb-parquet/src/codecs.rs
 crates/pipitdb-pipesql/src/ast.rs

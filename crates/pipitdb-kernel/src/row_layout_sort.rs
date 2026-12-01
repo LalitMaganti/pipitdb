@@ -5,8 +5,6 @@
 //! agree on those bytes are then sorted on the next, and so on, with the
 //! same sort.
 
-#![allow(unsafe_code)]
-
 use core::cmp::Ordering;
 
 use crate::allocator::AllocError;
@@ -394,20 +392,16 @@ pub(crate) fn sort_row_layout(env: &Env, row_layout: &mut RowBlocks) -> Result<S
     if in_words {
         fixed = Some(SmallVec::fixed_from(env, rows.get(0).iter().copied())?);
     }
-    let batch = BATCH_ROWS_MAX as usize;
-    // SAFETY: each of `out` is written, as `from..to` is as long.
-    let mut words = unsafe {
-        Array::from_chunks(env, count as usize, batch, |start, out| {
-            #[expect(clippy::cast_possible_truncation, reason = "below `count`")]
-            let (from, to) = (start as u32, (start + out.len()) as u32);
-            for (out, r) in out.iter_mut().zip(from..to) {
-                out.write(packing.word(row_layout.get(r), first, r));
-            }
-            if in_words {
-                row_layout.let_go_below(to, true);
-            }
-        })?
-    };
+    let mut words = Array::from_fn(env, count as usize, |i| {
+        #[expect(clippy::cast_possible_truncation, reason = "below `count`")]
+        let r = i as u32;
+        let word = packing.word(row_layout.get(r), first, r);
+        // A batch's rows at a time, as a block holds a batch's column.
+        if in_words && (r + 1).is_multiple_of(BATCH_ROWS_MAX) {
+            row_layout.let_go_below(r + 1, true);
+        }
+        word
+    })?;
     if in_words {
         row_layout.free();
     }
