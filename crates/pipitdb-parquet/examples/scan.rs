@@ -32,7 +32,7 @@ fn main() -> Result<(), String> {
         let mut batch = RowBatch::new();
         let (mut count, mut sum) = (0_u64, 0_i128);
         while table
-            .next(&mut context, &mut state, &mut batch)
+            .next(&mut context, &read, &mut state, &mut batch)
             .map_err(|e| format!("{}: {e:?}", table.column_name(column)))?
         {
             let mut values = batch.column(0).clone();

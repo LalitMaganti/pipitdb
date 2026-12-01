@@ -29,13 +29,15 @@ use core::ptr::NonNull;
 
 use crate::allocator::AllocError;
 use crate::buffer::BUFFER_ALIGNMENT_BYTES;
-use crate::column::ColumnView;
-use crate::containers::{Box, ErasedBox};
+use crate::column::{ColumnView, DataType, Forms};
+use crate::condition::{Condition, Cutoff};
+use crate::containers::{Box, ErasedBox, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
 use crate::row_batch::RowBatch;
-use crate::step::{Name, Progress};
+use crate::scannable::{Key, Summary};
+use crate::step::{DynSource, DynTransform, Name, Progress};
 
 /// `value` as the `T` it is.
 ///
@@ -131,22 +133,8 @@ impl<'a, Raw: 'a> Erased<'a, Raw> {
         value: Box<T>,
         table: &'a Of,
     ) -> Erased<'a, Raw> {
-        // SAFETY: `table` is made for `T`.
-        unsafe { Erased::from_raw(value, Erased::raw_table(table)) }
-    }
-
-    /// `table`, made for a `T`, as C sees it.
-    pub(crate) const fn raw_table<T, Of: TableOf<T, Raw = Raw>>(table: &'a Of) -> &'a Raw {
         // SAFETY: as `TableOf` promises, the same table for `Opaque`.
-        unsafe { NonNull::from_ref(table).cast::<Raw>().as_ref() }
-    }
-
-    /// `value` with `table`.
-    ///
-    /// # Safety
-    ///
-    /// `table` must be made for a `T`, as `raw_table` gives it.
-    pub(crate) unsafe fn from_raw<T: 'a>(value: Box<T>, table: &'a Raw) -> Erased<'a, Raw> {
+        let table = unsafe { NonNull::from(table).cast::<Raw>().as_ref() };
         Erased { value: value.erase(), table }
     }
 
@@ -492,6 +480,151 @@ impl Erased<'_, OperatorTable<Opaque, Opaque>> {
         output: &mut RowBatch,
     ) -> Result<Progress, Error> {
         (self.table.finish)(self.value(), context, StateRef(state.cast(), PhantomData), output)
+    }
+}
+
+/// A step's value that reads a value an `Erased` holds, `V`, for `'a`, with
+/// what else the step keeps, `X`. Only this file makes one, from a value it
+/// holds, so the step's table, made for `V`, finds it.
+#[repr(C)]
+pub struct Reads<'a, V, X> {
+    value: ValueRef<'a, V>,
+    extra: X,
+}
+
+impl<'a, V, X> Reads<'a, V, X> {
+    pub fn value(&self) -> &'a V {
+        ValueRef::get(self.value)
+    }
+
+    pub fn extra(&self) -> &X {
+        &self.extra
+    }
+}
+
+/// Which of its columns a scan reads, in order, each with the forms it may
+/// be written in.
+pub type Columns = SmallVec<(u32, Forms)>;
+
+/// Which lazy columns a `Materialize` loads: where they are in batches, and
+/// the forms each may be loaded in.
+pub type LazyColumns = (SmallVec<u32>, SmallVec<Forms>);
+
+/// A `Scannable` type's table: what it holds, and the tables of the steps
+/// that read it, which only this file pairs with a `Reads` of it.
+#[repr(C)]
+pub struct ScannableTable<'a, V> {
+    pub column_count: for<'v> fn(ValueRef<'v, V>) -> u32,
+    pub column_name: for<'v> fn(ValueRef<'v, V>, u32) -> &'v str,
+    pub column_type: for<'v> fn(ValueRef<'v, V>, u32) -> DataType,
+    pub column_nullable: for<'v> fn(ValueRef<'v, V>, u32) -> bool,
+    pub column_key: for<'v> fn(ValueRef<'v, V>, u32) -> Key,
+    pub forms: for<'v> fn(ValueRef<'v, V>, u32) -> Forms,
+    pub summary: for<'v> fn(ValueRef<'v, V>, Option<u32>) -> Option<Summary>,
+    pub sorted_by: SortedBy<V>,
+    pub scan_within: ScanWithin<V>,
+    pub scan: &'a SourceTable<'a, Reads<'a, V, Columns>, Opaque>,
+    pub materialize: &'a TransformTable<Reads<'a, V, LazyColumns>, Opaque>,
+}
+
+/// The orders a scannable's rows are in, as `Scannable::sorted_by`.
+pub type SortedBy<V> = for<'v> fn(ValueRef<'v, V>) -> &'v [&'v [(u32, bool)]];
+
+/// A scannable's source that may skip rows, as `Scannable::scan_within`.
+pub type ScanWithin<V> = for<'v> fn(
+    ValueRef<'v, V>,
+    &Env,
+    &[(u32, Forms)],
+    &[Condition],
+    Option<Cutoff>,
+) -> Result<Option<DynSource<'v>>, AllocError>;
+
+// SAFETY: the same struct, for `Opaque`, and its steps' tables' lifetime
+// too, which `scan` and `materialize` give back, as `next` does.
+unsafe impl<V> TableOf<V> for ScannableTable<'_, V> {
+    type Raw = ScannableTable<'static, Opaque>;
+}
+
+impl<'a, V, X, S> SourceTable<'a, Reads<'a, V, X>, S> {
+    /// The table, its state's type forgotten, as a `ScannableTable` holds
+    /// it: its functions take only states it made.
+    pub const fn of_reads(&'a self) -> &'a SourceTable<'a, Reads<'a, V, X>, Opaque> {
+        // SAFETY: the same struct, for `Opaque` as the state's type.
+        unsafe { NonNull::from_ref(self).cast().as_ref() }
+    }
+}
+
+impl<'a, V, X, S> TransformTable<Reads<'a, V, X>, S> {
+    /// As `SourceTable::of_reads`.
+    pub const fn of_reads(&'a self) -> &'a TransformTable<Reads<'a, V, X>, Opaque> {
+        // SAFETY: as in `SourceTable::of_reads`.
+        unsafe { NonNull::from_ref(self).cast().as_ref() }
+    }
+}
+
+impl Erased<'_, ScannableTable<'static, Opaque>> {
+    pub(crate) fn column_count(&self) -> u32 {
+        (self.table.column_count)(self.value())
+    }
+
+    pub(crate) fn column_name(&self, column: u32) -> &str {
+        (self.table.column_name)(self.value(), column)
+    }
+
+    pub(crate) fn column_type(&self, column: u32) -> DataType {
+        (self.table.column_type)(self.value(), column)
+    }
+
+    pub(crate) fn column_nullable(&self, column: u32) -> bool {
+        (self.table.column_nullable)(self.value(), column)
+    }
+
+    pub(crate) fn column_key(&self, column: u32) -> Key {
+        (self.table.column_key)(self.value(), column)
+    }
+
+    pub(crate) fn forms(&self, column: u32) -> Forms {
+        (self.table.forms)(self.value(), column)
+    }
+
+    pub(crate) fn summary(&self, column: Option<u32>) -> Option<Summary> {
+        (self.table.summary)(self.value(), column)
+    }
+
+    pub(crate) fn sorted_by(&self) -> &[&[(u32, bool)]] {
+        (self.table.sorted_by)(self.value())
+    }
+
+    pub(crate) fn scan_within(
+        &self,
+        env: &Env,
+        columns: &[(u32, Forms)],
+        conditions: &[Condition],
+        cutoff: Option<Cutoff>,
+    ) -> Result<Option<DynSource<'_>>, AllocError> {
+        (self.table.scan_within)(self.value(), env, columns, conditions, cutoff)
+    }
+
+    /// A source of `columns` of it, from its first row: one type of step for
+    /// every scannable's, so only its table is made for each.
+    pub(crate) fn scan(&self, env: &Env, columns: Columns) -> Result<DynSource<'_>, AllocError> {
+        let value = Box::new(env, Reads { value: self.value(), extra: columns })?.erase();
+        // SAFETY: the table is made for a `Reads` of the scannable's type,
+        // which `value` is, and its value lives as long as the source.
+        let table = unsafe { NonNull::from(self.table.scan).cast().as_ref() };
+        Ok(Erased { value, table })
+    }
+
+    /// A transform that loads its lazy columns, as `scan`.
+    pub(crate) fn materialize(
+        &self,
+        env: &Env,
+        lazy: LazyColumns,
+    ) -> Result<DynTransform<'_>, AllocError> {
+        let value = Box::new(env, Reads { value: self.value(), extra: lazy })?.erase();
+        // SAFETY: as in `scan`.
+        let table = unsafe { NonNull::from(self.table.materialize).cast().as_ref() };
+        Ok(Erased { value, table })
     }
 }
 

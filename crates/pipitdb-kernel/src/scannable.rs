@@ -5,20 +5,18 @@
 //! their values are, and load them later, for the rows still kept, when
 //! something reads them. The optimizer says which, and where they're loaded.
 
-#![allow(unsafe_code)]
-
 use core::marker::PhantomData;
-use core::ptr::NonNull;
 
 use crate::allocator::AllocError;
-use crate::buffer::BUFFER_ALIGNMENT_BYTES;
 use crate::column::{Bounds, ColumnView, DataType, Forms};
 use crate::condition::{CONDITIONS_MAX, Condition, Cutoff};
-use crate::containers::{Box, ErasedBox, SmallVec};
+use crate::containers::SmallVec;
 use crate::context::Context;
 use crate::env::Env;
-use crate::erase::value_of;
-use crate::erase::{Erased, Opaque, SourceTable, StateInfo, TransformTable};
+use crate::erase::{
+    Columns, Erased, LazyColumns, Opaque, Reads, ScannableTable, SourceTable, StateInfo,
+    TransformTable, ValueRef,
+};
 use crate::error::Error;
 use crate::row_batch::RowBatch;
 use crate::selection::Selection;
@@ -63,20 +61,22 @@ pub trait Scannable {
     /// A read of `columns`, in that order, from the first row, each with
     /// the forms it may be written in, some of those `forms` says it can
     /// write it in. What depends only on which columns are read
-    /// is worked out here, once, not for each batch.
+    /// is worked out here, once, not for each batch. The caller keeps
+    /// `columns`, and passes them to each `next`.
     fn open<'s>(
         &'s self,
         context: &mut Context,
-        columns: &'s [(u32, Forms)],
+        columns: &[(u32, Forms)],
     ) -> Result<Self::State<'s>, Error>;
 
     /// Resets `batch`, which holds the last batch, and fills it with the
-    /// next rows of the columns `state` was opened with, or returns false
-    /// when no rows are left. Its columns may view what the scannable
+    /// next rows of `columns`, which `state` was opened with, or returns
+    /// false when no rows are left. Its columns may view what the scannable
     /// holds.
     fn next<'s>(
         &'s self,
         context: &mut Context,
+        columns: &[(u32, Forms)],
         state: &mut Self::State<'s>,
         batch: &mut RowBatch<'s>,
     ) -> Result<bool, Error>;
@@ -174,129 +174,104 @@ pub trait Catalog {
     fn find(&self, name: &str) -> Option<&DynScannable<'_>>;
 }
 
-type ScannableScanWithin<'a> = unsafe fn(
-    NonNull<()>,
-    &Env,
-    &[(u32, Forms)],
-    &[Condition],
-    Option<Cutoff>,
-) -> Result<Option<DynSource<'a>>, AllocError>;
-
-/// The orders a scannable's rows are in, lent for as long as it lives.
-type ScannableSortedBy = unsafe fn(NonNull<()>) -> *const [&'static [(u32, bool)]];
-
 /// A `Scannable` of any type that lives for `'a`, owned in memory from an
 /// `Env`, and its type's functions.
-pub struct DynScannable<'a> {
-    scannable: ErasedBox,
-    functions: &'a ScannableFunctions<'a>,
-}
+pub struct DynScannable<'a>(Erased<'a, ScannableTable<'static, Opaque>>);
 
-/// A scannable type's functions, and those of the steps that scan it and
-/// load its lazy columns: one table for each type.
-struct ScannableFunctions<'a> {
-    column_count: unsafe fn(NonNull<()>) -> u32,
-    column_name: unsafe fn(NonNull<()>, u32) -> *const str,
-    column_type: unsafe fn(NonNull<()>, u32) -> DataType,
-    column_nullable: unsafe fn(NonNull<()>, u32) -> bool,
-    column_key: unsafe fn(NonNull<()>, u32) -> Key,
-    scan_within: ScannableScanWithin<'a>,
-    forms: unsafe fn(NonNull<()>, u32) -> Forms,
-    summary: unsafe fn(NonNull<()>, Option<u32>) -> Option<Summary>,
-    sorted_by: ScannableSortedBy,
-    /// A `Scan`'s of the scannable.
-    scan: &'a SourceTable<'static, Opaque, Opaque>,
-    /// A `Materialize`'s of the scannable.
-    materialize: &'a TransformTable<Opaque, Opaque>,
-}
-
-/// Holds `T`'s table.
+/// Holds `T`'s tables: its own, and those of the steps that scan it and
+/// load its lazy columns.
 struct Functions<'a, T>(PhantomData<(&'a (), T)>);
 
 impl<'a, T: Scannable + 'a> Functions<'a, T> {
-    const TABLE: ScannableFunctions<'a> = ScannableFunctions {
-        // SAFETY: only called with this scannable, as is each below.
-        column_count: |scannable| unsafe { value_of::<T>(scannable).column_count() },
-        // SAFETY: as above.
-        column_name: |scannable, column| unsafe { value_of::<T>(scannable).column_name(column) },
-        // SAFETY: as above.
-        column_type: |scannable, column| unsafe { value_of::<T>(scannable).column_type(column) },
-        // SAFETY: as above.
-        column_nullable: |scannable, column| unsafe {
-            value_of::<T>(scannable).column_nullable(column)
+    const TABLE: ScannableTable<'a, T> = ScannableTable {
+        column_count: |scannable| scannable.column_count(),
+        column_name: |scannable, column| ValueRef::get(scannable).column_name(column),
+        column_type: |scannable, column| scannable.column_type(column),
+        column_nullable: |scannable, column| scannable.column_nullable(column),
+        column_key: |scannable, column| scannable.column_key(column),
+        forms: |scannable, column| scannable.forms(column),
+        summary: |scannable, column| scannable.summary(column),
+        sorted_by: |scannable| ValueRef::get(scannable).sorted_by(),
+        scan_within: |scannable, env, columns, conditions, cutoff| {
+            ValueRef::get(scannable).scan_within(env, columns, conditions, cutoff)
         },
-        // SAFETY: as above.
-        column_key: |scannable, column| unsafe { value_of::<T>(scannable).column_key(column) },
-        // SAFETY: as above. The source borrows the scannable, for as
-        // long as `scan` says.
-        scan_within: |scannable, env, columns, conditions, cutoff| unsafe {
-            value_of::<T>(scannable).scan_within(env, columns, conditions, cutoff)
+        scan: SourceTable::of_reads(&Self::SCAN),
+        materialize: TransformTable::of_reads(&Self::MATERIALIZE),
+    };
+
+    /// A `Scan`'s: a source of the columns it reads.
+    const SCAN: SourceTable<'a, Reads<'a, T, Columns>, T::State<'a>> = SourceTable {
+        name: Name::new("Scan"),
+        state: StateInfo::new(),
+        new_state: |scan, context, state| {
+            let scan = ValueRef::get(scan);
+            Ok(state.write(scan.value().open(context, scan.extra())?))
         },
-        // SAFETY: as above.
-        forms: |scannable, column| unsafe { value_of::<T>(scannable).forms(column) },
-        // SAFETY: as above.
-        summary: |scannable, column| unsafe { value_of::<T>(scannable).summary(column) },
-        sorted_by: |scannable| {
-            // SAFETY: as above. The orders live as long as the scannable,
-            // which is all `DynScannable::sorted_by` lends them for.
-            let orders: &[&[(u32, bool)]] = unsafe { value_of::<T>(scannable).sorted_by() };
-            #[expect(clippy::unnecessary_cast, reason = "it erases the orders' lifetime")]
-            let orders = core::ptr::from_ref(orders) as *const [&'static [(u32, bool)]];
-            orders
+        next: |scan, context, mut state, batch| {
+            let scan = ValueRef::get(scan);
+            scan.value().next(context, scan.extra(), &mut state, batch)
         },
-        scan: Erased::raw_table(&StepTables::<'a, T>::SCAN),
-        materialize: Erased::raw_table(&StepTables::<'a, T>::MATERIALIZE),
+    };
+
+    /// A `Materialize`'s: a transform that loads the lazy columns it wrote.
+    const MATERIALIZE: TransformTable<Reads<'a, T, LazyColumns>, T::Loader<'a>> = TransformTable {
+        name: Name::new("Materialize"),
+        state: StateInfo::new(),
+        new_state: |materialize, context, loader| {
+            Ok(loader.write(ValueRef::get(materialize).value().new_loader(context)?))
+        },
+        process: |materialize, context, mut loader, batch| {
+            let materialize = ValueRef::get(materialize);
+            let scannable = materialize.value();
+            load_lazy(
+                materialize.extra(),
+                context,
+                batch,
+                &mut |context, lazy, selection, forms| {
+                    scannable.load(context, &mut loader, lazy, selection, forms)
+                },
+            )
+        },
     };
 }
 
 impl<'a> DynScannable<'a> {
     pub fn new<T: Scannable + 'a>(env: &Env, scannable: T) -> Result<DynScannable<'a>, AllocError> {
-        const { assert!(align_of::<T::State<'a>>() <= BUFFER_ALIGNMENT_BYTES) };
-        const { assert!(align_of::<T::Loader<'a>>() <= BUFFER_ALIGNMENT_BYTES) };
-        let scannable = Box::new(env, scannable)?.erase();
-        Ok(DynScannable { scannable, functions: &Functions::<'a, T>::TABLE })
+        Ok(DynScannable(Erased::with_table(env, scannable, &Functions::<'a, T>::TABLE)?))
     }
 
     pub fn column_count(&self) -> u32 {
-        // SAFETY: the function matches the scannable's type.
-        unsafe { (self.functions.column_count)(self.scannable.as_ptr()) }
+        self.0.column_count()
     }
 
     pub fn column_name(&self, column: u32) -> &str {
-        // SAFETY: as above, and the name lives as long as the scannable.
-        unsafe { &*(self.functions.column_name)(self.scannable.as_ptr(), column) }
+        self.0.column_name(column)
     }
 
     pub fn column_type(&self, column: u32) -> DataType {
-        // SAFETY: as above.
-        unsafe { (self.functions.column_type)(self.scannable.as_ptr(), column) }
+        self.0.column_type(column)
     }
 
     pub fn column_nullable(&self, column: u32) -> bool {
-        // SAFETY: called with its own scannable.
-        unsafe { (self.functions.column_nullable)(self.scannable.as_ptr(), column) }
+        self.0.column_nullable(column)
     }
 
     pub fn column_key(&self, column: u32) -> Key {
-        // SAFETY: called with its own scannable.
-        unsafe { (self.functions.column_key)(self.scannable.as_ptr(), column) }
+        self.0.column_key(column)
     }
 
     /// The forms `column` can be written in.
     pub fn summary(&self, column: Option<u32>) -> Option<Summary> {
-        // SAFETY: as above.
-        unsafe { (self.functions.summary)(self.scannable.as_ptr(), column) }
+        self.0.summary(column)
     }
 
     pub fn forms(&self, column: u32) -> Forms {
-        // SAFETY: as above.
-        unsafe { (self.functions.forms)(self.scannable.as_ptr(), column) }
+        self.0.forms(column)
     }
 
     /// The orders its rows are known to be in.
     pub fn sorted_by(&self) -> &[&[(u32, bool)]] {
-        // SAFETY: as above, and the keys live as long as the scannable.
-        unsafe { &*(self.functions.sorted_by)(self.scannable.as_ptr()) }
+        self.0.sorted_by()
     }
 
     /// A source of `columns` of this, in that order, each written in one of
@@ -321,21 +296,12 @@ impl<'a> DynScannable<'a> {
         let read = |condition: &Condition| columns.iter().any(|&(c, _)| c == condition.column());
         check!(conditions.iter().all(read));
         check!(cutoff.is_none_or(|cutoff| columns.iter().any(|&(c, _)| c == cutoff.column)));
-        if !conditions.is_empty() || cutoff.is_some() {
-            // SAFETY: the function matches the scannable's type, and the
-            // source borrows `self`.
-            let within = unsafe {
-                let scannable = self.scannable.as_ptr();
-                (self.functions.scan_within)(scannable, env, &columns, conditions, cutoff)?
-            };
-            if let Some(source) = within {
-                return Ok(source);
-            }
+        if (!conditions.is_empty() || cutoff.is_some())
+            && let Some(source) = self.0.scan_within(env, &columns, conditions, cutoff)?
+        {
+            return Ok(source);
         }
-        let scan = Box::new(env, Scan { scannable: self.scannable.as_ptr(), columns })?;
-        // SAFETY: the table is made for a `Scan` of the scannable's type,
-        // which the scan reads, and the source borrows `self`.
-        Ok(unsafe { Erased::from_raw(scan, self.functions.scan) })
+        self.0.scan(env, columns)
     }
 
     /// A transform that loads the lazy columns at `positions` in batches,
@@ -348,95 +314,33 @@ impl<'a> DynScannable<'a> {
         forms: SmallVec<Forms>,
     ) -> Result<DynTransform<'_>, AllocError> {
         check!(forms.len() == positions.len() && forms.iter().all(|f| f.contains(Forms::FLAT)));
-        let scannable = self.scannable.as_ptr();
-        let materialize = Box::new(env, Materialize { scannable, positions, forms })?;
-        // SAFETY: as in `scan`.
-        Ok(unsafe { Erased::from_raw(materialize, self.functions.materialize) })
+        self.0.materialize(env, (positions, forms))
     }
-}
-
-/// A source's step that reads a `DynScannable`. One type for every
-/// scannable's, so only its tables are made for each.
-struct Scan {
-    /// The `DynScannable`'s value, which is read.
-    scannable: NonNull<()>,
-    /// Which of its columns, in order, each with the forms it may be
-    /// written in.
-    columns: SmallVec<(u32, Forms)>,
-}
-
-/// A transform that loads lazy columns a `DynScannable` wrote.
-struct Materialize {
-    /// The `DynScannable`'s value, which wrote the lazy columns.
-    scannable: NonNull<()>,
-    /// Where they are in batches.
-    positions: SmallVec<u32>,
-    /// The forms each may be loaded in.
-    forms: SmallVec<Forms>,
-}
-
-/// Holds the tables of `Scan` and `Materialize` of a `T`.
-struct StepTables<'a, T>(PhantomData<(&'a (), T)>);
-
-impl<'a, T: Scannable + 'a> StepTables<'a, T> {
-    const SCAN: SourceTable<'a, Scan, T::State<'a>> = SourceTable {
-        name: Name::new("Scan"),
-        state: StateInfo::new(),
-        // SAFETY: a `Scan` of a `T`, which lives for `'a`, as `scan` makes
-        // it. The state borrows the scan's columns, which
-        // outlive it, as a step's states are dropped before it is.
-        new_state: |scan, context, state| unsafe {
-            let columns = &*core::ptr::from_ref::<[(u32, Forms)]>(&scan.columns);
-            Ok(state.write(value_of::<T>(scan.scannable).open(context, columns)?))
-        },
-        // SAFETY: as above.
-        next: |scan, context, mut state, batch| unsafe {
-            value_of::<T>(scan.scannable).next(context, &mut state, batch)
-        },
-    };
-
-    const MATERIALIZE: TransformTable<Materialize, T::Loader<'a>> = TransformTable {
-        name: Name::new("Materialize"),
-        state: StateInfo::new(),
-        // SAFETY: a `Materialize` of a `T`, which lives for `'a`, as
-        // `materialize` makes it.
-        new_state: |materialize, context, loader| unsafe {
-            Ok(loader.write(value_of::<T>(materialize.scannable).new_loader(context)?))
-        },
-        process: |materialize, context, mut loader, batch| {
-            // SAFETY: as above.
-            let scannable = unsafe { value_of::<T>(materialize.scannable) };
-            materialize.process(context, batch, &mut |context, lazy, selection, forms| {
-                scannable.load(context, &mut loader, lazy, selection, forms)
-            })
-        },
-    };
 }
 
 /// Loads a lazy column: the scannable's `load`, with its loader.
 type Load<'l> =
     dyn FnMut(&mut Context, &ColumnView, &Selection, Forms) -> Result<ColumnView, Error> + 'l;
 
-impl Materialize {
-    /// Loads `batch`'s lazy columns at `positions` with `load`.
-    fn process(
-        &self,
-        context: &mut Context,
-        batch: &mut RowBatch,
-        load: &mut Load<'_>,
-    ) -> Result<(), Error> {
-        for (&position, &forms) in self.positions.iter().zip(self.forms.iter()) {
-            let lazy = batch.column(position);
-            // A scannable may read a column it could have left lazy.
-            if !lazy.is_lazy() {
-                continue;
-            }
-            let column = load(context, lazy, batch.selection(), forms)?;
-            check!(!column.is_lazy() && column.row_count() == batch.row_count());
-            batch.set_column(position, column);
+/// Loads `batch`'s lazy columns at `positions` with `load`, each in one of
+/// its `forms`.
+fn load_lazy(
+    (positions, forms): &LazyColumns,
+    context: &mut Context,
+    batch: &mut RowBatch,
+    load: &mut Load<'_>,
+) -> Result<(), Error> {
+    for (&position, &forms) in positions.iter().zip(forms.iter()) {
+        let lazy = batch.column(position);
+        // A scannable may read a column it could have left lazy.
+        if !lazy.is_lazy() {
+            continue;
         }
-        Ok(())
+        let column = load(context, lazy, batch.selection(), forms)?;
+        check!(!column.is_lazy() && column.row_count() == batch.row_count());
+        batch.set_column(position, column);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -460,7 +364,7 @@ mod tests {
 
     impl Scannable for Columns {
         type State<'s>
-            = (bool, &'s [(u32, Forms)])
+            = bool
         where
             Self: 's;
         type Loader<'s>
@@ -480,18 +384,15 @@ mod tests {
             DataType::Int64
         }
 
-        fn open<'s>(
-            &'s self,
-            _: &mut Context,
-            columns: &'s [(u32, Forms)],
-        ) -> Result<(bool, &'s [(u32, Forms)]), Error> {
-            Ok((false, columns))
+        fn open(&self, _: &mut Context, _: &[(u32, Forms)]) -> Result<bool, Error> {
+            Ok(false)
         }
 
         fn next(
             &self,
             _: &mut Context,
-            (done, columns): &mut (bool, &[(u32, Forms)]),
+            columns: &[(u32, Forms)],
+            done: &mut bool,
             batch: &mut RowBatch,
         ) -> Result<bool, Error> {
             let env = Env::current();
@@ -499,7 +400,7 @@ mod tests {
                 return Ok(false);
             }
             batch.reset(2);
-            for &(column, _) in *columns {
+            for &(column, _) in columns {
                 let mut values = Buffer::allocate(env, 16).unwrap();
                 let value = i64::from(column);
                 values.as_mut_slice::<i64>().copy_from_slice(&[value, value + 10]);
@@ -559,7 +460,7 @@ mod tests {
 
     impl Scannable for Counted<'_> {
         type State<'s>
-            = (u8, &'s [(u32, Forms)])
+            = u8
         where
             Self: 's;
         type Loader<'s>
@@ -579,18 +480,15 @@ mod tests {
             DataType::Int64
         }
 
-        fn open<'s>(
-            &'s self,
-            _: &mut Context,
-            columns: &'s [(u32, Forms)],
-        ) -> Result<(u8, &'s [(u32, Forms)]), Error> {
-            Ok((0, columns))
+        fn open(&self, _: &mut Context, _: &[(u32, Forms)]) -> Result<u8, Error> {
+            Ok(0)
         }
 
         fn next(
             &self,
             context: &mut Context,
-            (batches, columns): &mut (u8, &[(u32, Forms)]),
+            columns: &[(u32, Forms)],
+            batches: &mut u8,
             batch: &mut RowBatch,
         ) -> Result<bool, Error> {
             if *batches == 2 {

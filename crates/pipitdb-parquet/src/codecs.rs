@@ -72,10 +72,11 @@ mod tests {
         let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Codecs, &[&SNAPPY_FILE]).unwrap();
         let mut context = Context::new(env, None);
-        let mut state = table.open(&mut context, &[(0, Forms::FLAT), (1, Forms::FLAT)]).unwrap();
+        let columns = [(0, Forms::FLAT), (1, Forms::FLAT)];
+        let mut state = table.open(&mut context, &columns).unwrap();
         let mut batch = RowBatch::new();
         let mut row = 0;
-        while table.next(&mut context, &mut state, &mut batch).unwrap() {
+        while table.next(&mut context, &columns, &mut state, &mut batch).unwrap() {
             let (mut ids, mut names) = (batch.column(0).clone(), batch.column(1).clone());
             ids.make_in(&mut context, Forms::FLAT).unwrap();
             names.make_in(&mut context, Forms::FLAT).unwrap();
@@ -100,9 +101,10 @@ mod tests {
         let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&SNAPPY_FILE]).unwrap();
         let mut context = Context::new(env, None);
-        let mut state = table.open(&mut context, &[(0, Forms::FLAT)]).unwrap();
+        let columns = [(0, Forms::FLAT)];
+        let mut state = table.open(&mut context, &columns).unwrap();
         let mut batch = RowBatch::new();
-        let read = table.next(&mut context, &mut state, &mut batch);
+        let read = table.next(&mut context, &columns, &mut state, &mut batch);
         assert_eq!(read, Err(Error::Unsupported));
     }
 }

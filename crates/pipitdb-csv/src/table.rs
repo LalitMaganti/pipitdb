@@ -155,13 +155,14 @@ fn data_type(kind: Kind) -> DataType {
 
 /// Where a scan is: the file, its rows, and the batch's.
 pub struct ScanState<'s> {
-    columns: &'s [(u32, Forms)],
-    /// For each of the table's columns, one more than where it is in
-    /// `columns`, or 0 if it isn't read.
+    /// How many columns are read.
+    slots: usize,
+    /// For each of the table's columns, one more than where it is in the
+    /// columns read, or 0 if it isn't read.
     slot_of: SmallVec<u32>,
     file: usize,
     rows: Option<Rows<'s>>,
-    /// The fields of the columns read, a batch's rows of `columns.len()`.
+    /// The fields of the columns read, a batch's rows of `slots`.
     fields: SmallVec<Field>,
     /// For each row of the batch, how many fields it has, where it starts
     /// in the buffer, and which row of the file it is.
@@ -202,7 +203,7 @@ impl Scannable for CsvTable<'_> {
     fn open<'s>(
         &'s self,
         context: &mut Context,
-        columns: &'s [(u32, Forms)],
+        columns: &[(u32, Forms)],
     ) -> Result<ScanState<'s>, KernelError> {
         let env = context.env();
         let width = self.sniffed.columns.len();
@@ -215,17 +216,18 @@ impl Scannable for CsvTable<'_> {
         fields.extend_within(core::iter::repeat_n(Field::default(), fields.capacity()));
         let mut starts = SmallVec::fixed(env, BATCH_ROWS)?;
         starts.extend_within(core::iter::repeat_n((0, 0, 0), BATCH_ROWS));
-        Ok(ScanState { columns, slot_of, file: 0, rows: None, fields, starts })
+        Ok(ScanState { slots: columns.len(), slot_of, file: 0, rows: None, fields, starts })
     }
 
     fn next<'s>(
         &'s self,
         context: &mut Context,
+        columns: &[(u32, Forms)],
         state: &mut ScanState<'s>,
         batch: &mut RowBatch<'s>,
     ) -> Result<bool, KernelError> {
         let env = context.env();
-        let (width, slots) = (self.sniffed.columns.len(), state.columns.len());
+        let (width, slots) = (self.sniffed.columns.len(), state.slots);
         let mut rejected = [0u64; BATCH_ROWS / 64];
         let mut count = 0;
         while count == 0 {
@@ -278,7 +280,7 @@ impl Scannable for CsvTable<'_> {
         }
         #[expect(clippy::cast_possible_truncation, reason = "at most a batch")]
         batch.reset(count as u32);
-        for (slot, &(column, _)) in state.columns.iter().enumerate() {
+        for (slot, &(column, _)) in columns.iter().enumerate() {
             let view = self.read_column(context, state, (slot, column), count, &mut rejected)?;
             batch.push_column(env, view)?;
         }
@@ -318,7 +320,7 @@ impl Scannable for &CsvTable<'_> {
     fn open<'s>(
         &'s self,
         context: &mut Context,
-        columns: &'s [(u32, Forms)],
+        columns: &[(u32, Forms)],
     ) -> Result<ScanState<'s>, KernelError> {
         (**self).open(context, columns)
     }
@@ -326,10 +328,11 @@ impl Scannable for &CsvTable<'_> {
     fn next<'s>(
         &'s self,
         context: &mut Context,
+        columns: &[(u32, Forms)],
         state: &mut ScanState<'s>,
         batch: &mut RowBatch<'s>,
     ) -> Result<bool, KernelError> {
-        (**self).next(context, state, batch)
+        (**self).next(context, columns, state, batch)
     }
 }
 
@@ -539,7 +542,7 @@ fn parse(kind: Kind, v: &[u8], mark: u8) -> Option<u64> {
 /// the row has it.
 fn field(state: &ScanState<'_>, slot: usize, column: u32, r: usize) -> Option<Field> {
     let (fields, _, _) = *at!(state.starts, r);
-    (column < fields).then(|| *at!(state.fields, r * state.columns.len() + slot))
+    (column < fields).then(|| *at!(state.fields, r * state.slots + slot))
 }
 
 fn text(bytes: &[u8], f: Field) -> &[u8] {
@@ -562,7 +565,7 @@ mod tests {
         let mut state = table.open(&mut context, &columns)?;
         let mut batch = RowBatch::new();
         let mut rows = Vec::new();
-        while table.next(&mut context, &mut state, &mut batch)? {
+        while table.next(&mut context, &columns, &mut state, &mut batch)? {
             let selection = batch.selection();
             for i in 0..selection.len() {
                 let row = selection.kept().row(i);

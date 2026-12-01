@@ -364,7 +364,13 @@ mod tests {
             Ok(())
         }
 
-        fn next(&self, _: &mut Context, (): &mut (), _: &mut RowBatch) -> Result<bool, Error> {
+        fn next(
+            &self,
+            _: &mut Context,
+            _: &[(u32, Forms)],
+            (): &mut (),
+            _: &mut RowBatch,
+        ) -> Result<bool, Error> {
             Ok(false)
         }
 

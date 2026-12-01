@@ -181,7 +181,10 @@ fn scan(env: &Env, table: &CsvTable, keep: bool) -> (Result<Vec<String>, String>
     let result = (|| {
         let mut state = table.open(&mut context, columns).map_err(|e| format!("{e:?}"))?;
         let mut batch = RowBatch::new();
-        while table.next(&mut context, &mut state, &mut batch).map_err(|e| failure(table, e))? {
+        while table
+            .next(&mut context, columns, &mut state, &mut batch)
+            .map_err(|e| failure(table, e))?
+        {
             let selection = batch.selection();
             count += u64::from(selection.len());
             if !keep {
