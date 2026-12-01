@@ -92,10 +92,17 @@ impl Comparison {
 /// Narrows `selection` to the rows where `column <comparison> key`: an
 /// integer column's value, or a double column's `float_key`.
 pub fn compare(column: &ColumnView, comparison: Comparison, key: i64, selection: &mut Selection) {
-    check_covers(column, selection);
     let Some(range) = Range::of(comparison, key) else {
+        check_covers(column, selection);
         return drop_all(selection);
     };
+    within(column, range, selection);
+}
+
+/// Narrows `selection` to the rows of `column` within `range`: an integer
+/// column's values, or a double column's `float_key`s.
+pub(crate) fn within(column: &ColumnView, range: Range, selection: &mut Selection) {
+    check_covers(column, selection);
     if column.data_type() == DataType::Float64 {
         return compare_form(column, column.values().float64s(), float_key, range, selection);
     }

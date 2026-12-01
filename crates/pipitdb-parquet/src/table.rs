@@ -5,13 +5,9 @@ use core::ops::Deref;
 use pipit_kernel::allocator::AllocError;
 use pipit_kernel::bytes::{ByteRange, ByteSource, Plan};
 use pipit_kernel::column::{Bounds, ColumnView, DataType, Forms};
-use pipit_kernel::condition::{Condition, Cutoff};
+use pipit_kernel::condition::{CONDITIONS_MAX, Condition, Dynamic};
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::context::Context;
-use pipit_kernel::filter::{
-    self,
-    Comparison::{GreaterEqual, LessEqual},
-};
 use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use pipit_kernel::scannable::{Scannable, Summary};
 use pipit_kernel::selection::{Kept, Selection};
@@ -143,78 +139,42 @@ impl<'a> Rows<'a> {
     }
 
     /// Resets `batch` and fills it with the next rows of the row group
-    /// started, or stops and returns false when none are left. With a
-    /// `cutoff`, on the column at that index of `columns`, once a `TopK` has
-    /// published one it keeps only the rows that could come before it, and
-    /// skips batches with none, without reading the other columns' pages.
+    /// started, or stops and returns false when none are left.
     fn next(
         &mut self,
         context: &mut Context,
         columns: &[(u32, Forms)],
-        cutoff: Option<(usize, Cutoff)>,
         batch: &mut RowBatch,
     ) -> Result<bool, Error> {
-        loop {
-            // A batch stays within each column's page, so pages are read whole.
-            let mut rows = u32::try_from(self.left).unwrap_or(u32::MAX).min(BATCH_ROWS_MAX);
-            for reader in self.readers.iter_mut() {
-                rows = rows.min(u32::try_from(reader.page_left(context)?).unwrap_or(u32::MAX));
-            }
-            if rows == 0 {
-                if self.left > 0 {
-                    return Err(Error::Corrupt);
-                }
-                self.started = false;
-                return Ok(false);
-            }
-            self.left -= u64::from(rows);
-            batch.reset(rows);
-            // The cutoff's column is read flat, even if it could be lazy, to
-            // test its rows.
-            let published =
-                cutoff.and_then(|(c, cutoff)| Some((c, cutoff, context.cutoff(cutoff.slot)?)));
-            let mut tested = match published {
-                Some((c, cutoff, value)) => {
-                    let values =
-                        at_mut!(self.readers, c).read(context, rows as usize, Forms::FLAT)?;
-                    // Nulls sort first ascending, so they're kept, which
-                    // `compare` doesn't do.
-                    if cutoff.descending || !values.has_nulls() {
-                        let by = if cutoff.descending { GreaterEqual } else { LessEqual };
-                        filter::compare(&values, by, value, batch.selection_mut());
-                    }
-                    Some((c, values))
-                }
-                _ => None,
-            };
-            if batch.selection().is_empty() {
-                for (i, reader) in self.readers.iter_mut().enumerate() {
-                    if tested.as_ref().is_none_or(|&(c, _)| c != i) {
-                        reader.skip(context, rows as usize)?;
-                    }
-                }
-                continue;
-            }
-            for (i, (reader, &(column, forms))) in self.readers.iter_mut().zip(columns).enumerate()
-            {
-                let view = match tested.take_if(|(c, _)| *c == i) {
-                    Some((_, view)) => view,
-                    None if forms.contains(Forms::LAZY) => {
-                        // Where its rows are, for `load`: only counted here, so
-                        // no page body is read.
-                        let (header, row) = reader.place();
-                        let row = u32::try_from(row).map_err(|_| Error::Corrupt)?;
-                        let handle =
-                            Handle { file: self.file, group: self.group, column, row, header };
-                        reader.skip(context, rows as usize)?;
-                        ColumnView::lazy(context, reader.data_type(), &handle.bytes(), rows)?
-                    }
-                    None => reader.read(context, rows as usize, forms)?,
-                };
-                batch.push_column(context.env(), view)?;
-            }
-            return Ok(true);
+        // A batch stays within each column's page, so pages are read whole.
+        let mut rows = u32::try_from(self.left).unwrap_or(u32::MAX).min(BATCH_ROWS_MAX);
+        for reader in self.readers.iter_mut() {
+            rows = rows.min(u32::try_from(reader.page_left(context)?).unwrap_or(u32::MAX));
         }
+        if rows == 0 {
+            if self.left > 0 {
+                return Err(Error::Corrupt);
+            }
+            self.started = false;
+            return Ok(false);
+        }
+        self.left -= u64::from(rows);
+        batch.reset(rows);
+        for (reader, &(column, forms)) in self.readers.iter_mut().zip(columns) {
+            let view = if forms.contains(Forms::LAZY) {
+                // Where its rows are, for `load`: only counted here, so no
+                // page body is read.
+                let (header, row) = reader.place();
+                let row = u32::try_from(row).map_err(|_| Error::Corrupt)?;
+                let handle = Handle { file: self.file, group: self.group, column, row, header };
+                reader.skip(context, rows as usize)?;
+                ColumnView::lazy(context, reader.data_type(), &handle.bytes(), rows)?
+            } else {
+                reader.read(context, rows as usize, forms)?
+            };
+            batch.push_column(context.env(), view)?;
+        }
+        Ok(true)
     }
 }
 
@@ -235,9 +195,9 @@ struct Pruned<'p, 'a, S> {
     columns: SmallVec<(u32, Forms)>,
     /// The row groups it reads, as a file and a row group in it.
     groups: SmallVec<(usize, usize)>,
-    /// What a `TopK` above publishes a cutoff on, if anything: a row group
-    /// whose rows all sort after it is skipped as it's reached.
-    cutoff: Option<Cutoff>,
+    /// The `Bound`s steps above publish as the run goes on: a row group
+    /// whose statistics rule one out is skipped as it's reached.
+    dynamic: SmallVec<Dynamic>,
 }
 
 impl<'p, 'a, S: Deref<Target = dyn ByteSource + 'a>> Source for Pruned<'p, 'a, S> {
@@ -259,25 +219,23 @@ impl<'p, 'a, S: Deref<Target = dyn ByteSource + 'a>> Source for Pruned<'p, 'a, S
             if !rows.started {
                 let Some(&(file, group)) = self.groups.get(*started) else { return Ok(false) };
                 *started += 1;
-                if let Some(cutoff) = self.cutoff {
-                    let footer = &at!(self.table.files, file).footer;
-                    let c = cutoff.column as usize;
+                let footer = &at!(self.table.files, file).footer;
+                let may_keep = |dynamic: &Dynamic| {
+                    let c = dynamic.column as usize;
                     let chunk = footer.chunk(group, c);
-                    let bounds = bounds::of_chunk(*at!(footer.columns(), c), chunk);
-                    if !cutoff.may_keep(context, bounds, chunk.nulls) {
-                        continue;
-                    }
+                    let bounds =
+                        bounds::of_keys(footer.ordered(), *at!(footer.columns(), c), chunk);
+                    dynamic.may_keep(context, bounds, chunk.nulls, footer.group_rows(group))
+                };
+                if !self.dynamic.iter().all(may_keep) {
+                    continue;
                 }
                 let rest = at!(self.groups, *started..).iter();
                 let mut upcoming = rest.take_while(|&&(f, _)| f == file).map(|&(_, g)| g);
                 let env = context.env();
                 rows.start(env, self.table, &self.columns, (file, group), &mut upcoming)?;
             }
-            let cutoff = self.cutoff.and_then(|cutoff| {
-                let c = self.columns.iter().position(|&(column, _)| column == cutoff.column)?;
-                Some((c, cutoff))
-            });
-            if rows.next(context, &self.columns, cutoff, batch)? {
+            if rows.next(context, &self.columns, batch)? {
                 return Ok(true);
             }
         }
@@ -292,7 +250,6 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> ParquetTable<'a, S> {
         env: &Env,
         columns: &[(u32, Forms)],
         conditions: &[Condition],
-        cutoff: Option<Cutoff>,
         make: impl FnOnce(Pruned<'s, 'a, S>) -> Result<T, AllocError>,
     ) -> Result<Option<T>, AllocError> {
         let may_keep = |file: &File<S>, group: usize| {
@@ -315,11 +272,15 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> ParquetTable<'a, S> {
                 }
             }
         }
-        if !skipped && cutoff.is_none() {
+        let mut dynamic = SmallVec::new(env, CONDITIONS_MAX)?;
+        for found in conditions.iter().filter_map(Condition::dynamic) {
+            dynamic.push(found)?;
+        }
+        if !skipped && dynamic.is_empty() {
             return Ok(None);
         }
         let columns = SmallVec::fixed_from(env, columns.iter().copied())?;
-        Ok(Some(make(Pruned { table: self, columns, groups, cutoff })?))
+        Ok(Some(make(Pruned { table: self, columns, groups, dynamic })?))
     }
 
     /// As `open`, with each source held as `S`, such as a `Box` to own it.
@@ -571,7 +532,7 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
                 state.rows.start(context.env(), self, columns, at, &mut upcoming)?;
                 state.group += 1;
             }
-            if state.rows.next(context, columns, None, batch)? {
+            if state.rows.next(context, columns, batch)? {
                 return Ok(true);
             }
         }
@@ -600,16 +561,15 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
         Some(Summary { rows, bounds })
     }
 
-    /// Skips the row groups whose footer statistics rule out a condition,
-    /// and, as it reaches them, those that sort after the cutoff.
+    /// Skips the row groups whose footer statistics rule out a condition:
+    /// a static one's from the start, and a `Bound`'s as it reaches them.
     fn scan_within<'s>(
         &'s self,
         env: &Env,
         columns: &[(u32, Forms)],
         conditions: &[Condition],
-        cutoff: Option<Cutoff>,
     ) -> Result<Option<DynSource<'s>>, AllocError> {
-        self.pruned(env, columns, conditions, cutoff, |pruned| DynSource::new(env, pruned))
+        self.pruned(env, columns, conditions, |pruned| DynSource::new(env, pruned))
     }
 }
 
@@ -914,7 +874,7 @@ mod tests {
         let ids = |min, max| {
             // Not exact: it only skips.
             let conditions = [Condition::between(0, min, max)];
-            let pruned = table.pruned(env, &[(0, Forms::FLAT)], &conditions, None, Ok).unwrap();
+            let pruned = table.pruned(env, &[(0, Forms::FLAT)], &conditions, Ok).unwrap();
             pruned.map(|pruned| kept(&pruned, |_, _| {}))
         };
         let middle: Vec<i64> = (2048..4096).collect();
@@ -934,7 +894,7 @@ mod tests {
         let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&DOUBLES, &DOUBLES_ARROW]).unwrap();
         let read = |conditions: &[Condition]| {
-            let pruned = table.pruned(env, &[(0, Forms::FLAT)], conditions, None, Ok).unwrap();
+            let pruned = table.pruned(env, &[(0, Forms::FLAT)], conditions, Ok).unwrap();
             let (mut context, pruned) = (Context::new(env, None), pruned.unwrap());
             let mut state = pruned.new_state(&mut context).unwrap();
             let (mut batch, mut rows) = (RowBatch::new(), 0);
@@ -959,23 +919,23 @@ mod tests {
     }
 
     #[test]
-    fn skips_rows_after_a_cutoff() {
+    fn skips_row_groups_a_bound_rules_out() {
         let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&SMALL, &SMALL]).unwrap();
         // Each file's row groups have `id`s 0 to 2047, 2048 to 4095 and 4096
         // to 4999. Once the first two are read, a `TopK` of the first 3 by
-        // `id` publishes 2: the third is skipped, and of the second file
-        // only 0, 1 and 2 kept.
-        let cutoff = Cutoff { slot: 0, column: 0, descending: false };
-        let pruned =
-            table.pruned(env, &[(0, Forms::FLAT)], &[], Some(cutoff), Ok).unwrap().unwrap();
+        // `id` publishes at most 2: the third is skipped, and of the second
+        // file only the first, whose rows a filter above then tests.
+        let conditions = [Condition::bounded(0, 0)];
+        let pruned = table.pruned(env, &[(0, Forms::FLAT)], &conditions, Ok).unwrap().unwrap();
         let ids = kept(&pruned, |context, read| {
             if read >= 4096 {
-                context.reserve_cutoff(0).unwrap();
-                context.set_cutoff(0, Some(2));
+                context.reserve_bound(0).unwrap();
+                context
+                    .set_bound(0, Some(pipit_kernel::condition::Bound::between(i64::MIN, 2, true)));
             }
         });
-        assert_eq!(ids, (0..4096).chain(0..3).collect::<Vec<i64>>());
+        assert_eq!(ids, (0..4096).chain(0..2048).collect::<Vec<i64>>());
     }
 
     #[test]

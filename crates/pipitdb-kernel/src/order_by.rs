@@ -2,10 +2,11 @@
 
 use crate::containers::SmallVec;
 use crate::error::Error;
+use crate::expression::Exprs;
 use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{Arranged, DeriveContext, InputNeeds, OutputProperties};
-use crate::plan::{ColumnId, Op, PlanNode, Scope, SortKey};
+use crate::plan::{Bounded, ColumnId, Op, PlanNode, Scope, SortKey};
 
 /// Outputs its child's rows, with the same columns, sorted stably by `keys`,
 /// the first first. It needs its input sorted, which planning does only if
@@ -13,6 +14,9 @@ use crate::plan::{ColumnId, Op, PlanNode, Scope, SortKey};
 /// reads. It reads every column, so each is made flat before it's held.
 pub struct OrderByOp {
     pub keys: SmallVec<SortKey>,
+    /// The slot a `TopK` it becomes publishes a `Bound` on its first key in,
+    /// if planning gave it one.
+    pub publish: Option<u32>,
 }
 
 impl<'c> Op<'c> for OrderByOp {
@@ -20,6 +24,21 @@ impl<'c> Op<'c> for OrderByOp {
     /// which rows pass.
     fn moves_condition(&self, _: ColumnId) -> Option<u32> {
         Some(0)
+    }
+
+    /// Its first key, which a `TopK` it becomes publishes a bound on once
+    /// it holds enough rows.
+    fn give_bound(
+        &mut self,
+        _: &Exprs,
+        slot: u32,
+        bounded: Bounded<'_>,
+    ) -> Option<(u32, ColumnId)> {
+        let first = self.keys.first()?.column;
+        bounded(first).then(|| {
+            self.publish = Some(slot);
+            (0, first)
+        })
     }
 
     /// Its input's columns.
@@ -40,7 +59,8 @@ impl<'c> Op<'c> for OrderByOp {
     }
 
     fn needs(&self, _: u32) -> InputNeeds<'_> {
-        let arranged = Some(Arranged { grouped_by: &[], sorted_by: &self.keys });
+        let arranged =
+            Some(Arranged { grouped_by: &[], sorted_by: &self.keys, publish: self.publish });
         InputNeeds { arranged, ..InputNeeds::NONE }
     }
 

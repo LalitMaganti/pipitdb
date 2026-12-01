@@ -99,6 +99,10 @@ pub enum ExprOp {
     /// The statement's function `c`, called with the `b` `Argument`s from
     /// step `a`.
     Call,
+    /// Whether `a`, a number, is within the `Bound` a step publishes in the
+    /// run's `Context`, in slot `b`, as 0 or 1: 1 until one is published.
+    /// Only a filter tests it.
+    Bounded,
 }
 
 impl ExprOp {
@@ -414,6 +418,8 @@ pub(crate) fn run(
                 *at_mut!(registers, i) = None;
                 continue;
             }
+            // Only tested, by a filter.
+            ExprOp::Bounded => failed!(),
             ExprOp::Case => {
                 let whens = at!(program.steps, step.a as usize..(step.a + step.b) as usize);
                 let branch = |k: usize| {
@@ -1081,7 +1087,7 @@ struct Rule {
     integer: bool,
 }
 
-const OP_COUNT: usize = ExprOp::Call as usize + 1;
+const OP_COUNT: usize = ExprOp::Bounded as usize + 1;
 
 /// By op, how it's typed, if by a `Rule`.
 static RULES: [Option<Rule>; OP_COUNT] = rules();
@@ -1104,6 +1110,7 @@ const fn rules() -> [Option<Rule>; OP_COUNT] {
     rules[ExprOp::Not as usize] = Some(logic);
     rules[ExprOp::IsNull as usize] = Some(test);
     rules[ExprOp::IsNotNull as usize] = Some(test);
+    rules[ExprOp::Bounded as usize] = Some(test);
     rules
 }
 
@@ -1218,7 +1225,8 @@ impl Typer<'_> {
             | ExprOp::Or
             | ExprOp::Not
             | ExprOp::IsNull
-            | ExprOp::IsNotNull => self.type_by_rule(node),
+            | ExprOp::IsNotNull
+            | ExprOp::Bounded => self.type_by_rule(node),
         }
     }
 
@@ -1261,7 +1269,9 @@ impl Typer<'_> {
             };
         }
         let result = if rule.integer { DataType::Int64 } else { data_type };
+        // One operand's `b` is its own, such as a bound's slot.
         let [a, b] = registers;
+        let b = if b_len == 0 { node.b } else { b };
         Ok((Some(result), self.add(step(node.op, result, a, b))?))
     }
 
@@ -1512,7 +1522,8 @@ impl ExprStep {
             | ExprOp::IsNotNull
             | ExprOp::Not
             | ExprOp::In
-            | ExprOp::Argument => [one(self.a), none],
+            | ExprOp::Argument
+            | ExprOp::Bounded => [one(self.a), none],
             ExprOp::When if self.a == PRESENT => [one(self.b), none],
             ExprOp::Add
             | ExprOp::Sub

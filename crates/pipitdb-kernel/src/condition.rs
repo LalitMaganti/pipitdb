@@ -1,10 +1,12 @@
 //! `Condition`: what a plan's filters keep of one column, pushed down to
 //! the scan that makes it, which may apply it as it reads.
 
+use crate::column::ColumnView;
 use crate::column::{Bounds, DataType};
 use crate::context::Context;
 use crate::expression::{ExprOp, ExprStep};
-use crate::filter::{Range, float_key};
+use crate::filter::{self, Range, float_key};
+use crate::selection::Selection;
 
 /// The most conditions a scan has.
 pub const CONDITIONS_MAX: usize = 1 << 16;
@@ -19,6 +21,9 @@ pub struct Condition {
     values: Values,
     /// Whether it keeps nulls, as `IS NULL` does.
     nulls: bool,
+    /// The slot of the `Bound` a step publishes as the run goes on, if it's
+    /// that: it then keeps every row until one is published.
+    slot: Option<u32>,
 }
 
 impl Condition {
@@ -32,17 +37,33 @@ impl Condition {
         root: u32,
         listed: &[i64],
     ) -> Option<Condition> {
+        let step = at!(nodes, root as usize);
+        if step.op == ExprOp::Bounded {
+            return Some(Condition::bounded(column, step.b));
+        }
         let (values, nulls) = kept(nodes, data_type, listed, root)?;
-        Some(Condition { column, values, nulls: nulls == Some(true) })
+        Some(Condition { column, values, nulls: nulls == Some(true), slot: None })
     }
 
     /// The condition `min <= column <= max` sets on `column`.
     pub fn between(column: u32, min: i64, max: i64) -> Condition {
-        Condition { column, values: Values::Range(Range::between(min, max)), nulls: false }
+        let values = Values::Range(Range::between(min, max));
+        Condition { column, values, nulls: false, slot: None }
     }
 
     pub fn column(&self) -> u32 {
         self.column
+    }
+
+    /// The `Bound` a step publishes in `slot`, on `column`.
+    pub fn bounded(column: u32, slot: u32) -> Condition {
+        let every = Values::Range(Range::between(i64::MIN, i64::MAX));
+        Condition { column, values: every, nulls: true, slot: Some(slot) }
+    }
+
+    /// Where a step publishes its `Bound`, if it's one.
+    pub fn dynamic(&self) -> Option<Dynamic> {
+        self.slot.map(|slot| Dynamic { slot, column: self.column })
     }
 
     /// Whether one of `rows` rows, whose values, or doubles' `float_key`s,
@@ -59,31 +80,84 @@ impl Condition {
     }
 }
 
-/// A column of a scannable a `TopK` above its scan sorts by first, and
-/// whether descending: once the `TopK` holds enough rows, it publishes the
-/// first key of the last it keeps in the run's `Context`, in `slot`, and
-/// rows which sort after that can be skipped.
+/// What a step publishes, as a run goes on, that the rows of a column of a
+/// scan below it must meet: as a `TopK` that holds enough rows publishes
+/// that later rows must come before its last. Its values, or doubles'
+/// `float_key`s, and whether it keeps nulls. A step only narrows it, so a
+/// scan may read it at any time.
 #[derive(Clone, Copy)]
-pub struct Cutoff {
-    pub slot: u32,
-    pub column: u32,
-    pub descending: bool,
+pub struct Bound {
+    range: Range,
+    nulls: bool,
 }
 
-impl Cutoff {
-    /// Whether rows within `bounds`, with `nulls` nulls if known, could come
-    /// before the cutoff `context` holds, if any. A row equal to it may, as
-    /// later keys can break the tie. Nulls sort first, so before any cutoff
-    /// ascending and after it descending.
-    pub fn may_keep(self, context: &Context, bounds: Option<Bounds>, nulls: Option<u64>) -> bool {
-        let (Some(cutoff), Some(bounds)) = (context.cutoff(self.slot), bounds) else {
+impl Bound {
+    /// Values from `lo` to `hi`, and nulls if `nulls`.
+    pub fn between(lo: i64, hi: i64, nulls: bool) -> Bound {
+        Bound { range: Range::between(lo, hi), nulls }
+    }
+
+    #[cfg(test)]
+    /// Its least and greatest values, and whether it keeps nulls.
+    pub(crate) fn parts(self) -> (i64, i64, bool) {
+        (self.range.lo, self.range.lo.wrapping_add_unsigned(self.range.span), self.nulls)
+    }
+
+    /// Whether testing rows whose values that aren't null are within
+    /// `bounds`, if known, against it is worth it: whether more than a tenth
+    /// of `bounds` is outside it. Testing costs the rows it keeps too, and
+    /// rows it drops leave the rest sparse for every step after. Nulls are
+    /// left to what reads the bound's rows to drop.
+    pub fn worth_testing(self, bounds: Option<Bounds>) -> bool {
+        let Some(bounds) = bounds else { return true };
+        let hi = self.range.lo.wrapping_add_unsigned(self.range.span);
+        // A range that wraps round is rare: it's tested.
+        if hi < self.range.lo {
             return true;
-        };
-        if self.descending {
-            bounds.max >= cutoff
-        } else {
-            nulls != Some(0) || bounds.min <= cutoff
         }
+        let (lo, hi) = (self.range.lo.max(bounds.min), hi.min(bounds.max));
+        let kept = if lo > hi { 0 } else { hi.abs_diff(lo).saturating_add(1) };
+        (bounds.count() - kept).saturating_mul(10) > bounds.count()
+    }
+
+    /// Narrows `selection` to the rows of `column`, read flat, it keeps.
+    pub fn keep(self, column: &ColumnView, selection: &mut Selection) {
+        // `within` drops nulls, so rows are dropped only where none are kept
+        // or there are none.
+        if !self.nulls || !column.has_nulls() {
+            filter::within(column, self.range, selection);
+        }
+    }
+}
+
+/// A column of a scan whose rows must meet the `Bound` a step above it
+/// publishes in the run's `Context`, in `slot`, once it has.
+#[derive(Clone, Copy)]
+pub struct Dynamic {
+    pub slot: u32,
+    pub column: u32,
+}
+
+impl Dynamic {
+    /// The bound published, if any.
+    pub fn bound(self, context: &Context) -> Option<Bound> {
+        context.bound(self.slot)
+    }
+
+    /// Whether one of `rows` rows, within `bounds` and of which `nulls` are
+    /// null, each if known, could meet the bound published, if any.
+    pub fn may_keep(
+        self,
+        context: &Context,
+        bounds: Option<Bounds>,
+        nulls: Option<u64>,
+        rows: u64,
+    ) -> bool {
+        self.bound(context).is_none_or(|Bound { range, nulls: kept }| {
+            let values = Values::Range(range);
+            let condition = Condition { column: self.column, values, nulls: kept, slot: None };
+            condition.may_keep(bounds, nulls, rows)
+        })
     }
 }
 
@@ -473,26 +547,28 @@ mod tests {
     }
 
     #[test]
-    fn cutoffs_skip_only_rows_that_sort_after_them() {
+    fn bounds_skip_only_rows_they_rule_out() {
         let env = Env::current();
         let mut context = Context::new(env, None);
-        let ascending = Cutoff { slot: 1, column: 0, descending: false };
-        let descending = Cutoff { slot: 1, column: 0, descending: true };
+        let scan = Dynamic { slot: 1, column: 0 };
         let bounds = Some(Bounds { min: 10, max: 20 });
         // Until one is published, nothing is skipped.
-        assert!(ascending.may_keep(&context, bounds, Some(0)));
-        context.reserve_cutoff(1).unwrap();
-        context.set_cutoff(1, Some(5));
-        assert!(!ascending.may_keep(&context, bounds, Some(0)));
-        // Nulls come first ascending, and a tie may win on later keys.
-        assert!(ascending.may_keep(&context, bounds, None));
-        context.set_cutoff(1, Some(10));
-        assert!(ascending.may_keep(&context, bounds, Some(0)));
-        context.set_cutoff(1, Some(25));
-        assert!(!descending.may_keep(&context, bounds, None));
-        assert!(descending.may_keep(&context, None, Some(0)));
-        // A cutoff in another slot is another `TopK`'s, for another scan.
-        let other = Cutoff { slot: 0, ..ascending };
-        assert!(other.may_keep(&context, bounds, Some(0)));
+        assert!(scan.may_keep(&context, bounds, Some(0), 10));
+        context.reserve_bound(1).unwrap();
+        // As a `TopK` ascending publishes: at most 5, and nulls, which come
+        // first.
+        context.set_bound(1, Some(Bound::between(i64::MIN, 5, true)));
+        assert!(!scan.may_keep(&context, bounds, Some(0), 10));
+        assert!(scan.may_keep(&context, bounds, None, 10));
+        // A tie may win on later keys.
+        context.set_bound(1, Some(Bound::between(i64::MIN, 10, true)));
+        assert!(scan.may_keep(&context, bounds, Some(0), 10));
+        // As one descending publishes: at least 25, and no nulls.
+        context.set_bound(1, Some(Bound::between(25, i64::MAX, false)));
+        assert!(!scan.may_keep(&context, bounds, None, 10));
+        assert!(scan.may_keep(&context, None, Some(0), 10));
+        // A bound in another slot is another step's, for another scan.
+        let other = Dynamic { slot: 0, ..scan };
+        assert!(other.may_keep(&context, bounds, Some(0), 10));
     }
 }

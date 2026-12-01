@@ -32,7 +32,7 @@ use core::ptr::NonNull;
 use crate::allocator::AllocError;
 use crate::buffer::BUFFER_ALIGNMENT_BYTES;
 use crate::column::{ColumnView, DataType, Forms};
-use crate::condition::{Condition, Cutoff};
+use crate::condition::Condition;
 use crate::containers::{Box, ErasedBox, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
@@ -96,6 +96,14 @@ impl<V> Deref for ValueMut<'_, V> {
     fn deref(&self) -> &V {
         // SAFETY: made from a live `V`, which `'v` borrows alone.
         unsafe { self.0.as_ref() }
+    }
+}
+
+impl<'v, V> ValueMut<'v, V> {
+    /// The value, mutably, for all of `'v`.
+    pub fn get(mut this: ValueMut<'v, V>) -> &'v mut V {
+        // SAFETY: made from a live `V`, which `'v` borrows alone.
+        unsafe { this.0.as_mut() }
     }
 }
 
@@ -545,7 +553,6 @@ pub type ScanWithin<V> = for<'v> fn(
     &Env,
     &[(u32, Forms)],
     &[Condition],
-    Option<Cutoff>,
 ) -> Result<Option<DynSource<'v>>, AllocError>;
 
 // SAFETY: the same struct, for `Opaque`, and its steps' tables' lifetime
@@ -609,9 +616,8 @@ impl Erased<'_, ScannableTable<'static, Opaque>> {
         env: &Env,
         columns: &[(u32, Forms)],
         conditions: &[Condition],
-        cutoff: Option<Cutoff>,
     ) -> Result<Option<DynSource<'_>>, AllocError> {
-        (self.table.scan_within)(self.value(), env, columns, conditions, cutoff)
+        (self.table.scan_within)(self.value(), env, columns, conditions)
     }
 
     /// A source of `columns` of it, from its first row: one type of step for

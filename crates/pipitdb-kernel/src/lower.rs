@@ -12,7 +12,7 @@ use crate::names::{Name, Names};
 use crate::optimize::optimize;
 use crate::output_properties::{InputStep, OutputProperties, Planned, plan_nodes};
 use crate::pipeline::{Execution, Pipeline, Served, SinkId, Sinks};
-use crate::plan::{ColumnId, LogicalPlan, PLAN_NAME_BYTES_MAX, PlanNode, PlanNodeId, SortKey};
+use crate::plan::{ColumnId, LogicalPlan, PLAN_NAME_BYTES_MAX, PlanNode, PlanNodeId};
 use crate::settings::PLAN_DEPTH_MAX;
 use crate::sort::sort;
 use crate::statement::Statement;
@@ -243,12 +243,6 @@ impl<'p, 'c> Lowering<'p, 'c> {
         *keep
     }
 
-    /// For `node`, a scan, the column a `TopK` above publishes a cutoff on,
-    /// and the slot it publishes in, if any.
-    pub fn query_cutoff(&self, node: &PlanNode<'c>) -> Option<(SortKey, u32)> {
-        at!(self.planned, self.plan.id_of(node) as usize).cutoff
-    }
-
     /// What is known of the rows the steps added so far output.
     pub fn query_rows(&self) -> &OutputProperties {
         self.rows
@@ -313,6 +307,7 @@ pub fn lower<'c>(
 
 #[cfg(test)]
 mod tests {
+    use crate::plan::SortKey;
     use alloc::vec;
     use alloc::vec::Vec as StdVec;
     use core::cell::RefCell;
@@ -338,7 +333,7 @@ mod tests {
     use crate::buffer::Buffer;
     use crate::column::Bounds;
     use crate::column::{ColumnView, DataType, Forms};
-    use crate::condition::{Condition, Cutoff};
+    use crate::condition::Condition;
     use crate::context::Context;
     use crate::env::Env;
     use crate::error::Error;
@@ -614,8 +609,10 @@ mod tests {
         let sort_keys = keys
             .iter()
             .map(|&(key, descending)| SortKey { column: bindings[key].column.0, descending });
-        let order_by =
-            crate::order_by::OrderByOp { keys: SmallVec::fixed_from(env, sort_keys).unwrap() };
+        let order_by = crate::order_by::OrderByOp {
+            keys: SmallVec::fixed_from(env, sort_keys).unwrap(),
+            publish: None,
+        };
         let order_by = DynOp::new(env, order_by).unwrap();
         let children = [input];
         let ordered = plan.add_node(order_by, &children).unwrap();
@@ -679,7 +676,8 @@ mod tests {
         for (column, descending) in [(1, false), (0, true)] {
             let key = SortKey { column: ids[column].column.0, descending };
             let keys = SmallVec::fixed_from(env, [key].into_iter()).unwrap();
-            let order_by = DynOp::new(env, crate::order_by::OrderByOp { keys }).unwrap();
+            let order_by =
+                DynOp::new(env, crate::order_by::OrderByOp { keys, publish: None }).unwrap();
             let children = [node];
             node = plan.add_node(order_by, &children).unwrap();
         }
@@ -732,7 +730,7 @@ mod tests {
 
     /// What a scan is given to skip by: its conditions' columns, and its
     /// cutoff's column and whether descending.
-    type SkippedBy = (StdVec<u32>, Option<(u32, bool)>);
+    type SkippedBy = (StdVec<u32>, Option<u32>);
 
     /// One batch of four rows: `a` is 1, 2, null and 0, `b` 10, 20, 30 and
     /// null.
@@ -979,10 +977,11 @@ mod tests {
             _: &Env,
             _: &[(u32, Forms)],
             conditions: &[Condition],
-            cutoff: Option<Cutoff>,
         ) -> Result<Option<DynSource<'s>>, AllocError> {
-            let columns = conditions.iter().map(Condition::column).collect();
-            let cutoff = cutoff.map(|cutoff| (cutoff.column, cutoff.descending));
+            let columns =
+                conditions.iter().filter(|c| c.dynamic().is_none()).map(Condition::column);
+            let columns = columns.collect();
+            let cutoff = conditions.iter().find_map(Condition::dynamic).map(|cutoff| cutoff.column);
             self.conditions.borrow_mut().push((columns, cutoff));
             Ok(None)
         }
@@ -1176,7 +1175,7 @@ mod tests {
                 Stage::OrderBy => {
                     let key = SortKey { column: ids[1], descending: true };
                     let keys = SmallVec::fixed_from(env, [key].into_iter()).unwrap();
-                    DynOp::new(env, crate::order_by::OrderByOp { keys }).unwrap()
+                    DynOp::new(env, crate::order_by::OrderByOp { keys, publish: None }).unwrap()
                 }
                 Stage::Limit(count) => {
                     DynOp::new(env, crate::limit::LimitOp { count, offset: 0 }).unwrap()
@@ -1206,7 +1205,7 @@ mod tests {
         // Filters only drop rows by their values, so rows past the cutoff
         // can be skipped below them too.
         let skipped = skipped_by(&[Filter, OrderBy, Limit(2)]);
-        assert_eq!(skipped, [(vec![0], Some((1, true)))]);
+        assert_eq!(skipped, [(vec![0], Some(1))]);
         // A filter written above the sort moves below it, so this plan is
         // the same as the first. A limit below the sort keeps the first rows
         // whatever their keys, so nothing can be skipped.
@@ -1257,7 +1256,8 @@ mod tests {
             if *batches == 3 {
                 return Ok(false);
             }
-            self.seen.borrow_mut().push(self.slot.get().and_then(|slot| context.cutoff(slot)));
+            let bound = self.slot.get().and_then(|slot| context.bound(slot));
+            self.seen.borrow_mut().push(bound.map(|bound| bound.parts().1));
             batch.reset(BATCH_ROWS_MAX);
             let mut values = context.values_buffer(BATCH_ROWS_MAX as usize * 8).unwrap();
             let first = i64::from(*batches * BATCH_ROWS_MAX);
@@ -1274,9 +1274,9 @@ mod tests {
             &'s self,
             _: &Env,
             _: &[(u32, Forms)],
-            _: &[Condition],
-            cutoff: Option<Cutoff>,
+            conditions: &[Condition],
         ) -> Result<Option<DynSource<'s>>, AllocError> {
+            let cutoff = conditions.iter().find_map(Condition::dynamic);
             self.slot.set(cutoff.map(|cutoff| cutoff.slot));
             Ok(None)
         }
@@ -1296,7 +1296,7 @@ mod tests {
         let key = SortKey { column: a.column.0, descending: false };
         let keys = SmallVec::fixed_from(env, [key].into_iter()).unwrap();
         let children = [scan.unwrap()];
-        let order_by = DynOp::new(env, crate::order_by::OrderByOp { keys }).unwrap();
+        let order_by = DynOp::new(env, crate::order_by::OrderByOp { keys, publish: None }).unwrap();
         let children = [plan.add_node(order_by, &children).unwrap()];
         let limit = DynOp::new(env, crate::limit::LimitOp { count: 3, offset: 0 }).unwrap();
         plan.add_node(limit, &children).unwrap();

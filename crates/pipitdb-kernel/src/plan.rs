@@ -8,10 +8,10 @@ use core::marker::PhantomData;
 
 use crate::allocator::AllocError;
 use crate::column::{DataType, Forms};
-use crate::condition::{CONDITIONS_MAX, Condition, Cutoff};
+use crate::condition::{CONDITIONS_MAX, Condition};
 use crate::containers::{BitSlice, InlineVec, SMALL_VEC_MAX, SmallVec};
 use crate::env::Env;
-use crate::erase::{Erased, OpTable, Opaque, ValueRef};
+use crate::erase::{Erased, OpTable, Opaque, ValueMut, ValueRef};
 use crate::error::Error;
 use crate::estimate::{Estimate, RowEstimate};
 use crate::expression::{Expr, ExprOp, Exprs, columns_of, conjuncts, mark_expr_columns};
@@ -200,9 +200,30 @@ pub trait Op<'c> {
         None
     }
 
+    /// Takes `slot` to publish a `Bound` in, as it runs, on a column of one
+    /// of its inputs that its rows outside of can't change what it outputs,
+    /// if it has one that `bounded` says can be: as a sort a `LIMIT` reads
+    /// the first rows of does on its first key, once it holds enough rows.
+    /// Returns which input, and the column. By default, it has none.
+    fn give_bound(
+        &mut self,
+        exprs: &Exprs,
+        slot: u32,
+        bounded: Bounded<'_>,
+    ) -> Option<(u32, ColumnId)> {
+        let _ = (exprs, slot, bounded);
+        None
+    }
+
     /// This, if it's a join: what the join planner reorders. By default,
     /// it isn't.
     fn as_join(&self) -> Option<&JoinOp> {
+        None
+    }
+
+    /// This, if it's a filter: what filters just above merge into. By
+    /// default, it isn't.
+    fn as_filter(&mut self) -> Option<&mut FilterOp> {
         None
     }
 
@@ -261,6 +282,9 @@ pub type Conjuncts = SmallVec<Expr>;
 /// `Env`, and the functions that know its type.
 pub type DynOp<'c> = Erased<'c, OpTable<'c, Opaque>>;
 
+/// Whether a column can be bounded, as `Op::give_bound` asks.
+pub(crate) type Bounded<'b> = &'b dyn Fn(ColumnId) -> bool;
+
 /// Holds `T`'s table.
 struct Functions<'c, T>(PhantomData<(&'c (), T)>);
 
@@ -285,6 +309,8 @@ impl<'c, T: Op<'c> + 'c> Functions<'c, T> {
         estimate: |op, exprs, inputs| op.estimate(exprs, inputs),
         choose: |mut op, exprs, inputs| op.choose(exprs, inputs),
         as_join: |op| ValueRef::get(op).as_join(),
+        as_filter: |op| ValueMut::get(op).as_filter(),
+        give_bound: |mut op, exprs, slot, bounded| op.give_bound(exprs, slot, bounded),
         needs: |op, input| ValueRef::get(op).needs(input),
         derive: |op, derive| op.derive(derive),
         lower: |op, node, lowering| op.lower(node, lowering),
@@ -491,6 +517,9 @@ pub struct ScanOp<'c> {
     /// Conditions the plan pushed down from filters above, if any, which the
     /// scannable may use to skip: the filters still test every row.
     conditions: Option<SmallVec<Condition>>,
+    /// The `Bound`s steps above give it, each a column and its `Bounded`
+    /// conjunct, which a filter after it tests, as no filter above does.
+    bounds: Option<SmallVec<(ColumnId, Expr)>>,
     /// Whether `columns` are in the order of their bindings, as a builder's
     /// are.
     sorted: bool,
@@ -499,7 +528,7 @@ pub struct ScanOp<'c> {
 impl<'c> ScanOp<'c> {
     pub fn new(scannable: &'c DynScannable<'c>, columns: SmallVec<ScanColumn>) -> ScanOp<'c> {
         let sorted = columns.windows(2).all(|pair| at!(pair, 0).binding < at!(pair, 1).binding);
-        ScanOp { scannable, columns, conditions: None, sorted }
+        ScanOp { scannable, columns, conditions: None, bounds: None, sorted }
     }
 
     /// Where the column bound to `column` is among those it reads: by
@@ -544,6 +573,14 @@ impl<'c> Op<'c> for ScanOp<'c> {
     fn reads(&self, _: &mut Needed) {}
 
     fn allow(&mut self, column: ColumnId, allowed: Forms) -> Forms {
+        // A bound's filter tests its column as it's read.
+        let bounds = self.bounds.as_deref().unwrap_or(&[]);
+        let bounded = bounds.iter().any(|&(bound, _)| bound == column);
+        let allowed = if bounded {
+            allowed & (Forms::FLAT | Forms::CONSTANT | Forms::SEQUENCE)
+        } else {
+            allowed
+        };
         let found = self.find(column).map(|at| at_mut!(self.columns, at));
         // Chosen once: a column chosen already is loaded already.
         let Some(scanned) = found.filter(|scanned| scanned.forms == Forms::FLAT) else {
@@ -577,6 +614,13 @@ impl<'c> Op<'c> for ScanOp<'c> {
             else {
                 continue;
             };
+            if condition.dynamic().is_some() {
+                let bounds = match &mut self.bounds {
+                    Some(bounds) => bounds,
+                    None => self.bounds.insert(SmallVec::new(env, CONDITIONS_MAX)?),
+                };
+                bounds.push((column, conjunct)).map_err(|_| AllocError)?;
+            }
             let conditions = match &mut self.conditions {
                 Some(conditions) => conditions,
                 None => self.conditions.insert(SmallVec::new(env, CONDITIONS_MAX)?),
@@ -650,21 +694,16 @@ impl<'c> Op<'c> for ScanOp<'c> {
         Ok(out)
     }
 
-    fn lower(
-        &self,
-        node: &PlanNode<'c>,
-        lowering: &mut Lowering<'_, 'c>,
-    ) -> Result<(), LowerError> {
+    fn lower(&self, _: &PlanNode<'c>, lowering: &mut Lowering<'_, 'c>) -> Result<(), LowerError> {
         let read = self.columns.iter().map(|column| (column.column, column.forms));
         let conditions = self.conditions.as_deref().unwrap_or(&[]);
-        let cutoff = lowering.query_cutoff(node).map(|(key, slot)| {
-            let Some(at) = self.find(key.column) else { failed!() };
-            let scanned = at!(self.columns, at);
-            Cutoff { slot, column: scanned.column, descending: key.descending }
-        });
-        let source = self.scannable.scan(lowering.env(), read, conditions, cutoff)?;
+        let source = self.scannable.scan(lowering.env(), read, conditions)?;
         lowering.set_source(source);
-        Ok(())
+        let Some(bounds) = &self.bounds else { return Ok(()) };
+        let (env, exprs, values) = (lowering.env(), lowering.exprs(), lowering.expr_values());
+        let bounds = SmallVec::fixed_from(env, bounds.iter().map(|&(_, bound)| bound))?;
+        let filter = Filter::new(env, exprs, values.as_ref(), lowering.query_rows(), &bounds)?;
+        lowering.add_operator(Step::Transform(DynTransform::new(env, filter)?))
     }
 }
 
@@ -750,6 +789,10 @@ fn kept(
 }
 
 impl<'c> Op<'c> for FilterOp {
+    fn as_filter(&mut self) -> Option<&mut FilterOp> {
+        Some(self)
+    }
+
     /// Its conditions' columns.
     fn reads(&self, reads: &mut Needed) {
         for &conjunct in self.conjuncts.iter() {
