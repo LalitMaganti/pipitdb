@@ -12,7 +12,7 @@ use crate::join::JoinOp;
 use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{DeriveContext, InputNeeds, OutputProperties};
-use crate::plan::{Bounded, ColumnId, Conjuncts, DynOp, FilterOp, Given, Moved, PlanNode, Scope};
+use crate::plan::{Bounded, ColumnId, Conjuncts, DynOp, FilterOp, Given, PlanNode, Scope};
 use crate::scannable::Summary;
 
 /// An `Op` type's table, for ops that live for `'c`.
@@ -31,7 +31,6 @@ pub struct OpTable<'c, V> {
     pub summary: for<'v> fn(ValueRef<'v, V>, Option<ColumnId>) -> Option<Summary>,
     pub answer: for<'v> fn(ValueMut<'v, V>, &Env, &DynOp<'c>) -> Result<bool, AllocError>,
     pub moves_condition: for<'v> fn(ValueRef<'v, V>, ColumnId) -> Option<u32>,
-    pub split_below: SplitBelow<'c, V>,
     pub estimate: for<'v> fn(ValueRef<'v, V>, &Exprs, &[Estimate]) -> Option<Estimate>,
     pub choose: for<'v> fn(ValueMut<'v, V>, &Exprs, &[Estimate]),
     pub as_join: for<'v> fn(ValueRef<'v, V>) -> Option<&'v JoinOp>,
@@ -58,10 +57,6 @@ pub type TakeCondition<V> =
 /// As `Op::materialize`.
 pub type Materialize<'c, V> =
     for<'v> fn(ValueRef<'v, V>, &Env, SmallVec<(ColumnId, Forms)>) -> Result<DynOp<'c>, AllocError>;
-
-/// As `Op::split_below`.
-pub type SplitBelow<'c, V> =
-    for<'v> fn(ValueMut<'v, V>, &Exprs, &Env, &DynOp<'c>) -> Result<Moved<'c>, AllocError>;
 
 /// As `Op::derive`.
 pub type Derive<'c, V> = for<'v, 'p> fn(
@@ -157,16 +152,6 @@ impl<'c> Erased<'c, OpTable<'c, Opaque>> {
     #[inline]
     pub(crate) fn moves_condition(&self, column: ColumnId) -> Option<u32> {
         (self.table.moves_condition)(self.value(), column)
-    }
-
-    #[inline]
-    pub(crate) fn split_below(
-        &mut self,
-        exprs: &Exprs,
-        env: &Env,
-        below: &DynOp<'c>,
-    ) -> Result<Moved<'c>, AllocError> {
-        (self.table.split_below)(self.value_mut(), exprs, env, below)
     }
 
     #[inline]
