@@ -17,7 +17,7 @@
 
 #![no_std]
 
-use pipit_kernel::column::{ColumnView, DataType};
+use pipit_kernel::column::{ColumnView, DataType, StringsBuilder};
 use pipit_kernel::context::Context;
 use pipit_kernel::error::Error;
 use pipit_kernel::function::validity_of;
@@ -256,27 +256,17 @@ impl Function for Format {
         let Some(&t) = arguments.first() else { pipit_kernel::failed!() };
         let rows = t.row_count() as usize;
         let validity = validity_of(context, arguments)?;
-        let mut words = context.values_buffer(rows * 8)?;
-        // An empty string first, which nulls are; then each row's, its
-        // length first.
-        let mut bytes = context.bytes_buffer(4 + rows * (4 + TEXT_MAX))?;
-        let out = bytes.as_mut_slice::<u8>();
-        pipit_kernel::at_mut!(out, ..4).fill(0);
-        let mut end = 4;
-        for (row, word) in words.as_mut_slice::<u64>().iter_mut().enumerate() {
-            *word = 0;
-            #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
-            if t.is_null(row as u32) {
+        let mut strings = StringsBuilder::new(context, rows, 4 + rows * (4 + TEXT_MAX))?;
+        let mut text = [0; TEXT_MAX];
+        for (row, &value) in (0..).zip(pipit_kernel::at!(t.int64s(), ..rows)) {
+            if t.is_null(row) {
+                strings.push_empty();
                 continue;
             }
-            let text = pipit_kernel::at_mut!(out, end + 4..end + 4 + TEXT_MAX);
-            let len = self.write(*pipit_kernel::at!(t.int64s(), row), text);
-            #[expect(clippy::cast_possible_truncation, reason = "at most `TEXT_MAX`")]
-            pipit_kernel::at_mut!(out, end..end + 4).copy_from_slice(&(len as u32).to_le_bytes());
-            *word = end as u64;
-            end += 4 + len;
+            let len = self.write(value, &mut text);
+            strings.push(pipit_kernel::at!(text, ..len));
         }
-        Ok(ColumnView::strings(context, words, bytes, validity)?)
+        Ok(strings.finish(context, validity)?)
     }
 }
 
