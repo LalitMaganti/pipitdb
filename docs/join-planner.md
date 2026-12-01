@@ -46,5 +46,8 @@ memo, after Graefe's Cascades and Columbia, in `join_planner.rs`.
 ## Bounds
 
 A region of more than 14 relations, or one whose search would cost more
-than 2^23 splits, keeps the plan as written. So does one whose conjuncts
-read a column of no relation.
+than 2^23 splits, is planned greedily instead (GOO, Fegaras 1998): with
+the same estimates, it joins the two groups whose join makes the fewest
+rows, preferring groups a conjunct joins, until one is left. A region of
+more than 31 relations, or whose conjuncts read a column of no relation,
+keeps the plan as written.
