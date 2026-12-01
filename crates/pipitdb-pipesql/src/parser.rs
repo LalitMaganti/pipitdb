@@ -232,6 +232,7 @@ enum Keyword {
     Null,
     True,
     False,
+    Exists,
     End,
 }
 
@@ -602,6 +603,13 @@ impl Parser<'_> {
                     Step::Operand(Node::leaf(Tag::Word, token.span))
                 }
                 Keyword::Not => Step::Push(Pending::Unary(Operator::Not), NOT),
+                // `EXISTS (query)`: a call of `exists` whose argument is the
+                // query, which only `WHERE` takes.
+                Keyword::Exists if self.current().kind == TokenKind::LeftParen => {
+                    let name = leaf(token)?;
+                    let query = self.subquery()?;
+                    Step::Operand(Node::list(Tag::Call, 2, self.write(&[name, query])))
+                }
                 // Over all that follows, as in `count(DISTINCT a)`.
                 Keyword::Distinct => Step::Push(Pending::Unary(Operator::Distinct), 0),
                 Keyword::Case => Step::Push(Pending::Case, 0),
@@ -611,6 +619,7 @@ impl Parser<'_> {
                 | Keyword::When
                 | Keyword::Then
                 | Keyword::Else
+                | Keyword::Exists
                 | Keyword::End => {
                     return Err(Error::new(ErrorCode::ExpectedExpression, token.span));
                 }
@@ -657,6 +666,7 @@ impl Parser<'_> {
             (4, b'e') => (Keyword::Else, const { packed(b"else") }),
             (4, _) => (Keyword::Like, const { packed(b"like") }),
             (5, _) => (Keyword::False, const { packed(b"false") }),
+            (6, _) => (Keyword::Exists, const { packed(b"exists") }),
             (8, _) => (Keyword::Distinct, const { packed(b"distinct") }),
             _ => return Keyword::None,
         };

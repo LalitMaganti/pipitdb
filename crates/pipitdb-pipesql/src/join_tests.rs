@@ -608,3 +608,74 @@ fn groups_by_small_dictionaries_of_more_build_rows_than_a_batch() {
         }
     }
 }
+
+/// `pv` of each row of `p` that a row of `b` with `bk = pk`, and `bv < pv`
+/// if `less`, exists for, or with `not`, none does, sorted: what `EXISTS`
+/// and `NOT EXISTS` should keep, by testing every pair.
+fn exists_expected(
+    probe: &[Option<i64>],
+    build: &[Option<i64>],
+    not: bool,
+    less: bool,
+) -> Vec<i64> {
+    let mut rows = Vec::new();
+    for (p, &a) in (0..).zip(probe) {
+        let found = (0..).zip(build).any(|(b, &k)| match (a, k) {
+            (Some(a), Some(k)) => a == k && (!less || b < p),
+            _ => false,
+        });
+        if found != not {
+            rows.push(p);
+        }
+    }
+    rows
+}
+
+#[test]
+fn keeps_rows_by_whether_a_subquery_finds_any() {
+    // Probe rows over two batches, keys repeating on both sides, nulls on
+    // both, which match nothing. One build side bigger than the probe side
+    // and one smaller, so the join builds each side.
+    let probe: Vec<Option<i64>> = (0..2100).map(|i| (i % 11 != 0).then_some(i % 40)).collect();
+    let sides = [
+        (0..3000).map(|i| (i % 13 != 0).then_some(i % 25 + 10)).collect::<Vec<_>>(),
+        alloc::vec![Some(3), None, Some(12), Some(12), Some(39), Some(77)],
+        // Big enough that the probe side is built, and its rows marked.
+        (0..20_000).map(|i| (i % 17 != 0).then_some(i % 30 + 5)).collect(),
+    ];
+    let p = table(["pk", "pv"], &probe);
+    for build_keys in &sides {
+        let b = table(["bk", "bv"], build_keys);
+        let tables = Tables(Vec::from([(String::from("p"), &p), (String::from("b"), &b)]));
+        for not in [false, true] {
+            for less in [false, true] {
+                let exists = if not { "NOT EXISTS" } else { "EXISTS" };
+                let residual = if less { " AND bv < pv" } else { "" };
+                let query = format!(
+                    "FROM p |> WHERE {exists} (FROM b |> WHERE bk = pk{residual}) |> SELECT pv"
+                );
+                let got: Vec<i64> =
+                    run(&tables, &query).into_iter().map(|r| r[0].unwrap()).collect();
+                let want = exists_expected(&probe, build_keys, not, less);
+                assert_eq!(got, want, "{query} over {} build rows", build_keys.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn keeps_every_row_or_none_by_an_uncorrelated_subquery() {
+    let probe = [Some(1), None, Some(3)];
+    let p = table(["pk", "pv"], &probe);
+    for (build, any) in [(alloc::vec![Some(5)], true), (alloc::vec![], false)] {
+        let b = table(["bk", "bv"], &build);
+        let tables = Tables(Vec::from([(String::from("p"), &p), (String::from("b"), &b)]));
+        for not in [false, true] {
+            let exists = if not { "NOT EXISTS" } else { "EXISTS" };
+            let query = format!("FROM p |> WHERE pv >= 0 AND {exists} (FROM b) |> SELECT pv");
+            let got: Vec<i64> = run(&tables, &query).into_iter().map(|r| r[0].unwrap()).collect();
+            let want: Vec<i64> = if any == not { alloc::vec![] } else { alloc::vec![0, 1, 2] };
+            assert_eq!(got, want, "{query} over {} build rows", build.len());
+        }
+    }
+}

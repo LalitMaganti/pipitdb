@@ -2,11 +2,13 @@
 //! Each stage's rule compiles it, so a stage an extension adds compiles
 //! the same way.
 
+use core::cell::Cell;
 use pipit_kernel::containers::{Array, SmallVec, SpillVec};
 use pipit_kernel::names::Name;
-use pipit_kernel::ops::Scan;
+
+use pipit_kernel::ops::{Join, JoinKind, Scan};
 pub use pipit_kernel::query::Named;
-use pipit_kernel::query::{Builder, Query, Relation};
+use pipit_kernel::query::{Builder, Expr, Query, Relation};
 use pipit_kernel::query::{PLAN_NODES_MAX, SMALL_VEC_MAX};
 use pipit_kernel::scannable::Catalog;
 
@@ -76,6 +78,26 @@ pub struct Compiler<'q, 'c> {
     named_read: u64,
     /// How many queries are being compiled, each within the last.
     depth: usize,
+    /// While the query of an `EXISTS` is compiled, what it can name of the
+    /// query it's in, and the conditions it lifts out of its `WHERE`s.
+    correlation: Option<Correlation>,
+}
+
+/// What the query of an `EXISTS` can name of the query it's in, which makes
+/// it correlated, and the conditions that do: the join of the two tests
+/// them, as each pair it makes has both queries' columns.
+struct Correlation {
+    /// The columns in scope where the `EXISTS` is.
+    scope: SmallVec<Named>,
+    /// Where the aliases in scope there are among `aliases`.
+    aliases: (usize, usize),
+    /// How deep the query of the `EXISTS` is: queries within it name none.
+    depth: usize,
+    /// Whether a name was found as one of these columns since it was last
+    /// cleared.
+    used: Cell<bool>,
+    /// Conditions of its `WHERE`s that name these columns, lifted out.
+    lifted: SmallVec<Expr>,
 }
 
 impl<'q, 'c> Compiler<'q, 'c> {
@@ -174,11 +196,46 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// a`, but then the name can't be used, as in Perfetto.
     #[inline(never)]
     pub fn find_column(&self, name: Node) -> Result<Named, Error> {
+        let found = self.find_inner(name);
+        // Directly within the query of an `EXISTS`, a name it lacks may be a
+        // column of the query it's in.
+        let Some(correlation) = &self.correlation else { return found };
+        match found {
+            Err(error)
+                if error.code == ErrorCode::UnknownColumn && correlation.depth == self.depth =>
+            {
+                let outer = self.find_outer(correlation, name).map_err(|_| error)?;
+                correlation.used.set(true);
+                Ok(outer)
+            }
+            found => found,
+        }
+    }
+
+    /// As `find_column`, of the columns of the query `correlation`'s
+    /// `EXISTS` is in.
+    fn find_outer(&self, correlation: &Correlation, name: Node) -> Result<Named, Error> {
+        self.find_scoped(&correlation.scope, correlation.aliases, name)
+    }
+
+    /// As `find_column`, of the query being compiled alone.
+    fn find_inner(&self, name: Node) -> Result<Named, Error> {
+        self.find_scoped(&self.scope, (self.aliases_start, self.aliases.len()), name)
+    }
+
+    /// The column `name` names among `scope`, or if it's qualified, among
+    /// the columns of `aliases`, a range of them.
+    fn find_scoped(
+        &self,
+        scope: &[Named],
+        (start, end): (usize, usize),
+        name: Node,
+    ) -> Result<Named, Error> {
         if name.tag() != Tag::Qualified {
-            return self.find_named(&self.scope, self.bytes(name.span()), name.span());
+            return self.find_named(scope, self.bytes(name.span()), name.span());
         }
         let (wanted, column) = (self.child(name, 0).span(), self.child(name, 1).span());
-        let mut found = at!(self.aliases, self.aliases_start..)
+        let mut found = at!(self.aliases, start..end)
             .iter()
             .filter(|a| same_word(self.builder.names().get(a.name).as_bytes(), self.bytes(wanted)));
         let Some(alias) = found.next() else {
@@ -297,12 +354,77 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(Scanned { rows: made, columns })
     }
 
-    /// Compiles each stage of `query`, a `Query`, by its rule.
+    /// Compiles each stage of `query`, a `Query`, by its rule. Directly
+    /// within the query of an `EXISTS`, only its `WHERE`s may name the query
+    /// it's in, and only its last stages, so lifting their conditions out
+    /// leaves the rows it makes as they would be.
     fn compile_query(&mut self, query: Node) -> Result<(), Error> {
         for i in 0..query.child_count() {
             let stage = self.child(query, i);
-            (self.registry.rule(stage.rule()).compile)(self, stage)?;
+            let rule = self.registry.rule(stage.rule());
+            let correlated = self.correlation.as_ref().filter(|c| c.depth == self.depth);
+            if let Some(correlation) = correlated {
+                correlation.used.set(false);
+                if rule.keyword != "where" && !correlation.lifted.is_empty() {
+                    return Err(Error::unsupported(Unsupported::Subquery, self.span(stage)));
+                }
+            }
+            (rule.compile)(self, stage)?;
+            let correlated = self.correlation.as_ref().filter(|c| c.depth == self.depth);
+            if correlated.is_some_and(|c| c.used.get()) && rule.keyword != "where" {
+                return Err(Error::unsupported(Unsupported::Subquery, self.span(stage)));
+            }
         }
+        Ok(())
+    }
+
+    /// Whether the query being compiled is directly within an `EXISTS`, so
+    /// may name the query it's in.
+    pub fn is_correlated(&self) -> bool {
+        self.correlation.as_ref().is_some_and(|c| c.depth == self.depth)
+    }
+
+    /// Whether the condition just compiled, directly within the query of an
+    /// `EXISTS`, names a column of the query it's in; clearing it for the
+    /// next.
+    pub fn takes_correlated(&mut self) -> bool {
+        let correlated = self.correlation.as_ref().filter(|c| c.depth == self.depth);
+        correlated.is_some_and(|c| c.used.replace(false))
+    }
+
+    /// Lifts `condition`, which names a column of the query an `EXISTS` is
+    /// in, out of the `EXISTS`'s query, for the join of the two to test.
+    pub fn lift(&mut self, condition: Expr) -> Result<(), Error> {
+        let Some(correlation) = &mut self.correlation else { failed!() };
+        Ok(correlation.lifted.push(condition)?)
+    }
+
+    /// Keeps the rows so far that a row of `query`, the query of an
+    /// `EXISTS`, pairs with by the conditions it lifted, or with `anti`,
+    /// those none does: a semi or anti join of the two, with the rows so
+    /// far's columns. Of the `EXISTS` at `node`.
+    pub fn exists(&mut self, query: Node, anti: bool, node: Node) -> Result<(), Error> {
+        // An `EXISTS` within another's query.
+        if self.correlation.is_some() {
+            return Err(Error::unsupported(Unsupported::Subquery, self.span(node)));
+        }
+        self.correlation = Some(Correlation {
+            scope: SmallVec::fixed_from(self.env, self.scope.iter().copied())?,
+            aliases: (self.aliases_start, self.aliases.len()),
+            depth: self.depth + 1,
+            used: Cell::new(false),
+            lifted: SmallVec::new(self.env, SMALL_VEC_MAX)?,
+        });
+        let compiled = self.compile_subquery(query);
+        let Some(correlation) = self.correlation.take() else { failed!() };
+        let subquery = compiled?;
+        let kind = if anti { JoinKind::Anti } else { JoinKind::Semi };
+        let probe = (self.rows(), self.scope.iter().map(|named| named.column));
+        let build = (subquery.rows, subquery.columns.iter().map(|named| named.column));
+        let joining = self.builder.join(kind, probe, build)?;
+        let lifted = &correlation.lifted;
+        let rows = self.builder.joined_all(joining, lifted).map_err(|e| self.at(e, node))?;
+        self.set_rows(rows);
         Ok(())
     }
 
@@ -388,6 +510,7 @@ pub fn compile<'e>(
         builder: Builder::unchecked(env)?,
         rows: None,
         scope: SmallVec::new(env, SMALL_VEC_MAX)?,
+        correlation: None,
         aliases: SpillVec::new(env, ALIASES_MAX),
         alias_columns: SmallVec::new(env, SMALL_VEC_MAX)?,
         aliases_start: 0,

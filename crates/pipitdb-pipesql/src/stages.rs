@@ -193,14 +193,65 @@ fn alias_of(compiler: &Compiler<'_, '_>, alias: Node, source: Node) -> Result<Op
     Ok((source.tag() == Tag::Name).then_some(source))
 }
 
-/// `WHERE c`: keeps the rows condition `c` is true for.
+/// `WHERE c`: keeps the rows condition `c` is true for. Of the conditions
+/// `c` combines with `AND`, each `EXISTS (q)` or `NOT EXISTS (q)` keeps the
+/// rows a row of query `q` pairs with, or none does, as a semi or anti join;
+/// and within such a `q`, one that names the query it's in is lifted out,
+/// for that join to test. Without either, `c` is one filter.
 fn compile_where(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
     let node = compiler.child(stage, 0);
+    if compiler.is_correlated() || has_exists(compiler, node) {
+        return where_terms(compiler, node);
+    }
     let condition = compile_expr(compiler, node)?;
     let rows = compiler.rows();
     let rows = compiler.builder.filter(rows, condition).map_err(|e| compiler.at(e, node))?;
     compiler.set_rows(rows);
     Ok(())
+}
+
+/// As `compile_where`, of the conditions `node` combines with `AND`, each
+/// in turn: an `EXISTS` a join, a condition lifted, or else a filter.
+fn where_terms(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
+    if node.tag() == Tag::Binary && node.operator() == Operator::And {
+        where_terms(compiler, compiler.child(node, 0))?;
+        return where_terms(compiler, compiler.child(node, 1));
+    }
+    if let Some((query, anti)) = exists_of(compiler, node) {
+        return compiler.exists(query, anti, node);
+    }
+    let condition = compile_expr(compiler, node)?;
+    if compiler.takes_correlated() {
+        return compiler.lift(condition);
+    }
+    let rows = compiler.rows();
+    let rows = compiler.builder.filter(rows, condition).map_err(|e| compiler.at(e, node))?;
+    compiler.set_rows(rows);
+    Ok(())
+}
+
+/// Whether `node`, or a condition it combines with `AND`, is an `EXISTS`
+/// or `NOT EXISTS`.
+fn has_exists(compiler: &Compiler<'_, '_>, node: Node) -> bool {
+    if node.tag() == Tag::Binary && node.operator() == Operator::And {
+        return has_exists(compiler, compiler.child(node, 0))
+            || has_exists(compiler, compiler.child(node, 1));
+    }
+    exists_of(compiler, node).is_some()
+}
+
+/// The query of `node`, if it's `EXISTS (query)`, or `NOT EXISTS (query)`,
+/// which `anti` says.
+fn exists_of(compiler: &Compiler<'_, '_>, node: Node) -> Option<(Node, bool)> {
+    let (node, anti) = match node.tag() {
+        Tag::Unary if node.operator() == Operator::Not => (compiler.child(node, 0), true),
+        _ => (node, false),
+    };
+    let is_exists = node.tag() == Tag::Call
+        && node.child_count() == 2
+        && compiler.child(node, 1).tag() == Tag::Query
+        && same_word(compiler.bytes(compiler.child(node, 0).span()), b"exists");
+    is_exists.then(|| (compiler.child(node, 1), anti))
 }
 
 /// `[INNER] JOIN t ON c`: each pair of a row so far and a row of table `t`
