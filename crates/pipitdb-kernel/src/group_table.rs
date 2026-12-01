@@ -6,7 +6,7 @@
 
 use crate::aggregate_function::{gathered, is_valid};
 use crate::allocator::AllocError;
-use crate::buffer::Buffer;
+use crate::buffer::{Buffer, Unwritten};
 use crate::column::{ColumnView, DataType, Form};
 use crate::containers::{Array, BitSlice, Blocks, SmallVec, address};
 use crate::context::Context;
@@ -215,23 +215,24 @@ impl GroupTable {
         self.grow(context.env(), self.len() + count)?;
         // Rows often come in runs of one key, as a session's do: then only
         // each run's first row is found, and the rest take its group.
-        let mut starts = context.indices_buffer(count * 4)?;
-        let runs = run_starts(keys, nulls, at_mut!(starts.as_mut_slice::<u32>(), ..count));
+        let mut starts = context.indices::<u32>(count)?;
+        starts.fill(0);
+        let runs = run_starts(keys, nulls, starts.written_mut());
         if runs * 4 > count * 3 {
             return self.find_rows(context, keys, nulls, groups);
         }
-        let starts = at!(starts.as_slice::<u32>(), ..runs);
+        let starts = at!(starts.written(), ..runs);
         let mut firsts = [const { None }; KEYS_MAX];
         for (first, keys) in firsts.iter_mut().zip(keys) {
-            let mut words = context.values_buffer(runs * 8)?;
-            gather(words.as_mut_slice(), keys, starts);
-            *first = Some(words);
+            let mut words = context.values::<i64>(runs)?;
+            words.extend_gathered(keys, starts);
+            *first = Some(words.finish());
         }
         let mut first_nulls = None;
         if let Some(nulls) = nulls {
-            let mut words = context.values_buffer(runs * 8)?;
-            gather(words.as_mut_slice(), as_signed(nulls), starts);
-            first_nulls = Some(words);
+            let mut words = context.values::<i64>(runs)?;
+            words.extend_gathered(as_signed(nulls), starts);
+            first_nulls = Some(words.finish());
         }
         let mut first_keys: [&[i64]; KEYS_MAX] = [&[]; KEYS_MAX];
         for (keys, first) in first_keys.iter_mut().zip(&firsts) {
@@ -259,9 +260,9 @@ impl GroupTable {
         groups: &mut [u32],
     ) -> Result<(), Error> {
         let count = groups.len();
-        let mut hashes = context.values_buffer(count * 8)?;
-        let hashes = at_mut!(hashes.as_mut_slice(), ..count);
-        hash_rows(hashes, keys, nulls);
+        let mut hashes = context.values::<u64>(count)?;
+        hash_rows(&mut hashes, keys, nulls);
+        let hashes = hashes.written_mut();
         match (keys, nulls) {
             (&[a], None) => self.find_values(hashes, [a], groups),
             (&[a, b], None) => self.find_values(hashes, [a, b], groups),
@@ -463,34 +464,33 @@ impl GroupTable {
     ) -> Result<ColumnView, Error> {
         let rows = range.len();
         let mut values = if rows > BATCH_ROWS_MAX as usize {
-            context.bytes_buffer(rows * 8)?
+            context.bytes::<i64>(rows)?
         } else {
-            context.values_buffer(rows * 8)?
+            context.values::<i64>(rows)?
         };
-        let out = values.as_mut_slice::<i64>().iter_mut();
         let mut nulls = false;
-        for (out, group) in out.zip(range.clone()) {
+        values.extend(range.clone().map(|group| {
             let record = self.records.record(group);
-            *out = *at!(record, self.first + k);
             nulls |= self.first == 1 && *at!(record, 0) >> k & 1 != 0;
-        }
+            *at!(record, self.first + k)
+        }));
+        let values = values.finish();
         if self.string_keys >> k & 1 != 0 {
-            return write_strings(context, at!(values.as_slice::<i64>(), ..rows));
+            return write_strings(context, values.as_slice::<i64>());
         }
         let data_type =
             if self.float_keys >> k & 1 != 0 { DataType::Float64 } else { DataType::Int64 };
         if !nulls {
             return Ok(ColumnView::new(context, data_type, values, None)?);
         }
-        let mut validity = context.small_buffer(BitSlice::<u8>::words_for(rows))?;
-        let starts = range.clone().step_by(8);
-        for (bits, start) in validity.as_mut_slice::<u8>().iter_mut().zip(starts) {
+        let mut validity = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
+        validity.extend(range.clone().step_by(8).map(|start| {
             let groups = (start..range.end.min(start + 8)).enumerate();
-            *bits = groups.fold(0, |bits, (i, group)| {
+            groups.fold(0, |bits, (i, group)| {
                 bits | u8::from(*at!(self.records.record(group), 0) >> k & 1 == 0) << i
-            });
-        }
-        Ok(ColumnView::new(context, data_type, values, Some(validity))?)
+            })
+        }));
+        Ok(ColumnView::new(context, data_type, values, Some(validity.finish()))?)
     }
 }
 
@@ -510,11 +510,10 @@ pub(crate) fn load_string_words(
     check!(column.data_type() == DataType::String);
     let values = column.values();
     let strings = values.strings();
-    let mut words = context.values_buffer(count * 8)?;
+    let mut words = context.values::<u64>(count)?;
     let env = context.env();
     let pool = context.string_pool()?;
     let row_of = |i: usize| if select.is_empty() { i } else { usize::from(*at!(select, i)) };
-    let out = words.as_mut_slice::<u64>();
     match column.form() {
         Form::Flat => {
             let validity = column.validity();
@@ -522,9 +521,8 @@ pub(crate) fn load_string_words(
                 let row = row_of(i);
                 validity.is_none_or(|validity| is_valid(validity, row)).then(|| strings.get(row))
             };
-            pool.intern_strings(env, count, string, |i, id, number| {
-                *at_mut!(out, i) = word(id, number);
-            })?;
+            // Each row's, in order.
+            pool.intern_strings(env, count, string, |_, id, number| words.push(word(id, number)))?;
         }
         Form::Dictionary(indices) => {
             if !interned.as_ref().is_some_and(|interned| interned.dictionary.shares_values(column))
@@ -533,7 +531,7 @@ pub(crate) fn load_string_words(
                 *interned = Some(Interned { dictionary: column.clone(), words });
             }
             let Some(Interned { words: entries, .. }) = interned else { failed!() };
-            for (i, out) in at_mut!(out, ..count).iter_mut().enumerate() {
+            for i in 0..count {
                 let entry = *at!(indices, row_of(i));
                 let known = at_mut!(entries, entry as usize);
                 if *known == 0 {
@@ -545,7 +543,7 @@ pub(crate) fn load_string_words(
                         word(id, number)
                     };
                 }
-                *out = *known;
+                words.push(*known);
             }
         }
         Form::Constant => {
@@ -555,11 +553,11 @@ pub(crate) fn load_string_words(
                 let (id, number) = pool.intern_numbered(env, strings.get(0))?;
                 word(id, number)
             };
-            at_mut!(out, ..count).fill(known);
+            words.fill(known);
         }
         Form::Sequence(_) => failed!(),
     }
-    Ok(words)
+    Ok(words.finish())
 }
 
 /// A string's word: its number in the run's pool above its id, so the word
@@ -581,41 +579,40 @@ pub(crate) fn write_strings(context: &mut Context, ids: &[i64]) -> Result<Column
     if (0..rows).any(|row| id(row).is_null()) {
         let size = BitSlice::<u8>::words_for(rows);
         let mut bits =
-            if large { context.bytes_buffer(size)? } else { context.small_buffer(size)? };
-        for (start, bits) in bits.as_mut_slice::<u8>().iter_mut().enumerate() {
+            if large { context.bytes::<u8>(size)? } else { context.small::<u8>(size)? };
+        bits.extend((0..size).map(|start| {
             let row = start * 8;
             let valid = |i: usize| u8::from(row + i < rows && !id(row + i).is_null()) << i;
-            *bits = (0..8).fold(0, |bits, i| bits | valid(i));
-        }
-        validity = Some(bits);
+            (0..8).fold(0, |bits, i| bits | valid(i))
+        }));
+        validity = Some(bits.finish());
     }
     let mut words =
-        if large { context.bytes_buffer(rows * 8)? } else { context.values_buffer(rows * 8)? };
-    let words_out = words.as_mut_slice::<u64>();
+        if large { context.bytes::<u64>(rows)? } else { context.values::<u64>(rows)? };
     // An empty string first, which every null and empty string is.
     let pool = context.string_pool()?;
     let mut bytes = 4_u32;
-    for (row, word) in words_out.iter_mut().enumerate() {
+    for row in 0..rows {
         let len = pool.get(id(row)).map_or(0, <[u8]>::len);
         let len = u32::try_from(len).map_err(|_| Error::OutOfMemory)?;
-        *word = if len == 0 { 0 } else { u64::from(bytes) };
+        words.push(if len == 0 { 0 } else { u64::from(bytes) });
         let taken = if len == 0 { 0 } else { 4 + len };
         bytes = bytes.checked_add(taken).ok_or(Error::OutOfMemory)?;
     }
-    let mut stored = context.bytes_buffer(bytes as usize)?;
+    let mut stored = context.bytes::<u8>(bytes as usize)?;
     let pool = context.string_pool()?;
-    let out = stored.as_mut_slice::<u8>();
-    at_mut!(out, ..4).fill(0);
-    for (row, &word) in words_out.iter().enumerate() {
+    stored.extend_from_slice(&[0; 4]);
+    // In order, each where its word says, as the words were made in order.
+    for row in 0..rows {
         let string = pool.get(id(row)).unwrap_or_default();
         if string.is_empty() {
             continue;
         }
         #[expect(clippy::cast_possible_truncation, reason = "checked above")]
-        let (at, len) = (word as usize, string.len() as u32);
-        at_mut!(out, at..at + 4).copy_from_slice(&len.to_le_bytes());
-        at_mut!(out, at + 4..at + 4 + string.len()).copy_from_slice(string);
+        stored.extend_from_slice(&(string.len() as u32).to_le_bytes());
+        stored.extend_from_slice(string);
     }
+    let (words, stored) = (words.finish(), stored.finish());
     // SAFETY: each word was written where its string is, just above.
     Ok(unsafe { ColumnView::strings_unchecked(context, words, stored, validity)? })
 }
@@ -630,13 +627,13 @@ fn canonical_words(
     copy: &mut Option<Buffer>,
 ) -> Result<(), Error> {
     if copy.is_none() {
-        let mut words = context.values_buffer(count * 8)?;
+        let mut words = context.values::<i64>(count)?;
         let values = column.values().words();
-        for (i, out) in words.as_mut_slice::<i64>().iter_mut().enumerate().take(count) {
+        words.extend((0..count).map(|i| {
             let row = if select.is_empty() { i } else { usize::from(*at!(select, i)) };
-            *out = *at!(values, row);
-        }
-        *copy = Some(words);
+            *at!(values, row)
+        }));
+        *copy = Some(words.finish());
     }
     let Some(copy) = copy else { failed!() };
     for word in at_mut!(copy.as_mut_slice::<i64>(), ..count) {
@@ -666,18 +663,19 @@ fn load_key_words(
         return Ok(());
     };
     if nulls.is_none() {
-        let mut words = context.values_buffer(count * 8)?;
-        words.as_mut_slice::<u64>().fill(0);
-        *nulls = Some(words);
+        let mut words = context.values::<u64>(count)?;
+        words.fill(0);
+        *nulls = Some(words.finish());
     }
     let Some(nulls) = nulls else { failed!() };
-    let out = copy.insert(context.values_buffer(count * 8)?).as_mut_slice::<i64>();
-    for (i, (out, null)) in out.iter_mut().zip(nulls.as_mut_slice::<u64>()).enumerate() {
+    let mut out = context.values::<i64>(count)?;
+    for (i, null) in nulls.as_mut_slice::<u64>().iter_mut().enumerate().take(count) {
         let row = if select.is_empty() { i } else { usize::from(*at!(select, i)) };
         let valid = is_valid(validity, row);
-        *out = if valid { *at!(values, row) } else { 0 };
+        out.push(if valid { *at!(values, row) } else { 0 });
         *null |= u64::from(!valid) << k;
     }
+    *copy = Some(out.finish());
     Ok(())
 }
 
@@ -756,8 +754,8 @@ fn run_starts(keys: &[&[i64]], nulls: Option<&[u64]>, starts: &mut [u32]) -> usi
     check!(count > 0);
     check!(keys.iter().all(|keys| keys.len() >= count));
     check!(nulls.is_none_or(|nulls| nulls.len() >= count));
-    // First whether each row differs from the one before, in `starts`.
-    starts.fill(0);
+    // First whether each row differs from the one before, in `starts`, which
+    // come zeroed.
     let mut differ = |words: &[i64]| {
         let pairs = at!(words, ..count - 1).iter().zip(at!(words, 1..count));
         for (start, (before, word)) in at_mut!(starts, 1..).iter_mut().zip(pairs) {
@@ -789,24 +787,26 @@ fn as_signed(words: &[u64]) -> &[i64] {
     unsafe { core::slice::from_raw_parts(words.as_ptr().cast(), words.len()) }
 }
 
-/// Writes the words of `words` at `rows` to `out`.
-fn gather(out: &mut [i64], words: &[i64], rows: &[u32]) {
-    for (out, &row) in out.iter_mut().zip(rows) {
-        *out = *at!(words, row as usize);
-    }
-}
-
 /// The hash of each row of `keys`, whose null words are `nulls` unless none
 /// are null, to `hashes`, as Perfetto's `GroupTable::Hash`: a key at a time,
 /// so each pass is a tight loop.
-fn hash_rows(hashes: &mut [u64], keys: &[&[i64]], nulls: Option<&[u64]>) {
+fn hash_rows(hashes: &mut Unwritten<u64>, keys: &[&[i64]], nulls: Option<&[u64]>) {
     fn words(keys: &[i64]) -> impl Iterator<Item = u64> + '_ {
         keys.iter().map(|&key| key.cast_unsigned())
     }
-    check!(keys.iter().all(|keys| keys.len() >= hashes.len()));
-    check!(nulls.is_none_or(|nulls| nulls.len() >= hashes.len()));
-    hashes.fill(SEED);
-    for keys in keys {
+    let count = hashes.capacity();
+    check!(keys.iter().all(|keys| keys.len() >= count));
+    check!(nulls.is_none_or(|nulls| nulls.len() >= count));
+    // The first key's are written, the rest combined with them.
+    let rest = if let Some((first, rest)) = keys.split_first() {
+        hashes.extend(words(at!(first, ..count)).map(|key| combine(SEED, key)));
+        rest
+    } else {
+        hashes.fill(SEED);
+        &[]
+    };
+    let hashes = hashes.written_mut();
+    for keys in rest {
         for (hash, key) in hashes.iter_mut().zip(words(keys)) {
             *hash = combine(*hash, key);
         }
