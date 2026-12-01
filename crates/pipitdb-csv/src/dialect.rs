@@ -240,22 +240,32 @@ impl Machine {
     /// The value of `field`, in `bytes`, with escapes removed, written to
     /// `out`, which has room for `field`'s bytes.
     pub fn unescape(&self, bytes: &[u8], field: Field, out: &mut [u8]) -> usize {
-        let value = at!(bytes, field.start as usize..field.end as usize);
         let mut n = 0;
+        for b in self.unescaped(bytes, field) {
+            *at_mut!(out, n) = b;
+            n += 1;
+        }
+        n
+    }
+
+    /// The bytes of `field` of `bytes`, with escapes removed, as `unescape`
+    /// writes them.
+    pub fn unescaped<'a>(&self, bytes: &'a [u8], field: Field) -> impl Iterator<Item = u8> + 'a {
+        let value = at!(bytes, field.start as usize..field.end as usize);
+        let (doubled, quote, escape) = (self.doubled, self.quote, self.escape);
         let mut i = 0;
-        while let Some(&b) = value.get(i) {
-            let skip = (self.doubled && Some(b) == self.quote) || Some(b) == self.escape;
+        core::iter::from_fn(move || {
+            let &b = value.get(i)?;
+            let skip = (doubled && Some(b) == quote) || Some(b) == escape;
             let b = if skip {
                 i += 1;
                 value.get(i).copied().unwrap_or(b)
             } else {
                 b
             };
-            *at_mut!(out, n) = b;
-            n += 1;
             i += 1;
-        }
-        n
+            Some(b)
+        })
     }
 }
 

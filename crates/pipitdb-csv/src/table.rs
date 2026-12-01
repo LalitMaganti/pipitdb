@@ -4,13 +4,11 @@
 //! values of only the columns asked for, a column at a time. Every row's
 //! fields are found, but no other column's values are read.
 
-#![allow(unsafe_code)]
-
 use core::cell::Cell;
 
 use pipit_kernel::buffer::Buffer;
 use pipit_kernel::bytes::ByteSource;
-use pipit_kernel::column::{ColumnView, DataType, Forms};
+use pipit_kernel::column::{ColumnView, DataType, Forms, StringsBuilder};
 use pipit_kernel::containers::{BitSlice, SmallVec};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::Env;
@@ -459,70 +457,51 @@ impl CsvTable<'_> {
             total += 4 + field(state, slot, column, r).map_or(0, |f| text(bytes, f).len().max(10));
         }
         let env = context.env();
-        let mut words = context.values_buffer(count * 8)?;
-        let mut strings = context.bytes_buffer(total)?;
-        let out = strings.as_mut_slice::<u8>();
-        at_mut!(out, ..4).fill(0);
-        let mut at = 4;
+        let mut strings = StringsBuilder::new(context, count, total)?;
         let mut nulls = false;
-        for (r, word) in words.as_mut_slice::<u64>().iter_mut().enumerate() {
-            *word = 0;
+        for r in 0..count {
             let f = field(state, slot, column, r).unwrap_or_default();
             let v = text(bytes, f);
-            let body = at + 4;
-            let len = match kind {
-                _ if v.is_empty() || self.nullstr.contains(&v) => None,
+            let value = match kind {
+                _ if v.is_empty() || self.nullstr.contains(&v) => false,
                 Kind::Date(order) => match types::date(v.trim_ascii(), order) {
                     Some(date) => {
-                        at_mut!(out, body..body + 10).copy_from_slice(&types::iso_date(date));
-                        Some(10)
+                        strings.push(&types::iso_date(date));
+                        true
                     }
-                    None if types::is_null(v, self.nullstr) => None,
+                    None if types::is_null(v, self.nullstr) => false,
                     None => {
                         let why = (Some(column), RowErrorKind::NotOfType, v);
                         self.reject(env, state.place(r), r, why, rejected)?;
-                        None
+                        false
                     }
                 },
+                // Unescaping removes only ASCII bytes, so leaves UTF-8 as it
+                // was: the field is checked as read.
+                _ if core::str::from_utf8(v).is_err() => {
+                    let why = (Some(column), RowErrorKind::NotUtf8, v);
+                    self.reject(env, state.place(r), r, why, rejected)?;
+                    false
+                }
                 _ => {
-                    let n = copy_text(rows, f, at_mut!(out, body..));
-                    if n.is_none() {
-                        let why = (Some(column), RowErrorKind::NotUtf8, v);
-                        self.reject(env, state.place(r), r, why, rejected)?;
+                    match rows {
+                        Some(rows) if f.flags & ESCAPED != 0 => {
+                            strings.push_iter(rows.machine().unescaped(bytes, f));
+                        }
+                        _ => strings.push(v),
                     }
-                    n
+                    true
                 }
             };
-            let Some(len) = len else {
+            if !value {
+                strings.push_empty();
                 nulls = true;
                 BitSlice::of_mut(validity.as_mut_slice::<u8>()).clear(r);
-                continue;
-            };
-            #[expect(clippy::cast_possible_truncation, reason = "a field is below 4 GiB")]
-            at_mut!(out, at..body).copy_from_slice(&(len as u32).to_le_bytes());
-            *word = at as u64;
-            at = body + len;
+            }
         }
         let validity = nulls.then_some(validity);
-        // SAFETY: each word is where a length and that many bytes of UTF-8
-        // were written, within `strings`; a null's is the empty string at 0.
-        Ok(unsafe { ColumnView::strings_unchecked(context, words, strings, validity)? })
+        Ok(strings.finish(context, validity)?)
     }
-}
-
-/// Writes field `f` of `rows`, with escapes removed, to `out` as UTF-8,
-/// and returns how many bytes that is, or `None` if it isn't UTF-8.
-fn copy_text(rows: Option<&Rows<'_>>, f: Field, out: &mut [u8]) -> Option<usize> {
-    let bytes = rows.map_or(&[][..], Rows::bytes);
-    let n = match rows {
-        Some(rows) if f.flags & ESCAPED != 0 => rows.machine().unescape(bytes, f, out),
-        _ => {
-            let v = text(bytes, f);
-            at_mut!(out, ..v.len()).copy_from_slice(v);
-            v.len()
-        }
-    };
-    core::str::from_utf8(at!(out, ..n)).is_ok().then_some(n)
 }
 
 /// The 64-bit word `v`, a number or boolean of `kind`, is read as, with
