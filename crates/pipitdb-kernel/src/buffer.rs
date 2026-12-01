@@ -233,6 +233,9 @@ pub struct Unwritten<T: Primitive> {
     bytes: Buffer,
     /// How many values are written.
     written: usize,
+    /// How many values there's room for, kept here so writing one reads
+    /// nothing from the bytes' header.
+    capacity: usize,
     /// The type of its values.
     values: PhantomData<T>,
 }
@@ -243,12 +246,12 @@ impl<T: Primitive> Unwritten<T> {
         let size_bytes = len.checked_mul(size_of::<T>()).ok_or(AllocError)?;
         // SAFETY: only values written are read, through `written`.
         let bytes = unsafe { Buffer::allocate_with((env, kind), size_bytes, false) }?;
-        Ok(Unwritten { bytes, written: 0, values: PhantomData })
+        Ok(Unwritten { bytes, written: 0, capacity: len, values: PhantomData })
     }
 
     /// How many values it has room for.
     pub fn capacity(&self) -> usize {
-        self.bytes.len::<T>()
+        self.capacity
     }
 
     /// The values written.
