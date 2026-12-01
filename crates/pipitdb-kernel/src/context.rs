@@ -9,6 +9,7 @@ use crate::condition::Bound;
 use crate::containers::SmallVec;
 use crate::env::{Env, MemoryKind};
 use crate::erase::{RunSinks, Sinks};
+use crate::error::Error;
 use crate::function::DynFunction;
 use crate::selection::Selection;
 use crate::slab_allocator::SMALL_BYTES;
@@ -191,6 +192,16 @@ impl<'a> Context<'a> {
         };
         while bounds.len() <= slot as usize {
             bounds.push(None)?;
+        }
+        Ok(())
+    }
+
+    /// Builds the sink that publishes a `Bound` in `slot`, if one does and
+    /// it isn't published yet, so rows can be tested against it from the
+    /// first.
+    pub(crate) fn await_bound(&mut self, slot: u32) -> Result<(), Error> {
+        if self.bound(slot).is_none() {
+            crate::erase::build_publisher(self, slot)?;
         }
         Ok(())
     }

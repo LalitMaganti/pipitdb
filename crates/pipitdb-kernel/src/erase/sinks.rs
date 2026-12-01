@@ -25,6 +25,9 @@ use crate::step::{DynSink, Sink};
 /// pipelines read by id, with `with_built`.
 pub struct Sinks<'a> {
     pipelines: SmallVec<SinkPipeline<'a>>,
+    /// Each slot a sink's state publishes a `Bound` in once built, and the
+    /// sink's index.
+    publishers: SmallVec<(u32, u32)>,
     /// A number no other list has, which its ids carry, so an id is only
     /// read in a run of its own list's plan.
     list: u32,
@@ -43,7 +46,13 @@ static LISTS: AtomicU32 = AtomicU32::new(1);
 impl<'a> Sinks<'a> {
     pub fn new(env: &Env) -> Result<Sinks<'a>, AllocError> {
         let pipelines = SmallVec::new(env, PLAN_NODES_MAX)?;
-        Ok(Sinks { pipelines, list: LISTS.fetch_add(1, Ordering::Relaxed) })
+        let publishers = SmallVec::new(env, PLAN_NODES_MAX)?;
+        Ok(Sinks { pipelines, publishers, list: LISTS.fetch_add(1, Ordering::Relaxed) })
+    }
+
+    /// Notes that sink `id`, once built, has published a `Bound` in `slot`.
+    pub(crate) fn publishes<T>(&mut self, slot: u32, id: SinkId<T>) -> Result<(), AllocError> {
+        self.publishers.push((slot, id.index))
     }
 
     /// Ends `pipeline` in `sink`, and returns its id.
@@ -155,6 +164,17 @@ pub(crate) fn serve(
 /// Sink `index` of list `list`, which must be the run's, and its state,
 /// lent until `Lent::give_back`: built if it isn't yet.
 #[inline(never)]
+/// Builds the sink that publishes a `Bound` in `slot`, if one does.
+pub(crate) fn build_publisher(context: &mut Context, slot: u32) -> Result<(), Error> {
+    let Some(run) = context.run_sinks() else { return Ok(()) };
+    let (sinks, list) = (run.sinks, run.sinks.list);
+    let publisher = sinks.publishers.iter().find(|&&(s, _)| s == slot);
+    if let Some(&(_, index)) = publisher {
+        take(context, index, list)?.1.give_back();
+    }
+    Ok(())
+}
+
 fn take<'r>(
     context: &mut Context<'r>,
     index: u32,

@@ -224,6 +224,12 @@ impl<'p, 'c> Lowering<'p, 'c> {
     /// Ends `pipeline`, from `lower_side`, in `sink`. Returns the sink's id,
     /// which the step that reads what it builds gets it by, with
     /// `with_built`.
+    /// Notes that sink `id`, once built, has published a `Bound` in `slot`,
+    /// so a step waiting on it builds it first.
+    pub(crate) fn publishes<T>(&mut self, slot: u32, id: SinkId<T>) -> Result<(), AllocError> {
+        self.sinks.publishes(slot, id)
+    }
+
     pub fn add_sink<T: Sink + 'c>(
         &mut self,
         pipeline: Pipeline<'c>,

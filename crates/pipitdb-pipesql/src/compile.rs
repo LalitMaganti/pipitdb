@@ -686,12 +686,13 @@ mod tests {
         let joined = "FROM t |> JOIN ids ON t.a = ids.v |> EXTEND t.b * 2 AS d \
                       |> ORDER BY t.b DESC |> LIMIT 1 |> SELECT d";
         assert_eq!(kept(joined), [40.0]);
-        // The bound on `b` reaches `t`'s scan, past the projection and the join.
-        assert!(explained(joined).contains("Scan | Filter"), "{}", explained(joined));
+        // A join's probe side is bounded by its build side's keys.
+        let counted = "FROM ids |> JOIN t ON ids.v = t.a |> AGGREGATE count(*) AS n |> SELECT n";
+        assert_eq!(kept(counted), [2.0]);
         // A double key is bounded too.
         let doubles = "FROM t |> ORDER BY f DESC |> LIMIT 1 |> SELECT f";
         assert_eq!(kept(doubles), [2.5]);
-        assert_eq!(explained(doubles), "Scan | Filter | TopK / Served");
+        assert_eq!(explained(doubles), "Scan | TopK / Served");
     }
 
     #[test]
@@ -700,8 +701,9 @@ mod tests {
         let prepared = prepare(&session, &catalog, b"FROM t |> ORDER BY a |> LIMIT 1");
         let mut explained = std::string::String::new();
         prepared.explain(&mut explained).unwrap();
-        // The filter drops rows past the bound the `TopK` publishes.
-        assert_eq!(explained, "Scan | Filter | TopK / Served");
+        // A table in memory reads no column lazily, so dropping rows past the
+        // `TopK`'s bound early saves nothing: no filter is added.
+        assert_eq!(explained, "Scan | TopK / Served");
     }
 
     #[test]

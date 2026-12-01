@@ -21,7 +21,7 @@ pub use plan::OpTable;
 pub(crate) use run::{RunCalls, RunStates};
 #[cfg(any(test, feature = "explain"))]
 pub(crate) use sinks::SinkPipeline;
-pub(crate) use sinks::{BreakerId, RunSinks, SharedState, serve, with_built};
+pub(crate) use sinks::{BreakerId, RunSinks, SharedState, build_publisher, serve, with_built};
 pub use sinks::{SinkId, Sinks};
 
 use core::alloc::Layout;
