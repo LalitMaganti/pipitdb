@@ -28,6 +28,9 @@ jobs:
       # Only tests and benchmarks may use pipitdb-testing's `Env`: code that
       # runs queries is given its own.
       - run: test "$(cargo tree -q -e normal,build -i pipitdb-testing --workspace --depth 1 --prefix none | sort -u | grep -v '^pipitdb-testing ' | cut -d' ' -f1)" = pipitdb-bench
+      # Unsafe stays in the files listed, mostly the kernel's memory core:
+      # one more needs adding to the list, so it's a choice, not a slip.
+      - run: git grep -l 'allow(unsafe_code)' -- crates | diff - .github/unsafe-files
       # Warnings are denied here rather than by RUSTFLAGS, which would replace
       # .cargo/config.toml's.
       - run: cargo clippy --all-targets -- -D warnings
