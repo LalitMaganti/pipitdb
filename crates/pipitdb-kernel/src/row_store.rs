@@ -545,21 +545,17 @@ impl Copies {
         Ok(())
     }
 
-    /// Where column `k` holds output row `at`, whose batch's buffer is taken.
-    fn slot(&self, k: usize, at: usize) -> *mut i64 {
-        check!(at < self.rows);
-        let Some(buffer) = at!(self.buffers, k * self.batches + at / BATCH_ROWS_MAX as usize)
-        else {
-            failed!()
-        };
-        // SAFETY: a batch's buffer holds a word for each row from its first
-        // to the last, or a batch's.
-        unsafe { buffer.as_non_null().cast::<i64>().as_ptr().add(at % BATCH_ROWS_MAX as usize) }
+    /// The buffer column `k` holds output row `at` in, taken, and the row's
+    /// place in it.
+    fn buffer(&mut self, k: usize, at: usize) -> (&mut Buffer, usize) {
+        let batch = k * self.batches + at / BATCH_ROWS_MAX as usize;
+        let Some(buffer) = at_mut!(self.buffers, batch) else { failed!() };
+        (buffer, at % BATCH_ROWS_MAX as usize)
     }
 
-    fn write(&self, k: usize, at: usize, value: i64) {
-        // SAFETY: as in `slot`, and the buffer isn't shared yet.
-        unsafe { self.slot(k, at).write(value) };
+    fn write(&mut self, k: usize, at: usize, value: i64) {
+        let (buffer, at) = self.buffer(k, at);
+        *at_mut!(buffer.as_mut_slice::<i64>(), at) = value;
     }
 
     /// Takes column `k`'s buffers, and writes each output row `at` of it as
@@ -584,14 +580,20 @@ impl Copies {
     /// in cache: each slot's word in `words` says where in its region the
     /// value that arrived in it goes.
     /// Columns with a bit in `in_order` are left as they are.
-    fn put_in_order(&self, env: &Env, words: &[u64], in_order: u64) -> Result<(), Error> {
+    fn put_in_order(&mut self, env: &Env, words: &[u64], in_order: u64) -> Result<(), Error> {
         let mut values = Array::<i64>::zeroed(env, 1 << REGION_BITS)?;
         for first in (0..self.rows).step_by(1 << REGION_BITS) {
             let end = self.rows.min(first + (1 << REGION_BITS));
             for k in (0..self.buffers.len() / self.batches).filter(|k| in_order >> k & 1 == 0) {
                 let values = at_mut!(values, ..end - first);
-                for (value, at) in values.iter_mut().zip(first..) {
-                    *value = self.read(k, at);
+                // A region starts a batch, so is whole batches, but maybe the
+                // last.
+                for (chunk, at) in values
+                    .chunks_mut(BATCH_ROWS_MAX as usize)
+                    .zip((first..).step_by(BATCH_ROWS_MAX as usize))
+                {
+                    let (buffer, _) = self.buffer(k, at);
+                    chunk.copy_from_slice(at!(buffer.as_slice::<i64>(), ..chunk.len()));
                 }
                 for (&value, &word) in values.iter().zip(at!(words, first..end)) {
                     self.write(k, first + (word >> OFFSET_SHIFT) as usize, value);
@@ -615,12 +617,6 @@ impl Copies {
             }
         }
         Ok(views)
-    }
-
-    /// Output row `at` of column `k`, once written.
-    fn read(&self, k: usize, at: usize) -> i64 {
-        // SAFETY: as in `slot`.
-        unsafe { *self.slot(k, at) }
     }
 }
 
