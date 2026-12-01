@@ -48,6 +48,7 @@ pub mod query;
 mod radix_sort;
 pub mod row_batch;
 mod row_blocks;
+mod row_indices;
 mod row_layout;
 mod row_layout_sort;
 mod row_store;
