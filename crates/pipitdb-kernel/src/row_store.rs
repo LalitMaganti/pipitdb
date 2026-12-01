@@ -87,6 +87,9 @@ pub(crate) struct RowStore {
     /// The columns `scatter` copied, in output order: by column copied, a
     /// view of each batch's worth.
     copies: SmallVec<ColumnView>,
+    /// By row of a batch gathered, its place: made zeroed on the first
+    /// gather, and only read where a gather wrote it, so not zeroed again.
+    found: Option<Array<u32>>,
 }
 
 impl RowStore {
@@ -104,6 +107,7 @@ impl RowStore {
             placeholders: SmallVec::new(env, SMALL_VEC_MAX)?,
             scattered: 0,
             copies: SmallVec::new(env, 1 << 24)?,
+            found: None,
         })
     }
 
@@ -282,13 +286,11 @@ impl RowStore {
         check!(kept.last().is_none_or(|&r| u32::from(r) < count));
         // Found once for every column, by row: a row held whole is its own
         // place.
-        let mut found = [0_u32; BATCH_ROWS_MAX as usize];
         let places = if self.places.is_empty() {
             rows
         } else {
-            for &r in kept {
-                *at_mut!(found, usize::from(r)) = self.place(*at!(rows, usize::from(r)));
-            }
+            self.find_places(context, rows, kept)?;
+            let Some(found) = &self.found else { failed!() };
             at!(found, ..count as usize)
         };
         // A run's first, or any held, as rows not kept may be of none.
@@ -445,6 +447,23 @@ impl RowStore {
         copies.put_in_order(env, words, in_order)?;
         self.copies = copies.views(context, columns(moved).map(|c| *at!(types, c)))?;
         self.scattered = moved;
+        Ok(())
+    }
+
+    /// Writes to `found` where each of `rows` that `kept` keeps is, by its
+    /// place in `rows`.
+    fn find_places(&mut self, context: &Context, rows: &[u32], kept: &[u16]) -> Result<(), Error> {
+        if self.found.is_none() {
+            self.found = Some(Array::zeroed(context.env(), BATCH_ROWS_MAX as usize)?);
+        }
+        let (Some(found), dense, held) = (&mut self.found, self.dense, &self.places) else {
+            failed!()
+        };
+        for &r in kept {
+            let row = *at!(rows, usize::from(r));
+            let place = if row < dense { row } else { *at!(held, (row - dense) as usize) };
+            *at_mut!(found, usize::from(r)) = place;
+        }
         Ok(())
     }
 
@@ -715,12 +734,18 @@ fn gather(
         validity = nulls.then_some(buffer);
     }
     let words = at_mut!(values.as_mut_slice::<i64>(), ..rows);
-    // A row not kept takes the first kept row's string, which is one.
+    // Strings of one batch held keep its bytes; others are copied to new.
+    let shared = one && at!(held, 0).bytes().is_some() && !kept.is_empty();
+    // A row not kept takes a string that's one: the first kept row's if the
+    // bytes are kept, or the empty string, first in new bytes.
     if kept.len() < rows && data_type.has_bytes() {
-        let first = kept.first().map_or(0, |&r| {
-            let (source, row) = found(r);
-            source.word(row)
-        });
+        let first = match kept.first() {
+            Some(&r) if shared => {
+                let (source, row) = found(r);
+                source.word(row)
+            }
+            _ => 0,
+        };
         words.fill(first);
     }
     for &r in kept {
@@ -731,7 +756,7 @@ fn gather(
     if !data_type.has_bytes() {
         return Ok(ColumnView::new(context, data_type, values, validity)?);
     }
-    if let (true, Some(bytes), false) = (one, at!(held, 0).bytes(), kept.is_empty()) {
+    if let (true, Some(bytes)) = (shared, at!(held, 0).bytes()) {
         // SAFETY: each word is one of the batch's, valid when it was made.
         return Ok(unsafe {
             ColumnView::strings_unchecked(context, values, bytes.clone(), validity)?
@@ -750,20 +775,20 @@ fn gather(
     let out = bytes.as_mut_slice::<u8>();
     at_mut!(out, ..4).fill(0);
     let mut at = 4;
-    let mut rebased = [0_u64; BATCH_ROWS_MAX as usize];
+    // Each kept row's word is read, then rebased in place; the rest are
+    // the empty string's, 0, as filled above.
     for &r in kept {
-        let string = string(r);
+        let (source, _) = found(r);
+        let string = source.string(*at!(words, usize::from(r)));
         let len = string.len();
         #[expect(clippy::cast_possible_truncation, reason = "below `total`")]
         at_mut!(out, at..at + 4).copy_from_slice(&(len as u32).to_le_bytes());
         at_mut!(out, at + 4..at + 4 + len).copy_from_slice(string);
-        *at_mut!(rebased, usize::from(r)) = at as u64;
+        *at_mut!(words, usize::from(r)) = at as u64;
         at += 4 + len;
     }
-    for (word, &rebased) in words.iter_mut().zip(&rebased) {
-        *word = rebased;
-    }
-    // SAFETY: each word was written where its string is, just above.
+    // SAFETY: each word was written where its string is, just above, or is
+    // the empty string's, at 0.
     Ok(unsafe { ColumnView::strings_unchecked(context, values, bytes, validity)? })
 }
 
