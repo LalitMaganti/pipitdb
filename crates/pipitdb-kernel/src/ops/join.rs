@@ -1,5 +1,6 @@
 //! Joining two relations' rows.
 
+use crate::column::DataType;
 use crate::containers::{Bitmap, SmallVec};
 use crate::error::Error;
 pub use crate::join::JoinKind;
@@ -16,6 +17,15 @@ pub struct Joining {
     inputs: [Relation; 2],
     /// Each side's columns.
     columns: [SmallVec<ColumnId>; 2],
+    /// For a mark join, the column it makes.
+    mark: Option<Column>,
+}
+
+impl Joining {
+    /// For a mark join, the column it makes: whether a build row matched.
+    pub fn mark(&self) -> Option<Column> {
+        self.mark
+    }
 }
 
 /// Joins relations.
@@ -65,12 +75,17 @@ impl Join for Builder<'_> {
         for columns in &mut columns {
             distinct(&mut seen, columns);
         }
-        Ok(Joining { kind, inputs: [probe, build], columns })
+        let mark = if kind == JoinKind::Mark {
+            Some(self.add_column(DataType::Int64, true)?)
+        } else {
+            None
+        };
+        Ok(Joining { kind, inputs: [probe, build], columns, mark })
     }
 
     fn joined(&mut self, joining: Joining, condition: Option<Expr>) -> Result<Relation, Error> {
         let env = self.env;
-        let Joining { kind, inputs, columns } = joining;
+        let Joining { kind, inputs, columns, mark } = joining;
         let conjuncts = match condition {
             Some(condition) => {
                 check_condition(condition.data_type)?;
@@ -78,7 +93,7 @@ impl Join for Builder<'_> {
             }
             None => SmallVec::fixed(env, 0)?,
         };
-        let op = JoinOp::new(env, kind, conjuncts, columns)?;
+        let op = JoinOp::new(env, kind, conjuncts, columns)?.with_mark(mark.map(|mark| mark.0));
         self.add(DynOp::new(env, op)?, inputs)
     }
 }

@@ -97,10 +97,10 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
         }
         Tag::Query => return subquery::value(compiler, node, depth, subquery::add_scalar),
         Tag::Unary if node.operator() == Operator::Exists => {
-            return subquery::value(compiler, node, depth, subquery::add_exists);
+            return subquery::value(compiler, node, depth, subquery::add_mark);
         }
         Tag::Binary if is_in_subquery(compiler, node) => {
-            return subquery::value(compiler, node, depth, subquery::add_in);
+            return subquery::value(compiler, node, depth, subquery::add_mark);
         }
         // As in SQLite, -x is x * -1: an integer overflows only at its
         // smallest.

@@ -4,12 +4,13 @@
 //! stage reading it takes the rows. Only uncorrelated subqueries: one names
 //! none of the query it's in.
 
-use pipit_kernel::ops::{Join, JoinKind};
-use pipit_kernel::query::{Column, Value};
+use pipit_kernel::ops::{Compute, Join, JoinKind, Limit};
+use pipit_kernel::query::{Binary, Column, Value};
 
 use crate::ast::{Node, Operator, Tag};
 use crate::compile::Compiler;
 use crate::error::{Error, ErrorCode, Unsupported};
+use crate::expression::{compile_expr, finish_expr};
 
 /// Whether `node`, a `Binary`, is `x IN (query)`.
 pub fn is_in_subquery(compiler: &Compiler<'_, '_>, node: Node) -> bool {
@@ -73,12 +74,46 @@ pub fn add_scalar(compiler: &mut Compiler<'_, '_>, query: Node) -> Result<Column
     Ok(value.column)
 }
 
-/// `EXISTS (query)`.
-pub fn add_exists(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Column, Error> {
-    Err(Error::unsupported(Unsupported::Subquery, compiler.span(node)))
-}
-
-/// `x IN (query)`.
-pub fn add_in(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Column, Error> {
-    Err(Error::unsupported(Unsupported::Subquery, compiler.span(node)))
+/// `EXISTS (query)` or `x IN (query)`: a mark join of the rows so far
+/// with the query's, whose column says whether one pairs with each. For
+/// `EXISTS`, its first row, on no condition; for `IN`, on `x` equal to its
+/// one column, `x` computed first, so the join hashes by it.
+pub fn add_mark(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Column, Error> {
+    let is_in = node.tag() == Tag::Binary;
+    let query = compiler.child(node, u32::from(is_in));
+    if query.tag() != Tag::Query {
+        return Err(Error::unsupported(Unsupported::Subquery, compiler.span(node)));
+    }
+    let mut x = None;
+    if is_in {
+        let expr = compile_expr(compiler, compiler.child(node, 0))?;
+        let mut extension = compiler.builder.extend(1)?;
+        let column = compiler.builder.compute(&mut extension, expr)?;
+        let rows = compiler.rows();
+        let rows = compiler.builder.extended(rows, extension)?;
+        compiler.set_rows(rows);
+        x = Some(column);
+    }
+    let mut subquery = compiler.compile_subquery(query)?;
+    let mut condition = None;
+    if let Some(x) = x {
+        // Hashed by `x` and its one column, which must be of one type.
+        let &[value] = &*subquery.columns else {
+            return Err(Error::unsupported(Unsupported::Subquery, compiler.span(query)));
+        };
+        if compiler.builder.column_type(x) != compiler.builder.column_type(value.column) {
+            return Err(Error::unsupported(Unsupported::Subquery, compiler.span(node)));
+        }
+        let a = compiler.builder.column_value(x)?;
+        let b = compiler.builder.column_value(value.column)?;
+        compiler.builder.binary(Binary::Equal, a, b)?;
+        condition = Some(finish_expr(compiler, node)?);
+    } else {
+        subquery.rows = compiler.builder.limit(subquery.rows, 1, 0)?;
+    }
+    let joining = compiler.join_rows(JoinKind::Mark, subquery.rows, &subquery.columns)?;
+    let Some(mark) = joining.mark() else { failed!() };
+    let joined = compiler.builder.joined(joining, condition).map_err(|e| compiler.at(e, node))?;
+    compiler.set_rows(joined);
+    Ok(mark)
 }
