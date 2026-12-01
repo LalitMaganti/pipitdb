@@ -385,7 +385,7 @@ pub fn compile<'e>(
         ast: &ast,
         catalog,
         registry,
-        builder: Builder::unchecked(env)?,
+        builder: Builder::new(env)?,
         rows: None,
         scope: SmallVec::new(env, SMALL_VEC_MAX)?,
         aliases: SpillVec::new(env, ALIASES_MAX),

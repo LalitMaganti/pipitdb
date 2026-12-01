@@ -12,7 +12,7 @@ use core::ptr::NonNull;
 use crate::allocator::AllocError;
 use crate::column::{DataType, Forms};
 use crate::condition::{CONDITIONS_MAX, Condition, Cutoff};
-use crate::containers::{BitSlice, Bitmap, Box, ErasedBox, InlineVec, SMALL_VEC_MAX, SmallVec};
+use crate::containers::{BitSlice, Box, ErasedBox, InlineVec, SMALL_VEC_MAX, SmallVec};
 use crate::env::Env;
 use crate::erase::{value_mut_of, value_of};
 use crate::error::Error;
@@ -584,39 +584,6 @@ impl<'s> Scope<'s> {
 pub(crate) fn has(columns: &BitSlice, column: ColumnId) -> bool {
     let column = column as usize;
     columns.words().get(column / 64).is_some_and(|word| word >> (column % 64) & 1 != 0)
-}
-
-/// Checks each op of `plan` reads only columns its inputs have, and the
-/// plan's output only its root's.
-///
-/// # Errors
-///
-/// [`Error::NotInScope`] if one doesn't, and [`Error::OutOfMemory`] if `env`
-/// has too little left.
-#[inline(never)]
-pub(crate) fn check_scopes(env: &Env, plan: &LogicalPlan<'_>) -> Result<(), Error> {
-    // Each node's columns, in words of their own, the nodes in order.
-    let words = BitSlice::<u64>::words_for(plan.columns.len());
-    let mut scopes = Bitmap::new(env, plan.nodes.len() * words * 64)?;
-    let all = scopes.words_mut();
-    for (id, node) in plan.nodes.iter().enumerate() {
-        let (before, rest) = all.split_at_mut(id * words);
-        let mut inputs: [&BitSlice; CHILDREN_MAX] = [BitSlice::of(&[]); CHILDREN_MAX];
-        for (input, &child) in inputs.iter_mut().zip(node.children.iter()) {
-            let at = child as usize * words;
-            *input = BitSlice::of(at!(before, at..at + words));
-        }
-        let inputs = at!(inputs, ..node.children.len());
-        let out = BitSlice::of_mut(at_mut!(rest, ..words));
-        node.op.scope(&mut Scope { exprs: &plan.exprs, inputs, out })?;
-    }
-    let root = plan.root as usize * words;
-    let root = BitSlice::of(at!(scopes.words(), root..root + words));
-    if plan.output.iter().all(|named| root.get(named.column.0 as usize)) {
-        Ok(())
-    } else {
-        Err(Error::NotInScope)
-    }
 }
 
 /// Borrows what it reads, such as a catalog's tables, for `'c`.

@@ -36,19 +36,14 @@ pub struct Builder<'e> {
     pub(crate) plan: LogicalPlan<'e>,
     /// The nodes of the expression being built.
     pub(crate) nodes: ExprBuilder,
-    /// What checks each op as it's added, if it does: only a builder made
-    /// to check refers to it, so one that isn't doesn't pay for it.
-    check: Option<Check<'e>>,
-    /// If it checks ops, each node's columns, a bit for each of the plan's
-    /// columns when it was added.
+    /// Each node's columns, a bit for each of the plan's columns when it was
+    /// added.
     scopes: SmallVec<Bitmap>,
 }
 
 /// Checks `op`, to be added reading the nodes passed, reads only columns
-/// they have; or with no op, that the query's output is the node's.
-type Check<'e> = fn(&mut Builder<'e>, Option<&DynOp<'e>>, &[PlanNodeId]) -> Result<(), Error>;
-
-/// The check of a builder that checks ops as they're added.
+/// they have, and keeps the columns its node will have; or with no op,
+/// that the query's output is the node's.
 fn check_scope<'e>(
     builder: &mut Builder<'e>,
     op: Option<&DynOp<'e>>,
@@ -194,22 +189,9 @@ impl<'e> Builder<'e> {
     ///
     /// [`Error::OutOfMemory`] if `env` has too little left.
     pub fn new(env: &'e Env) -> Result<Builder<'e>, Error> {
-        let mut builder = Builder::unchecked(env)?;
-        builder.check = Some(check_scope);
-        Ok(builder)
-    }
-
-    /// A builder of a query whose memory comes from `env`, which leaves
-    /// checking operations read only columns in scope to when the query is
-    /// prepared: for a front end that keeps its scope itself.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::OutOfMemory`] if `env` has too little left.
-    pub fn unchecked(env: &'e Env) -> Result<Builder<'e>, Error> {
         let (plan, nodes) = (LogicalPlan::new(env)?, ExprBuilder::new(env)?);
         let scopes = SmallVec::new(env, PLAN_NODES_MAX)?;
-        Ok(Builder { env, plan, nodes, check: None, scopes })
+        Ok(Builder { env, plan, nodes, scopes })
     }
 
     /// The query whose rows are those of `relation`, and whose columns are
@@ -217,8 +199,7 @@ impl<'e> Builder<'e> {
     ///
     /// # Errors
     ///
-    /// [`Error::NotInScope`] if the builder checks scopes and an output
-    /// column isn't `relation`'s.
+    /// [`Error::NotInScope`] if an output column isn't `relation`'s.
     #[expect(clippy::needless_pass_by_value, reason = "a relation is read once")]
     pub fn finish(
         mut self,
@@ -226,9 +207,7 @@ impl<'e> Builder<'e> {
         output: SmallVec<Named>,
     ) -> Result<Query<'e>, Error> {
         self.plan.output = output;
-        if let Some(check) = self.check {
-            check(&mut self, None, &[relation.0])?;
-        }
+        check_scope(&mut self, None, &[relation.0])?;
         self.plan.root = relation.0;
         Ok(Query { plan: self.plan })
     }
@@ -243,6 +222,22 @@ impl<'e> Builder<'e> {
     /// As [`Builder::names`], to add names to.
     pub fn names_mut(&mut self) -> &mut Names {
         &mut self.plan.names
+    }
+
+    /// Every column `relation`'s rows have: those an operation made or read,
+    /// and passed on, whether or not a front end still names them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfMemory`] if `env` has too little left.
+    pub fn columns(&self, relation: &Relation) -> Result<SmallVec<Column>, Error> {
+        let scope = at!(self.scopes, relation.0 as usize);
+        let mut columns = SmallVec::new(self.env, SMALL_VEC_MAX)?;
+        #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
+        for column in (0..self.plan.columns.len() as ColumnId).filter(|&c| has(scope, c)) {
+            columns.push(Column(column))?;
+        }
+        Ok(columns)
     }
 
     /// The type of `column`'s values.
@@ -503,9 +498,7 @@ impl<'e> Builder<'e> {
 
     /// As `add`, of the nodes `children`.
     fn add_node(&mut self, op: DynOp<'e>, children: &[PlanNodeId]) -> Result<Relation, Error> {
-        if let Some(check) = self.check {
-            check(self, Some(&op), children)?;
-        }
+        check_scope(self, Some(&op), children)?;
         Ok(Relation(self.plan.add_node(op, children)?))
     }
 
@@ -597,13 +590,7 @@ mod tests {
         let table = Table::new(env, &columns, &[&[int64s(&[1, 2]), int64s(&[10, 20])]]).unwrap();
         let table = DynScannable::new(env, table).unwrap();
         // Checked as it's built, the sort fails.
-        let mut checked = Builder::new(env).unwrap();
-        assert_eq!(sorted_out_of_scope(&mut checked, &table).err(), Some(Error::NotInScope));
-        // Unchecked, preparing it fails.
-        let mut unchecked = Builder::unchecked(env).unwrap();
-        let (rows, output) = sorted_out_of_scope(&mut unchecked, &table).unwrap();
-        let query = unchecked.finish(rows, output).unwrap();
-        let session = crate::session::Session::new(env);
-        assert_eq!(session.prepare(query).err(), Some(Error::NotInScope));
+        let mut builder = Builder::new(env).unwrap();
+        assert_eq!(sorted_out_of_scope(&mut builder, &table).err(), Some(Error::NotInScope));
     }
 }
