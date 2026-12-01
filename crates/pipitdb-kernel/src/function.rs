@@ -34,7 +34,7 @@ impl<T: Function> Functions<T> {
 
 impl DynFunction {
     pub fn new<T: Function + 'static>(env: &Env, function: T) -> Result<DynFunction, AllocError> {
-        Ok(DynFunction(Erased::new(env, function, &Functions::<T>::TABLE)?))
+        Ok(DynFunction(Erased::with_table(env, function, &Functions::<T>::TABLE)?))
     }
 
     pub fn run(

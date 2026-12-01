@@ -7,7 +7,6 @@
 
 #![allow(unsafe_code)]
 
-use core::alloc::Layout;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 
@@ -18,11 +17,12 @@ use crate::condition::{CONDITIONS_MAX, Condition, Cutoff};
 use crate::containers::{Box, ErasedBox, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
-use crate::erase::{drop_state, state_of, value_of, write_state};
+use crate::erase::value_of;
+use crate::erase::{Erased, Opaque, SourceTable, StateInfo, TransformTable};
 use crate::error::Error;
 use crate::row_batch::RowBatch;
 use crate::selection::Selection;
-use crate::step::{DynSource, DynTransform, Name, SourceNext, StepFunctions, TransformProcess};
+use crate::step::{DynSource, DynTransform, Name};
 
 /// Named, typed columns, read into batches. Where a read is lives in
 /// `State`, which each run opens, as for a step.
@@ -204,10 +204,10 @@ struct ScannableFunctions<'a> {
     forms: unsafe fn(NonNull<()>, u32) -> Forms,
     summary: unsafe fn(NonNull<()>, Option<u32>) -> Option<Summary>,
     sorted_by: ScannableSortedBy,
-    /// A `Scan`'s, whose state is the scannable's.
-    scan: StepFunctions<SourceNext>,
-    /// A `Materialize`'s, whose state is the scannable's loader.
-    materialize: StepFunctions<TransformProcess>,
+    /// A `Scan`'s of the scannable.
+    scan: &'a SourceTable<'static, Opaque, Opaque>,
+    /// A `Materialize`'s of the scannable.
+    materialize: &'a TransformTable<Opaque, Opaque>,
 }
 
 /// Holds `T`'s table.
@@ -244,50 +244,8 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
             let orders = core::ptr::from_ref(orders) as *const [&'static [(u32, bool)]];
             orders
         },
-        scan: StepFunctions {
-            name: Name::new("Scan"),
-            state_layout: Layout::new::<T::State<'a>>(),
-            // SAFETY: only called with a `Scan` of this scannable and its
-            // state, as is each below. The state borrows the scan's
-            // columns, which outlive it, as the scan's step drops its state
-            // first.
-            new_state: |scan, context, state| unsafe {
-                let scan = value_of::<Scan>(scan);
-                let made = value_of::<T>(scan.scannable).open(context, &scan.columns)?;
-                write_state(state, made);
-                Ok(())
-            },
-            drop_state: drop_state::<T::State<'a>>,
-            // SAFETY: as above. The batch's columns may view the scannable,
-            // which lives for `'a`.
-            run: |scan, context, state, batch| unsafe {
-                let scannable = value_of::<T>(value_of::<Scan>(scan).scannable);
-                let state = state_of::<T::State<'a>>(state);
-                scannable.next(context, state, batch.cast::<RowBatch<'a>>().as_mut())
-            },
-        },
-        materialize: StepFunctions {
-            name: Name::new("Materialize"),
-            state_layout: Layout::new::<T::Loader<'a>>(),
-            // SAFETY: only called with a `Materialize` of this scannable and
-            // its loader, as is each below. The loader borrows the scannable,
-            // which outlives the `Materialize`.
-            new_state: |materialize, context, loader| unsafe {
-                let scannable = value_of::<T>(value_of::<Materialize>(materialize).scannable);
-                write_state(loader, scannable.new_loader(context)?);
-                Ok(())
-            },
-            drop_state: drop_state::<T::Loader<'a>>,
-            // SAFETY: as above.
-            run: |materialize, context, loader, batch| unsafe {
-                let materialize = value_of::<Materialize>(materialize);
-                let scannable = value_of::<T>(materialize.scannable);
-                let loader = state_of::<T::Loader<'a>>(loader);
-                materialize.process(context, batch, &mut |context, lazy, selection, forms| {
-                    scannable.load(context, loader, lazy, selection, forms)
-                })
-            },
-        },
+        scan: Erased::raw_table(&StepTables::<'a, T>::SCAN),
+        materialize: Erased::raw_table(&StepTables::<'a, T>::MATERIALIZE),
     };
 }
 
@@ -374,12 +332,10 @@ impl<'a> DynScannable<'a> {
                 return Ok(source);
             }
         }
-        let scan = Scan { scannable: self.scannable.as_ptr(), columns };
-        let step = Box::new(env, scan)?.erase();
-        // SAFETY: the functions take a `Scan` of this scannable, which the
-        // `Scan` borrows for as long as the source lives.
-        let source = unsafe { DynSource::from_parts(step, &self.functions.scan) };
-        Ok(source)
+        let scan = Box::new(env, Scan { scannable: self.scannable.as_ptr(), columns })?;
+        // SAFETY: the table is made for a `Scan` of the scannable's type,
+        // which the scan reads, and the source borrows `self`.
+        Ok(unsafe { Erased::from_raw(scan, self.functions.scan) })
     }
 
     /// A transform that loads the lazy columns at `positions` in batches,
@@ -392,16 +348,15 @@ impl<'a> DynScannable<'a> {
         forms: SmallVec<Forms>,
     ) -> Result<DynTransform<'_>, AllocError> {
         check!(forms.len() == positions.len() && forms.iter().all(|f| f.contains(Forms::FLAT)));
-        let materialize = Materialize { scannable: self.scannable.as_ptr(), positions, forms };
-        let step = Box::new(env, materialize)?.erase();
-        let functions = &self.functions.materialize;
-        // SAFETY: the functions take a `Materialize` of this scannable, which
-        // the `Materialize` borrows for as long as the transform lives.
-        Ok(unsafe { DynTransform::from_parts(step, functions) })
+        let scannable = self.scannable.as_ptr();
+        let materialize = Box::new(env, Materialize { scannable, positions, forms })?;
+        // SAFETY: as in `scan`.
+        Ok(unsafe { Erased::from_raw(materialize, self.functions.materialize) })
     }
 }
 
-/// A source's step that reads a `DynScannable`.
+/// A source's step that reads a `DynScannable`. One type for every
+/// scannable's, so only its tables are made for each.
 struct Scan {
     /// The `DynScannable`'s value, which is read.
     scannable: NonNull<()>,
@@ -418,6 +373,44 @@ struct Materialize {
     positions: SmallVec<u32>,
     /// The forms each may be loaded in.
     forms: SmallVec<Forms>,
+}
+
+/// Holds the tables of `Scan` and `Materialize` of a `T`.
+struct StepTables<'a, T>(PhantomData<(&'a (), T)>);
+
+impl<'a, T: Scannable + 'a> StepTables<'a, T> {
+    const SCAN: SourceTable<'a, Scan, T::State<'a>> = SourceTable {
+        name: Name::new("Scan"),
+        state: StateInfo::new(),
+        // SAFETY: a `Scan` of a `T`, which lives for `'a`, as `scan` makes
+        // it. The state borrows the scan's columns, which
+        // outlive it, as a step's states are dropped before it is.
+        new_state: |scan, context, state| unsafe {
+            let columns = &*core::ptr::from_ref::<[(u32, Forms)]>(&scan.columns);
+            Ok(state.write(value_of::<T>(scan.scannable).open(context, columns)?))
+        },
+        // SAFETY: as above.
+        next: |scan, context, mut state, batch| unsafe {
+            value_of::<T>(scan.scannable).next(context, &mut state, batch)
+        },
+    };
+
+    const MATERIALIZE: TransformTable<Materialize, T::Loader<'a>> = TransformTable {
+        name: Name::new("Materialize"),
+        state: StateInfo::new(),
+        // SAFETY: a `Materialize` of a `T`, which lives for `'a`, as
+        // `materialize` makes it.
+        new_state: |materialize, context, loader| unsafe {
+            Ok(loader.write(value_of::<T>(materialize.scannable).new_loader(context)?))
+        },
+        process: |materialize, context, mut loader, batch| {
+            // SAFETY: as above.
+            let scannable = unsafe { value_of::<T>(materialize.scannable) };
+            materialize.process(context, batch, &mut |context, lazy, selection, forms| {
+                scannable.load(context, &mut loader, lazy, selection, forms)
+            })
+        },
+    };
 }
 
 /// Loads a lazy column: the scannable's `load`, with its loader.
