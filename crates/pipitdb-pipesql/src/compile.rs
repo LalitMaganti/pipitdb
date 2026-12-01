@@ -900,6 +900,10 @@ mod tests {
             [0.0, 1.0]
         );
         assert_eq!(kept("FROM t |> WHERE a * 10 IN (20) |> SELECT a"), [2.0]);
+        // Literals go in the list; any other item makes it a chain of `=`.
+        assert_eq!(kept("FROM t |> SELECT a IN (1 + 1, 6 / 2) AS y"), [0.0, 1.0]);
+        assert_eq!(kept("FROM t |> SELECT a IN (b / 10, 0.5 * 2) AS y"), [1.0, 1.0]);
+        assert_eq!(kept("FROM n |> SELECT x IN (x + 0, NULL) AS y"), [1.0, null]);
         assert_eq!(error("FROM t |> SELECT a IN (1, 'x') AS y"), (ErrorCode::ExpectedOneKind, 26));
         assert_eq!(error("FROM t |> SELECT s IN (1) AS y"), (ErrorCode::ExpectedOneKind, 17));
     }

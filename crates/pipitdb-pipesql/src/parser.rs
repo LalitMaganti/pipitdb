@@ -420,29 +420,11 @@ impl Parser<'_> {
         Ok(not)
     }
 
-    /// `operand IN (1, -2, 'a')`, from the `IN`. The list holds literals
-    /// only.
+    /// `operand IN (1, -2, 'a')`, from the `IN`.
     fn in_list(&mut self, operand: Node) -> Result<Node, Error> {
         self.advance()?;
         self.expect(TokenKind::LeftParen)?;
-        let list = self.items(Tag::List, TokenKind::Comma, &mut |parser, _| {
-            let negative = parser.current().kind == TokenKind::Minus;
-            if negative {
-                parser.advance()?;
-            }
-            let null = !negative && parser.at_word("null");
-            let token = parser.advance()?;
-            let number = matches!(token.kind, TokenKind::Integer | TokenKind::Float);
-            if !number && !null && (negative || token.kind != TokenKind::String) {
-                return Err(Error::new(ErrorCode::ExpectedExpression, token.span));
-            }
-            let item = if null { Node::leaf(Tag::Word, token.span) } else { leaf(token)? };
-            Ok(if negative {
-                parser.operation(Tag::Unary, Operator::Negate, &[item])
-            } else {
-                item
-            })
-        })?;
+        let list = self.items(Tag::List, TokenKind::Comma, &mut |parser, _| parser.expression())?;
         self.expect(TokenKind::RightParen)?;
         Ok(self.operation(Tag::Binary, Operator::In, &[operand, list]))
     }
@@ -1051,12 +1033,11 @@ mod tests {
             parse("NOT a IN (-1, 6) AND b in ('x')"),
             "(And (Not (In a (List (Negate 1) 6))) (In b (List 'x')))"
         );
-        // Lists hold only literals, and can be as long as other lists.
+        // Lists hold any expressions, and can be as long as other lists.
         let long = (0..1000).map(|i| format!("{i}")).collect::<alloc::vec::Vec<_>>().join(", ");
         assert!(parse(&format!("a IN ({long})")).starts_with("(In a (List 0 1 2 "));
         assert_eq!(error("a IN ()"), (ErrorCode::ExpectedExpression, 6));
-        assert_eq!(error("a IN (b)"), (ErrorCode::ExpectedExpression, 6));
-        assert_eq!(error("a IN (-'x')"), (ErrorCode::ExpectedExpression, 7));
+        assert_eq!(parse("a IN (b, 1999 + 1)"), "(In a (List b (Add 1999 1)))");
         assert_eq!(error("a IN (1 2)"), (ErrorCode::ExpectedToken, 8));
         assert_eq!(error("a IN 1"), (ErrorCode::ExpectedToken, 5));
         // `IN` and `IS` are only keywords after an operand.

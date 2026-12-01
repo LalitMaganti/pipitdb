@@ -31,10 +31,16 @@ pub fn is_null(compiler: &Compiler<'_, '_>, node: Node) -> bool {
 /// `a IN (1, 2)`, `a IN (0.5, 2)` or `a IN ('x', 'y')`: a list of
 /// integers, of doubles if any is a decimal, or of strings, all literals.
 /// With a `NULL` too, it's never false, as in SQL: null where it isn't
-/// true.
+/// true. A list with any other item is `a = x OR a = y`, as SQL defines it.
 fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
     let operand = compile(compiler, compiler.child(node, 0), depth + 1)?;
     let list = compiler.child(node, 1);
+    for i in 0..list.child_count() {
+        let item = compiler.child(list, i);
+        if !is_null(compiler, item) && literal(compiler, item)?.is_none() {
+            return any_equal(compiler, operand, list, depth);
+        }
+    }
     let mut listed = compiler.builder.in_list(operand);
     let (mut nulls, mut values) = (false, false);
     for i in 0..list.child_count() {
@@ -67,6 +73,26 @@ fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<
     }
     let (one, null) = (compiler.builder.int(1)?, compiler.builder.null()?);
     Ok(compiler.builder.case(&[(Some(tested), one)], null)?)
+}
+
+/// `operand = a OR operand = b ...`, of `list`'s items.
+fn any_equal(
+    compiler: &mut Compiler<'_, '_>,
+    operand: Value,
+    list: Node,
+    depth: usize,
+) -> Result<Value, Error> {
+    let mut any = None;
+    for i in 0..list.child_count() {
+        let item = compile(compiler, compiler.child(list, i), depth + 1)?;
+        let equal = compiler.builder.binary(Binary::Equal, operand, item)?;
+        any = Some(match any {
+            Some(any) => compiler.builder.binary(Binary::Or, any, equal)?,
+            None => equal,
+        });
+    }
+    let Some(any) = any else { pipit_kernel::failed!() };
+    Ok(any)
 }
 
 /// Builds the expression `node`, `depth` deep, and returns its value. A
