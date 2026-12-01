@@ -1,0 +1,48 @@
+# The files that may use unsafe code, which CI checks: #862 shrinks this to
+# the memory core.
+
+# The memory core.
+crates/pipitdb-kernel/src/allocator.rs
+crates/pipitdb-kernel/src/buffer.rs
+crates/pipitdb-kernel/src/containers.rs
+crates/pipitdb-kernel/src/env.rs
+crates/pipitdb-kernel/src/flat_hash_map.rs
+crates/pipitdb-kernel/src/slab_allocator.rs
+
+# A column's header in its block, and strings read unchecked once validated.
+crates/pipitdb-kernel/src/column.rs
+
+# SIMD.
+crates/pipitdb-kernel/src/eight.rs
+crates/pipitdb-kernel/src/like.rs
+crates/pipitdb-kernel/src/listed.rs
+
+# Type erasure: to go through one primitive in the core.
+crates/pipitdb-kernel/src/erase.rs
+crates/pipitdb-kernel/src/function.rs
+crates/pipitdb-kernel/src/pipeline.rs
+crates/pipitdb-kernel/src/plan.rs
+crates/pipitdb-kernel/src/scannable.rs
+crates/pipitdb-kernel/src/step.rs
+
+# Unchecked indexing in hot operators: to go through core types that check
+# bounds once.
+crates/pipitdb-kernel/src/aggregate_function.rs
+crates/pipitdb-kernel/src/filter.rs
+crates/pipitdb-kernel/src/group_table.rs
+crates/pipitdb-kernel/src/row_blocks.rs
+crates/pipitdb-kernel/src/row_store.rs
+crates/pipitdb-kernel/src/selection.rs
+
+# To lose their unsafe.
+crates/pipitdb-csv/src/table.rs
+crates/pipitdb-kernel/src/context.rs
+crates/pipitdb-kernel/src/names.rs
+crates/pipitdb-kernel/src/row_layout_sort.rs
+crates/pipitdb-parquet/src/chunk.rs
+crates/pipitdb-parquet/src/codecs.rs
+crates/pipitdb-pipesql/src/ast.rs
+
+# Tests and tools.
+crates/pipitdb-bench/examples/size.rs
+crates/pipitdb-testing/src/lib.rs
