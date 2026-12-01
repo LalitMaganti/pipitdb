@@ -35,7 +35,8 @@ pub struct OpTable<'c, V> {
     pub estimate: for<'v> fn(ValueRef<'v, V>, &Exprs, &[Estimate]) -> Option<Estimate>,
     pub choose: for<'v> fn(ValueMut<'v, V>, &Exprs, &[Estimate]),
     pub as_join: for<'v> fn(ValueRef<'v, V>) -> Option<&'v JoinOp>,
-    pub as_filter: for<'v> fn(ValueMut<'v, V>) -> Option<&'v mut FilterOp>,
+    pub defers: for<'v> fn(ValueRef<'v, V>) -> bool,
+    pub as_filter: for<'v> fn(ValueRef<'v, V>) -> Option<&'v FilterOp>,
     pub give_bound: GiveBound<V>,
     pub needs: for<'v> fn(ValueRef<'v, V>, u32) -> InputNeeds<'v>,
     pub derive: Derive<'c, V>,
@@ -185,8 +186,13 @@ impl<'c> Erased<'c, OpTable<'c, Opaque>> {
     }
 
     #[inline]
-    pub(crate) fn as_filter(&mut self) -> Option<&mut FilterOp> {
-        (self.table.as_filter)(self.value_mut())
+    pub(crate) fn defers(&self) -> bool {
+        (self.table.defers)(self.value())
+    }
+
+    #[inline]
+    pub(crate) fn as_filter(&self) -> Option<&FilterOp> {
+        (self.table.as_filter)(self.value())
     }
 
     #[inline]

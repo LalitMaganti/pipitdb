@@ -11,6 +11,7 @@
 use crate::allocator::AllocError;
 use crate::buffer::Buffer;
 use crate::column::{self, ColumnView, DataType, Form, Forms};
+use crate::condition::Bound;
 use crate::containers::{Array, BitSlice, Bitmap, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::error::Error;
@@ -22,7 +23,7 @@ use crate::group_table::{GroupTable, NONE};
 use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{Arrangements, Column, DeriveContext, OutputProperties};
-use crate::plan::{ColumnId, Conjuncts, Given, Op, PlanNode, Scope};
+use crate::plan::{Bounded, ColumnId, Conjuncts, Given, Op, PlanNode, Scope};
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 
 use crate::env::Env;
@@ -78,6 +79,9 @@ pub struct JoinOp {
     build: u32,
     /// For a mark join, the column it makes.
     mark: Option<ColumnId>,
+    /// The slot its build side publishes its one integer key's `Bound` in,
+    /// for the probe side's scan, if planning gave it one.
+    publish: Option<u32>,
 }
 
 impl JoinOp {
@@ -97,7 +101,16 @@ impl JoinOp {
             Ok::<_, AllocError>(outputs)
         };
         let outputs = [all(at!(columns, 0), true)?, all(at!(columns, 1), kind != JoinKind::Mark)?];
-        Ok(JoinOp { kind, conjuncts, columns, outputs, dictionaries: 0, build: 1, mark: None })
+        Ok(JoinOp {
+            kind,
+            conjuncts,
+            columns,
+            outputs,
+            dictionaries: 0,
+            build: 1,
+            mark: None,
+            publish: None,
+        })
     }
 
     /// As it is, making `mark`, a mark join's column.
@@ -219,6 +232,26 @@ impl JoinOp {
 }
 
 impl<'c> Op<'c> for JoinOp {
+    /// An inner join's probe side's key, if it has one, an integer: no row
+    /// outside the build side's keys pairs with one.
+    fn give_bound(
+        &mut self,
+        exprs: &Exprs,
+        slot: u32,
+        bounded: Bounded<'_>,
+    ) -> Option<(u32, ColumnId)> {
+        let (&[condition], JoinKind::Inner) = (&self.conjuncts[..], self.kind) else {
+            return None;
+        };
+        let [a, b] = equality(exprs.nodes(condition))?;
+        let probe = self.probe();
+        let key = if at!(self.columns, probe as usize).contains(&a) { a } else { b };
+        bounded(key).then(|| {
+            self.publish = Some(slot);
+            (probe, key)
+        })
+    }
+
     fn as_join(&self) -> Option<&JoinOp> {
         Some(self)
     }
@@ -432,7 +465,12 @@ impl<'c> Op<'c> for JoinOp {
         if self.keeps_build() {
             probe_types.extend_within(probe.types());
         }
-        let build = lowering.add_sink(build, HashBuild { build_columns, held, keys, strings })?;
+        let publish = self.publish;
+        let hash = HashBuild { build_columns, held, keys, strings, publish };
+        let build = lowering.add_sink(build, hash)?;
+        if let Some(slot) = self.publish {
+            lowering.publishes(slot, build)?;
+        }
         let join = Join {
             kind: self.kind,
             build,
@@ -560,6 +598,8 @@ struct HashBuild {
     /// The build column, by its place, of strings it holds as a dictionary,
     /// if any, for the join to output as one.
     strings: Option<u32>,
+    /// The slot it publishes its one integer key's `Bound` in, if any.
+    publish: Option<u32>,
 }
 
 /// What a run of a `HashBuild`'s pipeline builds.
@@ -1018,9 +1058,18 @@ impl Sink for HashBuild {
     fn finalize(&self, context: &mut Context, state: &mut Option<Built>) -> Result<(), Error> {
         let Some(built) = state else { failed!() };
         // One integer key, each in one build row, is found by its value.
+        // Its least and greatest bound the probe side's, where the keys are
+        // known: none pairs outside them, nor a null.
+        let mut bound = None;
         match built.sequence {
-            Sequence::From(min) => built.direct = Some(Direct::sequence(min, built.count)),
+            Sequence::From(min) => {
+                built.direct = Some(Direct::sequence(min, built.count));
+                let max = min.saturating_add(i64::from(built.count.saturating_sub(1)));
+                bound = Some((min, max));
+            }
             Sequence::Held => {
+                let fold = |(lo, hi): (i64, i64), &key: &i64| (lo.min(key), hi.max(key));
+                bound = Some(built.keys.iter().fold((i64::MAX, i64::MIN), fold));
                 built.direct = Direct::of(context.env(), &built.keys)?;
                 if built.direct.is_none() {
                     Self::hash_held(context, built)?;
@@ -1028,6 +1077,16 @@ impl Sink for HashBuild {
                 built.keys.free();
             }
             Sequence::Empty | Sequence::Broken => {}
+        }
+        if let Some(slot) = self.publish {
+            let bound = match bound {
+                Some((min, max)) if min <= max => Some(Bound::between(min, max, false)),
+                // An empty build stops the probe at the join, which a bound
+                // dropping every row first would hide from it.
+                _ => None,
+            };
+            context.reserve_bound(slot)?;
+            context.set_bound(slot, bound);
         }
         if built.direct.is_some() {
             built.table = None;

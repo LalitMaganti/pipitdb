@@ -307,8 +307,13 @@ impl Narrowing<'_, '_> {
             filter::compare(column, comparison, 0, selection);
             return Ok(());
         }
-        let prepared = at_mut!(self.state.prepared, step as usize);
         let test = at!(program.steps, step as usize);
+        // A bound's publisher is built once a batch is tested by it, not
+        // before, so a query that reads no rows builds none.
+        if test.op == ExprOp::Bounded && !selection.is_empty() {
+            self.context.await_bound(test.b)?;
+        }
+        let prepared = at_mut!(self.state.prepared, step as usize);
         Ok(self::test(self.context, program, prepared, test, column, want, selection)?)
     }
 }
