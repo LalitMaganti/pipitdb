@@ -26,7 +26,7 @@ pipitdb-io = { path = "../pipitdb-io", features = ["file", "https"] }
 pipitdb-s3 = { path = "../pipitdb-s3" }
 
 [features]
-default = ["check-lines", "strings", "regex-full", "snappy-cpp"]
+default = ["check-lines", "strings", "dates", "regex-full", "snappy-cpp"]
 # Failed checks say their line, as in every build of ours but the size
 # example, which measures what an embedder ships.
 check-lines = ["pipitdb-kernel/check-lines"]
@@ -54,7 +54,7 @@ required-features = ["size"]
 
 [[example]]
 name = "suite"
-required-features = ["regex-full", "snappy-cpp"]
+required-features = ["regex-full", "snappy-cpp", "dates"]
 
 [[bench]]
 name = "wall_clock"

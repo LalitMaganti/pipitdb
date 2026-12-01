@@ -43,6 +43,7 @@ static REGISTRY: Registry = Registry::new(&[
     pipit_pipesql::choices::CHOICES,
     pipit_strings::STRING_FUNCTIONS,
     pipit_strings::REGEX_FUNCTIONS,
+    pipit_dates::DATE_FUNCTIONS,
 ]);
 
 /// ClickBench's queries: each one's name, PipeSQL, if pipitdb can run it yet,
