@@ -1,16 +1,20 @@
-//! The planner's first and last stages: finding each region of joins in a
-//! plan, and rebuilding it in the order planned.
+//! The planner's first and last stages: gathering each region of inner
+//! joins and filters in a plan into one soup of relations and conditions,
+//! and rebuilding it in the order planned, each condition where it's
+//! cheapest: as low as its relations allow.
 
 use crate::allocator::AllocError;
-use crate::containers::{Array, SmallVec, SpillVec};
+use crate::containers::{Array, SmallVec};
 use crate::env::Env;
 use crate::error::Error;
 use crate::estimate::Estimate;
-use crate::expression::{Expr, Exprs};
+use crate::expression::{EXPR_NODES_MAX, Expr, ExprOp, ExprStep, Exprs, columns_of};
 use crate::join::{JoinKind as Kind, JoinOp, equality};
-use crate::plan::{ColumnId, DynOp, LogicalPlan, PLAN_NODES_MAX, PlanNodeId};
+use crate::plan::{Children, ColumnId, Conjuncts, DynOp, FilterOp, LogicalPlan, Op};
+use crate::plan::{PLAN_NODES_MAX, PlanNode, PlanNodeId};
 use crate::scannable::Key;
 
+use super::egraph::{EGraph, parts};
 use super::{EquivalenceSet, JoinEdge, JoinNode, JoinTree, QueryGraph, Relation, RelationSet};
 
 /// No relation, or no node.
@@ -24,12 +28,12 @@ const RELATIONS_MAX: usize = 64;
 /// join for each but one.
 const TREE_MAX: usize = 2 * RELATIONS_MAX;
 
-/// How many nodes' parents finding regions holds in place, as most plans
-/// have no more.
-const NODES_INLINE: usize = 64;
+/// The share of rows a condition between relations other than an equality
+/// keeps, as a filter's `keep_some` has it.
+const OTHER_DOMAIN: u64 = 2;
 
-/// An equality between two columns, of different relations, that a join in
-/// a region requires.
+/// An equality between two columns, of different relations, that the
+/// region requires, written or implied by others.
 #[derive(Clone, Copy)]
 struct Equality {
     /// The conjunct that requires it.
@@ -38,20 +42,20 @@ struct Equality {
     columns: [ColumnId; 2],
     /// The relation each of `columns` is of.
     relations: [u32; 2],
+    /// The equivalence set of its columns.
+    set: u32,
 }
 
-/// Plans each region of joins in `plan`, given each node's estimate, and
-/// rebuilds those it finds a plan for in their new order. Returns whether
-/// any changed, which leaves the plan to prune again.
+/// Plans each region of `plan`, given each node's estimate, and rebuilds
+/// it in the order planned. Returns whether any was, which leaves the plan
+/// to order and prune again.
 pub(crate) fn plan_regions(
     env: &Env,
     plan: &mut LogicalPlan<'_>,
     estimates: &[Estimate],
 ) -> Result<bool, AllocError> {
     let count = plan.nodes.len();
-    // Each node's parent, `NONE` for the root. Every node is reachable, as
-    // the passes before remove those that aren't.
-    let mut parents = SpillVec::<u32, NODES_INLINE>::filled(env, PLAN_NODES_MAX, count, NONE)?;
+    let mut parents = Array::from_fn(env, count, |_| NONE)?;
     for (id, node) in (0..).zip(plan.nodes.iter()) {
         for &child in node.children.iter() {
             *at_mut!(parents, child as usize) = id;
@@ -62,28 +66,30 @@ pub(crate) fn plan_regions(
         #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
         let id = id as PlanNodeId;
         let parent = *at!(parents, id as usize);
-        let is_plannable = |id| plannable(&plan.exprs, &at!(plan.nodes, id as usize).op);
-        // A region is planned from its root, which no plannable join reads.
-        if is_plannable(id) && (parent == NONE || !is_plannable(parent)) {
+        // A region is planned from its root, which nothing of it reads.
+        if plannable(plan, id) && (parent == NONE || !plannable(plan, parent)) {
             changed |= plan_region(env, plan, estimates, id, parent)?;
         }
     }
-    // Pruning next orders the nodes again, inputs first.
     Ok(changed)
 }
 
-/// Whether `op` is a join the planner can reorder: an inner join on
-/// equalities between columns.
-fn plannable(exprs: &Exprs, op: &DynOp<'_>) -> bool {
-    let Some(join) = op.as_join() else { return false };
-    let conjuncts = join.conjuncts();
-    join.kind() == Kind::Inner
-        && !conjuncts.is_empty()
-        && conjuncts.iter().all(|&conjunct| equality(exprs.nodes(conjunct)).is_some())
+/// Whether node `id` is of a region: an inner join, or a filter of one.
+fn plannable(plan: &LogicalPlan<'_>, mut id: PlanNodeId) -> bool {
+    loop {
+        let node = at!(plan.nodes, id as usize);
+        if let Some(join) = node.op.as_join() {
+            return join.kind() == Kind::Inner;
+        }
+        if node.op.as_filter().is_none() || node.children.len() != 1 {
+            return false;
+        }
+        id = *at!(node.children, 0);
+    }
 }
 
-/// Plans the region whose root is join `root`, and rebuilds it if planning
-/// finds a plan. Returns whether it did.
+/// Plans the region whose root is `root`, and rebuilds it. Returns whether
+/// it did.
 fn plan_region(
     env: &Env,
     plan: &mut LogicalPlan<'_>,
@@ -91,65 +97,60 @@ fn plan_region(
     root: PlanNodeId,
     parent: PlanNodeId,
 ) -> Result<bool, AllocError> {
-    // Its joins, and its relations: the children of its joins that aren't
-    // joins of it.
-    let mut joins = SmallVec::new(env, crate::plan::PLAN_NODES_MAX)?;
-    let mut leaves = SmallVec::new(env, crate::plan::PLAN_NODES_MAX)?;
-    let mut pending = SmallVec::new(env, crate::plan::PLAN_NODES_MAX)?;
+    // Its joins, its conditions, and its relations: the children of its
+    // joins that aren't of it.
+    let mut joins = SmallVec::new(env, PLAN_NODES_MAX)?;
+    let mut leaves = SmallVec::new(env, PLAN_NODES_MAX)?;
+    let mut conjuncts = SmallVec::new(env, EXPR_NODES_MAX)?;
+    let mut pending = SmallVec::new(env, PLAN_NODES_MAX)?;
     pending.push(root)?;
     while let Some(id) = pending.pop() {
-        joins.push(id)?;
-        for &child in at!(plan.nodes, id as usize).children.iter() {
-            let child_op = &at!(plan.nodes, child as usize).op;
-            if plannable(&plan.exprs, child_op) {
-                pending.push(child)?;
-            } else {
-                leaves.push(child)?;
-            }
-        }
-    }
-    if leaves.len() <= 2 || leaves.len() > RELATIONS_MAX {
-        return Ok(false);
-    }
-    // Each column's relation, by the joins' lists of each child's columns.
-    let mut relation_of = Array::from_fn(env, plan.columns.len(), |_| NONE)?;
-    for &id in joins.iter() {
         let node = at!(plan.nodes, id as usize);
-        let Some(join) = node.op.as_join() else { failed!() };
-        for (side, &child) in node.children.iter().enumerate() {
-            let Some(relation) = leaves.iter().position(|&leaf| leaf == child) else { continue };
-            for &column in join.all_columns(side) {
-                #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
-                let relation = relation as u32;
-                *at_mut!(relation_of, column as usize) = relation;
+        let of_node = match (node.op.as_join(), node.op.as_filter()) {
+            (Some(join), _) => {
+                joins.push(id)?;
+                join.conjuncts()
             }
+            (None, Some(filter)) => &filter.conjuncts[..],
+            (None, None) => failed!(),
+        };
+        conjuncts.extend_from_slice(of_node)?;
+        for &child in node.children.iter() {
+            if plannable(plan, child) { pending.push(child)? } else { leaves.push(child)? }
         }
     }
-    // The equalities the region's joins require.
-    let mut equalities = SmallVec::new(env, crate::expression::EXPR_NODES_MAX)?;
-    let mut unplaced = false;
-    for &id in joins.iter() {
-        let Some(join) = at!(plan.nodes, id as usize).op.as_join() else { failed!() };
-        for &conjunct in join.conjuncts() {
-            let Some(columns) = equality(plan.exprs.nodes(conjunct)) else { failed!() };
-            let relations = columns.map(|column| *at!(relation_of, column as usize));
-            // A column of no relation, or both of one, isn't a join's.
-            let [a, b] = relations;
-            unplaced |= a == NONE || b == NONE || a == b;
-            equalities.push(Equality { conjunct, columns, relations })?;
-        }
-    }
-    if unplaced {
+    if leaves.len() > RELATIONS_MAX {
         return Ok(false);
     }
-    let graph = graph(env, plan.columns.len(), estimates, &leaves, &equalities)?;
+    let relation_of = relations(env, plan, &joins, &leaves)?;
+    let mut egraph = EGraph::new(env)?;
+    if !saturate(env, &plan.exprs, &mut egraph, &mut conjuncts)? {
+        return Ok(false);
+    }
+    let Some((mut equalities, others)) =
+        classify(env, plan, &relation_of, &mut egraph, &conjuncts)?
+    else {
+        return Ok(false);
+    };
+    imply_equalities(env, plan, &relation_of, &mut equalities)?;
+    // Each relation's rows, after the conditions on it alone.
+    let mut filtered = SmallVec::fixed(env, leaves.len())?;
+    for (relation, &leaf) in (0..).zip(leaves.iter()) {
+        let estimate = *at!(estimates, leaf as usize);
+        let filter = FilterOp { conjuncts: alone(env, &others, relation)? };
+        let estimate = filter.estimate(&plan.exprs, &[estimate]).unwrap_or(estimate);
+        filtered.extend_within(core::iter::once(estimate.rows.estimated));
+    }
+    let graph =
+        graph(env, plan.columns.len(), estimates, &leaves, &filtered, &equalities, &others)?;
     let tree = match super::plan(env, &graph) {
         Ok(Some(tree)) => tree,
-        Ok(None) | Err(Error::Unsupported) => return Ok(false),
+        Ok(None) | Err(Error::Unsupported) => written(env, leaves.len())?,
         Err(_) => return Err(AllocError),
     };
-    let new_root = rebuild(env, plan, &joins, &leaves, &equalities, &relation_of, &tree)?;
-    // The new root takes the old one's place: its first join's.
+    let soup = Soup { joins: &joins, leaves: &leaves, relation_of: &relation_of };
+    let new_root = rebuild(env, plan, &soup, &equalities, &others, &tree)?;
+    // The new root takes the old one's place.
     match parent {
         NONE => plan.root = new_root,
         parent => {
@@ -162,46 +163,203 @@ fn plan_region(
     Ok(true)
 }
 
+/// Each column's relation, by the lists of each child's columns of the
+/// region's `joins`, or `NONE`.
+fn relations(
+    env: &Env,
+    plan: &LogicalPlan<'_>,
+    joins: &[PlanNodeId],
+    leaves: &[PlanNodeId],
+) -> Result<Array<u32>, AllocError> {
+    let mut relation_of = Array::from_fn(env, plan.columns.len(), |_| NONE)?;
+    for &id in joins {
+        let node = at!(plan.nodes, id as usize);
+        let Some(join) = node.op.as_join() else { failed!() };
+        for (side, &child) in node.children.iter().enumerate() {
+            let Some(relation) = leaves.iter().position(|&leaf| leaf == child) else { continue };
+            for &column in join.all_columns(side) {
+                #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX`")]
+                let relation = relation as u32;
+                *at_mut!(relation_of, column as usize) = relation;
+            }
+        }
+    }
+    Ok(relation_of)
+}
+
+/// The equalities of `conjuncts` between relations, and the others, each
+/// with the relations it reads, a bit each; `None` if one reads a column of
+/// none.
+#[expect(clippy::type_complexity, reason = "two lists")]
+fn classify(
+    env: &Env,
+    plan: &LogicalPlan<'_>,
+    relation_of: &[u32],
+    egraph: &mut EGraph,
+    conjuncts: &[Expr],
+) -> Result<Option<(SmallVec<Equality>, SmallVec<(Expr, u64)>)>, AllocError> {
+    let mut equalities = SmallVec::new(env, EXPR_NODES_MAX)?;
+    let mut others = SmallVec::new(env, EXPR_NODES_MAX)?;
+    for &conjunct in conjuncts {
+        let nodes = plan.exprs.nodes(conjunct);
+        let mut mask = Some(0_u64);
+        columns_of(nodes, conjunct.root, &mut |column| {
+            let relation = *at!(relation_of, column as usize);
+            mask = mask.filter(|_| relation != NONE).map(|mask| mask | 1 << relation);
+        });
+        let Some(mask) = mask else { return Ok(None) };
+        let relations = equality(nodes).map(|c| c.map(|c| *at!(relation_of, c as usize)));
+        match (equality(nodes), relations) {
+            (Some(columns), Some(relations)) if relations[0] != relations[1] => {
+                let Some(set) = egraph.column(&plan.exprs, columns[0]) else { return Ok(None) };
+                let set = egraph.find(set);
+                equalities.push(Equality { conjunct, columns, relations, set })?;
+            }
+            _ => others.push((conjunct, mask))?,
+        }
+    }
+    Ok(Some((equalities, others)))
+}
+
+/// Rewrites `conjuncts` in `egraph` to saturation: columns required equal
+/// are merged, and a conjunct common to every branch of an `OR` becomes
+/// one of its own, unless it's one already. Returns `false` if there
+/// wasn't room.
+fn saturate(
+    env: &Env,
+    exprs: &Exprs,
+    egraph: &mut EGraph,
+    conjuncts: &mut SmallVec<Expr>,
+) -> Result<bool, AllocError> {
+    for &conjunct in conjuncts.iter() {
+        let Some([a, b]) = equality(exprs.nodes(conjunct)) else { continue };
+        let (Some(a), Some(b)) = (egraph.column(exprs, a), egraph.column(exprs, b)) else {
+            return Ok(false);
+        };
+        egraph.union(a, b);
+    }
+    // The class of each conjunct, and each `OR`'s nodes' classes.
+    let mut tops = SmallVec::new(env, EXPR_NODES_MAX)?;
+    let mut ors = SmallVec::new(env, EXPR_NODES_MAX)?;
+    for &conjunct in conjuncts.iter() {
+        let Some(classes) = egraph.classes(env, exprs, conjunct)? else { return Ok(false) };
+        tops.push(egraph.find(*at!(classes, conjunct.root as usize)))?;
+        if at!(exprs.nodes(conjunct), conjunct.root as usize).op == ExprOp::Or {
+            ors.push((conjunct, classes))?;
+        }
+    }
+    for (or, classes) in ors.iter() {
+        let nodes = exprs.nodes(*or);
+        let class = |node: u32| egraph.find(*at!(classes, node as usize));
+        let mut first = None;
+        parts(nodes, ExprOp::Or, or.root, &mut |node| _ = first.get_or_insert(node));
+        let Some(first) = first else { failed!() };
+        let mut common = SmallVec::new(env, EXPR_NODES_MAX)?;
+        let mut failed = Ok(());
+        parts(nodes, ExprOp::And, first, &mut |candidate| {
+            let mut everywhere = true;
+            parts(nodes, ExprOp::Or, or.root, &mut |disjunct| {
+                let mut found = false;
+                parts(nodes, ExprOp::And, disjunct, &mut |n| found |= class(n) == class(candidate));
+                everywhere &= found;
+            });
+            if everywhere && !tops.contains(&class(candidate)) && failed.is_ok() {
+                failed = common.push(candidate);
+            }
+        });
+        failed?;
+        for &node in common.iter() {
+            tops.push(class(node))?;
+            conjuncts.push(Expr { root: node, ..*or })?;
+        }
+    }
+    Ok(true)
+}
+
+/// Adds to `equalities` those their sets imply between columns of other
+/// relations, of one type, that none requires directly.
+fn imply_equalities(
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+    relation_of: &[u32],
+    equalities: &mut SmallVec<Equality>,
+) -> Result<(), AllocError> {
+    let mut members = SmallVec::new(env, EXPR_NODES_MAX)?;
+    for equality in equalities.iter() {
+        for column in equality.columns {
+            if !members.contains(&(equality.set, column)) {
+                members.push((equality.set, column))?;
+            }
+        }
+    }
+    for (i, &(set, a)) in members.iter().enumerate() {
+        for &(other, b) in at!(members, i + 1..) {
+            let relations = [a, b].map(|c| *at!(relation_of, c as usize));
+            let data_type = at!(plan.columns, a as usize).data_type;
+            let written = equalities.iter().any(|e| e.columns == [a, b] || e.columns == [b, a]);
+            if other != set
+                || relations[0] == relations[1]
+                || data_type != at!(plan.columns, b as usize).data_type
+                || written
+            {
+                continue;
+            }
+            let read =
+                |column| ExprStep { data_type, ..ExprStep::new(ExprOp::Column, column, 0, 0) };
+            let nodes = [read(a), read(b), ExprStep::new(ExprOp::Eq, 0, 1, 0)];
+            let conjunct = plan.exprs.add(&nodes)?;
+            equalities.push(Equality { conjunct, columns: [a, b], relations, set })?;
+        }
+    }
+    Ok(())
+}
+
+/// The conditions of `others` on relation `relation` alone.
+fn alone(env: &Env, others: &[(Expr, u64)], relation: u32) -> Result<Conjuncts, AllocError> {
+    let on = |&&(_, mask): &&(Expr, u64)| mask == 1 << relation;
+    let mut conjuncts = SmallVec::fixed(env, others.iter().filter(on).count())?;
+    conjuncts.extend_within(others.iter().filter(on).map(|&(conjunct, _)| conjunct));
+    Ok(conjuncts)
+}
+
+/// The tree that joins `relations` relations in the order they're found.
+fn written(env: &Env, relations: usize) -> Result<JoinTree, AllocError> {
+    let mut tree = JoinTree::new(env, relations)?;
+    let mut left = tree.add(JoinNode::Relation(0), 0.0);
+    #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX`")]
+    for relation in 1..relations as u32 {
+        let right = tree.add(JoinNode::Relation(relation), 0.0);
+        left = tree.add(JoinNode::Join { left, right }, 0.0);
+    }
+    Ok(tree)
+}
+
 /// The query graph of a region's relations, whose estimates are those of
-/// `leaves`, joined by `equalities`.
+/// `leaves`, `filtered` to the rows its conditions on each alone keep,
+/// joined by `equalities` and `others`.
 fn graph(
     env: &Env,
     columns: usize,
     estimates: &[Estimate],
     leaves: &[PlanNodeId],
+    filtered: &[u64],
     equalities: &[Equality],
+    others: &[(Expr, u64)],
 ) -> Result<QueryGraph, AllocError> {
     let mut graph = QueryGraph::new(env)?;
-    for &leaf in leaves {
-        let estimate = at!(estimates, leaf as usize);
+    for (&leaf, &rows) in leaves.iter().zip(filtered) {
         // A filter lowers a relation's estimate, but not the most it can
         // have: its rows before filters.
-        let rows = estimate.rows;
-        graph.relations.push(Relation { rows: rows.estimated, max_rows: rows.max })?;
+        let max_rows = at!(estimates, leaf as usize).rows.max;
+        graph.relations.push(Relation { rows, max_rows })?;
     }
-    // Each column's equivalence set: columns joined by equality, directly or
-    // through others, hold the same values.
-    let mut set_of = Array::from_fn(env, columns, |_| NONE)?;
+    // Each set's equivalence, in the order first seen.
+    let mut set_of = Array::from_fn(env, columns.max(1), |_| NONE)?;
+    let mut sets = SmallVec::new(env, EXPR_NODES_MAX)?;
     for equality in equalities {
-        let [a, b] = equality.columns.map(|column| *at!(set_of, column as usize));
-        let set = match (a, b) {
-            (NONE, NONE) => {
-                #[expect(clippy::cast_possible_truncation, reason = "at most `EXPR_NODES_MAX`")]
-                let set = graph.equivalences.len() as u32;
-                graph.equivalences.push(EquivalenceSet { domain: u64::MAX })?;
-                set
-            }
-            (NONE, set) | (set, NONE) => set,
-            (a, b) => {
-                // Merges `b` into `a`.
-                for set in set_of.iter_mut().filter(|set| **set == b) {
-                    *set = a;
-                }
-                a
-            }
-        };
-        for &column in &equality.columns {
-            *at_mut!(set_of, column as usize) = set;
+        if !sets.contains(&equality.set) {
+            sets.push(equality.set)?;
+            graph.equivalences.push(EquivalenceSet { domain: u64::MAX })?;
         }
     }
     // A set's domain: the fewest values any of its columns can take. A
@@ -210,16 +368,18 @@ fn graph(
     // takes those rows; any other column is assumed to take as many values
     // as its relation has rows.
     for equality in equalities {
+        #[expect(clippy::cast_possible_truncation, reason = "at most `EXPR_NODES_MAX`")]
+        let set = sets.iter().position(|&set| set == equality.set).unwrap_or(0) as u32;
         for (&column, &relation) in equality.columns.iter().zip(&equality.relations) {
+            *at_mut!(set_of, column as usize) = set;
             let estimate = at!(estimates, *at!(leaves, relation as usize) as usize);
             let rows = estimate.rows;
-            let span = estimate.span(column);
-            let bound = match span {
+            let bound = match estimate.span(column) {
                 Some(span) => span.min(rows.max),
                 None if estimate.key(column) >= Key::Unique => rows.max,
                 None => rows.estimated,
             };
-            let set = at_mut!(graph.equivalences, *at!(set_of, column as usize) as usize);
+            let set = at_mut!(graph.equivalences, set as usize);
             set.domain = set.domain.min(bound.max(1));
         }
     }
@@ -231,28 +391,50 @@ fn graph(
         let equivalence = *at!(set_of, column as usize);
         graph.edges.push(JoinEdge { left, right, equivalence })?;
     }
+    // Each other condition between two relations keeps a share of rows of
+    // its own.
+    for &(_, mask) in others.iter().filter(|(_, mask)| mask.count_ones() == 2) {
+        let (mut left, mut right) = (RelationSet::new(env)?, RelationSet::new(env)?);
+        left.insert(mask.trailing_zeros())?;
+        right.insert(mask.ilog2())?;
+        #[expect(clippy::cast_possible_truncation, reason = "at most `EXPR_NODES_MAX`")]
+        let equivalence = graph.equivalences.len() as u32;
+        graph.equivalences.push(EquivalenceSet { domain: OTHER_DOMAIN })?;
+        graph.edges.push(JoinEdge { left, right, equivalence })?;
+    }
     Ok(graph)
 }
 
+/// What a region's rebuild takes the place of.
+struct Soup<'s> {
+    /// Its joins' nodes, whose slots the new joins take.
+    joins: &'s [PlanNodeId],
+    /// Its relations' nodes.
+    leaves: &'s [PlanNodeId],
+    /// Each column's relation, or `NONE`.
+    relation_of: &'s [u32],
+}
+
 /// Rebuilds a region as the join tree `tree`, in the slots of its joins,
-/// `joins`, and returns its root. Each join of the tree requires the
-/// equalities its two sides bring together, and outputs all their
-/// relations' columns, for pruning to trim.
+/// and returns its root. Each condition goes as low as its relations allow:
+/// on one relation alone, to a filter above it; on more, to the lowest
+/// join that brings them together, which takes one equality of each
+/// equivalence set its sides share. Each join outputs all its relations'
+/// columns, for pruning to trim.
 fn rebuild(
     env: &Env,
     plan: &mut LogicalPlan<'_>,
-    joins: &[PlanNodeId],
-    leaves: &[PlanNodeId],
+    soup: &Soup<'_>,
     equalities: &[Equality],
-    relation_of: &[u32],
+    others: &[(Expr, u64)],
     tree: &JoinTree,
 ) -> Result<PlanNodeId, AllocError> {
     let nodes = &tree.nodes;
     check!(!nodes.is_empty() && nodes.len() < TREE_MAX);
-    // Each tree node's plan node, and the relations under it, a bit each: a
-    // region has at most `RELATIONS_MAX` relations.
+    // Each tree node's plan node, and the relations under it, a bit each.
     let mut built = [(NONE, 0_u64); TREE_MAX];
-    let mut slots = joins.iter().copied();
+    let mut slots = soup.joins.iter().copied();
+    let mut placed = SmallVec::fixed_from(env, others.iter().map(|_| false))?;
     // The tree's nodes, each after its sides, from the root, which is last.
     let mut pending = [(0, false); 2 * TREE_MAX];
     #[expect(clippy::cast_possible_truncation, reason = "at most a tree's nodes")]
@@ -263,10 +445,10 @@ fn rebuild(
     while count > 0 {
         count -= 1;
         let (i, sides_built) = *at!(pending, count);
-        let node = at!(nodes, i as usize);
-        let (left, right) = match node.kind {
+        let (left, right) = match at!(nodes, i as usize).kind {
             JoinNode::Relation(relation) => {
-                *at_mut!(built, i as usize) = (*at!(leaves, relation as usize), 1 << relation);
+                let leaf = filter_leaf(env, plan, soup, others, &mut placed, relation)?;
+                *at_mut!(built, i as usize) = (leaf, 1 << relation);
                 continue;
             }
             JoinNode::Join { left, right } => (left, right),
@@ -280,31 +462,64 @@ fn rebuild(
         }
         let ((left, under_left), (right, under_right)) =
             (*at!(built, left as usize), *at!(built, right as usize));
-        // The equalities whose relations it joins, one on each side: only
-        // the lowest join that has both splits them so.
-        let mut conjuncts = SmallVec::fixed(env, equalities.len())?;
+        let under = under_left | under_right;
+        let mut conjuncts = SmallVec::fixed(env, equalities.len() + others.len())?;
+        let mut sets = SmallVec::fixed(env, equalities.len())?;
         for equality in equalities {
             let [a, b] = equality.relations.map(|relation| 1_u64 << relation);
-            if (a & under_left != 0 && b & under_right != 0)
-                || (a & under_right != 0 && b & under_left != 0)
-            {
+            let spans = (a & under_left != 0 && b & under_right != 0)
+                || (a & under_right != 0 && b & under_left != 0);
+            if spans && !sets.contains(&equality.set) {
+                sets.extend_within(core::iter::once(equality.set));
                 conjuncts.extend_within(core::iter::once(equality.conjunct));
             }
         }
-        let columns =
-            [columns_of(env, relation_of, under_left)?, columns_of(env, relation_of, under_right)?];
+        for (placed, &(conjunct, mask)) in placed.iter_mut().zip(others) {
+            if !*placed && mask & !under == 0 {
+                *placed = true;
+                conjuncts.extend_within(core::iter::once(conjunct));
+            }
+        }
+        let columns = [
+            columns_of_relations(env, soup.relation_of, under_left)?,
+            columns_of_relations(env, soup.relation_of, under_right)?,
+        ];
         let op = JoinOp::new(env, Kind::Inner, conjuncts, columns)?;
         let Some(slot) = slots.next() else { failed!() };
         let plan_node = at_mut!(plan.nodes, slot as usize);
         plan_node.op = DynOp::new(env, op)?;
-        plan_node.children = crate::plan::Children::from_slice(&[left, right])?;
-        *at_mut!(built, i as usize) = (slot, under_left | under_right);
+        plan_node.children = Children::from_slice(&[left, right])?;
+        *at_mut!(built, i as usize) = (slot, under);
     }
     Ok(at!(built, nodes.len() - 1).0)
 }
 
+/// Relation `relation`'s node, under a filter of the conditions of
+/// `others` on it alone, if any, which are then `placed`.
+fn filter_leaf(
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+    soup: &Soup<'_>,
+    others: &[(Expr, u64)],
+    placed: &mut [bool],
+    relation: u32,
+) -> Result<PlanNodeId, AllocError> {
+    let leaf = *at!(soup.leaves, relation as usize);
+    for (placed, _) in placed.iter_mut().zip(others).filter(|(_, o)| o.1 == 1 << relation) {
+        *placed = true;
+    }
+    let conjuncts = alone(env, others, relation)?;
+    if conjuncts.is_empty() {
+        return Ok(leaf);
+    }
+    let op = DynOp::new(env, FilterOp { conjuncts })?;
+    plan.nodes.push(PlanNode { op, children: Children::from_slice(&[leaf])? })?;
+    #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
+    Ok(plan.nodes.len() as PlanNodeId - 1)
+}
+
 /// The columns of the relations of `under`, a bit each.
-fn columns_of(
+fn columns_of_relations(
     env: &Env,
     relation_of: &[u32],
     under: u64,

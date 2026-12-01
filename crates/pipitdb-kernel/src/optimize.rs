@@ -20,15 +20,16 @@ pub fn optimize(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError>
     prune_columns(env, plan)?;
     answer_from_summaries(env, plan)?;
     place_filters(env, plan)?;
-    push_down_conditions(env, plan)?;
-    // Runs after pushdown, which can make scans skip rows, and before
-    // forms, which depend on what is chosen here. Joins planned in a new
-    // order choose again, and keep only the columns needed.
+    // Each region's conditions go where they're cheapest; those left on
+    // one relation then move down it.
     let estimates = choose_by_estimates(env, plan)?;
     if plan_regions(env, plan, &estimates)? {
         prune_columns(env, plan)?;
-        choose_by_estimates(env, plan)?;
+        place_filters(env, plan)?;
     }
+    push_down_conditions(env, plan)?;
+    // Before forms, which depend on what is chosen here.
+    choose_by_estimates(env, plan)?;
     // After joins choose their build sides, which publish their bounds.
     give_bounds(env, plan)?;
     choose_forms(env, plan)

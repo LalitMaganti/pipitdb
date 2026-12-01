@@ -1,6 +1,7 @@
 //! The join planner: it chooses the order a join region's relations are
 //! joined in. `docs/join-planner.md` describes its stages.
 
+mod egraph;
 mod estimate;
 mod exact;
 mod graph;

@@ -44,20 +44,18 @@ work budget bounds all of it, so planning always ends with a valid plan.
 
 ## Integration with the optimizer
 
-The planner runs as one optimizer pass, after filters are placed and
-conditions pushed down, so relations' rows reflect their filters, and
-before forms are chosen.
+The planner runs as one optimizer pass, after filters are placed, so
+relations' rows reflect their filters, and before conditions are pushed
+into scans and forms are chosen.
 
 - **Before the planner.** Next: a pass that simplifies outer joins. A
   WHERE condition on a left join's right side that is never true for null
   makes it an inner join (Galindo-Legaria and Rosenthal 1997). It will
   also move an ON condition on one side into that side where the join
   kind allows it.
-- **Region boundaries.** Any op other than a join ends a region: an
-  aggregate, a limit, a sort, a projection that computes a join key. A
-  filter on columns of both sides of a join can't move below it, so for
-  now it ends the region too. So, for now, does a join that isn't inner,
-  or has a condition that isn't an equality of two columns.
+- **Region boundaries.** A region is every inner join, cross joins
+  included, and every filter above one, up to the first other op: an
+  aggregate, a limit, a sort, a projection, or a join that isn't inner.
 - **Relation rows** come from the row estimate of the relation's subtree.
 - **Domains** come from what the estimate knows of the join columns. A
   column known to be unique in its relation, such as an id, has a domain
@@ -66,9 +64,8 @@ before forms are chosen.
 - **Executable joins.** The join operator can run any join the planner
   makes, so the optimizer passes no constraint on stage 4. The hook stays
   for an operator that can't.
-- **Rebuild.** The planned tree takes the place of the region's joins,
-  each join taking the equalities whose two relations it brings together,
-  and pruning then orders the plan's nodes inputs first again.
+- **Rebuild.** The planned tree takes the place of the region's joins.
+  See Conditions.
 - **Build side.** Each join chooses its own after planning: a side whose
   key is an id, which is never hashed; otherwise the side whose hash table
   is smaller, its estimated rows times a word for each column it outputs
@@ -76,6 +73,33 @@ before forms are chosen.
   Building on a unique key regardless of size can hash a big side to probe
   a small one, and building costs several times what probing does. DuckDB
   and DataFusion also choose by estimated bytes.
+
+## Conditions
+
+A region is one soup: its relations, and every conjunct of its joins and
+filters, wherever the query wrote it. The conjuncts go into a small
+e-graph (egg, Willsey et al. 2021) of hash-consed terms in classes merged
+by union-find, and are rewritten to saturation:
+
+- **Equality transitivity.** Columns an equality requires equal share a
+  class. Each pair of columns of a class, from different relations,
+  becomes an equality, so the planner can join any two of them.
+- **OR factoring.** A conjunct every branch of an `OR` has, by class,
+  becomes a conjunct of its own. TPC-H Q19's join key and its filters on
+  `lineitem` alone come out this way.
+
+Each conjunct then goes where its relations allow, the lowest place
+being cheapest: on one relation, to a filter above it, which later moves
+further down; on more, to the lowest join that brings them together. A
+join takes one equality of each class its sides share, as its others
+are implied. Relations' rows count the conditions on them alone, and each
+other condition between two relations is an edge of its own, keeping
+half the rows. Join order is the planner's, which is the e-graph's
+extraction over joins: exact search is DP over the classes of relation
+sets, without enumerating them as e-nodes. If it finds no plan, the
+relations are joined in the order found. A region of more than 64
+relations, or whose terms don't fit the e-graph's 4,096, is left as
+written.
 
 ## Estimation
 
