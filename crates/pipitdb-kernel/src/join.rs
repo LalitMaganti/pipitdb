@@ -700,8 +700,9 @@ const PACK_BELOW: u32 = 4;
 fn take(context: &mut Context, column: &ColumnView, indices: &Buffer) -> Result<ColumnView, Error> {
     #[expect(clippy::cast_possible_truncation, reason = "at most a batch's rows")]
     let rows = (indices.size_bytes() / 4) as u32;
+    // Walking chains can take more rows than `column` has.
     if let Form::Constant = column.form() {
-        return Ok(column.slice(0, rows));
+        return Ok(column.repeated(rows));
     }
     let mut flat = column.clone();
     flat.make_in(context, Forms::FLAT)?;
@@ -1329,6 +1330,9 @@ impl Join {
         if !probing.started {
             self.start(context, built, probing, input)?;
         }
+        if self.keys.is_some() && built.direct.is_none() && built.repeats {
+            return self.probe_chains(context, built, probing, input, output);
+        }
         loop {
             output.copy_from(context.env(), input)?;
             let Some(more) = self.next_round(context, built, probing, output)? else { break };
@@ -1358,6 +1362,69 @@ impl Join {
         }
         self.finish_input(context.env(), probing, input, output)?;
         Ok(Progress::NeedInput)
+    }
+
+    /// As `probe`, where a key may have many build rows: walks each input
+    /// row's build rows in turn, writing a batch of pairs of an input row and
+    /// a build row at a time, rather than a round over every row for each.
+    /// `next` is the input row, by its place among those kept, to go on
+    /// from, and `next_of` each one's build row to go on from.
+    fn probe_chains(
+        &self,
+        context: &mut Context,
+        built: &mut Built,
+        probing: &mut Probing,
+        input: &RowBatch,
+        output: &mut RowBatch,
+    ) -> Result<Progress, Error> {
+        let selection = input.selection();
+        loop {
+            let mut count = 0;
+            let Probing { next, next_of, paired, packed, .. } = &mut *probing;
+            while *next < selection.len() && count < BATCH_ROWS_MAX as usize {
+                let row = selection.kept().row(*next);
+                let mut build_row = *at!(next_of, row as usize);
+                while build_row != NONE && count < BATCH_ROWS_MAX as usize {
+                    (*at_mut!(packed, count), *at_mut!(paired, count)) = (row, build_row);
+                    count += 1;
+                    build_row = *at!(built.before, build_row as usize);
+                }
+                *at_mut!(next_of, row as usize) = build_row;
+                if build_row == NONE {
+                    *next += 1;
+                }
+            }
+            if count == 0 {
+                self.finish_input(context.env(), probing, input, output)?;
+                return Ok(Progress::NeedInput);
+            }
+            let mut rows = context.indices_buffer(count * 4)?;
+            rows.as_mut_slice::<u32>().copy_from_slice(at!(probing.packed, ..count));
+            #[expect(clippy::cast_possible_truncation, reason = "at most a batch's rows")]
+            output.reset(count as u32);
+            for c in 0..input.column_count() {
+                output.push_column(context.env(), take(context, input.column(c), &rows)?)?;
+            }
+            self.pair(context, built, probing, output)?;
+            let selection = output.selection();
+            for i in (0..selection.len()).filter(|_| self.keeps_probe()) {
+                let row = *at!(probing.packed, selection.kept().row(i) as usize);
+                BitSlice::of_mut(&mut probing.matched).set(row as usize);
+            }
+            for i in (0..selection.len()).filter(|_| self.keeps_build) {
+                let build_row = *at!(probing.paired, selection.kept().row(i) as usize);
+                probing.build_matched.set(build_row as usize);
+            }
+            if selection.is_empty() {
+                continue;
+            }
+            // Once every pair is out, only a left join has rows left.
+            if probing.next == input.selection().len() && !self.keeps_probe() {
+                probing.started = false;
+                return Ok(Progress::NeedInput);
+            }
+            return Ok(Progress::MoreOutput);
+        }
     }
 
     /// The build rows no probe row matched, a batch at a time, as `finish`.
@@ -1427,6 +1494,18 @@ mod tests {
         let mut join = JoinOp::new(Env::current(), kind, conjuncts, [one(0), one(1)]).unwrap();
         join.choose(&exprs, &[estimate(first, 0), estimate(second, 1)]);
         join.build
+    }
+
+    #[test]
+    fn takes_a_constant_at_more_rows_than_it_has() {
+        let mut context = Context::new(Env::current(), None);
+        let value = ColumnView::from_int64s(&mut context, [Some(7)].into_iter()).unwrap();
+        let column = ColumnView::constant(&mut context, &value, 10).unwrap();
+        let mut indices = context.indices_buffer(100 * 4).unwrap();
+        indices.as_mut_slice::<u32>().fill(3);
+        let taken = take(&mut context, &column, &indices).unwrap();
+        assert_eq!(taken.row_count(), 100);
+        assert!(matches!(taken.form(), Form::Constant));
     }
 
     #[test]

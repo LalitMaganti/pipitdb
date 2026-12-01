@@ -727,6 +727,12 @@ impl ColumnView {
         self.row_count
     }
 
+    /// A constant view's value, as `row_count` rows.
+    pub fn repeated(&self, row_count: u32) -> ColumnView {
+        check!(self.header().kind == Kind::Constant);
+        ColumnView { header: self.header.clone(), start: self.start, row_count }
+    }
+
     /// Rows `start..start + row_count` of this view.
     pub fn slice(&self, start: u32, row_count: u32) -> ColumnView {
         check!(start.checked_add(row_count).is_some_and(|end| end <= self.row_count));
