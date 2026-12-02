@@ -31,13 +31,11 @@ memo, after Graefe's Cascades and Columbia, in `join_planner.rs`.
 
 ## Key summaries
 
-An inner join's build side publishes a summary of each integer key for the
-scan below its probe side, single and composite keys alike: the keys' least
-and greatest, and, while they fit a filter of 128 KiB (about a core's L2),
-a one-hash Bloom filter of 16 bits a key (about 1/16 false hits). The filter
-is built only if it would drop at least half the values in that range, and
-a scan stops testing it once a batch shows it keeps more than half: past
-that, a test costs more than it saves.
+An inner join publishes each integer key's least and greatest for the scan
+below its probe side, and a one-hash Bloom filter of the keys, 16 bits a key
+(1/16 false hits), while it fits in 128 KiB (a core's L2). It is built if it
+drops half the values in that range, and a scan stops testing it once a batch
+shows it keeps more than half: past that, a test costs more than it saves.
 
 A region of more than 14 relations, or 2^23 splits, is planned greedily
 (GOO, Fegaras 1998). One of more than 31 relations keeps its written plan.

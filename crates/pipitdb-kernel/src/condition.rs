@@ -149,13 +149,11 @@ pub struct KeySet {
 /// Bits a key: with one hash, about 1/16 of other keys hit.
 const BITS_PER_KEY: usize = 16;
 
-/// The most keys a set holds: its bits fit in 128 KiB, about a core's L2,
-/// as a set that misses cache costs about what the probe it spares does.
+/// The most keys a set holds: a set past L2 costs what the probe it spares does.
 pub const KEYS_MAX: usize = (128 << 13) / BITS_PER_KEY;
 
 impl KeySet {
-    /// The set of `keys`, from `min` to `max`, if it would drop most of the
-    /// values between them.
+    /// The set of `keys`, from `min` to `max`, if it drops half the values between.
     pub fn of(
         env: &Env,
         keys: impl Iterator<Item = i64> + Clone,
