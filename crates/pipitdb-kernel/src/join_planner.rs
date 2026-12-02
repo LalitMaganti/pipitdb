@@ -5,10 +5,12 @@ use crate::allocator::AllocError;
 use crate::containers::{Array, SMALL_VEC_MAX, SmallVec};
 use crate::env::Env;
 use crate::estimate::{Estimate, KEPT};
-use crate::expression::{EXPR_NODES_MAX, Expr, ExprOp, ExprStep, Exprs, columns_of, conjuncts};
+use crate::expression::{
+    EXPR_NODES_MAX, Expr, ExprOp, ExprStep, Exprs, columns_of, conjuncts, disjuncts,
+};
 use crate::join::{JoinKind, JoinOp, equality};
 use crate::optimize::Needed;
-use crate::plan::{Children, ColumnId, DynOp, FilterOp, LogicalPlan, PLAN_NODES_MAX};
+use crate::plan::{Children, ColumnId, DynOp, FilterOp, LogicalPlan, PLAN_NODES_MAX, keep};
 use crate::plan::{PlanNode, PlanNodeId};
 use crate::scannable::Key;
 
@@ -41,6 +43,9 @@ struct Conjunct {
     set: u32,
     /// For an equality, the more distinct values of its two columns.
     distinct: f64,
+    /// Whether it keeps every row in estimates: an `OR` whose derived
+    /// filters are counted instead.
+    free: bool,
 }
 
 impl Conjunct {
@@ -275,7 +280,8 @@ fn plan_region(
 }
 
 /// The conjuncts of the region at `root`, of `nodes` nodes, with `OR`s'
-/// common conjuncts factored out and each relation's `OR`s derived.
+/// common conjuncts factored out and each relation's `OR`s derived, each
+/// with whether it's free: an `OR` that derived any.
 fn soup(
     env: &Env,
     plan: &mut LogicalPlan<'_>,
@@ -283,7 +289,7 @@ fn soup(
     relation_of: &[u32],
     root: PlanNodeId,
     nodes: usize,
-) -> Result<SmallVec<Expr>, AllocError> {
+) -> Result<SmallVec<(Expr, bool)>, AllocError> {
     let mut soup = SmallVec::new(env, SMALL_VEC_MAX)?;
     let mut pending = SmallVec::new(env, PLAN_NODES_MAX)?;
     let mut exprs = SmallVec::new(env, SMALL_VEC_MAX)?;
@@ -307,7 +313,7 @@ fn soup(
     for &expr in exprs.iter() {
         let nodes = plan.exprs.nodes(expr);
         if at!(nodes, expr.root as usize).op != ExprOp::Or {
-            soup.push(expr)?;
+            soup.push((expr, false))?;
             continue;
         }
         let values = plan.exprs.values();
@@ -325,19 +331,23 @@ fn soup(
         if full {
             return Err(AllocError);
         }
+        let at = soup.len();
         if parts.is_empty() {
-            soup.push(expr)?;
+            soup.push((expr, false))?;
         } else {
             let mut slim = SmallVec::new(env, EXPR_NODES_MAX)?;
             slim.extend_from_slice(nodes)?;
             if !strip(values, nodes, &mut slim, expr.root, &parts, false) {
-                soup.push(plan.exprs.add(&slim)?)?;
+                soup.push((plan.exprs.add(&slim)?, false))?;
             }
             for &part in parts.iter() {
-                soup.push(Expr { root: part, ..expr })?;
+                soup.push((Expr { root: part, ..expr }, false))?;
             }
         }
-        derive(env, plan, relation_of, expr, &mut soup)?;
+        let source = soup.len() - parts.len() - 1;
+        if derive(env, plan, relation_of, expr, &mut soup)? && source >= at {
+            at_mut!(soup, source).1 = true;
+        }
     }
     Ok(soup)
 }
@@ -369,14 +379,14 @@ fn strip(
 }
 
 /// Adds to `soup`, for each relation the `OR` `expr` reads, the `OR` of what
-/// each branch says of it alone.
+/// each branch says of it alone. Returns whether it added any.
 fn derive(
     env: &Env,
     plan: &mut LogicalPlan<'_>,
     relation_of: &[u32],
     expr: Expr,
-    soup: &mut SmallVec<Expr>,
-) -> Result<(), AllocError> {
+    soup: &mut SmallVec<(Expr, bool)>,
+) -> Result<bool, AllocError> {
     let nodes = plan.exprs.nodes(expr);
     let values = plan.exprs.values();
     let every = |part| implied(values, nodes, expr.root, part);
@@ -391,7 +401,7 @@ fn derive(
     let relations = reads(expr.root);
     let spread = relations != u32::MAX && relations.count_ones() >= 2;
     if !spread || nodes.len() * (1 + relations.count_ones() as usize) > EXPR_NODES_MAX {
-        return Ok(());
+        return Ok(false);
     }
     // Each relation's `OR`, after `expr`'s nodes.
     let mut built = SmallVec::new(env, EXPR_NODES_MAX)?;
@@ -416,24 +426,13 @@ fn derive(
         }
     }
     if roots.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let derived = plan.exprs.add(&built)?;
     for &root in roots.iter() {
-        soup.push(Expr { root, ..derived })?;
+        soup.push((Expr { root, ..derived }, false))?;
     }
-    Ok(())
-}
-
-/// Node `node`'s branches, the parts of its `OR`s, each passed to `each`.
-fn disjuncts(nodes: &[ExprStep], node: u32, each: &mut dyn FnMut(u32)) {
-    let step = at!(nodes, node as usize);
-    if step.op == ExprOp::Or {
-        disjuncts(nodes, step.a, each);
-        disjuncts(nodes, step.b, each);
-    } else {
-        each(node);
-    }
+    Ok(true)
 }
 
 /// Adds a node of `op` reading `a` and `b` to `built`, or is `b` if `a` is `NONE`.
@@ -502,12 +501,14 @@ impl Memo {
         estimates: &[Estimate],
         leaves: &[PlanNodeId],
         relation_of: &[u32],
-        soup: &[Expr],
+        soup: &[(Expr, bool)],
     ) -> Result<Option<Memo>, AllocError> {
         let mut set_of = Array::from_fn(env, relation_of.len(), |_| NONE)?;
         let mut conjuncts = SmallVec::fixed(env, soup.len())?;
         let mut sets = 0;
-        for &expr in soup {
+        let mut leaf =
+            SmallVec::fixed_from(env, leaves.iter().map(|&l| *at!(estimates, l as usize)))?;
+        for &(expr, free) in soup {
             let nodes = exprs.nodes(expr);
             let mut relations = 0_u32;
             columns_of(nodes, expr.root, &mut |column| {
@@ -517,22 +518,32 @@ impl Memo {
             if relations >> 31 != 0 {
                 return Ok(None);
             }
+            if relations.is_power_of_two() {
+                keep(at_mut!(leaf, relations.trailing_zeros() as usize), nodes, expr.root);
+            }
+            conjuncts.push(Conjunct { expr, relations, set: NONE, distinct: 1.0, free })?;
+        }
+        for c in conjuncts.iter_mut() {
+            let nodes = exprs.nodes(c.expr);
             let (mut set, mut distinct) = (NONE, 1);
-            if let Some(columns) = equality(nodes).filter(|_| relations.count_ones() == 2) {
-                set = merge(&mut set_of, &mut sets, &mut conjuncts, columns);
+            if let Some(columns) = equality(nodes).filter(|_| c.relations.count_ones() == 2) {
+                set = merge(&mut set_of, &mut sets, columns);
                 for column in columns {
                     let relation = *at!(relation_of, column as usize);
-                    let estimate = at!(estimates, *at!(leaves, relation as usize) as usize);
-                    distinct = distinct.max(estimate.distinct(column));
+                    distinct = distinct.max(at!(leaf, relation as usize).distinct(column));
                 }
             }
             #[expect(clippy::cast_precision_loss, reason = "an estimate")]
             let distinct = distinct as f64;
-            conjuncts.push(Conjunct { expr, relations, set, distinct })?;
+            (c.set, c.distinct) = (set, distinct);
+        }
+        // `merge` may have renamed a set after an equality took it.
+        for c in conjuncts.iter_mut().filter(|c| c.set != NONE) {
+            let [a, _] = equality(exprs.nodes(c.expr)).unwrap_or([0, 0]);
+            c.set = *at!(set_of, a as usize);
         }
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
-        let rows =
-            leaves.iter().map(|&leaf| at!(estimates, leaf as usize).rows.estimated.max(1) as f64);
+        let rows = leaf.iter().map(|estimate| estimate.rows.estimated.max(1) as f64);
         let leaf_rows = SmallVec::fixed_from(env, rows)?;
         Ok(Some(Memo { conjuncts, sets, leaf_rows }))
     }
@@ -548,7 +559,7 @@ impl Memo {
                 continue;
             }
             if c.set == NONE {
-                rows *= KEPT;
+                rows *= if c.free { 1.0 } else { KEPT };
                 continue;
             }
             if core::mem::replace(at_mut!(stamps, c.set as usize), group) != group {
@@ -681,13 +692,8 @@ impl Memo {
     }
 }
 
-/// Merges the equivalence sets of `columns` and of `conjuncts`. Returns the set.
-fn merge(
-    set_of: &mut [u32],
-    sets: &mut u32,
-    conjuncts: &mut [Conjunct],
-    columns: [ColumnId; 2],
-) -> u32 {
+/// Merges the equivalence sets of `columns`. Returns the set.
+fn merge(set_of: &mut [u32], sets: &mut u32, columns: [ColumnId; 2]) -> u32 {
     let [a, b] = columns.map(|column| *at!(set_of, column as usize));
     let set = match (a, b) {
         (NONE, NONE) => {
@@ -698,9 +704,6 @@ fn merge(
         (a, b) => {
             for set in set_of.iter_mut().filter(|set| **set == b) {
                 *set = a;
-            }
-            for c in conjuncts.iter_mut().filter(|c| c.set == b) {
-                c.set = a;
             }
             a
         }

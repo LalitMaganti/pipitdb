@@ -1572,6 +1572,17 @@ pub fn conjuncts(nodes: &[ExprStep], node: u32, each: &mut dyn FnMut(u32)) {
     }
 }
 
+/// Node `node`'s branches, the parts of its `OR`s, each passed to `each`.
+pub(crate) fn disjuncts(nodes: &[ExprStep], node: u32, each: &mut dyn FnMut(u32)) {
+    let step = at!(nodes, node as usize);
+    if step.op == ExprOp::Or {
+        disjuncts(nodes, step.a, each);
+        disjuncts(nodes, step.b, each);
+    } else {
+        each(node);
+    }
+}
+
 /// Passes each column node `node` of `nodes` reads to `each`, maybe more
 /// than once.
 pub fn columns_of(nodes: &[ExprStep], node: u32, each: &mut dyn FnMut(ColumnId)) {

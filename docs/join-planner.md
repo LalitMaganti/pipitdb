@@ -32,12 +32,16 @@ on five principles.
      sides' rows for each equivalence set it joins on `a = b`.
    - An aggregate makes as many rows as the product of its keys' distinct
      values, but no more than its input's.
+   - An `OR` keeps the sum of its branches' rows, up to all of them.
 
    Known shares, from keys and bounds, are independent, as System R
    assumes: they multiply. Guessed ones don't compound: on one relation
    only the most selective guess applies. A guess says nothing of how a
    table's columns correlate, and multiplying guesses underestimates,
-   which is what hurts plans most (Leis et al., 2015).
+   which is what hurts plans most (Leis et al., 2015). Each conjunct
+   counts once, where it's placed: a conjunct of one relation in that
+   relation's rows, written or derived. An `OR` that derived filters
+   keeps every row at its join, since they already count it.
 4. **Cost is rows touched.** A plan costs the rows of all its joins, plus
    10 for each row a hash table builds, as measured by
    `crates/pipitdb-bench/build_cost.py`. A cross join is taken only if no
