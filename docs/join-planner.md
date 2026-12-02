@@ -66,8 +66,9 @@ it is such a predicate.
 
 An inner join's build side publishes a summary of each integer key for the
 scan below its probe side, single and composite keys alike: the keys' least
-and greatest, and, while they fit 128 KiB, a one-hash Bloom filter of 16
-bits a key (about 1/16 false hits). The size is a policy: a typical L2. The
+and greatest, and, while they fit 128 KiB, a one-hash Bloom filter of 32
+bits a key (about 1/32 false hits). The size is a policy: a typical L2;
+within it, fewer false hits beat holding more keys. The
 filter is tested only on flat Int64 probe columns; others use the range. The filter
 is built only if it would drop at least half the values in that range, and
 a scan stops testing it once a batch shows it keeps more than half: past

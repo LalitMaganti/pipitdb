@@ -146,8 +146,9 @@ pub struct KeySet {
     tested: Cell<(u64, u64)>,
 }
 
-/// Bits a key: with one hash, about 1/16 of other keys hit.
-const BITS_PER_KEY: usize = 16;
+/// Bits a key: with one hash, about 1/32 of other keys hit. Within the cache
+/// budget below, fewer false hits beat holding more keys.
+const BITS_PER_KEY: usize = 32;
 
 /// The most keys a set holds: by policy 128 KiB, so it stays in a typical L2.
 pub const KEYS_MAX: usize = (128 << 13) / BITS_PER_KEY;
