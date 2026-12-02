@@ -757,7 +757,12 @@ impl ColumnView {
         self.values().validity()
     }
 
+    #[inline]
     pub fn is_null(&self, row: u32) -> bool {
+        self.header().validity.is_some() && self.is_null_in(row)
+    }
+
+    fn is_null_in(&self, row: u32) -> bool {
         check!(row < self.row_count);
         let value = match self.form() {
             Form::Flat => row,
