@@ -16,16 +16,14 @@ use crate::scannable::Key;
 /// 8 to 15 times a probe, as `crates/pipitdb-bench/build_cost.py` measures.
 const BUILD_COST: f64 = 10.0;
 
-/// The most relations the memo plans; more are planned greedily.
-const RELATIONS_MAX: usize = 14;
-
 /// The most relations a region has to be planned at all, a bit each.
 const GREEDY_MAX: usize = 31;
 
-/// The most splits the memo costs before planning greedily.
-const SPLITS_MAX: u64 = 1 << 23;
+/// The most splits the memo costs; bigger regions are planned greedily. A
+/// split costs about 10 ns, so this keeps planning a region under 50 ms.
+const SPLITS_MAX: u64 = 5_000_000;
 
-/// The share of rows a conjunct other than an equality of two relations keeps.
+/// The share of rows a conjunct with no estimate keeps: the conventional guess.
 const KEPT: f64 = 0.5;
 
 /// A group whose relations conjuncts join without a cross join.
@@ -43,6 +41,15 @@ struct Conjunct {
     relations: u32,
     /// For an equality of two relations' columns, its equivalence set; else `NONE`.
     set: u32,
+}
+
+impl Conjunct {
+    /// Whether it reads both groups `one` and `rest`, and nothing else.
+    fn joins(&self, one: u32, rest: u32) -> bool {
+        self.relations & !(one | rest) == 0
+            && self.relations & one != 0
+            && self.relations & rest != 0
+    }
 }
 
 /// Plans each region of inner joins in `plan`. Returns whether any changed.
@@ -243,7 +250,7 @@ fn plan_region(
         let Some(join) = node.op.as_join() else { failed!() };
         for (side, &child) in node.children.iter().enumerate() {
             let Some(relation) = leaves.iter().position(|&leaf| leaf == child) else { continue };
-            #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX`")]
+            #[expect(clippy::cast_possible_truncation, reason = "at most `GREEDY_MAX`")]
             let relation = relation as u32;
             for &column in join.all_columns(side) {
                 *at_mut!(relation_of, column as usize) = relation;
@@ -569,9 +576,9 @@ impl Memo {
     fn joined(&self, stamps: &mut [u32], one: u32, rest: u32, rows: [f64; 2]) -> f64 {
         let group = one | rest;
         let mut rows = rows[0] * rows[1];
-        let (mut product, mut largest, mut sets, mut other) = (1.0, 0.0_f64, 0, 0);
+        let (mut product, mut other) = (1.0, 0);
         for c in self.conjuncts.iter() {
-            if c.relations & !group != 0 || c.relations & one == 0 || c.relations & rest == 0 {
+            if !c.joins(one, rest) {
                 continue;
             }
             if c.set == NONE {
@@ -581,25 +588,20 @@ impl Memo {
             other |= c.relations & rest;
             if core::mem::replace(at_mut!(stamps, c.set as usize), group) != group {
                 let domain = *at!(self.domains, c.set as usize);
-                (product, largest, sets) = (product * domain, largest.max(domain), sets + 1);
+                product *= domain;
             }
         }
-        let mut cap = f64::INFINITY;
         if other.is_power_of_two() {
-            cap = *at!(self.max_rows, other.trailing_zeros() as usize);
+            product = product.min(*at!(self.max_rows, other.trailing_zeros() as usize));
             if one.is_power_of_two() {
-                cap = cap.min(*at!(self.max_rows, one.trailing_zeros() as usize));
+                product = product.min(*at!(self.max_rows, one.trailing_zeros() as usize));
             }
-        }
-        if sets > 1 && cap <= largest * 8.0 {
-            product = cap;
         }
         (rows / product).max(1.0)
     }
 
-    /// Returns each group's cheapest split, its first side's relations, or
-    /// `None` once the budget is spent.
-    fn explore(&self, env: &Env) -> Result<Option<Array<u32>>, AllocError> {
+    /// Returns each group's cheapest split: its first side's relations.
+    fn explore(&self, env: &Env) -> Result<Array<u32>, AllocError> {
         let groups = 1 << self.leaf_rows.len();
         let mut cost = Array::<f64>::zeroed(env, groups)?;
         let mut best = Array::<u32>::zeroed(env, groups)?;
@@ -607,7 +609,7 @@ impl Memo {
         let mut all_rows = Array::<f64>::zeroed(env, groups)?;
         let mut stamps = Array::<u32>::zeroed(env, self.domains.len())?;
         for group in 1..groups {
-            #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX` bits")]
+            #[expect(clippy::cast_possible_truncation, reason = "at most `GREEDY_MAX` bits")]
             let group = group as u32;
             let low = group.isolate_lowest_one();
             let rows = match group & !low {
@@ -623,7 +625,7 @@ impl Memo {
         // The relations conjuncts join to each group's, and `CONNECTED`.
         let mut joined = Array::<u32>::zeroed(env, groups)?;
         for group in 1..groups {
-            #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX` bits")]
+            #[expect(clippy::cast_possible_truncation, reason = "at most `GREEDY_MAX` bits")]
             let group = group as u32;
             let low = group.isolate_lowest_one();
             let mut reach = *at!(joined, (group & !low) as usize);
@@ -633,9 +635,8 @@ impl Memo {
             let single = if group == low { CONNECTED } else { 0 };
             *at_mut!(joined, group as usize) = reach & !CONNECTED | single;
         }
-        let mut splits = 0;
         for group in 1..groups {
-            #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX` bits")]
+            #[expect(clippy::cast_possible_truncation, reason = "at most `GREEDY_MAX` bits")]
             let group = group as u32;
             let low = group.isolate_lowest_one();
             if group == low {
@@ -656,12 +657,8 @@ impl Memo {
                     if total < best.0 {
                         *best = (total, left);
                     }
-                    splits += 1;
                 }
                 left = (left - 1) & group;
-            }
-            if splits > SPLITS_MAX {
-                return Ok(None);
             }
             let [joins, cross] = cheapest;
             if joins.0.is_finite() {
@@ -670,7 +667,7 @@ impl Memo {
             let cheapest = if joins.0.is_finite() { joins } else { cross };
             (*at_mut!(cost, group as usize), *at_mut!(best, group as usize)) = cheapest;
         }
-        Ok(Some(best))
+        Ok(best)
     }
 }
 
@@ -678,8 +675,11 @@ impl Memo {
     /// Each join of the cheapest plan found: its group and first side.
     fn splits(&self, env: &Env) -> Result<SmallVec<(u32, u32)>, AllocError> {
         let count = self.leaf_rows.len();
-        let best = if count <= RELATIONS_MAX { self.explore(env)? } else { None };
-        let Some(best) = best else { return self.greedy(env) };
+        // Each group of k relations splits 2^(k-1) - 1 ways: (3^n + 1) / 2 - 2^n in all.
+        if (0..count).fold(1_u64, |p, _| p * 3).div_ceil(2) - (1 << count) > SPLITS_MAX {
+            return self.greedy(env);
+        }
+        let best = self.explore(env)?;
         let mut splits = SmallVec::fixed(env, count - 1)?;
         let mut pending = SmallVec::fixed(env, count)?;
         pending.push(u32::MAX >> (32 - count))?;
@@ -710,12 +710,7 @@ impl Memo {
                     let ((one, one_rows), (rest, rest_rows)) =
                         if x.0.is_power_of_two() { (x, y) } else { (y, x) };
                     let rows = self.joined(&mut stamps, one, rest, [one_rows, rest_rows]);
-                    let both = one | rest;
-                    let joins = self.conjuncts.iter().any(|c| {
-                        c.relations & !both == 0
-                            && c.relations & one != 0
-                            && c.relations & rest != 0
-                    });
+                    let joins = self.conjuncts.iter().any(|c| c.joins(one, rest));
                     let best = at_mut!(cheapest, usize::from(!joins));
                     if rows < best.0 {
                         *best = (rows, i, j);
@@ -808,9 +803,7 @@ impl Build<'_, '_, '_> {
         let Some(&(_, left)) = splits.iter().find(|&&(g, _)| g == group) else { failed!() };
         let right = group & !left;
         let sides = [self.build(env, splits, slots, left)?, self.build(env, splits, slots, right)?];
-        let applied = |c: &&Conjunct| {
-            c.relations & !group == 0 && c.relations & left != 0 && c.relations & right != 0
-        };
+        let applied = |c: &&Conjunct| c.joins(left, right);
         // An equality is redundant if its columns are already equal.
         #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
         let mut root = Array::from_fn(env, self.relation_of.len(), |c| c as ColumnId)?;
