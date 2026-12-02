@@ -225,9 +225,9 @@ mod tests {
     fn catalog() -> Tables {
         let context = &mut Context::new(pipit_testing::env(), None);
         let i = ColumnView::from_int64s(context, [-7, 0, 1000].map(Some).into_iter()).unwrap();
-        let mut doubles = context.values_buffer(3 * 8).unwrap();
-        doubles.as_mut_slice::<f64>().copy_from_slice(&[-2.5, 0.5, 1000.0]);
-        let x = ColumnView::new(context, DataType::Float64, doubles, None).unwrap();
+        let mut doubles = context.values::<f64>(3).unwrap();
+        doubles.extend_from_slice(&[-2.5, 0.5, 1000.0]);
+        let x = ColumnView::new(context, DataType::Float64, doubles.finish(), None).unwrap();
         let n = ColumnView::from_int64s(context, [None; 3].into_iter()).unwrap();
         let columns = &[("i", DataType::Int64), ("x", DataType::Float64), ("n", DataType::Int64)];
         let table = Table::new(pipit_testing::env(), columns, &[&[i, x, n]]).unwrap();

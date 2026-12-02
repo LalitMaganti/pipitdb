@@ -965,11 +965,12 @@ mod tests {
                     let handle = [u8::try_from(column).unwrap(), *batches];
                     ColumnView::lazy(context, DataType::Int64, &handle, 4).unwrap()
                 } else {
-                    let mut values = context.values_buffer(4 * 8).unwrap();
-                    for (row, value) in (0..).zip(values.as_mut_slice::<i64>()) {
-                        *value = 100 * i64::from(column) + 10 * i64::from(*batches) + row;
-                    }
-                    ColumnView::new(context, DataType::Int64, values, None).unwrap()
+                    let base = 100 * i64::from(column) + 10 * i64::from(*batches);
+                    ColumnView::from_int64s(
+                        context,
+                        (0..4).map(|row: i32| Some(base + i64::from(row))),
+                    )
+                    .unwrap()
                 };
                 assert!(batch.push_column(context.env(), column).is_ok());
             }
@@ -1015,14 +1016,10 @@ mod tests {
                 Kept::None => StdVec::new(),
                 Kept::Select(rows) => rows.into(),
             };
-            let mut values = context.values_buffer(4 * 8).unwrap();
-            let out = values.as_mut_slice::<i64>();
-            for &row in &rows {
-                let at = i64::from(start) + i64::from(row);
-                out[usize::from(row)] = 100 * i64::from(column) + 10 * i64::from(batch) + at;
-            }
+            let base = 100 * i64::from(column) + 10 * i64::from(batch) + i64::from(start);
+            let values = (0..4).map(|row: i32| Some(base + i64::from(row)));
             self.loads.borrow_mut().push((column, batch, rows));
-            Ok(ColumnView::new(context, DataType::Int64, values, None).unwrap())
+            Ok(ColumnView::from_int64s(context, values).unwrap())
         }
     }
 
@@ -1265,12 +1262,9 @@ mod tests {
             let bound = self.slot.get().and_then(|slot| context.bound(slot));
             self.seen.borrow_mut().push(bound.map(|bound| bound.parts().1));
             batch.reset(BATCH_ROWS_MAX);
-            let mut values = context.values_buffer(BATCH_ROWS_MAX as usize * 8).unwrap();
             let first = i64::from(*batches * BATCH_ROWS_MAX);
-            for (row, value) in (first..).zip(values.as_mut_slice::<i64>()) {
-                *value = row;
-            }
-            let column = ColumnView::new(context, DataType::Int64, values, None).unwrap();
+            let rows = (0..BATCH_ROWS_MAX).map(|row| Some(first + i64::from(row)));
+            let column = ColumnView::from_int64s(context, rows).unwrap();
             assert!(batch.push_column(context.env(), column).is_ok());
             *batches += 1;
             Ok(true)
