@@ -14,9 +14,13 @@ use crate::plan::{Children, ColumnId, DynOp, FilterOp, LogicalPlan, PLAN_NODES_M
 use crate::plan::{PlanNode, PlanNodeId};
 use crate::scannable::Key;
 
-/// What building a hash table's row costs, where each joined row costs 1:
-/// 8 to 15 times a probe, as `crates/pipitdb-bench/build_cost.py` measures.
-const BUILD_COST: f64 = 10.0;
+/// What building a hash table's byte costs, where each joined row costs 1:
+/// `crates/pipitdb-bench/build_cost.py` measures 10 for a row of two words.
+const BYTE_COST: f64 = 10.0 / 16.0;
+
+/// The bytes a string is guessed to hold past its view: Postgres's guess
+/// for text of no declared length, in `get_typavgwidth`.
+const STRING_BYTES: f64 = 32.0;
 
 /// The most relations a region has to be planned at all, a bit each.
 const GREEDY_MAX: usize = 31;
@@ -247,7 +251,9 @@ fn plan_region(
         }
     }
     let soup = soup(env, plan, marks, &relation_of, root, joins.len() + filters)?;
-    let Some(memo) = Memo::new(env, &plan.exprs, estimates, &leaves, &relation_of, &soup)? else {
+    let widths = widths(env, plan, &relation_of, &soup, *at!(joins, 0), leaves.len())?;
+    let Some(memo) = Memo::new(env, &plan.exprs, estimates, &leaves, &relation_of, &soup, widths)?
+    else {
         return Ok(false);
     };
     let splits = memo.splits(env)?;
@@ -277,6 +283,47 @@ fn plan_region(
         }
     }
     Ok(true)
+}
+
+/// The bytes of a row of each of `count` relations that a hash table would
+/// store: the columns the region's `top` join outputs or its joins read.
+fn widths(
+    env: &Env,
+    plan: &LogicalPlan<'_>,
+    relation_of: &[u32],
+    soup: &[(Expr, bool)],
+    top: PlanNodeId,
+    count: usize,
+) -> Result<SmallVec<f64>, AllocError> {
+    let Some(join) = at!(plan.nodes, top as usize).op.as_join() else { failed!() };
+    let mut needed = SmallVec::fixed_from(
+        env,
+        (0..relation_of.len()).map(|c| {
+            #[expect(clippy::cast_possible_truncation, reason = "a column")]
+            join.outputs(c as ColumnId)
+        }),
+    )?;
+    for &(expr, _) in soup {
+        let nodes = plan.exprs.nodes(expr);
+        let mut relations = 0_u32;
+        columns_of(nodes, expr.root, &mut |c| {
+            relations |= 1_u32.wrapping_shl(*at!(relation_of, c as usize));
+        });
+        if !relations.is_power_of_two() {
+            columns_of(nodes, expr.root, &mut |c| *at_mut!(needed, c as usize) = true);
+        }
+    }
+    let mut widths = SmallVec::fixed_from(env, core::iter::repeat_n(0.0, count))?;
+    for (c, &relation) in relation_of.iter().enumerate() {
+        if relation != NONE && *at!(needed, c) {
+            let data_type = at!(plan.columns, c).data_type;
+            let bytes = if data_type.has_bytes() { STRING_BYTES } else { 0.0 };
+            #[expect(clippy::cast_precision_loss, reason = "a few bytes")]
+            let width = data_type.width_bytes() as f64 + bytes;
+            *at_mut!(widths, relation as usize) += width;
+        }
+    }
+    Ok(widths)
 }
 
 /// The conjuncts of the region at `root`, of `nodes` nodes, with `OR`s'
@@ -490,6 +537,8 @@ struct Memo {
     sets: u32,
     /// Each relation's rows.
     leaf_rows: SmallVec<f64>,
+    /// The bytes of each relation's row a hash table stores.
+    widths: SmallVec<f64>,
 }
 
 impl Memo {
@@ -502,6 +551,7 @@ impl Memo {
         leaves: &[PlanNodeId],
         relation_of: &[u32],
         soup: &[(Expr, bool)],
+        widths: SmallVec<f64>,
     ) -> Result<Option<Memo>, AllocError> {
         let mut set_of = Array::from_fn(env, relation_of.len(), |_| NONE)?;
         let mut conjuncts = SmallVec::fixed(env, soup.len())?;
@@ -545,7 +595,7 @@ impl Memo {
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
         let rows = leaf.iter().map(|estimate| estimate.rows.estimated.max(1) as f64);
         let leaf_rows = SmallVec::fixed_from(env, rows)?;
-        Ok(Some(Memo { conjuncts, sets, leaf_rows }))
+        Ok(Some(Memo { conjuncts, sets, leaf_rows, widths }))
     }
 
     /// The rows of group `one`, of `rows`, joined to group `rest`: each
@@ -576,6 +626,8 @@ impl Memo {
         let mut best = Array::<u32>::zeroed(env, groups as usize)?;
         // Each group's rows, counting every conjunct applied in it.
         let mut all_rows = Array::<f64>::zeroed(env, groups as usize)?;
+        // The bytes of each group's row a hash table stores.
+        let mut widths = Array::<f64>::zeroed(env, groups as usize)?;
         let mut stamps = Array::<u32>::zeroed(env, self.sets as usize)?;
         for group in 1..groups {
             let low = group.isolate_lowest_one();
@@ -587,8 +639,12 @@ impl Memo {
                 }
             };
             *at_mut!(all_rows, group as usize) = rows;
+            let rest = *at!(widths, (group & !low) as usize);
+            *at_mut!(widths, group as usize) =
+                rest + at!(self.widths, low.trailing_zeros() as usize);
         }
         let rows = |group: u32| *at!(all_rows, group as usize);
+        let bytes = |group: u32| rows(group) * *at!(widths, group as usize);
         // The relations conjuncts join to each group's, and `CONNECTED`.
         let mut joined = Array::<u32>::zeroed(env, groups as usize)?;
         for group in 1..groups {
@@ -613,7 +669,7 @@ impl Memo {
                 if left & low != 0 {
                     let right = group & !left;
                     let sides = at!(cost, left as usize) + at!(cost, right as usize);
-                    let total = sides + rows(group) + BUILD_COST * rows(left).min(rows(right));
+                    let total = sides + rows(group) + BYTE_COST * bytes(left).min(bytes(right));
                     let [l, r] = [left, right].map(|side| *at!(joined, side as usize));
                     let joins = l & right != 0 && l & r & CONNECTED != 0;
                     let best = at_mut!(cheapest, usize::from(!joins));

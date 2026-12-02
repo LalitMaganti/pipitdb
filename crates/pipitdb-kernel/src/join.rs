@@ -142,6 +142,14 @@ impl JoinOp {
         at!(self.columns, child)
     }
 
+    /// Whether it outputs `column`.
+    pub(crate) fn outputs(&self, column: ColumnId) -> bool {
+        let mut sides = self.columns.iter().zip(&self.outputs);
+        sides.any(|(columns, outputs)| {
+            columns.iter().position(|&c| c == column).is_some_and(|i| outputs.get(i))
+        })
+    }
+
     fn probe(&self) -> u32 {
         1 - self.build
     }

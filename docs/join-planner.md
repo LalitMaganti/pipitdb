@@ -42,9 +42,14 @@ on five principles.
    counts once, where it's placed: a conjunct of one relation in that
    relation's rows, written or derived. An `OR` that derived filters
    keeps every row at its join, since they already count it.
-4. **Cost is rows touched.** A plan costs the rows of all its joins, plus
-   10 for each row a hash table builds, as measured by
-   `crates/pipitdb-bench/build_cost.py`. A cross join is taken only if no
+4. **Cost is rows touched and bytes built.** A plan costs the rows of all
+   its joins, plus, for each hash table, the bytes it stores: the build
+   side's rows times its row's width, the columns the region outputs or
+   its joins read. A word is 8 bytes; a string is its 8-byte view plus 32
+   bytes, Postgres's guess for text of no declared length. A byte costs
+   10/16 of a joined row, as `crates/pipitdb-bench/build_cost.py`
+   measures 10 for its rows of two words. Rows alone can't tell a table of
+   keys from one of wide strings. A cross join is taken only if no
    conjunct can join a group, since the cost leaves out the scans a join's
    bound lets skip.
 5. **Search exhaustively while it's cheap.** The memo has a group for each

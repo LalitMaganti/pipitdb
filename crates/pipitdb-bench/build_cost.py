@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Measures what a hash join's build costs per row against its probe, on this
-machine: the ratio the join planner's `BUILD_COST` stands for.
+machine: the ratio the join planner's `BYTE_COST` is scaled from.
 
 It makes a table of 1M rows to build and one of 8M to probe, joined on a
 unique key and on a key each row shares with about 3 others, with DuckDB.
