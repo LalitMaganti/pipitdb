@@ -343,8 +343,20 @@ impl<T: Primitive> Unwritten<T> {
     pub fn fill(&mut self, value: T) {
         let rest = self.rest();
         let count = rest.len();
-        for slot in rest {
-            slot.write(value);
+        rest.fill(MaybeUninit::new(value));
+        self.written += count;
+    }
+
+    /// Writes zero to every value not yet written, 2 KiB at a time:
+    /// a larger memset is `rep stosb`, which counts an instruction a byte.
+    #[inline]
+    pub fn fill_zeroed(&mut self) {
+        let rest = self.rest();
+        let count = rest.len();
+        for chunk in rest.chunks_mut(2048 / size_of::<T>().max(1)) {
+            // SAFETY: zero bits are a valid `Primitive`, and `chunk` is its
+            // values.
+            unsafe { chunk.as_mut_ptr().write_bytes(0, chunk.len()) };
         }
         self.written += count;
     }
