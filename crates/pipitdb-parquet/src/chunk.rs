@@ -13,6 +13,8 @@ use pipit_kernel::row_batch::BATCH_ROWS_MAX;
 
 use crate::footer::{Chunk, Column};
 use crate::hybrid::{Hybrid, Run};
+use core::ops::Range;
+
 use crate::thrift::Cursor;
 use crate::{Codec, Error};
 use crate::{bits, bounds, page, plain};
@@ -289,9 +291,7 @@ impl<'s> ChunkReader<'s> {
         let (Some((_, len)), Some(body)) = (self.page, &self.body) else { pipit_kernel::failed!() };
         let page = at!(body.as_slice::<u8>(), ..len);
         let position = &mut self.position;
-        let decoded = scratch(context, slot)?.as_mut_slice();
-        let (validity, valid) =
-            position.validity(context, self.column.optional, page, rows, decoded)?;
+        let (validity, valid) = position.validity(context, self.column.optional, page, rows)?;
         let bits = validity.as_ref().map(Buffer::as_slice::<u8>);
         let dictionary = if position.indexed { self.dictionary.as_ref() } else { None };
         let bounds = match dictionary {
@@ -370,9 +370,8 @@ impl<'s> ChunkReader<'s> {
         let (Some((_, len)), Some(body)) = (self.page, &self.body) else { pipit_kernel::failed!() };
         let page = at!(body.as_slice::<u8>(), ..len);
         let position = &mut self.position;
+        let (validity, valid) = position.validity(context, self.column.optional, page, rows)?;
         let decoded = scratch(context, slot)?.as_mut_slice();
-        let (validity, valid) =
-            position.validity(context, self.column.optional, page, rows, decoded)?;
         let data_type = self.data_type;
         let column = if position.indexed {
             let Some(dictionary) = &self.dictionary else { pipit_kernel::failed!() };
@@ -787,14 +786,12 @@ impl Position {
 
     /// The next `rows` rows' validity, from their definition levels, or
     /// `None` if they can't be null or none are; and how many aren't null.
-    /// Levels are decoded into `decoded`.
     fn validity(
         &mut self,
         context: &mut Context,
         optional: bool,
         page: &[u8],
         rows: usize,
-        decoded: &mut [u32],
     ) -> Result<(Option<Buffer>, usize), Error> {
         if !optional {
             return Ok((None, rows));
@@ -802,14 +799,13 @@ impl Position {
         let levels = self.levels(page)?;
         // Most pages have no nulls, so their levels are runs of 1s.
         let mut row = 0;
-        let mut run = loop {
+        let (mut run, mut from) = loop {
             if row == rows {
                 return Ok((None, rows));
             }
-            let left = at_mut!(decoded, ..rows - row);
-            let run = self.level.next_run(levels, left).ok_or(Error::Corrupt)?;
+            let (run, from) = self.level.next_in_place(levels, rows - row).ok_or(Error::Corrupt)?;
             if run != Run::Repeat(1, run.len()) {
-                break run;
+                break (run, from);
             }
             row += run.len();
         };
@@ -817,47 +813,43 @@ impl Position {
         let bits = validity.as_mut_slice::<u8>();
         bits.fill(0);
         BitSlice::of_mut(&mut *bits).set_run(0, row);
-        let mut valid = row;
         loop {
             match run {
                 Run::Repeat(level, n) => {
                     if level == 1 {
                         BitSlice::of_mut(&mut *bits).set_run(row, n);
-                        valid += n;
                     }
-                    row += n;
                 }
+                // Levels are 1 bit each, so they're copied as they are.
                 Run::Packed(n) => {
-                    // Bit by bit up to a whole byte, then a byte at a time, then the rest.
-                    let levels = at!(decoded, ..n);
                     let head = (row.wrapping_neg() % 8).min(n);
-                    let whole = (n - head) / 8 * 8;
-                    let set = |bits: &mut [u8], at: usize, levels: &[u32]| {
-                        for (i, &level) in levels.iter().enumerate() {
-                            BitSlice::of_mut(bits).set_if(at + i, level == 1);
+                    let whole = (n - head) / 8;
+                    let copy = |bits: &mut [u8], range: Range<usize>| {
+                        for i in range {
+                            BitSlice::of_mut(bits)
+                                .set_if(row + i, BitSlice::of(levels).get(from + i));
                         }
                     };
-                    set(bits, row, at!(levels, ..head));
-                    let bytes = at_mut!(bits, (row + head) / 8..(row + head + whole) / 8);
-                    for (byte, eight) in
-                        bytes.iter_mut().zip(at!(levels, head..head + whole).chunks_exact(8))
-                    {
-                        *byte = eight
-                            .iter()
-                            .rev()
-                            .fold(0, |byte, &level| byte << 1 | u8::from(level == 1));
+                    copy(bits, 0..head);
+                    let bytes = at_mut!(bits, (row + head) / 8..(row + head) / 8 + whole);
+                    for (k, byte) in bytes.iter_mut().enumerate() {
+                        let at = from + head + 8 * k;
+                        let low = u16::from(*at!(levels, at / 8));
+                        let high = u16::from(levels.get(at / 8 + 1).copied().unwrap_or(0));
+                        #[expect(clippy::cast_possible_truncation, reason = "a byte's bits")]
+                        let value = ((high << 8 | low) >> (at % 8)) as u8;
+                        *byte = value;
                     }
-                    set(bits, row + head + whole, at!(levels, head + whole..));
-                    valid += levels.iter().filter(|&&level| level == 1).count();
-                    row += n;
+                    copy(bits, head + 8 * whole..n);
                 }
             }
+            row += run.len();
             if row == rows {
                 break;
             }
-            let left = at_mut!(decoded, ..rows - row);
-            run = self.level.next_run(levels, left).ok_or(Error::Corrupt)?;
+            (run, from) = self.level.next_in_place(levels, rows - row).ok_or(Error::Corrupt)?;
         }
+        let valid = BitSlice::of(&*bits).count_ones() as usize;
         if valid == rows {
             return Ok((None, rows));
         }

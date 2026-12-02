@@ -47,16 +47,27 @@ impl Hybrid {
     /// value, or values unpacked into `out`. `None` if there are no more or
     /// they're damaged.
     pub fn next_run(&mut self, bytes: &[u8], out: &mut [u32]) -> Option<Run> {
+        let (run, bit) = self.next_in_place(bytes, out.len())?;
+        if let Run::Packed(n) = run {
+            self.unpack(bytes, bit, at_mut!(out, ..n));
+        }
+        Some(run)
+    }
+
+    /// As `next_run`, of at most `max` values, but a packed run's values
+    /// are left in `bytes`, starting at the bit returned.
+    pub fn next_in_place(&mut self, bytes: &[u8], max: usize) -> Option<(Run, usize)> {
         if self.left == 0 {
             self.start_run(bytes)?;
         }
-        let n = self.left.min(out.len());
+        let n = self.left.min(max);
         self.left -= n;
         if let Some(value) = self.rle {
-            return Some(Run::Repeat(value, n));
+            return Some((Run::Repeat(value, n), 0));
         }
-        self.unpack(bytes, at_mut!(out, ..n));
-        Some(Run::Packed(n))
+        let bit = self.packed * 8 + self.bit;
+        self.bit += n * self.width as usize;
+        Some((Run::Packed(n), bit))
     }
 
     /// Fills `out` with the next values of `bytes`, or returns `None` if
@@ -73,14 +84,14 @@ impl Hybrid {
         Some(())
     }
 
-    /// Fills `values` from the packed run, whose bytes `start_run` checked
-    /// are there. The bits stream through a word, topped up 4 bytes at a
-    /// time.
+    /// Fills `values` from the packed run's bits from `bit`, whose bytes
+    /// `start_run` checked are there. The bits stream through a word, topped
+    /// up 4 bytes at a time.
     #[expect(clippy::cast_possible_truncation, reason = "values are at most 32 bits")]
-    fn unpack(&mut self, bytes: &[u8], values: &mut [u32]) {
+    fn unpack(&self, bytes: &[u8], bit: usize, values: &mut [u32]) {
         let width = self.width;
         let mask = (1_u64 << width) - 1;
-        let (mut at, skip) = (self.packed + self.bit / 8, self.bit % 8);
+        let (mut at, skip) = (bit / 8, bit % 8);
         let (mut word, mut bits) = (0_u64, 0_u32);
         let mut top_up = |word: &mut u64, bits: &mut u32| {
             let next = match bytes.get(at..at + 4) {
@@ -102,7 +113,6 @@ impl Hybrid {
             *value = (word & mask) as u32;
             (word, bits) = (word >> width, bits - width);
         }
-        self.bit += values.len() * width as usize;
     }
 
     /// Passes over the next `count` values of `bytes` without decoding them,
