@@ -47,12 +47,3 @@ equivalence set. The planner places nothing else: the rest go in one filter
 above the region, and `optimize` reruns `place_filters` to sink them to
 their relations and `prune_columns` to drop what the new order no longer
 reads. That rerun is part of planning, not a cleanup.
-
-## Expressions
-
-Arithmetic on integer constants is folded when the query is built, unless
-it would fail or give a null.
-
-A predicate on a dictionary column tests each entry once, not each row.
-`substring(x, 1, n) IN (...)` is rewritten as `LIKE` prefix tests so that
-it is such a predicate.
