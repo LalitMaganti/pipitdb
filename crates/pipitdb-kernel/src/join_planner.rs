@@ -458,9 +458,7 @@ fn join(built: &mut SmallVec<ExprStep>, op: ExprOp, a: u32, b: u32) -> u32 {
         return b;
     }
     check!(built.push(ExprStep::new(op, a, b, 0)).is_ok());
-    #[expect(clippy::cast_possible_truncation, reason = "at most `EXPR_NODES_MAX`")]
-    let at = built.len() as u32 - 1;
-    at
+    u32::try_from(built.len() - 1).unwrap_or(NONE)
 }
 
 /// Whether every branch of the `OR`s at `node` has a conjunct like `part`.
@@ -543,12 +541,11 @@ impl Memo {
                 for column in columns {
                     let relation = *at!(relation_of, column as usize);
                     let estimate = at!(estimates, *at!(leaves, relation as usize) as usize);
-                    let rows = estimate.rows;
                     // As many values as within its bounds, or its rows.
                     let bound = match estimate.span(column) {
-                        Some(span) => span.min(rows.max),
-                        None if estimate.key(column) >= Key::Unique => rows.max,
-                        None => rows.estimated,
+                        Some(span) => span.min(estimate.rows.max),
+                        None if estimate.key(column) >= Key::Unique => estimate.rows.max,
+                        None => estimate.rows.estimated,
                     };
                     #[expect(clippy::cast_precision_loss, reason = "an estimate")]
                     let bound = bound.max(1) as f64;
@@ -559,15 +556,11 @@ impl Memo {
             conjuncts.push(Conjunct { expr, relations, set })?;
         }
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
-        let max_rows = SmallVec::fixed_from(
-            env,
-            leaves.iter().map(|&leaf| at!(estimates, leaf as usize).rows.max.max(1) as f64),
-        )?;
-        #[expect(clippy::cast_precision_loss, reason = "an estimate")]
-        let leaf_rows = SmallVec::fixed_from(
-            env,
-            leaves.iter().map(|&leaf| at!(estimates, leaf as usize).rows.estimated.max(1) as f64),
-        )?;
+        let rows = |of: fn(&Estimate) -> u64| {
+            let rows = leaves.iter().map(|&leaf| of(at!(estimates, leaf as usize)).max(1) as f64);
+            SmallVec::fixed_from(env, rows)
+        };
+        let (max_rows, leaf_rows) = (rows(|e| e.rows.max)?, rows(|e| e.rows.estimated)?);
         Ok(Some(Memo { conjuncts, domains, max_rows, leaf_rows }))
     }
 
@@ -602,15 +595,13 @@ impl Memo {
 
     /// Returns each group's cheapest split: its first side's relations.
     fn explore(&self, env: &Env) -> Result<Array<u32>, AllocError> {
-        let groups = 1 << self.leaf_rows.len();
-        let mut cost = Array::<f64>::zeroed(env, groups)?;
-        let mut best = Array::<u32>::zeroed(env, groups)?;
+        let groups = 1_u32 << self.leaf_rows.len();
+        let mut cost = Array::<f64>::zeroed(env, groups as usize)?;
+        let mut best = Array::<u32>::zeroed(env, groups as usize)?;
         // Each group's rows, counting every conjunct applied in it.
-        let mut all_rows = Array::<f64>::zeroed(env, groups)?;
+        let mut all_rows = Array::<f64>::zeroed(env, groups as usize)?;
         let mut stamps = Array::<u32>::zeroed(env, self.domains.len())?;
         for group in 1..groups {
-            #[expect(clippy::cast_possible_truncation, reason = "at most `GREEDY_MAX` bits")]
-            let group = group as u32;
             let low = group.isolate_lowest_one();
             let rows = match group & !low {
                 0 => *at!(self.leaf_rows, low.trailing_zeros() as usize),
@@ -623,10 +614,8 @@ impl Memo {
         }
         let rows = |group: u32| *at!(all_rows, group as usize);
         // The relations conjuncts join to each group's, and `CONNECTED`.
-        let mut joined = Array::<u32>::zeroed(env, groups)?;
+        let mut joined = Array::<u32>::zeroed(env, groups as usize)?;
         for group in 1..groups {
-            #[expect(clippy::cast_possible_truncation, reason = "at most `GREEDY_MAX` bits")]
-            let group = group as u32;
             let low = group.isolate_lowest_one();
             let mut reach = *at!(joined, (group & !low) as usize);
             for c in self.conjuncts.iter().filter(|c| c.relations & low != 0) {
@@ -636,8 +625,6 @@ impl Memo {
             *at_mut!(joined, group as usize) = reach & !CONNECTED | single;
         }
         for group in 1..groups {
-            #[expect(clippy::cast_possible_truncation, reason = "at most `GREEDY_MAX` bits")]
-            let group = group as u32;
             let low = group.isolate_lowest_one();
             if group == low {
                 continue;
@@ -669,9 +656,7 @@ impl Memo {
         }
         Ok(best)
     }
-}
 
-impl Memo {
     /// Each join of the cheapest plan found: its group and first side.
     fn splits(&self, env: &Env) -> Result<SmallVec<(u32, u32)>, AllocError> {
         let count = self.leaf_rows.len();

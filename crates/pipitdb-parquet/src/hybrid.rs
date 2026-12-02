@@ -89,37 +89,29 @@ impl Hybrid {
     fn unpack(&self, bytes: &[u8], mut bit: usize, values: &mut [u32]) {
         let width = self.width as usize;
         let mask = (1_u64 << width) - 1;
-        // How many values from `bit` have `window` bytes from theirs in `bytes`.
-        let fit = |window: usize| {
-            let last = bytes.len().checked_sub(window).map_or(0, |last| last * 8 + 1);
-            last.saturating_sub(bit).div_ceil(width).min(values.len())
-        };
-        let (fast, groups) = (fit(8), fit(40) / 8);
-        let (head, tail) = values.split_at_mut(fast);
-        let (grouped, single) = head.split_at_mut(groups * 8);
+        // Groups of 8 values from `bit` that have 40 bytes from theirs in `bytes`.
+        let last = bytes.len().checked_sub(40).map_or(0, |last| last * 8 + 1);
+        let groups = last.saturating_sub(bit).div_ceil(width).min(values.len()) / 8;
+        let (grouped, rest) = values.split_at_mut(groups * 8);
         for group in grouped.as_chunks_mut::<8>().0 {
             // 8 values span at most 32 bytes, so each one's word is within 40.
             let window: &[u8; 40] =
                 at!(bytes, bit / 8..bit / 8 + 40).try_into().unwrap_or(&[0; 40]);
-            let skip = bit % 8;
             for (i, value) in group.iter_mut().enumerate() {
-                let at = skip + i * width;
+                let at = bit % 8 + i * width;
                 let word = at!(window, at / 8..at / 8 + 8);
                 let word = u64::from_le_bytes(word.try_into().unwrap_or_default());
                 *value = (word >> (at % 8) & mask) as u32;
             }
             bit += 8 * width;
         }
-        for value in single {
-            let word = at!(bytes, bit / 8..bit / 8 + 8);
-            let word = u64::from_le_bytes(word.try_into().unwrap_or_default());
-            *value = (word >> (bit % 8) & mask) as u32;
-            bit += width;
-        }
-        for value in tail {
-            let word = (0..8).fold(0, |word, i| {
-                word | u64::from(bytes.get(bit / 8 + i).copied().unwrap_or(0)) << (8 * i)
-            });
+        for value in rest {
+            let word = match bytes.get(bit / 8..bit / 8 + 8) {
+                Some(word) => u64::from_le_bytes(word.try_into().unwrap_or_default()),
+                None => (0..8).fold(0, |word, i| {
+                    word | u64::from(bytes.get(bit / 8 + i).copied().unwrap_or(0)) << (8 * i)
+                }),
+            };
             *value = (word >> (bit % 8) & mask) as u32;
             bit += width;
         }

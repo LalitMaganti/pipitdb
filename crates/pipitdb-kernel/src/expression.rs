@@ -242,9 +242,6 @@ impl Transform for Compute {
         state: &mut ComputeState,
         batch: &mut RowBatch,
     ) -> Result<(), Error> {
-        // Gathering copies each column read at every kept row, and each
-        // result back at every row; not gathering runs every step at each
-        // dropped row.
         let selection = batch.selection();
         let steps = self.programs.iter().flat_map(|p| p.steps.iter());
         let reads = steps.clone().filter(|s| s.op == ExprOp::Column).count();
