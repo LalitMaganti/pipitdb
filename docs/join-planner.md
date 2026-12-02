@@ -31,13 +31,19 @@ memo, after Graefe's Cascades and Columbia, in `join_planner.rs`.
    included, reaches every split of a group in two, so the memo costs each
    split directly rather than applying the rules one at a time.
 4. **Rows.** A group's rows count every conjunct applied within it.
-   Equalities put columns in *equivalence sets*; each set divides by its
-   *domain*, the fewest values its columns can take, once per join. Two or
+   Equalities put columns in *equivalence sets*; each set divides by the
+   larger of its two sides' distinct values, once per join, as Leis et al.
+   and DuckDB estimate. A relation's distinct values are no more than its
+   rows or bounds; a group's are the fewer of its sides', narrowed by the
+   share of each relation's values another set keeps, so filtering `d1`
+   narrows the dates of a `d2` joined to it by week. Two or
    more sets joining a relation to one other divide by no more than the
    rows either can have, as a composite key does. Any other conjunct keeps
    half the rows.
 5. **Cost.** A plan costs the rows of all its joins, plus 10 for each row
-   of each join's smaller side, the hash table it builds.
+   of each join's smaller side, the hash table it builds, plus each row
+   its larger side probes. A join by one equality probes only the share
+   of the probe column's bounds that the build column's bounds span.
    A group takes a cross join only if conjuncts can't join its relations:
    the cost leaves out the probe side's scan, which a join's bound lets
    skip row groups, so a cross join of small relations looks cheaper than
