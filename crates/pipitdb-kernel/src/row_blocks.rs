@@ -78,7 +78,10 @@ impl RowBlocks {
         while self.len < end {
             let (block, at) = self.locate(self.len);
             if block == self.blocks.len() {
-                self.blocks.push(Some(context.values_buffer(BLOCK_BYTES)?))?;
+                // Zeroed, as `write` is given whole rows to write in place.
+                let mut bytes = context.values::<u8>(BLOCK_BYTES)?;
+                bytes.fill(0);
+                self.blocks.push(Some(bytes.finish()))?;
             }
             let take = (self.block_rows as usize - at / self.stride).min((end - self.len) as usize);
             let Some(buffer) = at_mut!(self.blocks, block) else { failed!() };
