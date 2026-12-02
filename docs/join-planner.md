@@ -7,13 +7,13 @@ on five principles.
 
 1. **A region is everything that can be reordered soundly.** A region is a
    maximal tree of inner joins and the filters above them; its leaves,
-   scans or subtrees the planner can't look into, are the *relations*. Two
-   joins join it only when that keeps the rows the same:
+   scans or subtrees the planner can't look into, are the *relations*. A
+   join may be planned as inner when the rows it adds, or marks, can't
+   reach the output:
    - a left join, when a conjunct above is null whenever a column of its
-     second side is, so the NULL rows it adds are dropped anyway;
-   - a mark join of `x IN (query)`, when only a bare conjunct of the filter
-     above reads its mark, nothing above reads it, and it joins on a column
-     unique in its query, so it adds no duplicates.
+     second side is;
+   - a mark join of `x IN (query)` on a column unique in its query, when
+     only bare conjuncts of the filter above read its mark.
 2. **Every condition goes in one soup.** Each conjunct of the region is
    listed once with the relations it reads, whichever join or filter wrote
    it. A conjunct every branch of an `OR` has is factored out, and for each
@@ -21,7 +21,8 @@ on five principles.
    added as a filter on it, as DuckDB derives them.
 3. **Rows come from equivalence sets.** Equalities put columns in
    equivalence sets. A join divides its rows by each set's *domain*, the
-   fewest values its columns can take by their bounds and rows. A join of
+   fewest values its columns can take: no more than their bounds span, or
+   their relations' most rows. A join of
    one relation to one other can't divide by more than either's rows, as a
    composite key can't be more distinct than the rows that hold it. Any
    other conjunct keeps half the rows, the conventional guess where there
@@ -40,8 +41,9 @@ on five principles.
 The cheapest split of each group rebuilds the region. Each join takes the
 conjuncts that read both its sides and nothing else, one equality per
 equivalence set. The planner places nothing else: the rest go in one filter
-above the region, and `place_filters`, which places every filter in the
-plan, sinks them to their relations.
+above the region, and `optimize` reruns `place_filters` to sink them to
+their relations and `prune_columns` to drop what the new order no longer
+reads. That rerun is part of planning, not a cleanup.
 
 ## Expressions
 
@@ -49,6 +51,9 @@ A projection after a join sees batches that keep few of their rows. It
 gathers the kept rows first when that's less work: gathering copies each
 column read at every kept row and each result back at every row, while not
 gathering runs every step at each dropped row.
+
+Logic of columns with no nulls skips three-valued logic, and steps of
+integer constants are computed once (`Compute` in `expression.rs`).
 
 A predicate on a dictionary column tests each entry once, not each row.
 `substring(x, 1, n) IN (...)` is rewritten as `LIKE` prefix tests so that
@@ -58,8 +63,12 @@ it is such a predicate.
 
 An inner join's build side publishes a summary of each integer key for the
 scan below its probe side, single and composite keys alike: the keys' least
-and greatest, and, while they fit a filter of 128 KiB (about a core's L2),
-a one-hash Bloom filter of 16 bits a key (about 1/16 false hits). The filter
+and greatest, and, while they fit 128 KiB, a one-hash Bloom filter of 16
+bits a key (about 1/16 false hits). The size is a policy: a typical L2. The
+filter is tested only on flat Int64 probe columns; others use the range. The filter
 is built only if it would drop at least half the values in that range, and
 a scan stops testing it once a batch shows it keeps more than half: past
 that, a test costs more than it saves.
+
+Parquet's changes to validity, bit-unpacking and `spread` are decoder work,
+independent of planning.

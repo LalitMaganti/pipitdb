@@ -26,8 +26,9 @@ const SPLITS_MAX: u64 = 5_000_000;
 /// The share of rows a conjunct with no estimate keeps: the conventional guess.
 const KEPT: f64 = 0.5;
 
-/// A group whose relations conjuncts join without a cross join.
-const CONNECTED: u32 = 1 << 31;
+/// A group whose relations conjuncts join without a cross join: a free bit,
+/// as a region has at most `GREEDY_MAX` relations.
+const CONNECTED: u32 = 1 << GREEDY_MAX;
 
 /// No relation, equivalence set or node.
 const NONE: u32 = u32::MAX;
@@ -66,12 +67,9 @@ pub(crate) fn plan_regions(
         }
     }
     let mut changed = false;
-    for id in 0..count {
-        changed |= simplify(plan, &parents, id);
-    }
     let mut marks = Array::from_fn(env, count, |_| NONE)?;
     for id in 0..count {
-        *at_mut!(marks, id) = semi(env, plan, estimates, &parents, id)?;
+        *at_mut!(marks, id) = inner(env, plan, estimates, &parents, id, &mut changed)?;
     }
     for id in 0..count {
         #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
@@ -84,34 +82,70 @@ pub(crate) fn plan_regions(
     Ok(changed)
 }
 
-/// Makes left join `id` inner if a conjunct above can't hold when its
-/// second side is NULL. Returns whether it did.
-fn simplify(plan: &LogicalPlan<'_>, parents: &[u32], id: usize) -> bool {
+/// Plans join `id` as inner if the rows it adds, or marks, can't reach the
+/// output. A left join becomes inner if a conjunct above can't hold when its
+/// second side is NULL. A mark join's mark is returned, else `NONE`, if it
+/// joins on a unique column and only bare conjuncts of the filter above read it.
+fn inner(
+    env: &Env,
+    plan: &LogicalPlan<'_>,
+    estimates: &[Estimate],
+    parents: &[u32],
+    id: usize,
+    changed: &mut bool,
+) -> Result<u32, AllocError> {
     let node = at!(plan.nodes, id);
-    let Some(join) = node.op.as_join().filter(|join| join.kind() == JoinKind::Left) else {
-        return false;
-    };
-    let mut rejected = false;
-    let mut above = *at!(parents, id);
-    while let Some(node) = plan.nodes.get(above as usize) {
-        let conjuncts = match (node.op.as_filter(), node.op.as_join()) {
-            (Some(filter), _) => &filter.conjuncts[..],
-            (_, Some(above)) if above.kind() == JoinKind::Inner => above.conjuncts(),
-            _ => break,
-        };
-        for &conjunct in conjuncts {
-            let nodes = plan.exprs.nodes(conjunct);
-            let strict = nodes.iter().all(|step| STRICT >> step.op as u64 & 1 != 0);
-            columns_of(nodes, conjunct.root, &mut |column| {
-                rejected |= strict && join.all_columns(1).contains(&column);
-            });
+    let Some(join) = node.op.as_join() else { return Ok(NONE) };
+    let parent = *at!(parents, id);
+    if join.kind() == JoinKind::Left {
+        let (mut rejected, mut above) = (false, parent);
+        while let Some(node) = plan.nodes.get(above as usize) {
+            let conjuncts = match (node.op.as_filter(), node.op.as_join()) {
+                (Some(filter), _) => &filter.conjuncts[..],
+                (_, Some(above)) if above.kind() == JoinKind::Inner => above.conjuncts(),
+                _ => break,
+            };
+            for &conjunct in conjuncts {
+                let nodes = plan.exprs.nodes(conjunct);
+                let strict = nodes.iter().all(|step| STRICT >> step.op as u64 & 1 != 0);
+                columns_of(nodes, conjunct.root, &mut |column| {
+                    rejected |= strict && join.all_columns(1).contains(&column);
+                });
+            }
+            above = *at!(parents, above as usize);
         }
-        above = *at!(parents, above as usize);
+        if rejected {
+            join.make_inner();
+        }
+        *changed |= rejected;
+        return Ok(NONE);
     }
-    if rejected {
-        join.make_inner();
+    let Some(mark) = join.mark().filter(|_| join.kind() == JoinKind::Mark) else { return Ok(NONE) };
+    let &[conjunct] = join.conjuncts() else { return Ok(NONE) };
+    let Some(columns) = equality(plan.exprs.nodes(conjunct)) else { return Ok(NONE) };
+    let built = at!(estimates, *at!(node.children, 1) as usize);
+    let unique =
+        columns.iter().any(|&c| join.all_columns(1).contains(&c) && built.key(c) >= Key::Unique);
+    let Some(filter) = plan.nodes.get(parent as usize).and_then(|node| node.op.as_filter()) else {
+        return Ok(NONE);
+    };
+    let (mut reads, mut bare) = (0, 0);
+    for &conjunct in filter.conjuncts.iter() {
+        columns_of(plan.exprs.nodes(conjunct), conjunct.root, &mut |c| {
+            reads += u32::from(c == mark);
+        });
+        bare += u32::from(is_column(plan, conjunct, mark));
     }
-    rejected
+    // Column ids are unique, so only nodes above can read the mark.
+    let mut needed = Needed::none(env, plan.columns.len(), &plan.exprs)?;
+    plan.output.iter().for_each(|named| needed.need(named.column.0));
+    for (other, node) in plan.nodes.iter().enumerate() {
+        if other != parent as usize {
+            node.op.reads(&mut needed);
+        }
+    }
+    let read = needed.is_needed(mark);
+    Ok(if unique && bare != 0 && reads == bare && !read { mark } else { NONE })
 }
 
 /// The ops that make NULL of a NULL operand, a bit each.
@@ -128,62 +162,6 @@ const STRICT: u64 = 1 << ExprOp::Column as u64
     | 1 << ExprOp::Le as u64
     | 1 << ExprOp::Gt as u64
     | 1 << ExprOp::Ge as u64;
-
-/// Mark join `id`'s mark if it can be an inner join, else `NONE`: only a
-/// bare conjunct of the filter above reads it, and it joins on a unique column.
-fn semi(
-    env: &Env,
-    plan: &LogicalPlan<'_>,
-    estimates: &[Estimate],
-    parents: &[u32],
-    id: usize,
-) -> Result<u32, AllocError> {
-    let node = at!(plan.nodes, id);
-    let Some(join) = node.op.as_join().filter(|join| join.kind() == JoinKind::Mark) else {
-        return Ok(NONE);
-    };
-    let (Some(mark), &[conjunct]) = (join.mark(), join.conjuncts()) else { return Ok(NONE) };
-    let Some(columns) = equality(plan.exprs.nodes(conjunct)) else { return Ok(NONE) };
-    let built = at!(estimates, *at!(node.children, 1) as usize);
-    let unique =
-        columns.iter().any(|&c| join.all_columns(1).contains(&c) && built.key(c) >= Key::Unique);
-    let parent = *at!(parents, id);
-    let Some(filter) = plan.nodes.get(parent as usize).and_then(|node| node.op.as_filter()) else {
-        return Ok(NONE);
-    };
-    if !unique || plan.output.iter().any(|named| named.column.0 == mark) {
-        return Ok(NONE);
-    }
-    let (mut reads, mut bare) = (0, 0);
-    for &conjunct in filter.conjuncts.iter() {
-        columns_of(plan.exprs.nodes(conjunct), conjunct.root, &mut |c| {
-            reads += u32::from(c == mark);
-        });
-        bare += u32::from(is_column(plan, conjunct, mark));
-    }
-    if bare == 0 || reads != bare {
-        return Ok(NONE);
-    }
-    // Nor read by any node above that sees it.
-    let mut needed = Needed::none(env, plan.columns.len(), &plan.exprs)?;
-    let mut above = *at!(parents, parent as usize);
-    while above != NONE {
-        let op = &at!(plan.nodes, above as usize).op;
-        op.reads(&mut needed);
-        if needed.is_needed(mark) {
-            return Ok(NONE);
-        }
-        let passes = match op.as_join() {
-            Some(join) => (0..2).any(|side| join.all_columns(side).contains(&mark)),
-            None => op.passes_through(mark),
-        };
-        if !passes {
-            break;
-        }
-        above = *at!(parents, above as usize);
-    }
-    Ok(mark)
-}
 
 /// Whether `conjunct` is only column `column`.
 fn is_column(plan: &LogicalPlan<'_>, conjunct: Expr, column: ColumnId) -> bool {
@@ -541,12 +519,8 @@ impl Memo {
                 for column in columns {
                     let relation = *at!(relation_of, column as usize);
                     let estimate = at!(estimates, *at!(leaves, relation as usize) as usize);
-                    // As many values as within its bounds, or its rows.
-                    let bound = match estimate.span(column) {
-                        Some(span) => span.min(estimate.rows.max),
-                        None if estimate.key(column) >= Key::Unique => estimate.rows.max,
-                        None => estimate.rows.estimated,
-                    };
+                    // No more values than within its bounds, or its most rows.
+                    let bound = estimate.span(column).unwrap_or(u64::MAX).min(estimate.rows.max);
                     #[expect(clippy::cast_precision_loss, reason = "an estimate")]
                     let bound = bound.max(1) as f64;
                     let domain = at_mut!(domains, set as usize);
