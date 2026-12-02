@@ -139,8 +139,16 @@ fn inner(
     let mut needed = Needed::none(env, plan.columns.len(), &plan.exprs)?;
     plan.output.iter().for_each(|named| needed.need(named.column.0));
     let mut above = *at!(parents, parent as usize);
+    // Up to the first node that doesn't pass it on.
     while let Some(node) = plan.nodes.get(above as usize) {
         node.op.reads(&mut needed);
+        let passes = match node.op.as_join() {
+            Some(join) => (0..2).any(|side| join.all_columns(side).contains(&mark)),
+            None => node.op.passes_through(mark),
+        };
+        if !passes {
+            break;
+        }
         above = *at!(parents, above as usize);
     }
     let read = needed.is_needed(mark);
