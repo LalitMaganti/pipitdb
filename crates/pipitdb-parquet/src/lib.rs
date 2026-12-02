@@ -58,6 +58,16 @@ impl Codec for Uncompressed {
         Err(Error::Unsupported)
     }
 
+    fn decompress_into(
+        &self,
+        _: u8,
+        _: &[u8],
+        _: usize,
+        _: &mut Unwritten<u8>,
+    ) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+
     fn has(&self, _: u8) -> bool {
         false
     }

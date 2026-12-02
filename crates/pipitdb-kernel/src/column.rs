@@ -1144,14 +1144,13 @@ impl<'b> PlainStrings<'b> {
     /// `None` if it isn't all in the bytes.
     #[inline]
     pub fn push(&mut self, at: usize) -> Option<usize> {
-        let length = self.bytes.get(at..)?.first_chunk::<4>()?;
-        let end = (at + 4).checked_add(u32::from_le_bytes(*length) as usize)?;
-        let word = u32::try_from(at).ok()?;
-        if end > self.bytes.len() {
+        let (length, rest) = self.bytes.get(at..)?.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*length) as usize;
+        if len > rest.len() || at > u32::MAX as usize {
             return None;
         }
-        self.words.push(u64::from(word));
-        Some(end)
+        self.words.push(at as u64);
+        Some(at + 4 + len)
     }
 
     /// The words, into `bytes`, which must be the bytes the strings were
