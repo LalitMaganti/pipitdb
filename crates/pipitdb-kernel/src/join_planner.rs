@@ -668,9 +668,11 @@ impl Memo {
             }
         }
         let mut cap = f64::INFINITY;
-        if one.is_power_of_two() && other.is_power_of_two() {
-            let [a, b] = [one, other].map(|r| *at!(self.max_rows, r.trailing_zeros() as usize));
-            cap = a.min(b);
+        if one.is_power_of_two() {
+            cap = *at!(self.max_rows, one.trailing_zeros() as usize);
+        }
+        if other.is_power_of_two() {
+            cap = cap.min(*at!(self.max_rows, other.trailing_zeros() as usize));
         }
         if sets > 1 && cap <= largest * 8.0 {
             product = cap;
