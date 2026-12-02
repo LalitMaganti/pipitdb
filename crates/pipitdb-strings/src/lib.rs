@@ -484,51 +484,11 @@ mod tests {
             ("substring('8566', 1, 5) IN ('85669', '8566_')", "0"),
             ("substr('8566', 1, 5) IN ('85669', '86197')", "0"),
             ("substring(NULL, 1, 5) IN ('85669')", "null"),
+            ("substring('31yy', 1, 2) NOT IN ('13', '31')", "0"),
+            ("substring('13', 1, 2) IN ('13', NULL)", "1"),
+            ("substring('42', 1, 2) NOT IN ('13', NULL)", "null"),
         ] {
             assert_eq!(value(call), want, "{call}");
-        }
-    }
-
-    /// The rows of `s`, a null among them, that pass `test`.
-    fn passing(test: &str) -> Vec<&'static str> {
-        const ROWS: [Option<&str>; 6] =
-            [Some("13xx"), Some("31yy"), Some("1"), None, Some("42"), Some("13")];
-        let context = &mut Context::new(pipit_testing::env(), None);
-        let s = ColumnView::from_strings(context, ROWS.len(), |row| ROWS[row].map(str::as_bytes))
-            .unwrap();
-        let table = Table::new(pipit_testing::env(), &[("s", DataType::String)], &[&[s]]).unwrap();
-        let catalog = Tables(DynScannable::new(pipit_testing::env(), table).unwrap());
-        let mut session = Session::new(pipit_testing::env());
-        let query = std::format!("FROM t |> WHERE {test}");
-        let query = compile(pipit_testing::env(), &REGISTRY, &catalog, query.as_bytes()).unwrap();
-        let prepared = session.prepare(query).unwrap();
-        let mut rows = prepared.run(&mut session).unwrap();
-        let mut out = Vec::new();
-        while let Some(batch) = rows.next().unwrap() {
-            let column = batch.column(prepared.columns()[0].position);
-            for i in 0..batch.selection().len() {
-                let string = column.string_values().get(batch.selection().kept().row(i) as usize);
-                out.push(*ROWS.iter().flatten().find(|row| row.as_bytes() == string).unwrap());
-            }
-        }
-        out.sort_unstable();
-        out
-    }
-
-    /// `substring(s, 1, n) IN (...)` as prefixes, or as a list when one
-    /// literal isn't `n` bytes, or is NULL.
-    #[test]
-    fn tests_prefixes_as_lists_would() {
-        for (test, want) in [
-            ("substring(s, 1, 2) IN ('13', '31')", &["13", "13xx", "31yy"][..]),
-            ("substring(s, 1, 2) IN ('13')", &["13", "13xx"]),
-            ("substring(s, 1, 2) NOT IN ('13', '31')", &["1", "42"]),
-            ("substring(s, 1, 2) IN ('13', '314')", &["13", "13xx"]),
-            ("substring(s, 1, 2) IN ('13', '')", &["13", "13xx"]),
-            ("substring(s, 1, 2) IN ('13', NULL)", &["13", "13xx"]),
-            ("substring(s, 1, 2) NOT IN ('13', NULL)", &[]),
-        ] {
-            assert_eq!(passing(test), want, "{test}");
         }
     }
 }

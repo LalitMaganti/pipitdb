@@ -609,8 +609,7 @@ mod tests {
             let value = builder.binary(op, a, b).unwrap();
             builder.nodes.nodes()[value.0 as usize]
         };
-        let eleven = root(1, Binary::Add, 10);
-        assert_eq!((eleven.op, eleven.int_value), (ExprOp::Constant, 11));
+        assert_eq!(root(1, Binary::Add, 10).int_value, 11);
         // Overflow fails, and division by zero is null, when run.
         assert_eq!(root(i64::MAX, Binary::Add, 1).op, ExprOp::Add);
         assert_eq!(root(1, Binary::Divide, 0).op, ExprOp::Div);

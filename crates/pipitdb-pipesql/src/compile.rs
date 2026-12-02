@@ -693,18 +693,11 @@ mod tests {
         let doubles = "FROM t |> ORDER BY f DESC |> LIMIT 1 |> SELECT f";
         assert_eq!(kept(doubles), [2.5]);
         assert_eq!(explained(doubles), "Scan | TopK / Served");
-    }
-
-    #[test]
-    fn filters_rows_below_aggregates_and_projections() {
-        let (catalog, session) = (catalog(), Session::new(pipit_testing::env()));
+        // Filters sink below aggregates and projections.
         let query = "FROM t |> EXTEND b * 2 AS d |> AGGREGATE sum(d) AS n GROUP BY a \
                      |> WHERE a = 2 |> SELECT n";
         assert_eq!(kept(query), [40.0]);
-        let prepared = prepare(&session, &catalog, query.as_bytes());
-        let mut explained = std::string::String::new();
-        prepared.explain(&mut explained).unwrap();
-        assert!(explained.starts_with("Scan | Filter"), "{explained}");
+        assert!(explained(query).starts_with("Scan | Filter"));
     }
 
     #[test]

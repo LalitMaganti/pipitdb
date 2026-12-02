@@ -283,8 +283,7 @@ fn give_to_scan(
     }
 }
 
-/// Sinks each conjunct of the first filter any of which can move. Returns
-/// whether any did.
+/// Sinks each conjunct of the first filter that can move. Returns whether any did.
 fn move_one_filter(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<bool, AllocError> {
     for id in 0..plan.nodes.len() {
         let node = at!(plan.nodes, id);
@@ -318,9 +317,8 @@ fn move_one_filter(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<bool, AllocE
     Ok(false)
 }
 
-/// Moves `conjunct`, of filter `id`, as deep below it as it can go, into the
-/// filter there or a new one. Returns whether it moved, and whether into a
-/// new one, which moves the nodes from it on up one.
+/// Moves `conjunct`, of filter `id`, as deep as it can go. Returns whether it
+/// moved, and whether into a new filter, which moves later nodes up one.
 fn sink(
     env: &Env,
     plan: &mut LogicalPlan<'_>,

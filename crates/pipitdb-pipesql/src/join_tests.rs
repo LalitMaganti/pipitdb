@@ -760,14 +760,11 @@ fn plans_conditions_over_a_region_by_what_they_mean() {
     let tables = Tables(names.into_iter().zip([&c, &o, &n]).collect());
     let count = |query: &str| run(&tables, &format!("{query} |> AGGREGATE count(*)"));
     for (query, want) in [
-        // `ck` and `ok` are in one equivalence set, but a left join's
-        // nulls make them differ: `ck = nk` isn't redundant.
+        // A left join's nulls make `ck = nk` not redundant.
         ("FROM c |> LEFT JOIN o ON ck = ok |> JOIN n ON ok = nk |> WHERE ck = nk", 2),
-        // Conditions that hold on a left join's nulls keep it a left join.
         ("FROM c |> LEFT JOIN o ON ck = ok |> WHERE ov IS NULL OR ov > 0", 4),
         ("FROM c |> LEFT JOIN o ON ck = ok |> WHERE ov IS NULL", 3),
         ("FROM c |> LEFT JOIN o ON ck = ok |> JOIN n ON ov + 1 = nv", 2),
-        // A condition of each relation, derived from each branch.
         ("FROM c |> JOIN o ON ck = ok |> WHERE (cv < 2 AND ov > 0) OR (cv > 0 AND ov = 0)", 2),
         // `ok` repeats, so `IN` can't become an inner join.
         ("FROM n |> WHERE nk IN (FROM o |> SELECT ok) |> JOIN c ON nk = ck", 1),

@@ -263,8 +263,7 @@ impl Transform for Compute {
 }
 
 impl Compute {
-    /// As `process`, but on only the rows the batch keeps, gathered first,
-    /// as a join's few matches; each value is then spread back to theirs.
+    /// As `process`, on only the rows the batch keeps, gathered first.
     fn process_kept(
         &self,
         context: &mut Context,
@@ -320,8 +319,7 @@ impl Compute {
     }
 }
 
-/// Whether `program` costs more a row than gathering it: it has a step done
-/// row by row, or one on strings.
+/// Whether `program` costs more a row than gathering it.
 fn costly(program: &ExprProgram) -> bool {
     let steps = &program.steps;
     steps.iter().any(|s| match s.op {

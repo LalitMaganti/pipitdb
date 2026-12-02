@@ -54,8 +54,7 @@ impl Hybrid {
         Some(run)
     }
 
-    /// As `next_run`, of at most `max` values, but a packed run's values
-    /// are left in `bytes`, starting at the bit returned.
+    /// As `next_run`, but a packed run's values are left in `bytes`, from the bit returned.
     pub fn next_in_place(&mut self, bytes: &[u8], max: usize) -> Option<(Run, usize)> {
         if self.left == 0 {
             self.start_run(bytes)?;
@@ -84,9 +83,8 @@ impl Hybrid {
         Some(())
     }
 
-    /// Fills `values` from the packed run's bits from `bit`, whose bytes
-    /// `start_run` checked are there. Each value is read from a whole word
-    /// at its byte, 8 at a time; only the last few read byte by byte.
+    /// Fills `values` from the packed run's bits from `bit`, 8 at a time from
+    /// whole words; the last few byte by byte.
     #[expect(clippy::cast_possible_truncation, reason = "values are at most 32 bits")]
     fn unpack(&self, bytes: &[u8], mut bit: usize, values: &mut [u32]) {
         let width = self.width as usize;

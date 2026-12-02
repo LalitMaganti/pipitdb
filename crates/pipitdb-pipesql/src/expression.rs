@@ -73,9 +73,8 @@ fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<
     Ok(compiler.builder.case(&[(Some(tested), one)], null)?)
 }
 
-/// `substring(x, 1, n) IN ('a', ...)`, if each string is `n` bytes of
-/// ASCII, as `x LIKE 'a%' OR ...`, which tests a dictionary's entries, not
-/// rows.
+/// `substring(x, 1, n) IN ('a', ...)`, of `n`-byte ASCII strings, as
+/// `x LIKE 'a%' OR ...`, which tests a dictionary's entries, not rows.
 fn prefix_tests(
     compiler: &mut Compiler<'_, '_>,
     node: Node,
@@ -94,6 +93,7 @@ fn prefix_tests(
     let Some(Literal::Int(1)) = literal(compiler, start)? else { return Ok(None) };
     let Some(Literal::Int(n)) = literal(compiler, length)? else { return Ok(None) };
     let plain = |byte: &u8| byte.is_ascii() && *byte != b'%' && *byte != b'_';
+    let mut patterns = SmallVec::fixed(compiler.env(), list.child_count() as usize)?;
     for i in 0..list.child_count() {
         let Some(Literal::String(text)) = literal(compiler, compiler.child(list, i))? else {
             return Ok(None);
@@ -101,12 +101,6 @@ fn prefix_tests(
         if i64::try_from(text.len()) != Ok(n) || !text.iter().all(plain) {
             return Ok(None);
         }
-    }
-    let mut patterns = SmallVec::fixed(compiler.env(), list.child_count() as usize)?;
-    for i in 0..list.child_count() {
-        let Some(Literal::String(text)) = literal(compiler, compiler.child(list, i))? else {
-            return Ok(None);
-        };
         let mut pattern = SmallVec::fixed(compiler.env(), text.len() + 1)?;
         pattern.extend_from_slice(&text)?;
         pattern.push(b'%')?;

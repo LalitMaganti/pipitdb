@@ -80,9 +80,8 @@ pub struct JoinOp {
     build: u32,
     /// For a mark join, the column it makes.
     mark: Option<ColumnId>,
-    /// The slot its build side publishes its first integer key's `Bound` in,
-    /// for the probe side's scan, if planning gave it one: each next key's
-    /// is in the next slot.
+    /// The slot its build side publishes its first key's `Bound` in, for the
+    /// probe side's scan; each next key's is in the next.
     publish: Option<u32>,
     /// How many keys planning gave slots to.
     published: u32,
@@ -135,8 +134,7 @@ impl JoinOp {
         self.kind.get()
     }
 
-    /// Makes it an inner join, as when a condition above drops the rows a
-    /// left join adds.
+    /// Makes it an inner join.
     pub(crate) fn make_inner(&self) {
         self.kind.set(JoinKind::Inner);
     }
@@ -630,8 +628,7 @@ struct HashBuild {
     /// The build column, by its place, of strings it holds as a dictionary,
     /// if any, for the join to output as one.
     strings: Option<u32>,
-    /// The slot it publishes its first key's `Bound` in, and how many keys
-    /// it publishes, each in the next slot, if any.
+    /// The slot it publishes its first key's `Bound` in, and how many keys.
     publish: Option<(u32, u32)>,
 }
 
@@ -671,8 +668,7 @@ struct Built {
     /// The build column of strings held as a dictionary, rather than in
     /// `rows`.
     strings: Option<Strings>,
-    /// With more than one key published, each build row's keys, while
-    /// there are few enough rows to publish their sets.
+    /// With more than one key published, few build rows' keys.
     sampled: Option<SmallVec<i64>>,
 }
 
@@ -1036,11 +1032,8 @@ impl Sink for HashBuild {
             strings: None,
             sampled: None,
         };
-        let numbers = |count| {
-            self.keys
-                .as_ref()
-                .is_some_and(|k| (k.strings | k.floats) >> count == k.strings | k.floats)
-        };
+        let keys = self.keys.as_ref().map_or(0, |k| k.strings | k.floats);
+        let numbers = |count| self.keys.is_some() && keys >> count == keys;
         if self.publish.is_some_and(|(_, count)| count > 1 && numbers(count)) {
             built.sampled = Some(SmallVec::new(env, 1 << 31)?);
         }

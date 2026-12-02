@@ -125,7 +125,7 @@ impl Bound {
         (bounds.count() - kept).saturating_mul(10) > bounds.count()
     }
 
-    /// Narrows `selection` to the rows of `column`, read flat, it keeps.
+    /// Narrows `selection` to the rows of `column` that may hold a key.
     pub fn keep(self, column: &ColumnView, selection: &mut Selection) {
         // `within` drops nulls, so rows are dropped only where none are kept
         // or there are none.
@@ -135,21 +135,17 @@ impl Bound {
     }
 }
 
-/// The keys a join's build side holds, which a scan below its probe side
-/// tests rows against before they reach it: a bit for each key's hash, so
-/// some rows without a key are kept.
+/// A Bloom filter of a join's build side's keys, for a scan below its probe side.
 pub struct KeySet {
     bits: Bitmap,
     /// How far a hash is shifted down to a bit.
     shift: u32,
-    /// How many rows it has tested, and kept: it stops testing once it's
-    /// seen it keeps most.
+    /// How many rows it has tested and kept: it stops once it keeps most.
     tested: Cell<(u64, u64)>,
 }
 
 impl KeySet {
-    /// The set of `keys`, from `min` to `max`, if it's worth testing: if
-    /// they're few and most values between them aren't keys.
+    /// The set of `keys`, from `min` to `max`, if they're few and sparse.
     pub fn of(
         env: &Env,
         keys: impl Iterator<Item = i64> + Clone,
@@ -638,24 +634,17 @@ mod tests {
     #[test]
     fn key_sets_keep_their_keys_and_drop_most_else() {
         let env = Env::current();
-        let keys = (0..100).map(|key| key * 1000);
-        let set = KeySet::of(env, keys.clone(), (0, 99_000)).unwrap().unwrap();
         // Too dense a set isn't worth testing.
         assert!(KeySet::of(env, 0..100, (0, 99)).unwrap().is_none());
-        let mut values = crate::buffer::Buffer::allocate(env, 1000 * 8).unwrap();
-        let cells = values.as_mut_slice::<i64>();
-        for (cell, value) in cells.iter_mut().zip(0..) {
-            *cell = value * 37;
-        }
+        let set = KeySet::of(env, (0..100).map(|key| key * 1000), (0, 99_000)).unwrap().unwrap();
+        let context = &mut Context::new(env, None);
         let column =
-            ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, None).unwrap();
+            ColumnView::from_int64s(context, (0..1000_u32).map(|v| Some(i64::from(v) * 37)))
+                .unwrap();
         let mut selection = Selection::all(1000);
         set.keep(&column, &mut selection);
-        let kept = selection.kept();
-        let rows: StdVec<i64> = (0..selection.len()).map(|i| i64::from(kept.row(i)) * 37).collect();
-        for key in keys.filter(|key| key % 37 == 0 && *key < 37 * 1000) {
-            assert!(rows.contains(&key));
-        }
+        let rows: StdVec<u32> = (0..selection.len()).map(|i| selection.kept().row(i)).collect();
+        assert!(rows.contains(&0));
         assert!(rows.len() < 100);
     }
 }
