@@ -274,11 +274,6 @@ impl StringPool {
     pub fn get(&self, id: Id) -> Option<&[u8]> {
         self.store.get(id)
     }
-
-    /// How many strings it has, besides the null string.
-    pub fn size(&self) -> usize {
-        self.string_index.len()
-    }
 }
 
 impl Store {
@@ -425,7 +420,7 @@ mod tests {
         for (&id, str) in ids.iter().zip(strings) {
             assert_eq!(pool.get(id), str);
         }
-        assert_eq!(pool.size(), 4);
+        assert_eq!(pool.string_index.len(), 4);
         // Enough to fill every block, then be stored apart, each found again.
         let mut ids = Vec::new();
         for i in 0..400_000_u32 {
@@ -464,7 +459,7 @@ mod tests {
             }
         }
         assert!(pool.string_index.capacity() > CACHED_SLOTS);
-        assert_eq!(pool.size(), one_at_a_time.size());
+        assert_eq!(pool.string_index.len(), one_at_a_time.string_index.len());
     }
 
     /// A pool of a few strings takes a block of a few KB, not 2 MB, so it
