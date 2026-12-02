@@ -11,7 +11,12 @@ pub(crate) fn spread(values: &mut [u8], w: usize, mut valid: usize, validity: &[
     while row > valid {
         let n = if row.is_multiple_of(8) && *at!(validity, row / 8 - 1) == 0xFF { 8 } else { 1 };
         if n == 8 || BitSlice::of(validity).get(row - 1) {
-            values.copy_within((valid - n) * w..valid * w, (row - n) * w);
+            let (from, to) = ((valid - n) * w, (row - n) * w);
+            match n * w {
+                4 => values.copy_within(from..from + 4, to),
+                8 => values.copy_within(from..from + 8, to),
+                len => values.copy_within(from..from + len, to),
+            }
             (valid, row) = (valid - n, row - n);
         } else {
             row -= 1;
