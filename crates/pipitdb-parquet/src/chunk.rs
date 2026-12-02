@@ -828,10 +828,28 @@ impl Position {
                     row += n;
                 }
                 Run::Packed(n) => {
-                    for &level in at!(decoded, ..n) {
-                        BitSlice::of_mut(&mut *bits).set_if(row, level == 1);
-                        (row, valid) = (row + 1, valid + usize::from(level == 1));
+                    // Bit by bit up to a whole byte, then a byte at a time, then the rest.
+                    let levels = at!(decoded, ..n);
+                    let head = (row.wrapping_neg() % 8).min(n);
+                    let whole = (n - head) / 8 * 8;
+                    let set = |bits: &mut [u8], at: usize, levels: &[u32]| {
+                        for (i, &level) in levels.iter().enumerate() {
+                            BitSlice::of_mut(bits).set_if(at + i, level == 1);
+                        }
+                    };
+                    set(bits, row, at!(levels, ..head));
+                    let bytes = at_mut!(bits, (row + head) / 8..(row + head + whole) / 8);
+                    for (byte, eight) in
+                        bytes.iter_mut().zip(at!(levels, head..head + whole).chunks_exact(8))
+                    {
+                        *byte = eight
+                            .iter()
+                            .rev()
+                            .fold(0, |byte, &level| byte << 1 | u8::from(level == 1));
                     }
+                    set(bits, row + head + whole, at!(levels, head + whole..));
+                    valid += levels.iter().filter(|&&level| level == 1).count();
+                    row += n;
                 }
             }
             if row == rows {
