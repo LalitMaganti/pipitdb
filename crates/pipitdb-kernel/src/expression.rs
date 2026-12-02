@@ -242,24 +242,92 @@ impl Transform for Compute {
         state: &mut ComputeState,
         batch: &mut RowBatch,
     ) -> Result<(), Error> {
+        let selection = batch.selection();
+        let sparse = !selection.is_empty() && selection.len() < selection.rows() / 4;
+        if sparse && self.programs.iter().any(costly) {
+            return self.process_kept(context, state, batch);
+        }
         let mut start = 0;
         for program in self.programs.iter() {
             let len = program.steps.len();
             let prepared = at_mut!(state.prepared, start..start + len);
             let (columns, selection) = batch.columns_and_selection();
             let registers = &mut state.registers;
-            let sparse = !selection.is_empty() && selection.len() < selection.rows() / 4;
-            let result = if sparse {
-                run_kept(context, program, prepared, registers, columns, selection)?
-            } else {
-                run(context, program, prepared, registers, columns, selection, 0..len)?;
-                last(registers, len)
-            };
+            run(context, program, prepared, registers, columns, selection, 0..len)?;
+            let result = last(registers, len);
             start += len;
             batch.push_column(context.env(), result)?;
         }
         Ok(())
     }
+}
+
+impl Compute {
+    /// As `process`, but on only the rows the batch keeps, gathered first,
+    /// as a join's few matches; each value is then spread back to theirs.
+    fn process_kept(
+        &self,
+        context: &mut Context,
+        state: &mut ComputeState,
+        batch: &mut RowBatch,
+    ) -> Result<(), Error> {
+        let (columns, selection) = batch.columns_and_selection();
+        let (kept, len) = (selection.kept(), selection.len());
+        let mut spread = context.indices_buffer(selection.rows() as usize * 4)?;
+        let out = spread.as_mut_slice::<u32>();
+        out.fill(0);
+        for i in 0..len {
+            *at_mut!(out, kept.row(i) as usize) = i;
+        }
+        let read = |c: usize| {
+            let mut steps = self.programs.iter().flat_map(|p| p.steps.iter());
+            steps.any(|s| s.op == ExprOp::Column && s.a as usize == c)
+        };
+        let env = context.env();
+        let mut gathered = SmallVec::fixed(env, columns.len() + self.programs.len())?;
+        for (c, column) in columns.iter().enumerate() {
+            let mut column = column.clone();
+            if !read(c) {
+                gathered.push(column.slice(0, len))?;
+                continue;
+            }
+            column.make_in(context, Forms::FLAT | Forms::DICTIONARY)?;
+            let mut indices = context.indices_buffer(len as usize * 4)?;
+            for (i, o) in indices.as_mut_slice::<u32>().iter_mut().enumerate() {
+                #[expect(clippy::cast_possible_truncation, reason = "at most a batch's rows")]
+                let row = kept.row(i as u32);
+                *o = match column.form() {
+                    Form::Dictionary(rows) => *at!(rows, row as usize),
+                    _ => row,
+                };
+            }
+            gathered.push(ColumnView::dictionary(context, &column, indices)?)?;
+        }
+        let (mut start, all) = (0, Selection::all(len));
+        for program in self.programs.iter() {
+            let steps = program.steps.len();
+            let prepared = at_mut!(state.prepared, start..start + steps);
+            run(context, program, prepared, &mut state.registers, &gathered, &all, 0..steps)?;
+            let mut value = last(&mut state.registers, steps);
+            value.make_in(context, Forms::FLAT)?;
+            let mut column = ColumnView::dictionary(context, &value, spread.clone())?;
+            column.make_in(context, Forms::FLAT)?;
+            gathered.push(value)?;
+            batch.push_column(env, column)?;
+            start += steps;
+        }
+        Ok(())
+    }
+}
+
+/// Whether `program` costs more a row than gathering it: it has a step done
+/// row by row, or one on strings.
+fn costly(program: &ExprProgram) -> bool {
+    let steps = &program.steps;
+    steps.iter().any(|s| match s.op {
+        ExprOp::And | ExprOp::Or | ExprOp::Not | ExprOp::Call | ExprOp::In | ExprOp::Like => true,
+        op => op.comparison().is_some() && at!(steps, s.a as usize).data_type == DataType::String,
+    })
 }
 
 /// The value of a program's last step, of `len`.
@@ -268,52 +336,6 @@ fn last(registers: &mut [Option<ColumnView>], len: usize) -> ColumnView {
         failed!()
     };
     result
-}
-
-/// Runs `program` on only the rows `selection` keeps, gathered first, as a
-/// join's few matches, then spread back to theirs.
-fn run_kept(
-    context: &mut Context,
-    program: &ExprProgram,
-    prepared: &mut [Prepared],
-    registers: &mut [Option<ColumnView>],
-    columns: &[ColumnView],
-    selection: &Selection,
-) -> Result<ColumnView, Error> {
-    let (kept, len) = (selection.kept(), selection.len());
-    let read = |c: usize| program.steps.iter().any(|s| s.op == ExprOp::Column && s.a as usize == c);
-    let mut gathered = SmallVec::fixed(context.env(), columns.len())?;
-    for (c, column) in columns.iter().enumerate() {
-        let mut column = column.clone();
-        if !read(c) {
-            gathered.push(column.slice(0, len))?;
-            continue;
-        }
-        column.make_in(context, Forms::FLAT | Forms::DICTIONARY)?;
-        let mut indices = context.indices_buffer(len as usize * 4)?;
-        for (i, o) in indices.as_mut_slice::<u32>().iter_mut().enumerate() {
-            #[expect(clippy::cast_possible_truncation, reason = "at most a batch's rows")]
-            let row = kept.row(i as u32);
-            *o = match column.form() {
-                Form::Dictionary(rows) => *at!(rows, row as usize),
-                _ => row,
-            };
-        }
-        gathered.push(ColumnView::dictionary(context, &column, indices)?)?;
-    }
-    let steps = program.steps.len();
-    run(context, program, prepared, registers, &gathered, &Selection::all(len), 0..steps)?;
-    let mut value = last(registers, steps);
-    value.make_in(context, Forms::FLAT)?;
-    let mut indices = context.indices_buffer(selection.rows() as usize * 4)?;
-    let out = indices.as_mut_slice::<u32>();
-    out.fill(0);
-    for i in 0..len {
-        *at_mut!(out, kept.row(i) as usize) = i;
-    }
-    let mut spread = ColumnView::dictionary(context, &value, indices)?;
-    spread.make_in(context, Forms::FLAT)?;
-    Ok(spread)
 }
 
 /// What a run makes for `step`, one of `program`'s, once: its constant if
