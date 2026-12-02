@@ -7,6 +7,7 @@ crates/pipitdb-kernel/src/buffer.rs
 crates/pipitdb-kernel/src/containers.rs
 crates/pipitdb-kernel/src/env.rs
 crates/pipitdb-kernel/src/flat_hash_map.rs
+crates/pipitdb-kernel/src/row_indices.rs
 crates/pipitdb-kernel/src/slab_allocator.rs
 
 # A column's header in its block, and strings read unchecked once validated.
@@ -27,7 +28,6 @@ crates/pipitdb-kernel/src/erase/sinks.rs
 crates/pipitdb-kernel/src/aggregate_function.rs
 crates/pipitdb-kernel/src/group_table.rs
 crates/pipitdb-kernel/src/row_store.rs
-crates/pipitdb-kernel/src/selection.rs
 
 # Calls into C libraries.
 crates/pipitdb-parquet/src/ffi.rs
