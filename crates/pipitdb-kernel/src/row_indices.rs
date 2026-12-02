@@ -334,6 +334,45 @@ impl RowIndices {
         total as u32
     }
 
+    /// Becomes the rows `0..len`, each below `bound`.
+    #[expect(clippy::cast_possible_truncation, reason = "rows are below `BATCH_ROWS_MAX`")]
+    pub(crate) fn write_first(&mut self, bound: u32, len: u32) {
+        check!(len <= bound);
+        self.reset(bound);
+        let len = len as usize;
+        for (row, slot) in at_mut!(self.indices, ..len).iter_mut().enumerate() {
+            slot.write(row as u16);
+        }
+        // SAFETY: the first `len` were just written, each below `len`, at
+        // most `bound`.
+        unsafe { self.kept(len) };
+    }
+
+    /// Each index, and its value of `cells`, which must cover `bound`, read
+    /// without checking each.
+    #[inline]
+    pub(crate) fn cells<'a, T: Copy>(
+        &'a self,
+        cells: &'a [T],
+    ) -> impl Iterator<Item = (u16, T)> + use<'a, T> {
+        check!(cells.len() >= self.bound() as usize);
+        self.as_slice().iter().map(move |&row| {
+            // SAFETY: every index is below `bound`, which `cells` covers.
+            (row, unsafe { *cells.get_unchecked(usize::from(row)) })
+        })
+    }
+
+    /// Writes each of `values`, one an index, to that index of `out`, which
+    /// must cover `bound`, without checking each.
+    #[inline]
+    pub(crate) fn scatter<T>(&self, out: &mut [T], values: impl Iterator<Item = T>) {
+        check!(out.len() >= self.bound() as usize);
+        for (&row, value) in self.as_slice().iter().zip(values) {
+            // SAFETY: every index is below `bound`, which `out` covers.
+            *unsafe { out.get_unchecked_mut(usize::from(row)) } = value;
+        }
+    }
+
     /// Becomes a copy of `other`.
     pub(crate) fn copy_from(&mut self, other: &RowIndices) {
         let rows = other.as_slice();

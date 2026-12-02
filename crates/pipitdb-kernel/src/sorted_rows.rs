@@ -15,7 +15,7 @@ use crate::row_blocks::RowBlocks;
 use crate::row_layout::{self, RowLayout, Word};
 use crate::row_layout_sort::{SlotInWords, Sorted, sort_row_layout};
 use crate::row_store::RowStore;
-use crate::selection::Kept;
+use crate::selection::Selection;
 
 /// A column to sort by, and its direction.
 #[derive(Clone, Copy)]
@@ -319,7 +319,9 @@ impl SortedRows {
             let validity = nulls.then(|| validity.finish());
             Ok(ColumnView::new(context, data_type, values.finish(), validity)?)
         };
-        self.rows.gather(context, out, (rows, Kept::Prefix), at, &mut { given })
+        #[expect(clippy::cast_possible_truncation, reason = "at most a batch's")]
+        let all = Selection::all(rows.len().min(BATCH_ROWS_MAX as usize) as u32);
+        self.rows.gather(context, out, (rows, &all), at, &mut { given })
     }
 
     /// Copies the columns `RowStore::scatter` can into the order, once
