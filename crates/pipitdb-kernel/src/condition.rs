@@ -181,17 +181,10 @@ impl KeySet {
         }
         let (cells, words) = (column.values().int64s(), self.bits.words());
         let before = selection.len();
-        let hit = |row: usize| {
-            let bit = self.bit(cells.get(row).copied().unwrap_or_default());
+        selection.retain(|row| {
+            let bit = self.bit(cells.get(row as usize).copied().unwrap_or_default());
             words.get(bit >> 6).is_some_and(|word| word >> (bit & 63) & 1 != 0)
-        };
-        if selection.is_prefix() {
-            let eight = |at| (0..8).fold(0u8, |byte, i| byte | u8::from(hit(at * 8 + i)) << i);
-            let eights = (0..before as usize / 8).map(eight).map(|byte| (byte & 15, byte >> 4));
-            selection.keep_prefix(eights, hit);
-        } else {
-            selection.retain(|row| hit(row as usize));
-        }
+        });
         self.tested.set((tested + u64::from(before), kept + u64::from(selection.len())));
     }
 }
