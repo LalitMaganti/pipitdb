@@ -15,6 +15,10 @@ memo, after Graefe's Cascades and Columbia, in `join_planner.rs`.
    both drop a row, and it joins on one equality with a column unique in
    its query. Each row then pairs with one row at most, so it's an inner
    join: its query is one relation, and the mark's conjunct is dropped.
+   A left join is an inner join of the region when a filter or inner join
+   above it has a conjunct that is null whenever a column of its second
+   side is: a comparison of columns, constants and arithmetic. Its rows
+   with no match would be dropped anyway.
 2. **Soup.** Every conjunct of the region's joins and filters goes into
    one list, each with the relations it reads. A conjunct that every
    branch of an `OR` has, the same in structure, is factored out as a
