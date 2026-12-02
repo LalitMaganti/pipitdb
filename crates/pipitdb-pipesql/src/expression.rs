@@ -99,7 +99,7 @@ fn prefix_tests(
             return Ok(None);
         };
         let plain = |byte: &u8| byte.is_ascii() && *byte != b'%' && *byte != b'_';
-        if pattern.len() as i64 != n || !pattern.iter().all(plain) {
+        if i64::try_from(pattern.len()) != Ok(n) || !pattern.iter().all(plain) {
             return Ok(None);
         }
         pattern.push(b'%')?;
