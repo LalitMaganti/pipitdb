@@ -786,3 +786,20 @@ fn factors_an_or_only_by_conditions_alike() {
                  |> AGGREGATE count(*)";
     assert_eq!(run(&tables, query), [[Some(2)]]);
 }
+
+#[test]
+fn copies_a_filter_through_an_equality() {
+    let a = table(["ak", "ar"], &[Some(1), Some(2), Some(3), None, Some(2)]);
+    let b = table(["bk", "br"], &[Some(2), None, Some(3), Some(5), Some(2)]);
+    let names = ["a", "b"].map(String::from);
+    let tables = Tables(names.into_iter().zip([&a, &b]).collect());
+    let count = |query: &str| run(&tables, &format!("{query} |> AGGREGATE count(*)"));
+    for (query, want) in [
+        ("FROM a |> JOIN b ON ak = bk |> WHERE ak IN (2, 5)", 4),
+        ("FROM a |> JOIN b ON ak = bk |> WHERE (ak = 2 AND ar > 1) OR (ak = 3 AND br > 0)", 3),
+        ("FROM a |> JOIN b ON ak = bk |> WHERE ak IS NULL OR ak > 2", 1),
+        ("FROM a |> LEFT JOIN b ON ak = bk |> WHERE ak IN (1, 2)", 5),
+    ] {
+        assert_eq!(count(query), [[Some(want)]], "{query}");
+    }
+}

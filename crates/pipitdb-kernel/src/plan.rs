@@ -14,7 +14,9 @@ use crate::env::Env;
 use crate::erase::{Erased, OpTable, Opaque, ValueRef};
 use crate::error::Error;
 use crate::estimate::{Estimate, RowEstimate};
-use crate::expression::{Expr, ExprOp, Exprs, columns_of, conjuncts, mark_expr_columns};
+use crate::expression::{
+    Expr, ExprOp, ExprStep, Exprs, columns_of, conjuncts, disjuncts, mark_expr_columns,
+};
 use crate::function::DynFunction;
 use crate::join::JoinOp;
 use crate::lower::{LowerError, Lowering};
@@ -803,49 +805,13 @@ impl<'c> Op<'c> for FilterOp {
         Ok(Given::Passed(kept(env, &self.conjuncts, &reads_only)?))
     }
 
-    /// Its input's estimate, less the rows its conjuncts are expected to
-    /// drop: for a column of known bounds compared with an integer, the
-    /// share of its bounds the comparison keeps; for an equality or `IN`
-    /// on a column, its values' share; else `KEPT`. Conjuncts are independent.
+    /// Its input's estimate, less the rows each conjunct is expected to drop,
+    /// as `keep` says. Conjuncts are independent.
     fn estimate(&self, exprs: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         let mut out = *inputs.first()?;
         out.demote_ids();
         for &conjunct in self.conjuncts.iter() {
-            let nodes = exprs.nodes(conjunct);
-            let node = at!(nodes, conjunct.root as usize);
-            let column = |i: u32| nodes.get(i as usize).filter(|n| n.op == ExprOp::Column);
-            let constant = |i: u32| nodes.get(i as usize).is_some_and(|n| n.op == ExprOp::Constant);
-            let integer = |i: u32| {
-                let node = nodes.get(i as usize)?;
-                (node.op == ExprOp::Constant && node.data_type == DataType::Int64)
-                    .then_some(node.int_value)
-            };
-            // A column compared with an integer, the comparison read with the
-            // column on its left.
-            let compared = match (column(node.a), column(node.b), node.op.comparison()) {
-                (Some(c), None, Some(op)) => integer(node.b).map(|v| (c.a, op, v)),
-                (None, Some(c), Some(op)) => integer(node.a).map(|v| (c.a, op.flipped(), v)),
-                _ => None,
-            };
-            if let Some((c, op, v)) = compared
-                && out.span(c).is_some()
-                && let Some((min, max)) = op.range(v)
-            {
-                out.keep_within(c, min, max);
-                continue;
-            }
-            match node.op {
-                ExprOp::Eq => match (column(node.a), column(node.b)) {
-                    (Some(c), None) if constant(node.b) => out.keep_values(c.a, 1),
-                    (None, Some(c)) if constant(node.a) => out.keep_values(c.a, 1),
-                    _ => out.keep_some(),
-                },
-                ExprOp::In => match column(node.a) {
-                    Some(c) => out.keep_values(c.a, u64::from(node.c)),
-                    None => out.keep_some(),
-                },
-                _ => out.keep_some(),
-            }
+            keep(&mut out, exprs.nodes(conjunct), conjunct.root);
         }
         Some(out)
     }
@@ -869,5 +835,58 @@ impl<'c> Op<'c> for FilterOp {
         let rows = lowering.query_rows();
         let filter = Filter::new(env, exprs, values.as_ref(), rows, &self.conjuncts)?;
         lowering.add_operator(Step::Transform(DynTransform::new(env, filter)?))
+    }
+}
+
+/// Applies conjunct `node` of `nodes` to `out`: for a column of known
+/// bounds compared with an integer, the share of its bounds the comparison
+/// keeps; for an equality or `IN` on a column, its values' share; for an
+/// `OR`, its branches' rows added; for an `AND`, both; else `KEPT`.
+pub(crate) fn keep(out: &mut Estimate, nodes: &[ExprStep], node: u32) {
+    let step = *at!(nodes, node as usize);
+    if step.op == ExprOp::And {
+        return conjuncts(nodes, node, &mut |part| keep(out, nodes, part));
+    }
+    if step.op == ExprOp::Or {
+        let mut rows = 0_u64;
+        disjuncts(nodes, node, &mut |branch| {
+            let mut kept = *out;
+            keep(&mut kept, nodes, branch);
+            rows = rows.saturating_add(kept.rows.estimated);
+        });
+        out.rows.estimated = out.rows.estimated.min(rows);
+        return;
+    }
+    let node = step;
+    let column = |i: u32| nodes.get(i as usize).filter(|n| n.op == ExprOp::Column);
+    let constant = |i: u32| nodes.get(i as usize).is_some_and(|n| n.op == ExprOp::Constant);
+    let integer = |i: u32| {
+        let node = nodes.get(i as usize)?;
+        (node.op == ExprOp::Constant && node.data_type == DataType::Int64).then_some(node.int_value)
+    };
+    // A column compared with an integer, the comparison read with the
+    // column on its left.
+    let compared = match (column(node.a), column(node.b), node.op.comparison()) {
+        (Some(c), None, Some(op)) => integer(node.b).map(|v| (c.a, op, v)),
+        (None, Some(c), Some(op)) => integer(node.a).map(|v| (c.a, op.flipped(), v)),
+        _ => None,
+    };
+    if let Some((c, op, v)) = compared
+        && out.span(c).is_some()
+        && let Some((min, max)) = op.range(v)
+    {
+        return out.keep_within(c, min, max);
+    }
+    match node.op {
+        ExprOp::Eq => match (column(node.a), column(node.b)) {
+            (Some(c), None) if constant(node.b) => out.keep_values(c.a, 1),
+            (None, Some(c)) if constant(node.a) => out.keep_values(c.a, 1),
+            _ => out.keep_some(),
+        },
+        ExprOp::In => match column(node.a) {
+            Some(c) => out.keep_values(c.a, u64::from(node.c)),
+            None => out.keep_some(),
+        },
+        _ => out.keep_some(),
     }
 }
