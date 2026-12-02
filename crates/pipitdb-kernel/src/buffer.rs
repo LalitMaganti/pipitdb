@@ -340,14 +340,24 @@ impl<T: Primitive> Unwritten<T> {
     /// each one needn't be.
     #[inline]
     pub fn extend_gathered(&mut self, values: &[T], indices: &[u32]) {
+        check!(self.try_extend_gathered(values, indices));
+    }
+
+    /// As `extend_gathered`, writing nothing and returning false if an index
+    /// is past `values`.
+    #[inline]
+    pub fn try_extend_gathered(&mut self, values: &[T], indices: &[u32]) -> bool {
         let max = indices.iter().fold(0, |max, &i| max.max(i));
-        check!(indices.is_empty() || (max as usize) < values.len());
+        if !indices.is_empty() && max as usize >= values.len() {
+            return false;
+        }
         let room = at_mut!(self.rest(), ..indices.len());
         for (slot, &i) in room.iter_mut().zip(indices) {
             // SAFETY: every index is below `values.len()`, checked above.
             slot.write(unsafe { *values.get_unchecked(i as usize) });
         }
         self.written += indices.len();
+        true
     }
 
     /// Writes `count` copies of `value` next.

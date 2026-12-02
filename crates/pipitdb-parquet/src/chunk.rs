@@ -740,11 +740,9 @@ impl Position {
                 match run.ok_or(Error::Corrupt)? {
                     Run::Repeat(i, n) => values.extend_repeat(entry(i)?, n),
                     Run::Packed(n) => {
-                        let indices = at!(decoded, ..n);
-                        if indices.iter().fold(0, |max, &i| max.max(i)) as usize >= count {
+                        if !values.try_extend_gathered(entries, at!(decoded, ..n)) {
                             return Err(Error::Corrupt);
                         }
-                        values.extend_gathered(entries, indices);
                     }
                 }
                 at += run.map_or(0, Run::len);
