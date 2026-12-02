@@ -216,8 +216,7 @@ impl GroupTable {
         // Rows often come in runs of one key, as a session's do: then only
         // each run's first row is found, and the rest take its group.
         let mut starts = context.indices::<u32>(count)?;
-        starts.fill(0);
-        let runs = run_starts(keys, nulls, starts.written_mut());
+        let runs = run_starts(keys, nulls, &mut starts);
         if runs * 4 > count * 3 {
             return self.find_rows(context, keys, nulls, groups);
         }
@@ -749,26 +748,26 @@ fn probe(slots: &[u64], hash: u64, equal: impl Fn(usize) -> bool) -> Result<u32,
 /// Writes the rows of `keys`, whose null words are `nulls` unless none are
 /// null, that start a run of one key to `starts`, and returns how many there
 /// are. Marks each row a key at a time, so each pass is a tight loop.
-fn run_starts(keys: &[&[i64]], nulls: Option<&[u64]>, starts: &mut [u32]) -> usize {
-    let count = starts.len();
+fn run_starts(keys: &[&[i64]], nulls: Option<&[u64]>, starts: &mut Unwritten<u32>) -> usize {
+    let count = starts.capacity();
     check!(count > 0);
     check!(keys.iter().all(|keys| keys.len() >= count));
     check!(nulls.is_none_or(|nulls| nulls.len() >= count));
-    // First whether each row differs from the one before, in `starts`, which
-    // come zeroed.
-    let mut differ = |words: &[i64]| {
-        let pairs = at!(words, ..count - 1).iter().zip(at!(words, 1..count));
-        for (start, (before, word)) in at_mut!(starts, 1..).iter_mut().zip(pairs) {
-            *start |= u32::from(before != word);
+    // First whether each row differs from the one before, in `starts`: the
+    // first row starts a run, the first column's are written in order, and
+    // the rest's or'd in.
+    let mut columns = keys.iter().copied().chain(nulls.map(as_signed));
+    starts.push(1);
+    match columns.next() {
+        Some(first) => starts.extend(differs(first, count)),
+        None => starts.fill(0),
+    }
+    let starts = starts.written_mut();
+    for words in columns {
+        for (start, differ) in at_mut!(starts, 1..).iter_mut().zip(differs(words, count)) {
+            *start |= differ;
         }
-    };
-    for keys in keys {
-        differ(keys);
     }
-    if let Some(nulls) = nulls {
-        differ(as_signed(nulls));
-    }
-    *at_mut!(starts, 0) = 1;
     let mut runs = 0;
     for row in 0..count {
         let start = *at!(starts, row) != 0;
@@ -779,6 +778,13 @@ fn run_starts(keys: &[&[i64]], nulls: Option<&[u64]>, starts: &mut [u32]) -> usi
         runs += usize::from(start);
     }
     runs
+}
+
+/// Whether each of the first `count` of `words` after the first differs
+/// from the one before, as 1 or 0.
+fn differs(words: &[i64], count: usize) -> impl Iterator<Item = u32> + '_ {
+    let pairs = at!(words, ..count - 1).iter().zip(at!(words, 1..count));
+    pairs.map(|(before, word)| u32::from(before != word))
 }
 
 /// `words` as signed words.
