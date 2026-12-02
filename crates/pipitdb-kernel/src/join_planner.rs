@@ -820,7 +820,7 @@ impl Memo {
     /// The rows the larger side of `left` joined to `right` probes: if one
     /// equality joins them, only the share of the probe column's bounds the
     /// other side's keys span, as the join's bound skips the rest.
-    fn probed(&self, distinct: &[f64], left: u32, right: u32, rows: impl Fn(u32) -> f64) -> f64 {
+    fn probed(&self, _distinct: &[f64], left: u32, right: u32, rows: impl Fn(u32) -> f64) -> f64 {
         let (built, probe) = if rows(left) <= rows(right) { (left, right) } else { (right, left) };
         let group = left | right;
         let mut key: Option<&Conjunct> = None;
@@ -836,8 +836,9 @@ impl Memo {
         let Some(key) = key else { return rows(probe) };
         let found = key.spans.iter().find(|(r, s)| r & probe != 0 && s.is_finite());
         let Some(&(_, span)) = found else { return rows(probe) };
-        let sets = self.domains.len();
-        let keys = *at!(distinct, built as usize * sets + key.set as usize);
+        let same = self.conjuncts.iter().filter(|c| c.set == key.set);
+        let sides = same.flat_map(|c| c.spans).filter(|&(r, _)| r & built != 0);
+        let keys = sides.fold(f64::INFINITY, |keys, (_, span)| keys.min(span));
         rows(probe) * (keys / span).min(1.0)
     }
 
