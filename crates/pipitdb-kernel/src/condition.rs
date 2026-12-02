@@ -155,8 +155,8 @@ impl KeySet {
         if count == 0 || count > 1 << 16 || count as u64 * 8 > max.abs_diff(min) {
             return Ok(None);
         }
-        // About 16 bits a key, for few false hits.
-        let len = (count * 16).next_power_of_two().max(64);
+        // About 8 bits a key: small enough to stay in cache.
+        let len = (count * 8).next_power_of_two().max(64);
         let bits = Bitmap::new(env, len)?;
         let mut set = KeySet { bits, shift: 64 - len.trailing_zeros(), tested: Cell::new((0, 0)) };
         for key in keys {
