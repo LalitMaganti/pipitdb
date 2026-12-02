@@ -262,9 +262,6 @@ impl GroupTable {
         let mut hashes = context.values_buffer(count * 8)?;
         let hashes = at_mut!(hashes.as_mut_slice(), ..count);
         hash_rows(hashes, keys, nulls);
-        // A nullable key often has no nulls in a batch: then it takes the
-        // faster paths, as hashes and stored records don't differ.
-        let nulls = nulls.filter(|nulls| at!(nulls, ..count).iter().any(|&null| null != 0));
         match (keys, nulls) {
             (&[a], None) => self.find_values(hashes, [a], groups),
             (&[a, b], None) => self.find_values(hashes, [a, b], groups),
