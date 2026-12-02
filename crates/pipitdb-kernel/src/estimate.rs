@@ -39,6 +39,9 @@ pub struct Estimate {
     /// bounds: the first `bounded_count` entries. Any more are dropped.
     bounds: [(ColumnId, Bounds); BOUNDS_MAX],
     bounded_count: u8,
+    /// The share of rows kept by the most selective filter whose
+    /// selectivity was guessed rather than known.
+    guessed: f64,
 }
 
 /// The share of rows a conjunct with no estimate keeps: the conventional guess.
@@ -58,6 +61,7 @@ impl Estimate {
         key_count: 0,
         bounds: [(0, Bounds { min: 0, max: 0 }); BOUNDS_MAX],
         bounded_count: 0,
+        guessed: 1.0,
     };
 
     /// `rows` rows, with nothing known about their columns.
@@ -115,21 +119,36 @@ impl Estimate {
     /// as Perfetto's dataframe planner guesses. Filters scale rows, not
     /// values, so never more than the rows expected.
     pub fn distinct(&self, column: ColumnId) -> u64 {
-        let known = if self.key(column) >= Key::Unique {
-            self.rows.max
-        } else {
-            self.span(column).unwrap_or(2 * u64::from(self.rows.max.max(1).ilog2()))
-        };
-        known.min(self.rows.estimated).max(1)
+        let guess = || 2 * u64::from(self.rows.max.max(1).ilog2());
+        self.known_distinct(column).unwrap_or_else(guess).min(self.rows.estimated).max(1)
+    }
+
+    /// How many distinct values `column` is known to take: all of them if
+    /// it's a key, else as many as its bounds hold.
+    fn known_distinct(&self, column: ColumnId) -> Option<u64> {
+        if self.key(column) >= Key::Unique {
+            return Some(self.rows.max);
+        }
+        self.span(column)
     }
 
     /// Applies a filter whose selectivity can't be estimated: it keeps `KEPT`.
     pub fn keep_some(&mut self) {
-        #[expect(clippy::cast_possible_truncation, reason = "at most the rows")]
-        #[expect(clippy::cast_precision_loss, reason = "an estimate")]
-        #[expect(clippy::cast_sign_loss, reason = "a share of the rows")]
-        let rows = (self.rows.estimated as f64 * KEPT) as u64;
-        self.rows.estimated = rows.max(1).min(self.rows.estimated);
+        self.keep_guessed(KEPT);
+    }
+
+    /// Applies a filter guessed to keep `share` of the rows. A guess says
+    /// nothing of how a relation's columns correlate, so guesses don't
+    /// compound: only the most selective one applies.
+    fn keep_guessed(&mut self, share: f64) {
+        if share < self.guessed {
+            #[expect(clippy::cast_possible_truncation, reason = "at most the rows")]
+            #[expect(clippy::cast_precision_loss, reason = "an estimate")]
+            #[expect(clippy::cast_sign_loss, reason = "a share of the rows")]
+            let rows = (self.rows.estimated as f64 * (share / self.guessed)) as u64;
+            self.rows.estimated = rows.max(1).min(self.rows.estimated);
+            self.guessed = share;
+        }
     }
 
     /// Applies a filter keeping the rows where `column` is from `min` to
@@ -162,6 +181,11 @@ impl Estimate {
     pub fn keep_values(&mut self, column: ColumnId, count: u64) {
         if self.key(column) >= Key::Unique {
             self.rows.max = self.rows.max.min(count);
+        }
+        if self.known_distinct(column).is_none() {
+            #[expect(clippy::cast_precision_loss, reason = "an estimate")]
+            let share = count as f64 / self.distinct(column) as f64;
+            return self.keep_guessed(share.min(1.0));
         }
         let distinct = self.distinct(column);
         let kept = self.rows.estimated / distinct * count.min(distinct);
@@ -215,17 +239,18 @@ mod tests {
         three.keep_values(0, 3);
         assert_eq!(three.rows, RowEstimate::exactly(3));
 
-        // On another column, 1M rows / (2 * 20) per value, and a second
-        // filter multiplies the first's selectivity.
+        // On another column, 1M rows / (2 * 20) per value, a guess. Further
+        // guesses don't compound with it, but a known selectivity does.
         let mut equal = ids;
         equal.keep_values(1, 1);
         assert_eq!(equal.rows.estimated, 26_214);
         equal.keep_values(2, 1);
-        assert_eq!(equal.rows.estimated, 655);
-        assert_eq!(equal.rows.max, 1 << 20);
-        // A range keeps half.
         equal.keep_some();
-        assert_eq!(equal.rows.estimated, 327);
+        assert_eq!(equal.rows.estimated, 26_214);
+        assert_eq!(equal.rows.max, 1 << 20);
+        equal.add_bounds(3, Bounds { min: 0, max: 1 });
+        equal.keep_values(3, 1);
+        assert_eq!(equal.rows.estimated, 13_107);
 
         let mut limited = ids;
         limited.keep_at_most(10, 100);

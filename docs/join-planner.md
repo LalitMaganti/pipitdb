@@ -33,7 +33,11 @@ on five principles.
    - An aggregate makes as many rows as the product of its keys' distinct
      values, but no more than its input's.
 
-   Conjuncts are independent, as System R assumes: their shares multiply.
+   Known shares, from keys and bounds, are independent, as System R
+   assumes: they multiply. Guessed ones don't compound: on one relation
+   only the most selective guess applies. A guess says nothing of how a
+   table's columns correlate, and multiplying guesses underestimates,
+   which is what hurts plans most (Leis et al., 2015).
 4. **Cost is rows touched.** A plan costs the rows of all its joins, plus
    10 for each row a hash table builds, as measured by
    `crates/pipitdb-bench/build_cost.py`. A cross join is taken only if no
