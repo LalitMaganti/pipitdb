@@ -2,9 +2,7 @@
 //! each group, and how it updates and outputs it, a batch at a time, as
 //! Perfetto's do, for the operators that aggregate.
 
-#![allow(unsafe_code)]
-
-use crate::containers::{BitSlice, Blocks, address};
+use crate::containers::{BitSlice, Blocks, Prefix, Records};
 use core::cmp::Ordering;
 
 use crate::aggregate::Function;
@@ -141,54 +139,37 @@ fn valid_rows(
     Ok(Some(words.finish()))
 }
 
-/// Where each group's state for one aggregate is: group g's record is in
-/// block `g >> BLOCK_SHIFT`, `stride` words a record, and the state starts
-/// `offset` words in. For a function that tracks seen, group g's byte in the
-/// blocks `seen` starts is 1 once it has added a value, or `seen` is `None`
-/// if every group has: see `SeenBytes`.
+/// Each group's state for one aggregate, its words of the group's record.
+/// For a function that tracks seen, each group's byte of `seen` is 1 once it
+/// has added a value, or `seen` is `None` if every group has: see
+/// `SeenBytes`.
 pub(crate) struct GroupStates<'a> {
-    pub(crate) blocks: &'a [*mut i64],
-    pub(crate) stride: usize,
-    pub(crate) offset: usize,
-    pub(crate) seen: Option<&'a [*mut u8]>,
+    pub(crate) states: Records<'a, i64>,
+    pub(crate) seen: Option<Records<'a, u8>>,
 }
 
 impl GroupStates<'_> {
-    /// Where `group`'s state starts.
-    ///
-    /// # Safety
-    ///
-    /// `group` must exist.
-    #[inline]
-    unsafe fn state(&self, group: u32) -> *mut i64 {
-        // SAFETY: the group exists, so its record does, with its state in it.
-        unsafe { address(self.blocks, self.stride, group as usize).add(self.offset) }
-    }
-
     /// The first word of `group`'s state.
     fn word(&self, group: u32) -> i64 {
-        // SAFETY: as `state` promises.
-        unsafe { *self.state(group) }
+        *at!(self.states.get(group as usize), 0)
     }
 
     fn word_mut(&mut self, group: u32) -> &mut i64 {
-        // SAFETY: as `state` promises.
-        unsafe { &mut *self.state(group) }
-    }
-
-    /// Whether `group` has seen a value.
-    fn seen(&self, group: u32) -> bool {
-        // SAFETY: the group exists, so its byte does.
-        self.seen.is_none_or(|seen| unsafe { *address(seen, 1, group as usize) } != 0)
+        at_mut!(self.states.get_mut(group as usize), 0)
     }
 
     /// Marks `group` seen if `valid`.
     fn mark(&mut self, group: u32, valid: bool) {
-        if let Some(seen) = self.seen {
-            // SAFETY: the group exists, so its byte does.
-            unsafe { *address(seen, 1, group as usize) |= u8::from(valid) };
+        if let Some(seen) = &mut self.seen {
+            *at_mut!(seen.get_mut(group as usize), 0) |= u8::from(valid);
         }
     }
+}
+
+/// A byte, of 8 bits of which bit `i` is `bit(i)`, for each 8 of `count`.
+fn pack(count: usize, mut bits: impl Iterator<Item = bool>) -> impl Iterator<Item = u8> {
+    (0..count.div_ceil(8))
+        .map(move |_| (0..8).fold(0, |byte, i| byte | u8::from(bits.next().unwrap_or(false)) << i))
 }
 
 /// Keeps `GroupStates::seen` for one aggregate. A group exists only because
@@ -217,23 +198,23 @@ impl SeenBytes {
         env: &Env,
         groups: usize,
         nulls: bool,
-    ) -> Result<Option<&[*mut u8]>, AllocError> {
+    ) -> Result<Option<Records<'_, u8>>, AllocError> {
         if !self.tracking && !nulls {
             self.groups = groups;
             return Ok(None);
         }
         // New groups' bytes start zeroed.
         self.bytes.reserve(env, groups)?;
+        let mut bytes = self.bytes.records();
         if !self.tracking {
             // Every group so far added only values.
             self.tracking = true;
             for group in 0..self.groups {
-                // SAFETY: room for the group was reserved above.
-                unsafe { *self.bytes.record_ptr(group) = 1 };
+                *at_mut!(bytes.get_mut(group), 0) = 1;
             }
         }
         self.groups = groups;
-        Ok(Some(self.bytes.starts()))
+        Ok(Some(bytes))
     }
 }
 
@@ -321,47 +302,74 @@ pub(crate) fn finalize_to_buffer(
 
 /// Writes to `valid` a bit for each of `groups`, set if it's seen a value.
 fn write_seen(valid: &mut Unwritten<u8>, groups: &[u32], states: &GroupStates) {
-    if states.seen.is_none() {
+    let Some(seen) = &states.seen else {
         valid.fill(u8::MAX);
         return;
-    }
-    valid.extend(groups.chunks(8).map(|groups| {
-        let bits = groups.iter().enumerate();
-        bits.fold(0, |byte, (i, &group)| byte | u8::from(states.seen(group)) << i)
-    }));
+    };
+    let seen = seen.each(groups, 1).map(|byte| *at!(byte, 0) != 0);
+    valid.extend(pack(groups.len(), seen));
 }
 
 /// Calls `add` with the first `words` words of the state of each row's
 /// group, its value, and whether it holds one, and marks the group seen if it
-/// does: the loop each function's `update` shares. Its bounds are checked
-/// once, so the loop reads without checks.
+/// does and `SEEN`, as the function tracks it: the loop each function's
+/// `update` shares. Its bounds are checked once, so the loop reads without
+/// checks, and there's a loop for each case, as one deciding them each row
+/// is slower.
 #[inline]
-fn scatter(
+fn scatter<const SEEN: bool>(
     input: &AggregateInput,
     groups: &[u32],
     states: GroupStates,
     words: usize,
-    mut add: impl FnMut(&mut [i64], i64, bool),
+    add: impl FnMut(&mut [i64], i64, bool),
 ) {
     let rows = input.rows;
-    let mut states = states;
-    let seen = states.seen.take();
-    let values = if input.values.is_empty() { None } else { Some(input.values) };
-    check!(groups.len() >= rows && values.is_none_or(|values| values.len() >= rows));
-    check!(input.valid.is_none_or(|valid| valid.len() >= BitSlice::<u64>::words_for(rows)));
-    for row in 0..rows {
-        // SAFETY: the bounds are checked above, and each number is a group's,
-        // whose state is in `states`, and whose byte is in `seen`.
-        unsafe {
-            let valid = input.valid.is_none_or(|valid| BitSlice::of(valid).get_unchecked(row));
-            let group = *groups.get_unchecked(row);
-            let value = values.map_or(0, |values| *values.get_unchecked(row));
-            add(core::slice::from_raw_parts_mut(states.state(group), words), value, valid);
-            if let Some(seen) = seen {
-                *address(seen, 1, group as usize) |= u8::from(valid);
-            }
+    let groups = at!(groups, ..rows);
+    let states = GroupStates { seen: if SEEN { states.seen } else { None }, ..states };
+    let valid = input.valid.map(|valid| BitSlice::of(valid).prefix(rows));
+    // Without values, as `COUNT` reads only which rows hold one.
+    if input.values.is_empty() {
+        let rows = (0..rows).map(|row| (0, valid.is_none_or(|valid| valid.get(row))));
+        return update_each(states, groups, words, (rows, valid), add);
+    }
+    let values = at!(input.values, ..rows);
+    match valid {
+        None => {
+            let rows = values.iter().map(|&value| (value, true));
+            update_each(states, groups, words, (rows, None), add);
+        }
+        Some(valid) => {
+            let rows = values.iter().enumerate().map(|(row, &value)| (value, valid.get(row)));
+            update_each(states, groups, words, (rows, Some(valid)), add);
         }
     }
+}
+
+/// As `scatter`, given each row's value and whether it holds one. Seen
+/// bytes are marked after, as they're kept only once a null has arrived.
+#[inline]
+fn update_each(
+    states: GroupStates,
+    groups: &[u32],
+    words: usize,
+    (rows, valid): (impl Iterator<Item = (i64, bool)>, Option<Prefix<u64>>),
+    mut add: impl FnMut(&mut [i64], i64, bool),
+) {
+    let GroupStates { mut states, seen } = states;
+    states.each_mut(groups, words, rows, |state, (value, valid)| add(state, value, valid));
+    if let Some(seen) = seen {
+        mark_seen(seen, groups, valid);
+    }
+}
+
+/// Marks each row's group in `seen` if the row holds a value, as `valid`
+/// says, all if it's `None`. Out of line, as it's shared, and runs only
+/// once a null has arrived.
+#[inline(never)]
+fn mark_seen(mut seen: Records<u8>, groups: &[u32], valid: Option<Prefix<u64>>) {
+    let rows = (0..groups.len()).map(|row| valid.is_none_or(|valid| valid.get(row)));
+    seen.each_mut(groups, 1, rows, |seen, valid| *at_mut!(seen, 0) |= u8::from(valid));
 }
 
 /// The sum of `input`'s values that aren't null, exactly. The high and low
@@ -414,10 +422,8 @@ impl AggregateFunction for CountStar {
     }
 
     fn update(&self, _: &AggregateInput, groups: &[u32], states: GroupStates, _: &mut bool) {
-        for &group in groups {
-            // SAFETY: each number is a group's, whose state exists.
-            unsafe { *states.state(group) += 1 };
-        }
+        let mut states = states.states;
+        states.each_mut(groups, 1, core::iter::repeat(()), |count, ()| *at_mut!(count, 0) += 1);
     }
 
     fn update_group(
@@ -437,7 +443,7 @@ impl AggregateFunction for CountStar {
         values: &mut Unwritten<i64>,
         valid: &mut Unwritten<u8>,
     ) {
-        values.extend(groups.iter().map(|&group| states.word(group)));
+        values.extend(states.states.each(groups, 1).map(|state| *at!(state, 0)));
         valid.fill(u8::MAX);
     }
 }
@@ -460,7 +466,9 @@ impl AggregateFunction for Count {
     }
 
     fn update(&self, input: &AggregateInput, groups: &[u32], states: GroupStates, _: &mut bool) {
-        scatter(input, groups, states, 1, |count, _, valid| *at_mut!(count, 0) += i64::from(valid));
+        scatter::<false>(input, groups, states, 1, |count, _, valid| {
+            *at_mut!(count, 0) += i64::from(valid);
+        });
     }
 
     fn update_group(
@@ -508,7 +516,7 @@ impl AggregateFunction for Sum {
         overflow: &mut bool,
     ) {
         let mut ovf = false;
-        scatter(input, groups, states, 1, |total, value, valid| {
+        scatter::<true>(input, groups, states, 1, |total, value, valid| {
             // A null row's value is added too, masked out, which avoids a branch.
             let (sum, o) = at!(total, 0).overflowing_add(value & mask(valid));
             (*at_mut!(total, 0), ovf) = (sum, ovf | o);
@@ -537,7 +545,7 @@ impl AggregateFunction for Sum {
         values: &mut Unwritten<i64>,
         valid: &mut Unwritten<u8>,
     ) {
-        values.extend(groups.iter().map(|&group| states.word(group)));
+        values.extend(states.states.each(groups, 1).map(|state| *at!(state, 0)));
         write_seen(valid, groups, &states);
     }
 }
@@ -580,7 +588,7 @@ impl AggregateFunction for Extreme {
     }
 
     fn update(&self, input: &AggregateInput, groups: &[u32], states: GroupStates, _: &mut bool) {
-        scatter(input, groups, states, 1, |state, value, valid| {
+        scatter::<true>(input, groups, states, 1, |state, value, valid| {
             let state = at_mut!(state, 0);
             *state = state.cast_unsigned().max(self.encode(value, valid)).cast_signed();
         });
@@ -608,7 +616,7 @@ impl AggregateFunction for Extreme {
         values: &mut Unwritten<i64>,
         valid: &mut Unwritten<u8>,
     ) {
-        values.extend(groups.iter().map(|&group| self.decode(states.word(group))));
+        values.extend(states.states.each(groups, 1).map(|state| self.decode(*at!(state, 0))));
         write_seen(valid, groups, &states);
     }
 }
@@ -744,7 +752,7 @@ impl StringExtreme {
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
         let mut ids = context.values::<i64>(groups.len())?;
-        ids.extend(groups.iter().map(|&group| states.word(group)));
+        ids.extend(states.states.each(groups, 1).map(|state| *at!(state, 0)));
         write_strings(context, ids.written())
     }
 }
@@ -769,14 +777,6 @@ fn set_int128(state: &mut [i64], sum: i128) {
     at_mut!(state, ..2).copy_from_slice(&[sum as i64, (sum >> 64) as i64]);
 }
 
-impl Avg {
-    /// Group `group`'s state.
-    fn state<'s>(states: &'s GroupStates, group: u32) -> &'s [i64] {
-        // SAFETY: the group exists, and an `Avg` state is `AVG_COUNT + 1` words.
-        unsafe { core::slice::from_raw_parts(states.state(group), AVG_COUNT + 1) }
-    }
-}
-
 impl AggregateFunction for Avg {
     fn state_words(&self) -> usize {
         AVG_COUNT + 1
@@ -791,15 +791,15 @@ impl AggregateFunction for Avg {
     }
 
     fn update(&self, input: &AggregateInput, groups: &[u32], states: GroupStates, _: &mut bool) {
-        scatter(input, groups, states, AVG_COUNT + 1, |state, value, valid| {
+        scatter::<false>(input, groups, states, AVG_COUNT + 1, |state, value, valid| {
             set_int128(state, int128(state) + i128::from(value & mask(valid)));
             *at_mut!(state, AVG_COUNT) += i64::from(valid);
         });
     }
 
     fn update_group(&self, input: &AggregateInput, group: u32, states: GroupStates, _: &mut bool) {
-        // SAFETY: the group exists, and an `Avg` state is `AVG_COUNT + 1` words.
-        let state = unsafe { core::slice::from_raw_parts_mut(states.state(group), AVG_COUNT + 1) };
+        let mut states = states.states;
+        let state = at_mut!(states.get_mut(group as usize), ..=AVG_COUNT);
         set_int128(state, int128(state) + batch_sum(input));
         *at_mut!(state, AVG_COUNT) += i64::try_from(input.count_valid()).unwrap_or(0);
     }
@@ -811,8 +811,8 @@ impl AggregateFunction for Avg {
         values: &mut Unwritten<i64>,
         valid: &mut Unwritten<u8>,
     ) {
-        values.extend(groups.iter().map(|&group| {
-            let state = Avg::state(&states, group);
+        let states = states.states;
+        values.extend(states.each(groups, AVG_COUNT + 1).map(|state| {
             let (low, high) = (*at!(state, 0), *at!(state, 1));
             // i128 to f64 is a slow library call, and few sums need it.
             #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
@@ -821,10 +821,8 @@ impl AggregateFunction for Avg {
             let mean = sum / *at!(state, AVG_COUNT) as f64;
             mean.to_bits().cast_signed()
         }));
-        let held = |group| *at!(Avg::state(&states, group), AVG_COUNT) != 0;
-        valid.extend(groups.chunks(8).map(|groups| {
-            (0..).zip(groups).fold(0, |byte, (i, &group)| byte | u8::from(held(group)) << i)
-        }));
+        let held = states.each(groups, AVG_COUNT + 1).map(|state| *at!(state, AVG_COUNT) != 0);
+        valid.extend(pack(groups.len(), held));
     }
 }
 
@@ -860,7 +858,7 @@ impl AggregateFunction for DoubleSum {
     }
 
     fn update(&self, input: &AggregateInput, groups: &[u32], states: GroupStates, _: &mut bool) {
-        scatter(input, groups, states, 2, |state, value, valid| {
+        scatter::<false>(input, groups, states, 2, |state, value, valid| {
             let sum = double(*at!(state, 0), true) + double(value, valid);
             *at_mut!(state, 0) = sum.to_bits().cast_signed();
             *at_mut!(state, 1) += i64::from(valid);
@@ -868,8 +866,8 @@ impl AggregateFunction for DoubleSum {
     }
 
     fn update_group(&self, input: &AggregateInput, group: u32, states: GroupStates, _: &mut bool) {
-        // SAFETY: the group exists, and a `DoubleSum` state is two words.
-        let state = unsafe { core::slice::from_raw_parts_mut(states.state(group), 2) };
+        let mut states = states.states;
+        let state = at_mut!(states.get_mut(group as usize), ..2);
         let sum = double(*at!(state, 0), true) + batch_double_sum(input);
         *at_mut!(state, 0) = sum.to_bits().cast_signed();
         *at_mut!(state, 1) += i64::try_from(input.count_valid()).unwrap_or(0);
@@ -882,18 +880,14 @@ impl AggregateFunction for DoubleSum {
         values: &mut Unwritten<i64>,
         valid: &mut Unwritten<u8>,
     ) {
-        // SAFETY: each group exists, and a `DoubleSum` state is two words.
-        let state = |group| unsafe { core::slice::from_raw_parts(states.state(group), 2) };
-        values.extend(groups.iter().map(|&group| {
-            let state = state(group);
+        let states = states.states;
+        values.extend(states.each(groups, 2).map(|state| {
             #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
             let count = if self.mean { *at!(state, 1) as f64 } else { 1.0 };
             (double(*at!(state, 0), true) / count).to_bits().cast_signed()
         }));
-        let held = |group| *at!(state(group), 1) != 0;
-        valid.extend(groups.chunks(8).map(|groups| {
-            (0..).zip(groups).fold(0, |byte, (i, &group)| byte | u8::from(held(group)) << i)
-        }));
+        let held = states.each(groups, 2).map(|state| *at!(state, 1) != 0);
+        valid.extend(pack(groups.len(), held));
     }
 }
 
@@ -901,10 +895,7 @@ impl AggregateFunction for DoubleSum {
 pub(crate) fn is_valid(validity: Validity, row: usize) -> bool {
     check!(row < validity.row_count() as usize);
     #[expect(clippy::cast_possible_truncation, reason = "a batch's row")]
-    // SAFETY: checked just above.
-    unsafe {
-        validity.is_valid_unchecked(row as u32)
-    }
+    validity.is_valid(row as u32)
 }
 
 /// The words of `column` at the rows `select` keeps: all of them if it's

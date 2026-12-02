@@ -1127,6 +1127,14 @@ impl<'a> Validity<'a> {
         self.row_count
     }
 
+    /// Whether row `row` isn't null.
+    #[inline]
+    pub fn is_valid(self, row: u32) -> bool {
+        check!(row < self.row_count);
+        // SAFETY: checked just above.
+        unsafe { self.is_valid_unchecked(row) }
+    }
+
     /// The bitmap from the byte holding the first row's bit, and which bit
     /// of it that is.
     pub(crate) fn bits(self) -> (&'a [u8], u32) {
