@@ -918,7 +918,8 @@ fn distinct_of([leaf, base]: &[Estimate; 2], column: ColumnId) -> f64 {
     let rows = leaf.rows.estimated.max(1) as f64;
     let share = rows / base.rows.estimated.max(1) as f64;
     let span = |e: &Estimate| e.span(column).map_or(f64::INFINITY, |s| s as f64);
-    rows.min(span(leaf)).min(span(base) * share).max(1.0)
+    let _ = share;
+    rows.min(span(leaf)).max(1.0)
 }
 
 /// Merges the equivalence sets of `columns`, by `set_of`, and those of
