@@ -10,7 +10,7 @@ use crate::context::BOUNDS_MAX;
 use crate::env::Env;
 use crate::estimate::Estimate;
 use crate::expression::Exprs;
-use crate::expression::{Expr, ExprOp, ExprStep};
+use crate::expression::{Expr, ExprOp, ExprStep, columns_of};
 use crate::join_planner::plan_regions;
 use crate::plan::{Children, ColumnId, Given, LogicalPlan, PLAN_NODES_MAX, PlanNode, PlanNodeId};
 use crate::plan::{DynOp, FilterOp};
@@ -22,10 +22,12 @@ pub fn optimize(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError>
     place_filters(env, plan)?;
     push_down_conditions(env, plan)?;
     // Runs after pushdown, which can make scans skip rows, and before
-    // forms, which depend on what is chosen here. Joins planned in a new
-    // order choose again, and keep only the columns needed.
+    // forms, which depend on what is chosen here. Regions planned anew
+    // place their filters again, and keep only the columns needed.
     let estimates = choose_by_estimates(env, plan)?;
     if plan_regions(env, plan, &estimates)? {
+        prune_columns(env, plan)?;
+        place_filters(env, plan)?;
         prune_columns(env, plan)?;
         choose_by_estimates(env, plan)?;
     }
@@ -197,11 +199,9 @@ pub fn answer_from_summaries(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<()
 }
 
 /// Moves each filter's conditions as far down the plan as possible, so rows
-/// are dropped before work is done on them. For each condition, the op below
-/// the filter says which of its inputs, if any, it can go to
-/// (`Op::moves_condition`), and the condition becomes a filter on that input.
-/// This repeats until nothing moves. A filter left with no conditions is
-/// removed.
+/// are dropped before work is done on them. Each condition sinks past every
+/// op that says which of its inputs it can go to (`Op::moves_condition`),
+/// into a filter there. A filter left with no conditions is removed.
 pub fn place_filters(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
     // Filters only move down, so this ends.
     while move_one_filter(env, plan)? {}
@@ -289,39 +289,78 @@ fn give_to_scan(
     }
 }
 
-/// Moves the conditions of the first filter that can move any. Returns
-/// whether one did.
+/// Sinks each conjunct of the first filter that can move. Returns whether any did.
 fn move_one_filter(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<bool, AllocError> {
     for id in 0..plan.nodes.len() {
-        let &[child] = &at!(plan.nodes, id).children[..] else { continue };
-        // Children are added before their parents.
-        let (below, rest) = plan.nodes.split_at_mut(id);
-        let below = &at!(below, child as usize).op;
-        let moved = at_mut!(rest, 0).op.split_below(&plan.exprs, env, below)?;
-        if moved.filters.iter().all(Option::is_none) {
+        let node = at!(plan.nodes, id);
+        // Emptied filters are detached.
+        let (Some(filter), false) = (node.op.as_filter(), node.children.is_empty()) else {
+            continue;
+        };
+        #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
+        let mut id = id as PlanNodeId;
+        let all = SmallVec::fixed_from(env, filter.conjuncts.iter().copied())?;
+        let count = all.len();
+        let mut kept = SmallVec::fixed(env, count)?;
+        for &conjunct in all.iter() {
+            match sink(env, plan, id, conjunct)? {
+                None => kept.push(conjunct)?,
+                Some(inserted) => id += PlanNodeId::from(inserted),
+            }
+        }
+        if kept.len() == count {
             continue;
         }
-        #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
-        let mut filter = id as PlanNodeId;
-        let mut under = child;
-        for (input, op) in moved.filters.into_iter().enumerate() {
-            let Some(op) = op else { continue };
-            let grandchild = *at!(at!(plan.nodes, under as usize).children, input);
-            let children = Children::from_slice(&[grandchild])?;
-            // Inserted just before the op it goes under, so every node still
-            // comes after its inputs.
-            insert_node(plan, under, PlanNode { op, children })?;
-            *at_mut!(at_mut!(plan.nodes, under as usize + 1).children, input) = under;
-            (under, filter) = (under + 1, filter + 1);
-        }
-        if moved.emptied {
-            bypass(plan, filter, under);
-            // Detached, so nothing reaches it and it isn't moved again.
-            at_mut!(plan.nodes, filter as usize).children = Children::new();
+        let child = *at!(at!(plan.nodes, id as usize).children, 0);
+        if kept.is_empty() {
+            bypass(plan, id, child);
+            at_mut!(plan.nodes, id as usize).children = Children::new();
+        } else {
+            at_mut!(plan.nodes, id as usize).op = DynOp::new(env, FilterOp { conjuncts: kept })?;
         }
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Moves `conjunct`, of filter `id`, as deep as it can go. Returns whether it
+/// moved, and whether into a new filter, which moves later nodes up one.
+fn sink(
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+    id: PlanNodeId,
+    conjunct: Expr,
+) -> Result<Option<bool>, AllocError> {
+    let (mut above, mut input) = (id, 0);
+    let mut node = *at!(at!(plan.nodes, id as usize).children, 0);
+    loop {
+        let op = &at!(plan.nodes, node as usize).op;
+        // The input all its columns move to, if one.
+        let mut to = None;
+        columns_of(plan.exprs.nodes(conjunct), conjunct.root, &mut |column| {
+            let moved = op.moves_condition(column);
+            to = Some(to.map_or(moved, |to| if to == moved { to } else { None }));
+        });
+        let children = &at!(plan.nodes, node as usize).children;
+        let Some(&child) = to.flatten().and_then(|next| children.get(next as usize)) else {
+            break;
+        };
+        (above, input, node) = (node, to.flatten().unwrap_or(0), child);
+    }
+    if above == id {
+        return Ok(None);
+    }
+    let top = *at!(at!(plan.nodes, above as usize).children, input as usize);
+    if let Some(filter) = at!(plan.nodes, top as usize).op.as_filter() {
+        let mut conjuncts = SmallVec::fixed(env, filter.conjuncts.len() + 1)?;
+        conjuncts.extend_within(filter.conjuncts.iter().copied().chain([conjunct]));
+        at_mut!(plan.nodes, top as usize).op = DynOp::new(env, FilterOp { conjuncts })?;
+        return Ok(Some(false));
+    }
+    let filter = DynOp::new(env, FilterOp::new(env, &plan.exprs, conjunct)?)?;
+    insert_node(plan, above, PlanNode { op: filter, children: Children::from_slice(&[top])? })?;
+    *at_mut!(at_mut!(plan.nodes, above as usize + 1).children, input as usize) = above;
+    Ok(Some(true))
 }
 
 /// Makes every node that reads node `id` read `child` instead, leaving `id`

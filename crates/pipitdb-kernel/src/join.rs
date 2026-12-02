@@ -25,6 +25,7 @@ use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{Arrangements, Column, DeriveContext, OutputProperties};
 use crate::plan::{Bounded, ColumnId, Conjuncts, Given, Op, PlanNode, Scope};
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
+use core::cell::Cell;
 
 use crate::env::Env;
 use crate::pipeline::{SinkId, with_built};
@@ -60,7 +61,7 @@ pub enum JoinKind {
 /// Outputs the probe side's columns, then the build side's it outputs.
 pub struct JoinOp {
     /// Which rows it outputs.
-    kind: JoinKind,
+    kind: Cell<JoinKind>,
     /// Which pairs of rows are joined: those every one of these conditions,
     /// an `Int64`, is true for, not 0 or null. With none, every pair: a
     /// cross join.
@@ -102,7 +103,7 @@ impl JoinOp {
         };
         let outputs = [all(at!(columns, 0), true)?, all(at!(columns, 1), kind != JoinKind::Mark)?];
         Ok(JoinOp {
-            kind,
+            kind: Cell::new(kind),
             conjuncts,
             columns,
             outputs,
@@ -119,8 +120,17 @@ impl JoinOp {
         self
     }
 
+    pub(crate) fn mark(&self) -> Option<ColumnId> {
+        self.mark
+    }
+
     pub(crate) fn kind(&self) -> JoinKind {
-        self.kind
+        self.kind.get()
+    }
+
+    /// Makes it an inner join.
+    pub(crate) fn make_inner(&self) {
+        self.kind.set(JoinKind::Inner);
     }
 
     pub(crate) fn conjuncts(&self) -> &[Expr] {
@@ -145,13 +155,13 @@ impl JoinOp {
     /// Whether it outputs the probe rows no build row matched: a left join
     /// that builds its second child.
     fn keeps_probe(&self) -> bool {
-        matches!(self.kind, JoinKind::Left | JoinKind::Single) && self.build == 1
+        matches!(self.kind.get(), JoinKind::Left | JoinKind::Single) && self.build == 1
     }
 
     /// Whether it outputs the build rows no probe row matched: a left join
     /// that builds its first child.
     fn keeps_build(&self) -> bool {
-        self.kind == JoinKind::Left && self.build == 0
+        self.kind.get() == JoinKind::Left && self.build == 0
     }
 
     /// The build side's columns it outputs.
@@ -240,7 +250,7 @@ impl<'c> Op<'c> for JoinOp {
         slot: u32,
         bounded: Bounded<'_>,
     ) -> Option<(u32, ColumnId)> {
-        let (&[condition], JoinKind::Inner) = (&self.conjuncts[..], self.kind) else {
+        let (&[condition], JoinKind::Inner) = (&self.conjuncts[..], self.kind.get()) else {
             return None;
         };
         let [a, b] = equality(exprs.nodes(condition))?;
@@ -346,7 +356,7 @@ impl<'c> Op<'c> for JoinOp {
             return None;
         }
         let child = self.child_of(column);
-        (self.kind == JoinKind::Inner || child == 0).then_some(child)
+        (self.kind.get() == JoinKind::Inner || child == 0).then_some(child)
     }
 
     /// Builds a side whose key is an id, as it's never hashed; otherwise the
@@ -359,7 +369,7 @@ impl<'c> Op<'c> for JoinOp {
         let &[first, second] = inputs else { failed!() };
         // A single join counts its second child's rows as it builds them,
         // and a mark join only looks for them.
-        if matches!(self.kind, JoinKind::Single | JoinKind::Mark) {
+        if matches!(self.kind.get(), JoinKind::Single | JoinKind::Mark) {
             return;
         }
         let keys = self.side_keys(exprs, inputs);
@@ -399,7 +409,9 @@ impl<'c> Op<'c> for JoinOp {
         _: &Env,
         column: ColumnId,
     ) -> Result<Given, AllocError> {
-        if self.kind != JoinKind::Inner && self.child_of(column) == 1 || self.mark == Some(column) {
+        if self.kind.get() != JoinKind::Inner && self.child_of(column) == 1
+            || self.mark == Some(column)
+        {
             return Ok(Given::Stop);
         }
         Ok(Given::Passed(None))
@@ -472,7 +484,7 @@ impl<'c> Op<'c> for JoinOp {
             lowering.publishes(slot, build)?;
         }
         let join = Join {
-            kind: self.kind,
+            kind: self.kind.get(),
             build,
             held,
             build_types,

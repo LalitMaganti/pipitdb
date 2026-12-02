@@ -693,6 +693,11 @@ mod tests {
         let doubles = "FROM t |> ORDER BY f DESC |> LIMIT 1 |> SELECT f";
         assert_eq!(kept(doubles), [2.5]);
         assert_eq!(explained(doubles), "Scan | TopK / Served");
+        // Filters sink below aggregates and projections.
+        let query = "FROM t |> EXTEND b * 2 AS d |> AGGREGATE sum(d) AS n GROUP BY a \
+                     |> WHERE a = 2 |> SELECT n";
+        assert_eq!(kept(query), [40.0]);
+        assert!(explained(query).starts_with("Scan | Filter"));
     }
 
     #[test]
