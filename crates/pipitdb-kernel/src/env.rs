@@ -17,10 +17,11 @@ use core::ptr::NonNull;
 use crate::allocator::{AllocError, Allocator};
 use crate::slab_allocator::{INDICES_BYTES, SMALL_BYTES, SlabAllocator, VALUES_BYTES};
 
-/// A query's environment. Its memory is its budget, which plans, states, lists and column data
-/// of no fixed size come from, and a `SlabAllocator` for each kind of
-/// column buffer its batches are made of, taking their slabs from it, so
-/// everything a query takes counts against its budget, this included.
+/// A query's environment. Its memory is its budget, which plans, states,
+/// lists and column data of no fixed size come from, and a `SlabAllocator`
+/// for each kind of column buffer its batches are made of, taking their slabs
+/// from it, so everything a query takes counts against its budget, this
+/// included.
 ///
 /// It lives in memory from the allocator it was made with, so it never
 /// moves.
@@ -104,10 +105,10 @@ impl Env {
             return Err(AllocError);
         }
         let allocation = base.allocate(layout)?.cast::<Allocation<A>>();
-        // SAFETY: the allocation has room for a `Allocation<A>`, each of whose fields
-        // is written before anything reads it. It's freed only by `free`,
-        // with the slab allocators borrowing its budget, so the budget can
-        // be lent for `'static` here.
+        // SAFETY: the allocation has room for an `Allocation<A>`, each of
+        // whose fields is written before anything reads it. It's freed only by
+        // `free`, with the slab allocators borrowing its budget, so the budget
+        // can be lent for `'static` here.
         unsafe {
             let at = allocation.as_ptr();
             (&raw mut (*at).base).write(base);
@@ -251,19 +252,16 @@ impl Drop for ThreadEnv {
     }
 }
 
-/// Frees `env`, a `Allocation<A>`'s, and its allocator.
+/// Frees `env`, an `Allocation<A>`'s, and its allocator.
 ///
 /// # Safety
 ///
-/// `env` must be in a `Allocation<A>` from `Env::new`, with nothing
+/// `env` must be in an `Allocation<A>` from `Env::new`, with nothing
 /// allocated from it left.
 unsafe fn free<A: Allocator>(env: NonNull<Env>) {
     let allocation = env.cast::<Allocation<A>>();
-    // SAFETY: the allocation holds both fields. Dropping the slab allocators
-    // first gives their slabs back, so all that's left is the allocation, which
-    // `base` then frees from outside it. They're dropped one by one, not as
-    // an `Env`, whose `&mut` would end the budget's borrow they hold; the
-    // rest needs no drop.
+    // SAFETY: the allocation holds both fields. The slab allocators give back
+    // their slabs first, one by one, then `base` frees the allocation.
     unsafe {
         let env = &raw mut (*allocation.as_ptr()).env;
         (&raw mut (*env).values).drop_in_place();

@@ -7,8 +7,10 @@
 //! with options in the environment:
 //!
 //! - `PIPIT_PLANNERS=plan,...`: runs these; all by default.
-//! - `PIPIT_SHAPES=chain,star,...`: of chain, star, snowflake, cycle, clique, random.
-//! - `PIPIT_SIZES=5,10,...`: relations per graph; 5, 10, 15, 20, 50, 100, 500 by default.
+//! - `PIPIT_SHAPES=chain,star,...`: of chain, star, snowflake, cycle, clique,
+//!   random.
+//! - `PIPIT_SIZES=5,10,...`: relations per graph; 5, 10, 15, 20, 50, 100, 500
+//!   by default.
 //! - `PIPIT_EXHAUSTIVE=N`: finds the optimum of graphs of up to N relations, 15
 //!   by default.
 //! - `PIPIT_BEST=FILE`: the best known costs, read and updated.

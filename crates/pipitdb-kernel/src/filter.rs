@@ -560,7 +560,6 @@ fn keep_valid(column: &ColumnView, nulls: bool, selection: &mut Selection) {
     }
 }
 
-/// Drops every row.
 fn drop_all(selection: &mut Selection) {
     selection.keep_range(0, 0);
 }
@@ -889,7 +888,7 @@ mod tests {
                 .collect();
             assert_eq!(rows, expected, "{comparison:?}");
         }
-        // Bytes, not text: `B` and the empty string are below `a`, `é` above `zz`.
+        // Bytes, not text: `B` and "" are below `a`, and `é` above `zz`.
         assert_eq!(kept(|s| compare_string(&column, Comparison::Less, b"a", s)), [0, 4, 8]);
         assert_eq!(kept(|s| compare_string(&column, Comparison::Greater, b"zz", s)), [5]);
     }

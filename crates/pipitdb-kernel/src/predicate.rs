@@ -237,7 +237,7 @@ impl Narrowing<'_, '_> {
         let test = *at!(self.program.steps, step as usize);
         match test.op {
             ExprOp::Not => self.narrow(scratch, test.a, !want, selection)?,
-            // True for both, or false for both: each narrows what the other left.
+            // True for both, or false for both: each narrows the other's rows.
             ExprOp::And if want => self.both(scratch, test.a, test.b, true, selection)?,
             ExprOp::Or if !want => self.both(scratch, test.a, test.b, false, selection)?,
             // False for either, or true for either: the rows `a` is `want` for,
@@ -766,7 +766,8 @@ mod tests {
         const A4_OR_NULL: Condition =
             Condition::Or(&Condition::Greater(0, 4), &Condition::IsNull(0));
         const EITHER: Condition = Condition::Or(&A2, &Condition::Greater(1, 2));
-        // `(a > 2 AND b IS NULL) AND (a > 4 OR a IS NULL) AND (a > 2 OR b > 2)`.
+        // `(a > 2 AND b IS NULL) AND (a > 4 OR a IS NULL)
+        // AND (a > 2 OR b > 2)`.
         const ALL: Condition = Condition::And(
             &Condition::And(&Condition::And(&A2, &Condition::IsNull(1)), &A4_OR_NULL),
             &EITHER,
@@ -1040,7 +1041,7 @@ mod tests {
             double_value: 0.0,
         };
         let (int, string) = (DataType::Int64, DataType::String);
-        // `s = 'b' AND n = 1 AND (t = 'b' AND t IS NULL)`, of columns 0, 1 and 2.
+        // `s = 'b' AND n = 1 AND (t = 'b' AND t IS NULL)`, of columns 0 to 2.
         let nodes = [
             step(ExprOp::Column, int, 0, 0),
             step(ExprOp::Constant, string, 0, 0),

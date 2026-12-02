@@ -46,13 +46,11 @@ const fn positions() -> Positions {
     table
 }
 
-/// Up to a batch of row indices, each below `bound`.
+/// Up to a batch of row indices, each below `bound`, of which the first `len`
+/// are written.
 pub(crate) struct RowIndices {
-    /// How many indices there are, from the first, all written.
     len: u32,
-    /// Every index written is below it.
     bound: u32,
-    /// The indices.
     indices: [MaybeUninit<u16>; BATCH_ROWS_MAX as usize],
 }
 
@@ -79,7 +77,6 @@ impl RowIndices {
         self.bound
     }
 
-    /// The indices.
     pub(crate) fn as_slice(&self) -> &[u16] {
         // SAFETY: `len` is at most the indices' length, and the first `len`
         // are written: each change to it keeps both.
@@ -299,7 +296,7 @@ impl RowIndices {
         let (mine, theirs) = (mine as usize, theirs as usize);
         let indices = self.indices.as_mut_ptr().cast::<u16>();
         let added_at = added.indices.as_ptr().cast::<u16>();
-        // The `i`th row of each, a prefix's its position, or -1 before the first.
+        // The `i`th row of each, a prefix's its position, or -1 before row 0.
         let at = |indices: *const u16, prefix: bool, i: usize| match i.checked_sub(1) {
             None => -1,
             Some(i) if prefix => i as i32,

@@ -517,7 +517,7 @@ impl AggregateFunction for Sum {
     ) {
         let mut ovf = false;
         scatter::<true>(input, groups, states, 1, |total, value, valid| {
-            // A null row's value is added too, masked out, which avoids a branch.
+            // A null row's value is added too, masked out, to avoid a branch.
             let (sum, o) = at!(total, 0).overflowing_add(value & mask(valid));
             (*at_mut!(total, 0), ovf) = (sum, ovf | o);
         });
@@ -551,10 +551,10 @@ impl AggregateFunction for Sum {
 }
 
 /// `MIN` or `MAX`: a group's extreme value, null if it holds none. The state
-/// is the value, its bits flipped by a mask chosen so that, as unsigned words, the
-/// larger state is the value wanted and zero is below every value: a zeroed
-/// state holds nothing, and states merge by unsigned maximum. A double's bits
-/// are first made to order as an integer's, with `key_if`.
+/// is the value, its bits flipped by a mask chosen so that, as unsigned
+/// words, the larger state is the value wanted and zero is below every value:
+/// a zeroed state holds nothing, and states merge by unsigned maximum. A
+/// double's bits are first made to order as an integer's, with `key_if`.
 struct Extreme {
     /// What a value's bits are flipped by.
     mask: u64,
@@ -918,8 +918,7 @@ pub(crate) fn gathered<'a>(
 mod tests {
     use super::*;
 
-    /// Found by fuzzing: `COUNT(x)` of a dictionary with a null entry, as
-    /// Parquet's are, asked a flat column's validity of it, and failed.
+    /// `COUNT(x)` counts a dictionary with a null entry, as Parquet's are.
     #[test]
     fn counts_the_values_of_a_dictionary_with_nulls() {
         let env = Env::current();

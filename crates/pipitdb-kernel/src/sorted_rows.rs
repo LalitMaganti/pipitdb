@@ -93,8 +93,8 @@ impl SortedRows {
         self.store(context, batch, keys, None)
     }
 
-    /// As `append`, with the rows' keys at `laid_out` as `lay_out_keys_from` lays
-    /// them out, which saves doing so again.
+    /// As `append`, with the rows' keys at `laid_out` as `lay_out_keys_from`
+    /// lays them out, which saves doing so again.
     pub(crate) fn append_laid_out(
         &mut self,
         context: &mut Context,

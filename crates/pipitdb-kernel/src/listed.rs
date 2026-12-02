@@ -58,8 +58,7 @@ mod imp {
     }
 }
 
-/// Anywhere else: compared one by one, without a branch. On wasm, explicit
-/// vectors made the build bigger, with no benchmark there to show a gain.
+/// Anywhere else, wasm included: compared one by one, without a branch.
 #[cfg(not(any(
     all(target_arch = "x86_64", target_feature = "avx2"),
     all(target_arch = "aarch64", target_feature = "neon"),

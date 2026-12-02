@@ -14,18 +14,16 @@ pub enum JoinNode {
     Join { left: u32, right: u32 },
 }
 
-/// A node of a join tree, and its rows.
+/// A node of a join tree, and its estimated rows, which choosing a join's
+/// build side needs.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Node {
-    /// What it is.
     pub kind: JoinNode,
-    /// Its estimated rows, which choosing a join's build side needs.
     pub rows: f64,
 }
 
 /// A join tree. Its nodes can be in any order, but the root is last.
 pub struct JoinTree {
-    /// The nodes.
     pub nodes: SmallVec<Node>,
 }
 

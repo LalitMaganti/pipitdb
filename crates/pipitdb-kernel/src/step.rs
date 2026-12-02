@@ -6,7 +6,7 @@
 //! `Context`, passed to each.
 //!
 //! A step fails, with an `Error`, if it can't allocate what it needs or
-//! read its data, which ends the run. Steps never drop rows instead.
+//! read its data, which ends the run.
 
 use core::marker::PhantomData;
 
@@ -124,8 +124,7 @@ pub trait Breaker {
     ) -> Result<bool, Error>;
 }
 
-/// A breaker is the sink of the pipeline it consumes: one run's state, as
-/// merging runs' comes with the executor that runs more than one. A
+/// A breaker is the sink of the pipeline it consumes: one run's state. A
 /// `Served` source serves it, as the next pipeline's.
 impl<B: Breaker> Sink for B {
     const NAME: &'static str = B::NAME;

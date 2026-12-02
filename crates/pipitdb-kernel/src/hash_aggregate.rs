@@ -763,8 +763,8 @@ mod tests {
         assert_eq!(run(none, spec(&[])).unwrap(), [alloc::vec![None, None]]);
     }
 
-    /// Found by fuzzing: `MIN` and `MAX` of doubles order them as filters
-    /// do, every NaN above every number, its sign aside.
+    /// `MIN` and `MAX` of doubles order them as filters do, every NaN above
+    /// every number, its sign aside.
     #[test]
     fn finds_the_least_and_greatest_doubles_as_filters_order_them() {
         struct Doubles;

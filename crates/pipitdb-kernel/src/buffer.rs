@@ -366,8 +366,8 @@ impl<T: Primitive> Unwritten<T> {
         self.written += count;
     }
 
-    /// Writes zero to every value not yet written, 2 KiB at a time:
-    /// a larger memset is `rep stosb`, which counts an instruction a byte.
+    /// Writes zero to every value not yet written, 2 KiB at a time, below
+    /// where memset switches to `rep stosb`.
     #[inline]
     pub fn fill_zeroed(&mut self) {
         let rest = self.rest();

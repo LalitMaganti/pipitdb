@@ -490,7 +490,7 @@ impl<'p> Run<'p> {
             Err(error) => return Self::fail(failed, error),
         };
         segment.status = *at!(at!(NEXT, progress as usize), segment.status as usize);
-        // As in Perfetto, the steps after an operator see only batches with rows.
+        // As in Perfetto, steps after an operator see only batches with rows.
         if output.selection().is_empty() { Made::Nothing } else { Made::Batch }
     }
 }

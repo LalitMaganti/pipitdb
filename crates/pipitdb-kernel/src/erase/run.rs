@@ -159,7 +159,6 @@ impl<'p, H, R> RunStates<'p, H, R> {
         Ok((layout, records, offsets, source_state))
     }
 
-    /// What's run.
     pub(crate) fn pipeline(&self) -> &'p Pipeline<'p> {
         self.pipeline
     }

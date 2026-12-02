@@ -1,6 +1,7 @@
-//! The core operations, each an extension of the [builder](crate::query::Builder)
-//! as an operation outside the kernel is, built on its `add`: scanning,
-//! filtering, joining, computing, aggregating, sorting and limiting rows.
+//! The core operations, each an extension of the
+//! [builder](crate::query::Builder) as an operation outside the kernel is,
+//! built on its `add`: scanning, filtering, joining, computing, aggregating,
+//! sorting and limiting rows.
 //!
 //! A builder made by [`Builder::new`](crate::query::Builder::new) checks
 //! each operation as it's added: one that reads a column the rows it reads
