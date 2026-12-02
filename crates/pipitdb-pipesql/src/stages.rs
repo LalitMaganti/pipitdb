@@ -1,10 +1,13 @@
 //! The stages PipeSQL comes with, as rules for a registry. They use the same
 //! API as any extension.
 
+use pipit_kernel::column::DataType;
 use pipit_kernel::containers::SmallVec;
+use pipit_kernel::error::{Error as KernelError, TypeError};
 use pipit_kernel::names::Name;
 use pipit_kernel::ops::{
-    Aggregate, Compute, Extension, Filter, Function, Join, JoinKind, Limit, Order, Sort,
+    Aggregate, Compute, DynAggregate, Extension, Filter, Join, JoinKind, Limit, Order, Sort,
+    aggregates,
 };
 use pipit_kernel::query::{Binary, Expr, SMALL_VEC_MAX};
 
@@ -149,17 +152,21 @@ pub const AGGREGATION: &[Rule] = &[AGGREGATE];
 /// Joining tables, apart, so a registry without it doesn't pay for it.
 pub const JOINS: &[Rule] = &[JOIN, INNER_JOIN, LEFT_JOIN, CROSS_JOIN];
 
+/// Binds an aggregate function to the type of what it reads, or to rows for
+/// `*`, or says it can't read them.
+type BindAggregate = fn(Option<DataType>) -> Option<DynAggregate>;
+
 /// The aggregate functions, by name.
-const FUNCTIONS: [(&str, Function); 5] = [
-    ("count", Function::Count),
-    ("sum", Function::Sum),
-    ("min", Function::Min),
-    ("max", Function::Max),
-    ("avg", Function::Avg),
+const FUNCTIONS: [(&str, BindAggregate); 5] = [
+    ("count", aggregates::count),
+    ("sum", aggregates::sum),
+    ("min", aggregates::min),
+    ("max", aggregates::max),
+    ("avg", aggregates::avg),
 ];
 
 /// The aggregate function called `name`, ignoring case, and its name.
-pub(crate) fn aggregate(name: &[u8]) -> Option<(&'static str, Function)> {
+pub(crate) fn aggregate(name: &[u8]) -> Option<(&'static str, BindAggregate)> {
     FUNCTIONS.iter().find(|(f, _)| same_word(f.as_bytes(), name)).copied()
 }
 
@@ -584,7 +591,7 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
             return Err(unsupported);
         }
         let called = compiler.child(item, 0).span();
-        let Some((function_name, function)) = aggregate(compiler.bytes(called)) else {
+        let Some((function_name, bind)) = aggregate(compiler.bytes(called)) else {
             return Err(Error::new(ErrorCode::UnknownFunction, called));
         };
         let mut argument = compiler.child(item, 1);
@@ -592,14 +599,18 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
         if distinct {
             argument = compiler.child(argument, 0);
         }
-        let (function, input) = match argument.tag() {
-            Tag::Star if function == Function::Count && !distinct => (Function::CountStar, None),
+        let input = match argument.tag() {
+            Tag::Star if function_name == "count" && !distinct => None,
             Tag::Star => return Err(unsupported),
             // The alias names both the aggregate and an argument it computes.
             _ => {
                 let name = name_of(compiler, alias)?;
-                (function, Some(value_of(compiler, argument, name, &mut extension)?.column))
+                Some(value_of(compiler, argument, name, &mut extension)?.column)
             }
+        };
+        let input_type = input.map(|input| compiler.builder.column_type(input));
+        let Some(function) = bind(input_type) else {
+            return Err(compiler.at(KernelError::WrongType(TypeError::Aggregated), item));
         };
         let name = match alias {
             // Named as written, but its function as the registry spells it.

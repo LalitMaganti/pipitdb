@@ -2,24 +2,16 @@
 //! a `GroupTable` and the aggregate functions, as Perfetto's
 //! `HashAggregate` does.
 
-use crate::aggregate::{AggregateCall, Function, HashAggregateSpec};
-use crate::aggregate_function::{
-    AggregateInput, AggregateInputLoader, GroupStates, SeenBytes, StringExtreme,
-    finalize_to_buffer, make_aggregate_function,
-};
-use crate::buffer::Unwritten;
+use crate::aggregate::{AggregateCall, HashAggregateSpec};
+use crate::aggregate_function::{AggregateRows, Distinct, GroupStates, Reads, SeenBytes};
 use crate::column::{ColumnView, DataType, Forms};
 use crate::containers::{Blocks, Records, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::error::Error;
-use crate::flat_hash_map::{FlatHashMap, Key};
-use crate::group_table::{GroupTable, Interned, KEYS_MAX};
-use crate::murmur_hash;
-use crate::ordered::canonical;
+use crate::group_table::{GroupTable, KEYS_MAX};
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::selection::Kept;
 use crate::step::Breaker;
-use crate::string_pool::CACHED_SLOTS;
 
 /// Groups rows by their keys and outputs a row for each group: its keys,
 /// then one column for each aggregate, in the order groups were first seen.
@@ -56,7 +48,8 @@ pub struct State {
 impl HashAggregate {
     pub(crate) fn new(spec: HashAggregateSpec) -> HashAggregate {
         check!(spec.key_columns.len() <= KEYS_MAX);
-        let state_words = spec.aggregates.iter().copied().map(state_words).sum();
+        let state_words =
+            spec.aggregates.iter().map(|call| call.function.function().state_words()).sum();
         HashAggregate { spec, state_words }
     }
 
@@ -90,114 +83,10 @@ impl HashAggregate {
     /// Where the columns it reads are in batches: the keys, then the
     /// aggregates'.
     fn read(&self) -> impl Iterator<Item = u32> + '_ {
-        let inputs =
-            self.spec.aggregates.iter().filter(|call| call.function != Function::CountStar);
+        let reads = |call: &&AggregateCall| call.function.function().reads() != Reads::Nothing;
+        let inputs = self.spec.aggregates.iter().filter(reads);
         self.spec.key_columns.iter().copied().chain(inputs.map(|call| call.column))
     }
-}
-
-/// The function that computes `call`, if it's `MIN` or `MAX` of strings.
-fn string_extreme(call: AggregateCall) -> Option<StringExtreme> {
-    let extreme = matches!(call.function, Function::Min | Function::Max);
-    (extreme && call.input_type == DataType::String)
-        .then(|| StringExtreme { max: call.function == Function::Max })
-}
-
-/// How many words of state `call` keeps for each group.
-fn state_words(call: AggregateCall) -> usize {
-    match string_extreme(call) {
-        Some(_) => StringExtreme::STATE_WORDS,
-        None => make_aggregate_function(call.function, call.input_type).state_words(),
-    }
-}
-
-/// Loads `call`'s input column of `input`, as `call`'s function reads it, if
-/// it reads one at all: only which rows hold a value for `COUNT(x)`, and each
-/// string as its word in the run's pool for a `DISTINCT` aggregate.
-#[inline(never)]
-fn load_input<'a>(
-    context: &mut Context,
-    buffers: &'a mut AggregateInputLoader,
-    distinct: &mut Option<Distinct>,
-    call: AggregateCall,
-    reads: bool,
-    input: &'a Flat,
-    rows: usize,
-) -> Result<AggregateInput<'a>, Error> {
-    // `COUNT(*)` reads no column, and its batches may have none.
-    let (column, select) = (|| input.column(call.column), input.select());
-    match distinct {
-        Some(Distinct { interned, .. }) if call.input_type == DataType::String => {
-            buffers.load_strings(context, interned, column(), select, rows)
-        }
-        None if call.function == Function::Count => {
-            buffers.load_valid(context, column(), select, rows)
-        }
-        _ if reads => buffers.load(context, column(), select, rows),
-        _ => Ok(AggregateInput { values: &[], valid: None, rows }),
-    }
-}
-
-/// What a `DISTINCT` aggregate has read.
-struct Distinct {
-    /// The values of each group.
-    set: FlatHashMap<GroupValue, ()>,
-    /// If it reads strings, the words of their last dictionary's entries.
-    interned: Option<Interned>,
-}
-
-/// A value of a group, as a `DISTINCT` aggregate keeps the ones it's read.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct GroupValue {
-    group: u32,
-    value: i64,
-}
-
-impl Key for GroupValue {
-    fn hash(&self) -> u64 {
-        murmur_hash::mix(self.value.cast_unsigned() ^ murmur_hash::mix(u64::from(self.group)))
-    }
-}
-
-/// How many rows ahead `first_values` fetches a row's slot.
-const SLOT_AHEAD: usize = 16;
-
-/// The values of `input`'s rows that aren't null and that their group, in
-/// `groups`, all 0 if `None`, hadn't had before, adding them to `set`; and
-/// each one's group, both as far as written. If `float`, the values are
-/// doubles' bits, which are made `canonical` first, so -0 is 0 and every NaN
-/// is one value.
-fn first_values(
-    context: &mut Context,
-    set: &mut FlatHashMap<GroupValue, ()>,
-    input: &AggregateInput,
-    groups: Option<&[u32]>,
-    float: bool,
-) -> Result<(Unwritten<i64>, Unwritten<u32>), Error> {
-    // A set too big for the cache misses it a row, so each row's slot is
-    // fetched ahead. `prefetch` does nothing on other targets, so they don't.
-    let ahead = cfg!(target_arch = "x86_64") && set.capacity() > CACHED_SLOTS;
-    let mut values = context.values::<i64>(input.rows)?;
-    let mut firsts = context.indices::<u32>(input.rows)?;
-    let mut all = at!(input.values, ..input.rows);
-    let mut canonicals = None;
-    if float {
-        let words = canonicals.insert(context.values::<i64>(input.rows)?);
-        words.extend(all.iter().map(|&value| canonical(value)));
-        all = words.written();
-    }
-    let group_of = |row: usize| groups.map_or(0, |groups| *at!(groups, row));
-    for (row, &value) in all.iter().enumerate() {
-        if ahead && let Some(&next) = all.get(row + SLOT_AHEAD) {
-            set.prefetch(GroupValue { group: group_of(row + SLOT_AHEAD), value: next }.hash());
-        }
-        let group = group_of(row);
-        if input.is_valid(row) && set.insert(context.env(), GroupValue { group, value }, ())?.1 {
-            values.push(value);
-            firsts.push(group);
-        }
-    }
-    Ok((values, firsts))
 }
 
 /// A batch whose columns this reads are flat, but for string keys'
@@ -276,14 +165,12 @@ impl Breaker for HashAggregate {
         }
         let mut distinct = SmallVec::fixed(env, self.spec.aggregates.len())?;
         for call in self.spec.aggregates.iter() {
-            check!(!call.distinct || call.function != Function::CountStar);
-            check!(!call.distinct || string_extreme(*call).is_none());
-            let set = if call.distinct {
-                Some(Distinct { set: FlatHashMap::for_len(env, 0)?, interned: None })
+            check!(!call.distinct || call.function.function().reads() != Reads::Nothing);
+            distinct.push(if call.distinct {
+                Some(Distinct::new(env, call.input_type == DataType::Float64)?)
             } else {
                 None
-            };
-            distinct.push(set)?;
+            })?;
         }
         let numbers = SmallVec::new(env, BATCH_ROWS_MAX as usize)?;
         Ok(State { groups, total, consumed: false, seen, distinct, emitted: 0, numbers })
@@ -321,48 +208,23 @@ impl Breaker for HashAggregate {
         let State { groups, total, seen, distinct, numbers, .. } = state;
         let numbers = keyed.then(|| at!(numbers, ..rows));
         let mut base = self.state_base(groups, total);
-        let mut overflow = false;
         let mut offset = 0;
         for (a, call) in self.spec.aggregates.iter().enumerate() {
-            if let Some(extreme) = string_extreme(*call) {
-                let states = Self::states(&mut base, (offset, StringExtreme::STATE_WORDS), None);
-                offset += StringExtreme::STATE_WORDS;
-                let column = input.column(call.column);
-                extreme.update(context, column, input.select(), rows, numbers, states)?;
-                continue;
-            }
-            let function = make_aggregate_function(call.function, call.input_type);
-            let mut buffers = AggregateInputLoader::default();
-            let reads = function.reads_input();
-            let distinct_state = at_mut!(distinct, a);
-            let loaded =
-                load_input(context, &mut buffers, distinct_state, *call, reads, &input, rows)?;
+            let function = call.function.function();
+            // `COUNT(*)` reads no column, and its batches may have none.
+            let column = (function.reads() != Reads::Nothing).then(|| input.column(call.column));
             let seen = if function.tracks_seen() {
-                at_mut!(seen, a).get(context.env(), group_count, loaded.valid.is_some())?
+                let nulls = column.is_some_and(|column| column.values().validity().is_some());
+                at_mut!(seen, a).get(context.env(), group_count, nulls)?
             } else {
                 None
             };
             let states = Self::states(&mut base, (offset, function.state_words()), seen);
             offset += function.state_words();
-            if let Some(Distinct { set, .. }) = at_mut!(distinct, a) {
-                // Only the rows with values their group hasn't had, as if the
-                // batch were only those.
-                let float = call.input_type == DataType::Float64;
-                let (values, firsts) = first_values(context, set, &loaded, numbers, float)?;
-                let (kept, firsts) = (values.written(), firsts.written());
-                let values = AggregateInput { values: kept, valid: None, rows: kept.len() };
-                match numbers {
-                    Some(_) => function.update(&values, firsts, states, &mut overflow),
-                    None => function.update_group(&values, 0, states, &mut overflow),
-                }
-                continue;
-            }
-            match numbers {
-                Some(numbers) => function.update(&loaded, numbers, states, &mut overflow),
-                None => function.update_group(&loaded, 0, states, &mut overflow),
-            }
+            let rows = AggregateRows { column, select: input.select(), rows, groups: numbers };
+            function.update(context, rows, at_mut!(distinct, a).as_mut(), states)?;
         }
-        if overflow { Err(Error::Overflow) } else { Ok(()) }
+        Ok(())
     }
 
     fn finalize(&self, _: &mut Context, _: &mut State) -> Result<(), Error> {
@@ -393,14 +255,7 @@ impl Breaker for HashAggregate {
         let mut base = self.state_base(table, total);
         let mut offset = 0;
         for (a, call) in self.spec.aggregates.iter().enumerate() {
-            if string_extreme(*call).is_some() {
-                let states = Self::states(&mut base, (offset, StringExtreme::STATE_WORDS), None);
-                offset += StringExtreme::STATE_WORDS;
-                let column = StringExtreme::finalize(context, &states, numbers)?;
-                output.push_column(context.env(), column)?;
-                continue;
-            }
-            let function = make_aggregate_function(call.function, call.input_type);
+            let function = call.function.function();
             // Without keys there is always one group, even with no rows. In
             // that case it has no value.
             let seen = if function.tracks_seen() {
@@ -410,8 +265,7 @@ impl Breaker for HashAggregate {
             };
             let states = Self::states(&mut base, (offset, function.state_words()), seen);
             offset += function.state_words();
-            let output_type = call.function.output_type(call.input_type);
-            let column = finalize_to_buffer(context, function, output_type, states, numbers)?;
+            let column = function.finalize(context, states, numbers)?;
             output.push_column(context.env(), column)?;
         }
         state.emitted += count;
@@ -433,6 +287,18 @@ mod tests {
     use crate::env::Env;
     use crate::pipeline::Pipeline;
     use crate::step::{DynSource, Source};
+
+    use crate::aggregate_function::{DynAggregate, avg, count, max, min, sum};
+
+    /// Binds a built-in aggregate to what it reads.
+    type Bind = fn(Option<DataType>) -> Option<DynAggregate>;
+
+    /// A call of `bind` of what `input` names, at `column`.
+    fn call(bind: Bind, input: Option<DataType>, column: u32, distinct: bool) -> AggregateCall {
+        let function = bind(input).unwrap();
+        let input_type = input.unwrap_or(DataType::Int64);
+        AggregateCall { function, column, distinct, input_type }
+    }
 
     /// An `Int64` column of `values`, null where `None`.
     fn column(values: &[Option<i64>]) -> ColumnView {
@@ -531,14 +397,9 @@ mod tests {
     /// `MAX` of the column at 1.
     fn spec(keys: &[u32]) -> HashAggregateSpec {
         let env = Env::current();
-        let functions =
-            [Function::CountStar, Function::Count, Function::Sum, Function::Min, Function::Max];
-        let aggregates = functions.into_iter().map(|function| AggregateCall {
-            function,
-            column: 1,
-            distinct: false,
-            input_type: DataType::Int64,
-        });
+        let int = Some(DataType::Int64);
+        let functions = [(count as Bind, None), (count, int), (sum, int), (min, int), (max, int)];
+        let aggregates = functions.into_iter().map(|(bind, input)| call(bind, input, 1, false));
         HashAggregateSpec {
             key_columns: SmallVec::fixed_from(env, keys.iter().copied()).unwrap(),
             string_keys: 0,
@@ -642,10 +503,10 @@ mod tests {
             dropped: Vec::new(),
         };
         let mut by_both = spec(&[0, 1]);
-        by_both.aggregates.retain(|call| call.function == Function::CountStar);
+        by_both.aggregates.retain(|call| call.function.function().reads() == Reads::Nothing);
         let nullable = run(rows(), by_both).unwrap();
         let mut by_both = spec(&[0, 1]);
-        by_both.aggregates.retain(|call| call.function == Function::CountStar);
+        by_both.aggregates.retain(|call| call.function.function().reads() == Reads::Nothing);
         by_both.nullable_keys = 0;
         assert_eq!(run(rows(), by_both).unwrap(), nullable);
     }
@@ -667,7 +528,7 @@ mod tests {
             dropped: Vec::new(),
         };
         let mut by_both = spec(&[0, 1]);
-        by_both.aggregates.retain(|call| call.function == Function::CountStar);
+        by_both.aggregates.retain(|call| call.function.function().reads() == Reads::Nothing);
         let expected = [
             alloc::vec![None, None, Some(2)],
             alloc::vec![None, Some(1), Some(2)],
@@ -727,12 +588,7 @@ mod tests {
             dropped: alloc::vec![1],
         };
         let spec = |keys: &[u32]| {
-            let calls = [Function::Min, Function::Max].map(|function| AggregateCall {
-                function,
-                column: 0,
-                distinct: false,
-                input_type: DataType::String,
-            });
+            let calls = [min as Bind, max].map(|bind| call(bind, Some(DataType::String), 0, false));
             HashAggregateSpec {
                 key_columns: SmallVec::fixed_from(env, keys.iter().copied()).unwrap(),
                 string_keys: 0,
@@ -790,12 +646,7 @@ mod tests {
             }
         }
         let env = Env::current();
-        let calls = [Function::Min, Function::Max].map(|function| AggregateCall {
-            function,
-            column: 0,
-            distinct: false,
-            input_type: DataType::Float64,
-        });
+        let calls = [min as Bind, max].map(|bind| call(bind, Some(DataType::Float64), 0, false));
         let spec = HashAggregateSpec {
             key_columns: SmallVec::fixed(env, 0).unwrap(),
             string_keys: 0,
@@ -870,13 +721,8 @@ mod tests {
                 ],
                 dropped: alloc::vec![1],
             };
-            let functions = [Function::Avg, Function::CountStar];
-            let aggregates = functions.into_iter().map(|function| AggregateCall {
-                function,
-                column: 1,
-                distinct: false,
-                input_type: DataType::Int64,
-            });
+            let functions = [(avg as Bind, Some(DataType::Int64)), (count, None)];
+            let aggregates = functions.into_iter().map(|(bind, input)| call(bind, input, 1, false));
             let spec = HashAggregateSpec {
                 key_columns: SmallVec::fixed_from(env, keys.iter().copied()).unwrap(),
                 string_keys: 0,
@@ -891,12 +737,7 @@ mod tests {
         }
         // With no rows, the mean is null.
         let rows = Rows { batches: Vec::new(), dropped: Vec::new() };
-        let call = AggregateCall {
-            function: Function::Avg,
-            column: 1,
-            distinct: false,
-            input_type: DataType::Int64,
-        };
+        let call = call(avg, Some(DataType::Int64), 1, false);
         let spec = HashAggregateSpec {
             key_columns: SmallVec::fixed_from(env, [].into_iter()).unwrap(),
             string_keys: 0,
@@ -911,19 +752,11 @@ mod tests {
         let env = Env::current();
         // `COUNT(DISTINCT x)`, `SUM(DISTINCT x)`, `COUNT(*)` and `SUM(x)`, by
         // the key and not.
-        let calls = [
-            (Function::Count, true),
-            (Function::Sum, true),
-            (Function::CountStar, false),
-            (Function::Sum, false),
-        ];
+        let int = Some(DataType::Int64);
+        let calls =
+            [(count as Bind, int, true), (sum, int, true), (count, None, false), (sum, int, false)];
         let spec = |keys: &[u32]| {
-            let calls = calls.map(|(function, distinct)| AggregateCall {
-                function,
-                column: 1,
-                distinct,
-                input_type: DataType::Int64,
-            });
+            let calls = calls.map(|(bind, input, distinct)| call(bind, input, 1, distinct));
             HashAggregateSpec {
                 key_columns: SmallVec::fixed_from(env, keys.iter().copied()).unwrap(),
                 string_keys: 0,
@@ -967,12 +800,7 @@ mod tests {
     #[test]
     fn counts_distinct_doubles_as_filters_compare_them() {
         let env = Env::current();
-        let call = AggregateCall {
-            function: Function::Count,
-            column: 1,
-            distinct: true,
-            input_type: DataType::Float64,
-        };
+        let call = call(count, Some(DataType::Float64), 1, true);
         let spec = HashAggregateSpec {
             key_columns: SmallVec::fixed(env, 0).unwrap(),
             string_keys: 0,

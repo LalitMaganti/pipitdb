@@ -4,18 +4,21 @@
 
 use crate::containers::{BitSlice, Blocks, Prefix, Records};
 use core::cmp::Ordering;
+use core::marker::PhantomData;
 
-use crate::aggregate::Function;
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Unwritten};
 use crate::column::{ColumnView, DataType, Form, Validity};
 use crate::context::Context;
 use crate::env::Env;
+use crate::erase::{AggregateTable, Copied, Opaque};
 use crate::error::Error;
+use crate::flat_hash_map::{FlatHashMap, Key};
 use crate::group_table::{Interned, load_string_words, write_strings};
-use crate::ordered::{key_if, ordered_if};
+use crate::murmur_hash;
+use crate::ordered::{canonical, key_if, ordered_if};
 use crate::row_batch::BATCH_ROWS_MAX;
-use crate::string_pool::Id;
+use crate::string_pool::{CACHED_SLOTS, Id};
 
 /// What an aggregate reads of one batch: a value a row, contiguous, and
 /// which rows hold one.
@@ -220,13 +223,48 @@ impl SeenBytes {
 
 /// An aggregate function, e.g. `SUM`. Each operator keeps a state for each
 /// of its groups, starting zeroed, and the function says how many words it
-/// needs and how to update and read it. Every method takes a whole batch, so
-/// a call costs once a batch rather than once a row.
+/// needs and how to add a batch's rows to it and output it. Every method
+/// takes a whole batch, so a call costs once a batch rather than once a row.
 pub(crate) trait AggregateFunction {
     /// How many words of state each group keeps.
     fn state_words(&self) -> usize;
-    /// Whether `update` reads an input column: `COUNT(*)` doesn't.
-    fn reads_input(&self) -> bool;
+    /// What `update` reads of `AggregateRows::column`.
+    fn reads(&self) -> Reads;
+    /// Whether the function needs `GroupStates::seen`.
+    fn tracks_seen(&self) -> bool;
+    /// Adds `rows` into their groups' states, only those whose value their
+    /// group hasn't had before if `distinct`, which keeps the values had.
+    fn update(
+        &self,
+        context: &mut Context,
+        rows: AggregateRows,
+        distinct: Option<&mut Distinct>,
+        states: GroupStates,
+    ) -> Result<(), Error>;
+    /// Each of `groups`' results.
+    fn finalize(
+        &self,
+        context: &mut Context,
+        states: GroupStates,
+        groups: &[u32],
+    ) -> Result<ColumnView, Error>;
+}
+
+/// The rows of a batch an aggregate adds: the first `rows` that `select`
+/// keeps of `column`, all if it's empty, row `i` in group `groups[i]`, or
+/// all in group 0 if `None`.
+#[derive(Clone, Copy)]
+pub(crate) struct AggregateRows<'a> {
+    pub(crate) column: Option<&'a ColumnView>,
+    pub(crate) select: &'a [u16],
+    pub(crate) rows: usize,
+    pub(crate) groups: Option<&'a [u32]>,
+}
+
+/// An aggregate over a column's words, such as `SUM`, which `Words` runs.
+trait WordAggregate {
+    /// How many words of state each group keeps.
+    fn state_words(&self) -> usize;
     /// Whether the function needs `GroupStates::seen`.
     fn tracks_seen(&self) -> bool;
     /// Adds each row of `input` into the state of its group `groups[row]`.
@@ -257,47 +295,309 @@ pub(crate) trait AggregateFunction {
     );
 }
 
-/// The function that computes `function` of values of `input`.
-pub(crate) fn make_aggregate_function(
-    function: Function,
-    input: DataType,
-) -> &'static dyn AggregateFunction {
-    let double = input == DataType::Float64;
-    match (function, double) {
-        (Function::CountStar, _) => &CountStar,
-        (Function::Count, _) => &Count,
-        (Function::Sum, false) => &Sum,
-        (Function::Sum, true) => &DoubleSum { mean: false },
-        // Flips every bit but the sign: the least value is the greatest word.
-        (Function::Min, false) => &Extreme { mask: !(1 << 63), double: false },
-        (Function::Min, true) => &Extreme { mask: !(1 << 63), double: true },
-        // Flips the sign: words order as the values do, the least being zero.
-        (Function::Max, false) => &Extreme { mask: 1 << 63, double: false },
-        (Function::Max, true) => &Extreme { mask: 1 << 63, double: true },
-        (Function::Avg, false) => &Avg,
-        (Function::Avg, true) => &DoubleSum { mean: true },
+/// What a `DISTINCT` aggregate has read.
+pub(crate) struct Distinct {
+    /// The values of each group.
+    set: FlatHashMap<GroupValue, ()>,
+    /// If it reads strings, the words of their last dictionary's entries.
+    interned: Option<Interned>,
+    /// Whether it reads doubles, whose -0 is 0 and whose NaNs are one value.
+    float: bool,
+}
+
+impl Distinct {
+    pub(crate) fn new(env: &Env, float: bool) -> Result<Distinct, AllocError> {
+        Ok(Distinct { set: FlatHashMap::for_len(env, 0)?, interned: None, float })
     }
 }
 
-/// `function`'s result, of `data_type`, for each of `groups`, in buffers from
-/// `context`.
-pub(crate) fn finalize_to_buffer(
+/// A value of a group, as a `DISTINCT` aggregate keeps the ones it's read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GroupValue {
+    group: u32,
+    value: i64,
+}
+
+impl Key for GroupValue {
+    fn hash(&self) -> u64 {
+        murmur_hash::mix(self.value.cast_unsigned() ^ murmur_hash::mix(u64::from(self.group)))
+    }
+}
+
+/// How many rows ahead `first_values` fetches a row's slot.
+const SLOT_AHEAD: usize = 16;
+
+/// The values of `input`'s rows that aren't null and that their group, in
+/// `groups`, all 0 if `None`, hadn't had before, adding them to `set`; and
+/// each one's group, both as far as written. If `float`, the values are
+/// doubles' bits, which are made `canonical` first, so -0 is 0 and every NaN
+/// is one value.
+fn first_values(
     context: &mut Context,
-    function: &dyn AggregateFunction,
-    data_type: DataType,
-    states: GroupStates,
-    groups: &[u32],
-) -> Result<ColumnView, Error> {
-    let rows = groups.len();
-    let mut values = context.values::<i64>(rows)?;
-    let mut valid = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
-    function.finalize(states, groups, &mut values, &mut valid);
-    let bits = valid.written();
-    let (whole, last) = (rows / 8, rows % 8);
-    let all = at!(bits, ..whole).iter().all(|&byte| byte == u8::MAX)
-        && (last == 0 || !*at!(bits, whole) & ((1 << last) - 1) == 0);
-    let validity = (!all).then(|| valid.finish());
-    Ok(ColumnView::new(context, data_type, values.finish(), validity)?)
+    set: &mut FlatHashMap<GroupValue, ()>,
+    input: &AggregateInput,
+    groups: Option<&[u32]>,
+    float: bool,
+) -> Result<(Unwritten<i64>, Unwritten<u32>), Error> {
+    // A set too big for the cache misses it a row, so each row's slot is
+    // fetched ahead. `prefetch` does nothing on other targets, so they don't.
+    let ahead = cfg!(target_arch = "x86_64") && set.capacity() > CACHED_SLOTS;
+    let mut values = context.values::<i64>(input.rows)?;
+    let mut firsts = context.indices::<u32>(input.rows)?;
+    let mut all = at!(input.values, ..input.rows);
+    let mut canonicals = None;
+    if float {
+        let words = canonicals.insert(context.values::<i64>(input.rows)?);
+        words.extend(all.iter().map(|&value| canonical(value)));
+        all = words.written();
+    }
+    let group_of = |row: usize| groups.map_or(0, |groups| *at!(groups, row));
+    for (row, &value) in all.iter().enumerate() {
+        if ahead && let Some(&next) = all.get(row + SLOT_AHEAD) {
+            set.prefetch(GroupValue { group: group_of(row + SLOT_AHEAD), value: next }.hash());
+        }
+        let group = group_of(row);
+        if input.is_valid(row) && set.insert(context.env(), GroupValue { group, value }, ())?.1 {
+            values.push(value);
+            firsts.push(group);
+        }
+    }
+    Ok((values, firsts))
+}
+
+/// What an aggregate reads of its column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reads {
+    /// Nothing, as `COUNT(*)`.
+    Nothing,
+    /// Only which rows are null, as `COUNT(x)`.
+    Nulls,
+    /// Its values.
+    Values,
+}
+
+/// A `WordAggregate`, run over the words it `reads` of a column, making
+/// values of `output`.
+#[derive(Clone, Copy)]
+struct Words {
+    function: &'static dyn WordAggregate,
+    reads: Reads,
+    output: DataType,
+}
+
+impl AggregateFunction for Words {
+    fn state_words(&self) -> usize {
+        self.function.state_words()
+    }
+
+    fn reads(&self) -> Reads {
+        self.reads
+    }
+
+    fn tracks_seen(&self) -> bool {
+        self.function.tracks_seen()
+    }
+
+    fn update(
+        &self,
+        context: &mut Context,
+        rows: AggregateRows,
+        distinct: Option<&mut Distinct>,
+        states: GroupStates,
+    ) -> Result<(), Error> {
+        let AggregateRows { column, select, rows: count, groups } = rows;
+        let mut loader = AggregateInputLoader::default();
+        let mut distinct = distinct;
+        let input = match (self.reads, column, distinct.as_deref_mut()) {
+            (_, Some(column), Some(Distinct { interned, .. }))
+                if column.data_type() == DataType::String =>
+            {
+                loader.load_strings(context, interned, column, select, count)?
+            }
+            (Reads::Nulls, Some(column), None) => {
+                loader.load_valid(context, column, select, count)?
+            }
+            (Reads::Nulls | Reads::Values, Some(column), _) => {
+                loader.load(context, column, select, count)?
+            }
+            _ => AggregateInput { values: &[], valid: None, rows: count },
+        };
+        let mut overflow = false;
+        if let Some(Distinct { set, float, .. }) = distinct {
+            // Only the rows with values their group hasn't had, as if the
+            // batch were only those.
+            let (values, firsts) = first_values(context, set, &input, groups, *float)?;
+            let (kept, firsts) = (values.written(), firsts.written());
+            let values = AggregateInput { values: kept, valid: None, rows: kept.len() };
+            match groups {
+                Some(_) => self.function.update(&values, firsts, states, &mut overflow),
+                None => self.function.update_group(&values, 0, states, &mut overflow),
+            }
+        } else {
+            match groups {
+                Some(groups) => self.function.update(&input, groups, states, &mut overflow),
+                None => self.function.update_group(&input, 0, states, &mut overflow),
+            }
+        }
+        if overflow { Err(Error::Overflow) } else { Ok(()) }
+    }
+
+    fn finalize(
+        &self,
+        context: &mut Context,
+        states: GroupStates,
+        groups: &[u32],
+    ) -> Result<ColumnView, Error> {
+        let rows = groups.len();
+        let mut values = context.values::<i64>(rows)?;
+        let mut valid = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
+        self.function.finalize(states, groups, &mut values, &mut valid);
+        let bits = valid.written();
+        let (whole, last) = (rows / 8, rows % 8);
+        let all = at!(bits, ..whole).iter().all(|&byte| byte == u8::MAX)
+            && (last == 0 || !*at!(bits, whole) & ((1 << last) - 1) == 0);
+        let validity = (!all).then(|| valid.finish());
+        Ok(ColumnView::new(context, self.output, values.finish(), validity)?)
+    }
+}
+
+/// What planning knows of an aggregate, as its function says.
+#[derive(Clone, Copy)]
+pub struct AggregateInfo {
+    /// The type of what it makes.
+    pub output: DataType,
+    /// Whether what it makes can be null: a count's never is.
+    pub nullable: bool,
+    /// Whether it's the same of each group's distinct values as of all its
+    /// values, as `MIN` and `MAX` are.
+    pub ignores_distinct: bool,
+    /// What it makes of a whole input from that input's summary, if it can.
+    pub answer: Option<Answer>,
+}
+
+/// What an aggregate of a whole input is, from its summary.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Answer {
+    /// How many rows there are.
+    Rows,
+    /// The least value.
+    Least,
+    /// The greatest value.
+    Greatest,
+}
+
+/// An `AggregateFunction` of any type, held in place, and what planning
+/// knows of it.
+#[derive(Clone, Copy)]
+pub struct DynAggregate {
+    function: Copied<'static, AggregateTable<Opaque>>,
+    info: AggregateInfo,
+}
+
+/// Holds `T`'s table.
+struct Aggregates<T>(PhantomData<T>);
+
+impl<T: AggregateFunction> Aggregates<T> {
+    const TABLE: AggregateTable<T> = AggregateTable {
+        state_words: |function| function.state_words(),
+        reads: |function| function.reads(),
+        tracks_seen: |function| function.tracks_seen(),
+        update: |function, context, rows, distinct, states| {
+            function.update(context, rows, distinct, states)
+        },
+        finalize: |function, context, states, groups| function.finalize(context, states, groups),
+    };
+}
+
+impl DynAggregate {
+    fn new<T: AggregateFunction + Copy + 'static>(
+        function: T,
+        info: AggregateInfo,
+    ) -> DynAggregate {
+        DynAggregate { function: Copied::with_table(function, &Aggregates::<T>::TABLE), info }
+    }
+
+    pub fn info(&self) -> AggregateInfo {
+        self.info
+    }
+
+    pub(crate) fn function(&self) -> &Copied<'static, AggregateTable<Opaque>> {
+        &self.function
+    }
+}
+
+/// A built-in aggregate of words, as `info` describes it.
+fn words(function: &'static dyn WordAggregate, reads: Reads, info: AggregateInfo) -> DynAggregate {
+    DynAggregate::new(Words { function, reads, output: info.output }, info)
+}
+
+/// What `SUM`, `AVG` and `COUNT` are known to be: the type they make, and
+/// whether a count, which is never null.
+const fn plain(output: DataType, count: bool) -> AggregateInfo {
+    let answer = None;
+    AggregateInfo { output, nullable: !count, ignores_distinct: false, answer }
+}
+
+/// `COUNT(x)` of values of any type, or `COUNT(*)` of rows if `input` is
+/// `None`.
+pub fn count(input: Option<DataType>) -> Option<DynAggregate> {
+    let info = plain(DataType::Int64, true);
+    if input.is_some() {
+        return Some(words(&Count, Reads::Nulls, info));
+    }
+    let info = AggregateInfo { answer: Some(Answer::Rows), ..info };
+    Some(words(&CountStar, Reads::Nothing, info))
+}
+
+/// `SUM(x)` of values of `input`, or `None` if it doesn't add them.
+pub fn sum(input: Option<DataType>) -> Option<DynAggregate> {
+    Some(match input? {
+        DataType::Int64 => words(&Sum, Reads::Values, plain(DataType::Int64, false)),
+        DataType::Float64 => {
+            let info = plain(DataType::Float64, false);
+            words(&DoubleSum { mean: false }, Reads::Values, info)
+        }
+        DataType::String => return None,
+    })
+}
+
+/// `AVG(x)` of values of `input`, a `Float64`, or `None` if it doesn't
+/// average them.
+pub fn avg(input: Option<DataType>) -> Option<DynAggregate> {
+    let info = plain(DataType::Float64, false);
+    Some(match input? {
+        DataType::Int64 => words(&Avg, Reads::Values, info),
+        DataType::Float64 => words(&DoubleSum { mean: true }, Reads::Values, info),
+        DataType::String => return None,
+    })
+}
+
+/// `MIN(x)`, or `MAX(x)` if `max`, of values of `input`, of any type.
+#[inline(never)]
+fn extreme(input: Option<DataType>, max: bool) -> Option<DynAggregate> {
+    let input = input?;
+    let answer = Some(if max { Answer::Greatest } else { Answer::Least });
+    let info = AggregateInfo { output: input, nullable: true, ignores_distinct: true, answer };
+    // Min flips every bit but the sign, so the least value is the greatest
+    // word; max flips the sign, so words order as the values do.
+    let function: &'static dyn WordAggregate = match (max, input) {
+        (_, DataType::String) => return Some(DynAggregate::new(StringExtreme { max }, info)),
+        (false, DataType::Int64) => &Extreme { mask: !(1 << 63), double: false },
+        (false, DataType::Float64) => &Extreme { mask: !(1 << 63), double: true },
+        (true, DataType::Int64) => &Extreme { mask: 1 << 63, double: false },
+        (true, DataType::Float64) => &Extreme { mask: 1 << 63, double: true },
+    };
+    Some(words(function, Reads::Values, info))
+}
+
+/// `MIN(x)` of values of `input`, of any type.
+pub fn min(input: Option<DataType>) -> Option<DynAggregate> {
+    extreme(input, false)
+}
+
+/// `MAX(x)` of values of `input`, of any type.
+pub fn max(input: Option<DataType>) -> Option<DynAggregate> {
+    extreme(input, true)
 }
 
 /// Writes to `valid` a bit for each of `groups`, set if it's seen a value.
@@ -403,13 +703,9 @@ fn mask(valid: bool) -> i64 {
 /// `COUNT(*)`: how many rows a group holds.
 struct CountStar;
 
-impl AggregateFunction for CountStar {
+impl WordAggregate for CountStar {
     fn state_words(&self) -> usize {
         1
-    }
-
-    fn reads_input(&self) -> bool {
-        false
     }
 
     fn tracks_seen(&self) -> bool {
@@ -447,13 +743,9 @@ impl AggregateFunction for CountStar {
 /// `COUNT(*)` does.
 struct Count;
 
-impl AggregateFunction for Count {
+impl WordAggregate for Count {
     fn state_words(&self) -> usize {
         1
-    }
-
-    fn reads_input(&self) -> bool {
-        true
     }
 
     fn tracks_seen(&self) -> bool {
@@ -492,13 +784,9 @@ impl AggregateFunction for Count {
 /// `SUM`: the total of a group's values, null if it holds none.
 struct Sum;
 
-impl AggregateFunction for Sum {
+impl WordAggregate for Sum {
     fn state_words(&self) -> usize {
         1
-    }
-
-    fn reads_input(&self) -> bool {
-        true
     }
 
     fn tracks_seen(&self) -> bool {
@@ -571,13 +859,9 @@ impl Extreme {
     }
 }
 
-impl AggregateFunction for Extreme {
+impl WordAggregate for Extreme {
     fn state_words(&self) -> usize {
         1
-    }
-
-    fn reads_input(&self) -> bool {
-        true
     }
 
     fn tracks_seen(&self) -> bool {
@@ -623,9 +907,10 @@ impl AggregateFunction for Extreme {
 /// for none, so it needs no seen bytes. While a batch is read, it's instead
 /// `BATCH_ROW` and the row of the batch's best so far, and only each group's
 /// best of the batch is interned, so strings beaten within it never are.
-pub(crate) struct StringExtreme {
+#[derive(Clone, Copy)]
+struct StringExtreme {
     /// Whether the greatest string is wanted, rather than the least.
-    pub(crate) max: bool,
+    max: bool,
 }
 
 /// Marks a `StringExtreme` state that holds a row of the batch being read.
@@ -658,22 +943,29 @@ fn first_rows(
     Ok(())
 }
 
-impl StringExtreme {
-    /// How many words of state each group keeps.
-    pub(crate) const STATE_WORDS: usize = 1;
+impl AggregateFunction for StringExtreme {
+    fn state_words(&self) -> usize {
+        1
+    }
 
-    /// Adds the first `rows` rows that `select` keeps of `column`, all if
-    /// it's empty, into the state of their group, `groups[row]`, or of
-    /// group 0 if `None`.
-    pub(crate) fn update(
+    fn reads(&self) -> Reads {
+        Reads::Values
+    }
+
+    fn tracks_seen(&self) -> bool {
+        false
+    }
+
+    fn update(
         &self,
         context: &mut Context,
-        column: &ColumnView,
-        select: &[u16],
-        rows: usize,
-        groups: Option<&[u32]>,
+        rows: AggregateRows,
+        distinct: Option<&mut Distinct>,
         mut states: GroupStates,
     ) -> Result<(), Error> {
+        check!(distinct.is_none());
+        let AggregateRows { column, select, rows, groups } = rows;
+        let Some(column) = column else { failed!() };
         check!(column.data_type() == DataType::String);
         let values = column.values();
         let strings = values.strings();
@@ -742,10 +1034,10 @@ impl StringExtreme {
         Ok(())
     }
 
-    /// The string of each of `groups`, as a string column.
-    pub(crate) fn finalize(
+    fn finalize(
+        &self,
         context: &mut Context,
-        states: &GroupStates,
+        states: GroupStates,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
         let mut ids = context.values::<i64>(groups.len())?;
@@ -774,13 +1066,9 @@ fn set_int128(state: &mut [i64], sum: i128) {
     at_mut!(state, ..2).copy_from_slice(&[sum as i64, (sum >> 64) as i64]);
 }
 
-impl AggregateFunction for Avg {
+impl WordAggregate for Avg {
     fn state_words(&self) -> usize {
         AVG_COUNT + 1
-    }
-
-    fn reads_input(&self) -> bool {
-        true
     }
 
     fn tracks_seen(&self) -> bool {
@@ -841,13 +1129,9 @@ struct DoubleSum {
     mean: bool,
 }
 
-impl AggregateFunction for DoubleSum {
+impl WordAggregate for DoubleSum {
     fn state_words(&self) -> usize {
         2
-    }
-
-    fn reads_input(&self) -> bool {
-        true
     }
 
     fn tracks_seen(&self) -> bool {
