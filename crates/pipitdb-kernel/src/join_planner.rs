@@ -269,18 +269,7 @@ fn plan_region(
         }
     }
     let soup = soup(env, plan, marks, &relation_of, root, joins.len() + filters)?;
-    // Each leaf's estimate, and that of what's below its filters.
-    let mut leaf_estimates = SmallVec::new(env, PLAN_NODES_MAX)?;
-    for &leaf in leaves.iter() {
-        let mut base = leaf;
-        while let (Some(_), &[child]) = (
-            at!(plan.nodes, base as usize).op.as_filter(),
-            &at!(plan.nodes, base as usize).children[..],
-        ) {
-            base = child;
-        }
-        leaf_estimates.push([leaf, base].map(|id| *at!(estimates, id as usize)))?;
-    }
+    let leaf_estimates = leaf_estimates(env, plan, estimates, &leaves)?;
     let Some(memo) = Memo::new(env, &plan.exprs, &leaf_estimates, &relation_of, &soup)? else {
         return Ok(false);
     };
@@ -312,6 +301,26 @@ fn plan_region(
         }
     }
     Ok(true)
+}
+
+/// Each of `leaves`' estimate, and that of what's below its filters.
+fn leaf_estimates(
+    env: &Env,
+    plan: &LogicalPlan<'_>,
+    estimates: &[Estimate],
+    leaves: &[PlanNodeId],
+) -> Result<SmallVec<[Estimate; 2]>, AllocError> {
+    let mut leaf_estimates = SmallVec::new(env, PLAN_NODES_MAX)?;
+    for &leaf in leaves {
+        let mut base = leaf;
+        loop {
+            let node = at!(plan.nodes, base as usize);
+            let (Some(_), &[child]) = (node.op.as_filter(), &node.children[..]) else { break };
+            base = child;
+        }
+        leaf_estimates.push([leaf, base].map(|id| *at!(estimates, id as usize)))?;
+    }
+    Ok(leaf_estimates)
 }
 
 /// The soup of the region at `root`, of `nodes` nodes, whose columns'
@@ -633,7 +642,14 @@ impl Memo {
     /// domain once. If `one` is a single relation, sets joining it to one
     /// relation of `rest` divide by no more than the fewer rows of the two
     /// can have, as a composite key.
-    fn joined(&self, stamps: &mut [u32], one: u32, rest: u32, rows: [f64; 2]) -> f64 {
+    fn joined(
+        &self,
+        stamps: &mut [u32],
+        domain: &dyn Fn(u32) -> f64,
+        one: u32,
+        rest: u32,
+        rows: [f64; 2],
+    ) -> f64 {
         let group = one | rest;
         let mut rows = rows[0] * rows[1];
         let (mut product, mut largest, mut sets, mut other) = (1.0, 0.0_f64, 0, 0);
@@ -647,16 +663,14 @@ impl Memo {
             }
             other |= c.relations & rest;
             if core::mem::replace(at_mut!(stamps, c.set as usize), group) != group {
-                let domain = *at!(self.domains, c.set as usize);
+                let domain = domain(c.set);
                 (product, largest, sets) = (product * domain, largest.max(domain), sets + 1);
             }
         }
         let mut cap = f64::INFINITY;
-        if one.is_power_of_two() {
-            cap = *at!(self.max_rows, one.trailing_zeros() as usize);
-        }
-        if other.is_power_of_two() {
-            cap = cap.min(*at!(self.max_rows, other.trailing_zeros() as usize));
+        if one.is_power_of_two() && other.is_power_of_two() {
+            let [a, b] = [one, other].map(|r| *at!(self.max_rows, r.trailing_zeros() as usize));
+            cap = a.min(b);
         }
         if sets > 1 && cap <= largest * 8.0 {
             product = cap;
@@ -672,23 +686,7 @@ impl Memo {
         let groups = 1 << self.leaf_rows.len();
         let mut cost = Array::<f64>::zeroed(env, groups)?;
         let mut best = Array::<u32>::zeroed(env, groups)?;
-        // Each group's rows, counting every conjunct applied in it.
-        let mut all_rows = Array::<f64>::zeroed(env, groups)?;
-        let mut stamps = Array::<u32>::zeroed(env, self.domains.len())?;
-        for group in 1..groups {
-            #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX` bits")]
-            let group = group as u32;
-            let low = group.isolate_lowest_one();
-            let rows = match group & !low {
-                0 => *at!(self.leaf_rows, low.trailing_zeros() as usize),
-                rest => {
-                    let sides = [low, rest].map(|side| *at!(all_rows, side as usize));
-                    self.joined(&mut stamps, low, rest, sides)
-                }
-            };
-            *at_mut!(all_rows, group as usize) = rows;
-        }
-        let distinct = self.group_distinct(env, &all_rows)?;
+        let (all_rows, distinct) = self.estimate(env)?;
         let rows = |group: u32| *at!(all_rows, group as usize);
         // The relations a conjunct joins to some relation of each group,
         // and `CONNECTED` if conjuncts join all of them without a cross join.
@@ -749,45 +747,74 @@ impl Memo {
 }
 
 impl Memo {
-    /// Each group's distinct values of each equivalence set, group by
-    /// group, given each's rows: the fewer of each side's, and of what the
-    /// share of each relation's rows another set keeps would leave, so a
-    /// filter on one relation narrows the keys of those it joins.
-    fn group_distinct(&self, env: &Env, all_rows: &[f64]) -> Result<Array<f64>, AllocError> {
-        let sets = self.domains.len();
-        let mut distinct = Array::from_fn(env, all_rows.len() * sets, |_| f64::INFINITY)?;
-        let mut kept = SmallVec::fixed(env, self.leaf_rows.len())?;
-        for group in 1..all_rows.len() {
-            let low = group & group.wrapping_neg();
-            let at = |g: usize| g * sets..(g + 1) * sets;
-            if group == low {
+    /// Each group's rows, counting every conjunct applied in it, and its
+    /// distinct values of each equivalence set, group by group: the fewer
+    /// of each side's, and of what the share of each relation's rows another
+    /// set keeps would leave, so a filter on one relation narrows the keys of
+    /// those it joins.
+    fn estimate(&self, env: &Env) -> Result<(Array<f64>, Array<f64>), AllocError> {
+        let (relations, sets) = (self.leaf_rows.len(), self.domains.len());
+        let mut all_rows = Array::<f64>::zeroed(env, 1 << relations)?;
+        let mut distinct = Array::from_fn(env, (1 << relations) * sets, |_| f64::INFINITY)?;
+        let mut stamps = Array::<u32>::zeroed(env, sets)?;
+        let mut kept = SmallVec::fixed(env, relations)?;
+        let at = |g: usize| g * sets..(g + 1) * sets;
+        for group in 1..1_usize << relations {
+            let low = self.loosest(group);
+            let rest = group & !low;
+            if rest == 0 {
                 let relation = low.trailing_zeros() as usize;
-                let leaf = at!(self.distinct, at(relation));
-                at_mut!(distinct, at(group)).copy_from_slice(leaf);
+                *at_mut!(all_rows, group) = *at!(self.leaf_rows, relation);
+                at_mut!(distinct, at(group)).copy_from_slice(at!(self.distinct, at(relation)));
                 continue;
             }
+            let side = |g: usize, s: u32| *at!(distinct, g * sets + s as usize);
+            let domain = |s: u32| side(low, s).max(side(rest, s));
+            let sides = [low, rest].map(|g| *at!(all_rows, g));
+            #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX` bits")]
+            let rows = self.joined(&mut stamps, &domain, low as u32, rest as u32, sides);
+            *at_mut!(all_rows, group) = rows;
             for s in 0..sets {
-                let fewer =
-                    at!(distinct, low * sets + s).min(*at!(distinct, (group & !low) * sets + s));
-                *at_mut!(distinct, group * sets + s) = fewer;
+                *at_mut!(distinct, group * sets + s) =
+                    at!(distinct, low * sets + s).min(*at!(distinct, rest * sets + s));
             }
             kept.clear();
-            for relation in (0..self.leaf_rows.len()).filter(|r| group >> r & 1 != 0) {
-                let leaf = at!(self.distinct, at(relation));
-                let shares = leaf.iter().zip(at!(distinct, at(group))).map(|(l, g)| g / l);
-                kept.push((relation, shares.fold(1.0, f64::min)))?;
+            for relation in (0..relations).filter(|r| group >> r & 1 != 0) {
+                let leaf = at!(self.distinct, at(relation)).iter();
+                let shares = leaf.zip(at!(distinct, at(group))).filter(|(l, _)| l.is_finite());
+                kept.push((relation, shares.map(|(l, g)| g / l).fold(1.0, f64::min)))?;
             }
-            let group_rows = *at!(all_rows, group);
             for s in 0..sets {
-                let mut fewest = group_rows;
+                let mut fewest = rows;
                 for &(relation, share) in kept.iter() {
-                    fewest = fewest.min(at!(self.distinct, relation * sets + s) * share);
+                    let leaf = at!(self.distinct, relation * sets + s);
+                    if leaf.is_finite() {
+                        fewest = fewest.min(leaf * share);
+                    }
                 }
                 let d = at_mut!(distinct, group * sets + s);
                 *d = d.min(fewest).max(1.0);
             }
         }
-        Ok(distinct)
+        Ok((all_rows, distinct))
+    }
+
+    /// The relation of `group`, a bit, that the fewest conjuncts join to
+    /// the rest, but one at least if any is: estimating its join to the
+    /// rest least assumes keys of one relation are independent.
+    fn loosest(&self, group: usize) -> usize {
+        let mut loosest = (usize::MAX, group.isolate_lowest_one());
+        for relation in (0..self.leaf_rows.len()).map(|r| 1 << r).filter(|r| group & r != 0) {
+            let joins = self.conjuncts.iter().filter(|c| {
+                let c = c.relations as usize;
+                c & !group == 0 && c & relation != 0 && c & !relation != 0
+            });
+            let count = joins.count().wrapping_sub(1);
+            if count < loosest.0 {
+                loosest = (count, relation);
+            }
+        }
+        loosest.1
     }
 
     /// The rows the larger side of `left` joined to `right` probes: if one
@@ -850,7 +877,8 @@ impl Memo {
                     let (x, y) = (*at!(groups, i), *at!(groups, j));
                     let ((one, one_rows), (rest, rest_rows)) =
                         if x.0.is_power_of_two() { (x, y) } else { (y, x) };
-                    let rows = self.joined(&mut stamps, one, rest, [one_rows, rest_rows]);
+                    let domain = |s: u32| *at!(self.domains, s as usize);
+                    let rows = self.joined(&mut stamps, &domain, one, rest, [one_rows, rest_rows]);
                     let both = one | rest;
                     let joins = self.conjuncts.iter().any(|c| {
                         c.relations & !both == 0
