@@ -58,14 +58,14 @@ impl Function for Replace {
         let rows = text.row_count() as usize;
         let validity = validity_of(context, arguments)?;
         let strings = text.string_values();
-        let mut words = context.values_buffer(rows * 8)?;
+        let mut words = context.values::<u64>(rows)?;
         // An empty string first, which every null and empty string is.
         let mut out = SmallVec::new(context.env(), 1 << 31)?;
         out.extend_from_slice(&[0; 4])?;
-        for (row, word) in words.as_mut_slice::<u64>().iter_mut().enumerate() {
-            *word = 0;
+        for row in 0..rows {
             #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
             if text.is_null(row as u32) {
+                words.push(0);
                 continue;
             }
             // Its length is written once it's known.
@@ -75,16 +75,17 @@ impl Function for Replace {
             let len = out.len() - start - 4;
             if len == 0 {
                 out.truncate(start);
+                words.push(0);
                 continue;
             }
             #[expect(clippy::cast_possible_truncation, reason = "at most `1 << 31` bytes")]
             pipit_kernel::at_mut!(out, start..start + 4)
                 .copy_from_slice(&(len as u32).to_le_bytes());
-            *word = start as u64;
+            words.push(start as u64);
         }
-        let mut bytes = context.bytes_buffer(out.len())?;
-        bytes.as_mut_slice::<u8>().copy_from_slice(&out);
-        Ok(ColumnView::strings(context, words, bytes, validity)?)
+        let mut bytes = context.bytes::<u8>(out.len())?;
+        bytes.extend_from_slice(&out);
+        Ok(ColumnView::strings(context, words.finish(), bytes.finish(), validity)?)
     }
 }
 
