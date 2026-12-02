@@ -407,7 +407,7 @@ impl<'s> ChunkReader<'s> {
                     let (column, at) = (self.column, position.value);
                     position.value = plain::words(column, page, at, at_mut!(words, ..valid))?;
                     if let Some(bits) = bits {
-                        bits::spread(words, valid, bits, 0);
+                        bits::spread(out.as_mut_slice::<u64>(), valid, bits, 0);
                     }
                     bounds::bounded(
                         ColumnView::new(context, data_type, out, validity)?,
@@ -751,7 +751,7 @@ impl Position {
                 run = self.index.next_run(bytes, at_mut!(decoded, ..valid - at));
             }
             if let Some(bits) = &validity {
-                bits::spread(values, valid, bits.as_slice(), 0);
+                bits::spread(out.as_mut_slice::<u64>(), valid, bits.as_slice(), 0);
             }
             let column = ColumnView::new(context, data_type, out, validity)?;
             return Ok(bounds::bounded(column, dictionary.bounds));
