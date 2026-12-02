@@ -23,10 +23,6 @@ crates/pipitdb-kernel/src/erase.rs
 crates/pipitdb-kernel/src/erase/run.rs
 crates/pipitdb-kernel/src/erase/sinks.rs
 
-# Unchecked indexing in hot operators: to go through core types that check
-# bounds once.
-crates/pipitdb-kernel/src/row_store.rs
-
 # Calls into C libraries.
 crates/pipitdb-parquet/src/ffi.rs
 

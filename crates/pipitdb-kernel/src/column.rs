@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code)]
 
-use crate::containers::BitSlice;
+use crate::containers::{BitSlice, SmallVec};
 use core::cell::Cell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
@@ -13,6 +13,7 @@ use crate::buffer::{Buffer, Primitive, Unwritten};
 use crate::context::Context;
 use crate::env::MemoryKind;
 use crate::row_batch::BATCH_ROWS_MAX;
+use crate::row_indices::RowIndices;
 use crate::selection::Selection;
 
 /// A set of the forms a column may come in: what a plan lets a producer
@@ -933,6 +934,120 @@ pub fn strings_valid(words: &[u64], bytes: &[u8]) -> bool {
         let end = (at + 4).checked_add(u32::from_le_bytes(length) as usize);
         end.is_some_and(|end| end <= bytes.len())
     })
+}
+
+/// Strings packed a row at a time into a batch's worth of words, each
+/// written as its length then its bytes, after an empty string at 0 that
+/// empty strings point to: valid by how they're written, as only this
+/// writes them.
+pub(crate) struct PackedStrings {
+    /// A word for each string so far: where its length is in `bytes`.
+    words: Unwritten<i64>,
+    /// The empty string, then each string's length and bytes.
+    bytes: SmallVec<u8>,
+}
+
+impl PackedStrings {
+    pub(crate) fn new(context: &mut Context) -> Result<PackedStrings, AllocError> {
+        let words = context.values::<i64>(BATCH_ROWS_MAX as usize)?;
+        let mut bytes = SmallVec::new(context.env(), 1 << 31)?;
+        bytes.extend_from_slice(&[0; 4])?;
+        Ok(PackedStrings { words, bytes })
+    }
+
+    /// Adds `string`: out of memory if its bytes' offset or length is past
+    /// 32 bits.
+    pub(crate) fn push(&mut self, string: &[u8]) -> Result<(), AllocError> {
+        if string.is_empty() {
+            self.words.push(0);
+            return Ok(());
+        }
+        let (Ok(at), Ok(len)) = (u32::try_from(self.bytes.len()), u32::try_from(string.len()))
+        else {
+            return Err(AllocError);
+        };
+        self.bytes.extend_from_slice(&len.to_le_bytes())?;
+        self.bytes.extend_from_slice(string)?;
+        self.words.push(i64::from(at));
+        Ok(())
+    }
+
+    /// The strings, as a column of a batch's rows, those after the strings
+    /// added empty, with `validity`.
+    pub(crate) fn finish(
+        mut self,
+        context: &mut Context,
+        validity: Option<Buffer>,
+    ) -> Result<ColumnView, AllocError> {
+        self.words.fill_zeroed();
+        let mut bytes = context.bytes::<u8>(self.bytes.len())?;
+        bytes.extend_from_slice(&self.bytes);
+        let (words, bytes) = (self.words.finish(), bytes.finish());
+        // SAFETY: each word is where a string's length and that many bytes
+        // were written, or the empty string's at 0, as only this writes them.
+        unsafe { ColumnView::strings_unchecked(context, words, bytes, validity) }
+    }
+}
+
+/// A string column of `rows` rows sharing `source`'s bytes: each of
+/// `kept`'s rows the string at its row of `source`, `rows_in` in `kept`'s
+/// order, and the others the first of those. `kept` mustn't be empty. Its
+/// words are `source`'s, so valid.
+pub(crate) fn shared_strings<I: Iterator<Item = u32>>(
+    context: &mut Context,
+    source: &GatherSource,
+    (rows, kept): (usize, &RowIndices),
+    rows_in: impl Fn() -> I,
+    validity: Option<Buffer>,
+) -> Result<ColumnView, AllocError> {
+    let Some(bytes) = source.bytes() else { failed!() };
+    let word = |row| source.word(row);
+    let mut words = context.values::<i64>(rows)?;
+    let dense = kept.as_slice().len() == rows;
+    if dense {
+        words.extend(rows_in().map(word));
+    } else {
+        let Some(first) = rows_in().next() else { failed!() };
+        words.fill(word(first));
+    }
+    let mut words = words.finish();
+    if !dense {
+        kept.scatter(at_mut!(words.as_mut_slice::<i64>(), ..rows), rows_in().map(word));
+    }
+    // SAFETY: every word is one of `source`'s, valid when its column was
+    // made.
+    unsafe { ColumnView::strings_unchecked(context, words, bytes.clone(), validity) }
+}
+
+/// A string column of `rows` rows: each of `kept`'s rows its string of
+/// `strings`, in `kept`'s order, copied, and the others empty. `total` is
+/// how many bytes they take, each after its 4-byte length, with 4 for the
+/// empty string, at most 32 bits'.
+pub(crate) fn copied_strings<'s, I: Iterator<Item = &'s [u8]>>(
+    context: &mut Context,
+    (rows, kept): (usize, &RowIndices),
+    (strings, total): (impl Fn() -> I, u32),
+    validity: Option<Buffer>,
+) -> Result<ColumnView, AllocError> {
+    let mut bytes = context.bytes::<u8>(total as usize)?;
+    bytes.extend_from_slice(&[0; 4]);
+    let mut words = context.values::<i64>(rows)?;
+    words.fill_zeroed();
+    let mut words = words.finish();
+    let at = strings().map(|string| {
+        let at = bytes.written().len();
+        let (Ok(at32), Ok(len)) = (u32::try_from(at), u32::try_from(string.len())) else {
+            failed!()
+        };
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(string);
+        i64::from(at32)
+    });
+    kept.scatter(at_mut!(words.as_mut_slice::<i64>(), ..rows), at);
+    bytes.fill_zeroed();
+    // SAFETY: each word is where a string's length and that many bytes
+    // were just written, or the empty string's, at 0.
+    unsafe { ColumnView::strings_unchecked(context, words, bytes.finish(), validity) }
 }
 
 /// Builds a string column a string at a time, each written as its length

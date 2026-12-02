@@ -1,11 +1,12 @@
 //! `RowStore`: the rows a breaker holds on to, to hand back later in any
 //! order, as Perfetto's `core/exec/row_store` holds them.
 
-#![allow(unsafe_code)]
-
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Unwritten};
-use crate::column::{ColumnView, DataType, Form, GatherSource, StringRef};
+use crate::column::{
+    ColumnView, DataType, Form, GatherSource, PackedStrings, StringRef, copied_strings,
+    shared_strings,
+};
 use crate::containers::{Array, BitSlice, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
@@ -693,51 +694,48 @@ fn shares(batch: &RowBatch) -> bool {
 struct Packing {
     /// What type the column is.
     data_type: DataType,
-    /// Each row's value: a word, or a string's view into `bytes`, until
-    /// taken.
+    /// Each row's word, until taken, unless it's a string column.
     values: Option<Unwritten<i64>>,
     /// A bit for each row, set if it isn't null.
     validity: Buffer,
     /// Whether any row is null.
     nulls: bool,
-    /// The strings' bytes, for a string column.
-    bytes: Option<SmallVec<u8>>,
+    /// The strings, until taken, for a string column.
+    strings: Option<PackedStrings>,
     /// How many rows are packed.
     rows: u32,
 }
 
 impl Packing {
     fn new(context: &mut Context, data_type: DataType) -> Result<Packing, AllocError> {
-        let values = Some(context.values::<i64>(BATCH_ROWS_MAX as usize)?);
+        let (mut values, mut strings) = (None, None);
+        if data_type.has_bytes() {
+            strings = Some(PackedStrings::new(context)?);
+        } else {
+            values = Some(context.values::<i64>(BATCH_ROWS_MAX as usize)?);
+        }
         let mut validity =
             context.small::<u8>(BitSlice::<u8>::words_for(BATCH_ROWS_MAX as usize))?;
         validity.fill(0);
         let validity = validity.finish();
-        let mut bytes = None;
-        if data_type.has_bytes() {
-            // An empty string first, which every null and empty string is.
-            let empty = bytes.insert(SmallVec::new(context.env(), 1 << 31)?);
-            empty.extend_from_slice(&[0; 4])?;
-        }
-        Ok(Packing { data_type, values, validity, nulls: false, bytes, rows: 0 })
+        Ok(Packing { data_type, values, validity, nulls: false, strings, rows: 0 })
     }
 
     /// Packs `column`'s rows `rows`, after those packed.
     fn append(&mut self, column: &ColumnView, kept: Kept, rows: Range<u32>) -> Result<(), Error> {
         let values = column.values();
-        let Some(out) = &mut self.values else { failed!() };
         for i in rows {
             let row = kept.row(i);
             let at = self.rows as usize;
             let valid = !values.is_null(row);
             BitSlice::of_mut(self.validity.as_mut_slice::<u8>()).set_if(at, valid);
             self.nulls |= !valid;
-            match &mut self.bytes {
-                None => out.push(*at!(values.words(), row as usize)),
-                Some(bytes) => {
-                    let string = if valid { values.strings().get(row as usize) } else { &[] };
-                    out.push(append(bytes, string)?.cast_signed());
+            match (&mut self.values, &mut self.strings) {
+                (Some(out), _) => out.push(*at!(values.words(), row as usize)),
+                (None, Some(strings)) => {
+                    strings.push(if valid { values.strings().get(row as usize) } else { &[] })?;
                 }
+                (None, None) => failed!(),
             }
             self.rows += 1;
         }
@@ -746,38 +744,20 @@ impl Packing {
 
     /// The rows packed, as a flat column.
     fn take(&mut self, context: &mut Context) -> Result<ColumnView, Error> {
-        let Some(mut values) = self.values.take() else { failed!() };
-        // The rows not packed, when the last batch isn't full: a batch held
-        // has a batch's worth of words, as `GatherSource::fits` says.
-        values.fill_zeroed();
-        let values = values.finish();
         let validity = self.nulls.then(|| self.validity.clone());
-        let column = match &self.bytes {
-            None => ColumnView::new(context, self.data_type, values, validity)?,
-            Some(packed) => {
-                let mut bytes = context.bytes::<u8>(packed.len())?;
-                bytes.extend_from_slice(packed);
-                let bytes = bytes.finish();
-                // SAFETY: `append` wrote each word where its string is.
-                unsafe { ColumnView::strings_unchecked(context, values, bytes, validity)? }
+        let column = match (self.values.take(), self.strings.take()) {
+            (Some(mut values), _) => {
+                // The rows not packed, when the last batch isn't full: a
+                // batch held has a batch's worth of words, as
+                // `GatherSource::fits` says.
+                values.fill_zeroed();
+                ColumnView::new(context, self.data_type, values.finish(), validity)?
             }
+            (None, Some(strings)) => strings.finish(context, validity)?,
+            (None, None) => failed!(),
         };
         Ok(column.slice(0, self.rows))
     }
-}
-
-/// Appends `string` to `bytes`, which start with an empty string, after its
-/// length, returning its word: the empty string's if it's empty.
-fn append(bytes: &mut SmallVec<u8>, string: &[u8]) -> Result<u64, Error> {
-    if string.is_empty() {
-        return Ok(0);
-    }
-    let (Ok(at), Ok(len)) = (u32::try_from(bytes.len()), u32::try_from(string.len())) else {
-        return Err(Error::OutOfMemory);
-    };
-    bytes.extend_from_slice(&len.to_le_bytes())?;
-    bytes.extend_from_slice(string)?;
-    Ok(u64::from(at))
 }
 
 /// A flat column of `data_type` holding, for each row `kept`, the row at
@@ -818,64 +798,39 @@ fn gather(
         }
         validity = nulls.then(|| bits.finish());
     }
-    // Strings of one batch held keep its bytes; others are copied to new.
-    let first = at!(sources, 0);
-    let shared = one && first.bytes().is_some() && !kept.as_slice().is_empty();
+    if data_type.has_bytes() {
+        // Strings of one batch held keep its bytes; others are copied to new.
+        if one && !kept.as_slice().is_empty() {
+            let rows_in = || found().map(|(_, _, row)| row);
+            return Ok(shared_strings(context, at!(sources, 0), (rows, kept), rows_in, validity)?);
+        }
+        let strings =
+            || found().map(|(_, source, row)| source.string(source.word(row).cast_unsigned()));
+        // An empty string first, which every other row is.
+        let total = strings().fold(4_u64, |total, string| total + 4 + string.len() as u64);
+        // So no word's offset is past 32 bits.
+        let Ok(total) = u32::try_from(total) else { return Err(Error::OutOfMemory) };
+        return Ok(copied_strings(context, (rows, kept), (strings, total), validity)?);
+    }
     let words = || found().map(|(_, source, row)| source.word(row));
-    let filler = match words().next() {
-        Some(word) if shared && data_type.has_bytes() => word,
-        _ => 0,
-    };
-    let reuse = !data_type.has_bytes();
-    let mut values = gather_words(context, (rows, kept), filler, reuse, spare, words)?;
-    if !data_type.has_bytes() {
-        *spare = Some(values.clone());
-        return Ok(ColumnView::new(context, data_type, values, validity)?);
-    }
-    if let (true, Some(bytes)) = (shared, first.bytes()) {
-        // SAFETY: each word is one of the batch's, valid when it was made.
-        return Ok(unsafe {
-            ColumnView::strings_unchecked(context, values, bytes.clone(), validity)?
-        });
-    }
-    let words = at_mut!(values.as_mut_slice::<u64>(), ..rows);
-    // An empty string first, which every other row is.
-    let total = found().fold(4_u64, |total, (r, source, _)| {
-        total + 4 + source.string(*at!(words, usize::from(r))).len() as u64
-    });
-    // So no word's offset is past 32 bits.
-    let Ok(total) = u32::try_from(total) else { return Err(Error::OutOfMemory) };
-    let mut bytes = context.bytes::<u8>(total as usize)?;
-    bytes.extend_from_slice(&[0; 4]);
-    // Each kept row's word is read, then rebased in place; the rest are
-    // the empty string's, 0, as written above.
-    for (r, source, _) in found() {
-        let string = source.string(*at!(words, usize::from(r)));
-        *at_mut!(words, usize::from(r)) = bytes.written().len() as u64;
-        #[expect(clippy::cast_possible_truncation, reason = "below `total`")]
-        bytes.extend_from_slice(&(string.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(string);
-    }
-    // SAFETY: each word was written where its string is, just above, or is
-    // the empty string's, at 0.
-    Ok(unsafe { ColumnView::strings_unchecked(context, values, bytes.finish(), validity)? })
+    let values = gather_words(context, (rows, kept), spare, words)?;
+    *spare = Some(values.clone());
+    Ok(ColumnView::new(context, data_type, values, validity)?)
 }
 
 /// The words of `rows` rows, of which `words` are the kept rows', in
-/// `kept`'s order, and `filler` the others': the last gather's, in `spare`,
-/// if `reuse` and nothing else holds them, as a row not kept can hold any
-/// word but a string's, so only the kept rows are written.
+/// `kept`'s order, and 0 the others': the last gather's, in `spare`, if
+/// nothing else holds them, as a row not kept can hold any word, so only
+/// the kept rows are written.
 fn gather_words<W: Iterator<Item = i64>>(
     context: &mut Context,
     (rows, kept): (usize, &RowIndices),
-    filler: i64,
-    reuse: bool,
     spare: &mut Option<Buffer>,
     words: impl Fn() -> W,
 ) -> Result<Buffer, AllocError> {
-    let reused = spare.take().filter(|spare| {
-        reuse && spare.is_unique() && spare.size_bytes() == rows * size_of::<i64>()
-    });
+    let reused = spare
+        .take()
+        .filter(|spare| spare.is_unique() && spare.size_bytes() == rows * size_of::<i64>());
     let dense = kept.as_slice().len() == rows;
     let mut values = if let Some(values) = reused {
         values
@@ -886,11 +841,7 @@ fn gather_words<W: Iterator<Item = i64>>(
             values.extend(words());
             return Ok(values.finish());
         }
-        if filler == 0 {
-            values.fill_zeroed();
-        } else {
-            values.fill(filler);
-        }
+        values.fill_zeroed();
         values.finish()
     };
     kept.scatter(at_mut!(values.as_mut_slice::<i64>(), ..rows), words());
