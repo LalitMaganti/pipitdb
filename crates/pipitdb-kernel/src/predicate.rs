@@ -365,6 +365,9 @@ pub(crate) fn test(
             {
                 bound.keep(column, selection);
             }
+            if let Some(keys) = context.keys(step.b) {
+                keys.keep(column, selection);
+            }
             Ok(())
         }
         ExprOp::In => {

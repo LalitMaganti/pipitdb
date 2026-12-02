@@ -5,7 +5,7 @@
 
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, HEADER_BYTES, Primitive, Unwritten};
-use crate::condition::Bound;
+use crate::condition::{Bound, KeySet};
 use crate::containers::SmallVec;
 use crate::env::{Env, MemoryKind};
 use crate::erase::{RunSinks, Sinks};
@@ -39,7 +39,7 @@ pub struct Context<'a> {
     /// By slot, the first key of the last row a `TopK` keeps, once it has
     /// published one, so its scan can skip rows that sort after it. Made
     /// when first reserved: most runs publish none.
-    bounds: Option<SmallVec<Option<Bound>>>,
+    bounds: Option<SmallVec<(Option<Bound>, Option<KeySet>)>>,
     /// The plan's pipelines that end in sinks, if it has any, and their
     /// states once the run has built them.
     sinks: Option<RunSinks<'a>>,
@@ -191,7 +191,7 @@ impl<'a> Context<'a> {
             None => self.bounds.insert(SmallVec::new(self.env, BOUNDS_MAX as usize)?),
         };
         while bounds.len() <= slot as usize {
-            bounds.push(None)?;
+            bounds.push((None, None))?;
         }
         Ok(())
     }
@@ -208,13 +208,24 @@ impl<'a> Context<'a> {
 
     /// The bound a step published in `slot`, if any.
     pub fn bound(&self, slot: u32) -> Option<Bound> {
-        self.bounds.as_deref()?.get(slot as usize).copied().flatten()
+        self.bounds.as_deref()?.get(slot as usize)?.0
     }
 
     /// Publishes `bound` in `slot`, which must be reserved.
     pub fn set_bound(&mut self, slot: u32, bound: Option<Bound>) {
         let bounds = self.bounds.as_deref_mut().unwrap_or_default();
-        *at_mut!(bounds, slot as usize) = bound;
+        at_mut!(bounds, slot as usize).0 = bound;
+    }
+
+    /// The keys a join published in `slot` with its bound, if any.
+    pub fn keys(&self, slot: u32) -> Option<&KeySet> {
+        self.bounds.as_deref()?.get(slot as usize)?.1.as_ref()
+    }
+
+    /// Publishes `keys` in `slot`, which must be reserved.
+    pub fn set_keys(&mut self, slot: u32, keys: Option<KeySet>) {
+        let bounds = self.bounds.as_deref_mut().unwrap_or_default();
+        at_mut!(bounds, slot as usize).1 = keys;
     }
 
     /// The run's string pool, so the ids of strings interned anywhere in it

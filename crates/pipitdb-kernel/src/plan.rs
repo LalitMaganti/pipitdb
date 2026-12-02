@@ -711,18 +711,7 @@ pub struct FilterOp {
     pub conjuncts: Conjuncts,
 }
 
-/// Whether `conjunct` is a `Bounded` test, which drops nothing until a step
-/// publishes its bound.
-pub(crate) fn is_bounded(exprs: &Exprs, conjunct: Expr) -> bool {
-    at!(exprs.nodes(conjunct), conjunct.root as usize).op == ExprOp::Bounded
-}
-
 impl FilterOp {
-    /// Whether it tests only bounds.
-    pub(crate) fn only_bounds(&self, exprs: &Exprs) -> bool {
-        self.conjuncts.iter().all(|&c| is_bounded(exprs, c))
-    }
-
     /// The filter of `condition`, of `exprs`: its top-level conjuncts.
     pub fn new(env: &Env, exprs: &Exprs, condition: Expr) -> Result<FilterOp, AllocError> {
         Ok(FilterOp { conjuncts: conjuncts_of(env, exprs, condition)? })

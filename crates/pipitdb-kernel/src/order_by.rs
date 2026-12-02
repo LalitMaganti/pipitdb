@@ -35,7 +35,7 @@ impl<'c> Op<'c> for OrderByOp {
         bounded: Bounded<'_>,
     ) -> Option<(u32, ColumnId)> {
         let first = self.keys.first()?.column;
-        bounded(first).then(|| {
+        (self.publish.is_none() && bounded(first)).then(|| {
             self.publish = Some(slot);
             (0, first)
         })
