@@ -3,8 +3,6 @@
 //! column buffer taken, and rows that are done with can be let go of a
 //! block at a time.
 
-#![allow(unsafe_code)]
-
 use crate::buffer::Buffer;
 use crate::containers::SmallVec;
 use crate::context::Context;
@@ -61,9 +59,7 @@ impl RowBlocks {
         check!(row < self.len);
         let (block, at) = self.locate(row);
         let Some(block) = at!(self.blocks, block) else { failed!() };
-        // SAFETY: every block holds `BLOCK_BYTES`, at least `block_rows`
-        // rows, and the row is one of them, written as it's below `len`.
-        unsafe { core::slice::from_raw_parts(block.as_non_null().as_ptr().add(at), self.stride) }
+        at!(block.as_slice::<u8>(), at..at + self.stride)
     }
 
     /// Appends `count` rows, which `write` writes into the bytes given, whole
