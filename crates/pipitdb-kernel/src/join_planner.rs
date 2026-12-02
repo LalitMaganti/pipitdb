@@ -4,7 +4,7 @@
 use crate::allocator::AllocError;
 use crate::containers::{Array, SMALL_VEC_MAX, SmallVec};
 use crate::env::Env;
-use crate::estimate::Estimate;
+use crate::estimate::{Estimate, KEPT};
 use crate::expression::{EXPR_NODES_MAX, Expr, ExprOp, ExprStep, Exprs, columns_of, conjuncts};
 use crate::join::{JoinKind, JoinOp, equality};
 use crate::optimize::Needed;
@@ -23,9 +23,6 @@ const GREEDY_MAX: usize = 31;
 /// split costs about 10 ns, so this keeps planning a region under 50 ms.
 const SPLITS_MAX: u64 = 5_000_000;
 
-/// The share of rows a conjunct with no estimate keeps: the conventional guess.
-const KEPT: f64 = 0.5;
-
 /// A group whose relations conjuncts join without a cross join: a free bit,
 /// as a region has at most `GREEDY_MAX` relations.
 const CONNECTED: u32 = 1 << GREEDY_MAX;
@@ -42,6 +39,8 @@ struct Conjunct {
     relations: u32,
     /// For an equality of two relations' columns, its equivalence set; else `NONE`.
     set: u32,
+    /// For an equality, the more distinct values of its two columns.
+    distinct: f64,
 }
 
 impl Conjunct {
@@ -488,10 +487,8 @@ fn same(values: &[i64], nodes: &[ExprStep], x: u32, y: u32) -> bool {
 struct Memo {
     /// The region's conjuncts.
     conjuncts: SmallVec<Conjunct>,
-    /// Each equivalence set's domain: the fewest values its columns take.
-    domains: SmallVec<f64>,
-    /// Each relation's most rows.
-    max_rows: SmallVec<f64>,
+    /// How many equivalence sets there are.
+    sets: u32,
     /// Each relation's rows.
     leaf_rows: SmallVec<f64>,
 }
@@ -509,7 +506,7 @@ impl Memo {
     ) -> Result<Option<Memo>, AllocError> {
         let mut set_of = Array::from_fn(env, relation_of.len(), |_| NONE)?;
         let mut conjuncts = SmallVec::fixed(env, soup.len())?;
-        let mut domains = SmallVec::new(env, SMALL_VEC_MAX)?;
+        let mut sets = 0;
         for &expr in soup {
             let nodes = exprs.nodes(expr);
             let mut relations = 0_u32;
@@ -520,38 +517,32 @@ impl Memo {
             if relations >> 31 != 0 {
                 return Ok(None);
             }
-            let mut set = NONE;
+            let (mut set, mut distinct) = (NONE, 1);
             if let Some(columns) = equality(nodes).filter(|_| relations.count_ones() == 2) {
-                set = merge(&mut set_of, &mut domains, &mut conjuncts, columns)?;
+                set = merge(&mut set_of, &mut sets, &mut conjuncts, columns);
                 for column in columns {
                     let relation = *at!(relation_of, column as usize);
                     let estimate = at!(estimates, *at!(leaves, relation as usize) as usize);
-                    let bound = estimate
-                        .span(column)
-                        .map_or(estimate.rows.max, |span| span.min(estimate.rows.max));
-                    #[expect(clippy::cast_precision_loss, reason = "an estimate")]
-                    let bound = bound.max(1) as f64;
-                    let domain = at_mut!(domains, set as usize);
-                    *domain = domain.min(bound);
+                    distinct = distinct.max(estimate.distinct(column));
                 }
             }
-            conjuncts.push(Conjunct { expr, relations, set })?;
+            #[expect(clippy::cast_precision_loss, reason = "an estimate")]
+            let distinct = distinct as f64;
+            conjuncts.push(Conjunct { expr, relations, set, distinct })?;
         }
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
-        let rows = |of: fn(&Estimate) -> u64| {
-            let rows = leaves.iter().map(|&leaf| of(at!(estimates, leaf as usize)).max(1) as f64);
-            SmallVec::fixed_from(env, rows)
-        };
-        let (max_rows, leaf_rows) = (rows(|e| e.rows.max)?, rows(|e| e.rows.estimated)?);
-        Ok(Some(Memo { conjuncts, domains, max_rows, leaf_rows }))
+        let rows =
+            leaves.iter().map(|&leaf| at!(estimates, leaf as usize).rows.estimated.max(1) as f64);
+        let leaf_rows = SmallVec::fixed_from(env, rows)?;
+        Ok(Some(Memo { conjuncts, sets, leaf_rows }))
     }
 
-    /// The rows of group `one`, of `rows`, joined to group `rest`. Sets joining
-    /// `one` to one relation divide by no more than its rows, as a composite key.
+    /// The rows of group `one`, of `rows`, joined to group `rest`: each
+    /// equivalence set divides by its equality's distinct values once.
     fn joined(&self, stamps: &mut [u32], one: u32, rest: u32, rows: [f64; 2]) -> f64 {
         let group = one | rest;
         let mut rows = rows[0] * rows[1];
-        let (mut product, mut other) = (1.0, 0);
+        let mut product = 1.0;
         for c in self.conjuncts.iter() {
             if !c.joins(one, rest) {
                 continue;
@@ -560,16 +551,8 @@ impl Memo {
                 rows *= KEPT;
                 continue;
             }
-            other |= c.relations & rest;
             if core::mem::replace(at_mut!(stamps, c.set as usize), group) != group {
-                let domain = *at!(self.domains, c.set as usize);
-                product *= domain;
-            }
-        }
-        if other.is_power_of_two() {
-            product = product.min(*at!(self.max_rows, other.trailing_zeros() as usize));
-            if one.is_power_of_two() {
-                product = product.min(*at!(self.max_rows, one.trailing_zeros() as usize));
+                product *= c.distinct;
             }
         }
         (rows / product).max(1.0)
@@ -582,7 +565,7 @@ impl Memo {
         let mut best = Array::<u32>::zeroed(env, groups as usize)?;
         // Each group's rows, counting every conjunct applied in it.
         let mut all_rows = Array::<f64>::zeroed(env, groups as usize)?;
-        let mut stamps = Array::<u32>::zeroed(env, self.domains.len())?;
+        let mut stamps = Array::<u32>::zeroed(env, self.sets as usize)?;
         for group in 1..groups {
             let low = group.isolate_lowest_one();
             let rows = match group & !low {
@@ -667,7 +650,7 @@ impl Memo {
         let mut groups = SmallVec::fixed(env, count)?;
         groups.extend_within((0..count).map(|r| (1_u32 << r, *at!(self.leaf_rows, r))));
         let mut joins = SmallVec::fixed(env, count - 1)?;
-        let mut stamps = Array::<u32>::zeroed(env, self.domains.len())?;
+        let mut stamps = Array::<u32>::zeroed(env, self.sets as usize)?;
         while groups.len() > 1 {
             // The fewest rows, joined first, then crossed.
             let mut cheapest = [(f64::INFINITY, 0, 0); 2];
@@ -701,17 +684,15 @@ impl Memo {
 /// Merges the equivalence sets of `columns` and of `conjuncts`. Returns the set.
 fn merge(
     set_of: &mut [u32],
-    domains: &mut SmallVec<f64>,
+    sets: &mut u32,
     conjuncts: &mut [Conjunct],
     columns: [ColumnId; 2],
-) -> Result<u32, AllocError> {
+) -> u32 {
     let [a, b] = columns.map(|column| *at!(set_of, column as usize));
     let set = match (a, b) {
         (NONE, NONE) => {
-            #[expect(clippy::cast_possible_truncation, reason = "at most a region's conjuncts")]
-            let set = domains.len() as u32;
-            domains.push(f64::INFINITY)?;
-            set
+            *sets += 1;
+            *sets - 1
         }
         (NONE, set) | (set, NONE) => set,
         (a, b) => {
@@ -721,16 +702,13 @@ fn merge(
             for c in conjuncts.iter_mut().filter(|c| c.set == b) {
                 c.set = a;
             }
-            let domain = *at!(domains, b as usize);
-            let merged = at_mut!(domains, a as usize);
-            *merged = merged.min(domain);
             a
         }
     };
     for column in columns {
         *at_mut!(set_of, column as usize) = set;
     }
-    Ok(set)
+    set
 }
 
 /// Makes `columns` equal in the forest `root`. Whether they weren't yet.

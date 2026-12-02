@@ -805,8 +805,8 @@ impl<'c> Op<'c> for FilterOp {
 
     /// Its input's estimate, less the rows its conjuncts are expected to
     /// drop: for a column of known bounds compared with an integer, the
-    /// share of its bounds the comparison keeps; for the rest, by the rules
-    /// Perfetto's dataframe planner uses for its filters.
+    /// share of its bounds the comparison keeps; for an equality or `IN`
+    /// on a column, its values' share; else `KEPT`. Conjuncts are independent.
     fn estimate(&self, exprs: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         let mut out = *inputs.first()?;
         out.demote_ids();
@@ -836,12 +836,12 @@ impl<'c> Op<'c> for FilterOp {
             }
             match node.op {
                 ExprOp::Eq => match (column(node.a), column(node.b)) {
-                    (Some(c), None) if constant(node.b) => out.keep_equal(c.a),
-                    (None, Some(c)) if constant(node.a) => out.keep_equal(c.a),
+                    (Some(c), None) if constant(node.b) => out.keep_values(c.a, 1),
+                    (None, Some(c)) if constant(node.a) => out.keep_values(c.a, 1),
                     _ => out.keep_some(),
                 },
                 ExprOp::In => match column(node.a) {
-                    Some(c) => out.keep_in(c.a, u64::from(node.c)),
+                    Some(c) => out.keep_values(c.a, u64::from(node.c)),
                     None => out.keep_some(),
                 },
                 _ => out.keep_some(),

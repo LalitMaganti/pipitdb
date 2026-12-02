@@ -175,11 +175,13 @@ impl<'c> Op<'c> for AggregateOp {
         (self.answer.is_none() && self.keys.contains(&column)).then_some(0)
     }
 
-    /// With no keys, it makes one row. With one key, it makes a row per
-    /// value of the key, so the key is unique in its output.
+    /// A row per distinct value of its keys, as many as its input's rows at
+    /// most: with no keys, one. With one key, the key is unique in its output.
     fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
-        let input = inputs.first().map_or(RowEstimate::UNKNOWN, |input| input.rows);
-        let mut out = Estimate::of(input);
+        let input = inputs.first().copied().unwrap_or(Estimate::UNKNOWN);
+        let groups = self.keys.iter().fold(1_u64, |p, &k| p.saturating_mul(input.distinct(k)));
+        let mut out = Estimate::of(input.rows);
+        out.rows.estimated = out.rows.estimated.min(groups);
         match *self.keys {
             [] => out.rows = RowEstimate::exactly(1),
             [key] => out.add_key(key, Key::Unique),

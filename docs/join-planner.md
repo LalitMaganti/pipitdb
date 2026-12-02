@@ -19,17 +19,21 @@ on five principles.
    it. A conjunct every branch of an `OR` has is factored out, and for each
    relation an `OR` reads, the `OR` of what each branch says of it alone is
    added as a filter on it, as DuckDB derives them.
-3. **Rows come from equivalence sets.** Equalities put columns in
-   equivalence sets. A join divides its rows by each set's *domain*, the
-   fewest values its columns can take: their relations' most rows, or less
-   where their bounds span less. Filters shrink a relation's rows, not the
-   values its columns are drawn from, so a filter on one side of a join
-   carries through it; bounding by estimated rows instead lost that and
-   made TPC-H 5 12% slower. A join of
-   one relation to one other can't divide by more than either's rows, as a
-   composite key can't be more distinct than the rows that hold it. Any
-   other conjunct keeps half the rows, the conventional guess where there
-   is no estimate.
+3. **One answer to "how many distinct values?"** `Estimate::distinct`
+   gives a column's distinct values: all its relation's most rows if it's
+   a key, else as many as its bounds hold, else twice the log of the most
+   rows, Perfetto's guess. Filters scale rows, not values, so it is never
+   more than the rows expected after them. Every estimate reads it, so
+   filters and joins can't disagree:
+   - `c = constant` keeps 1/distinct(c) of the rows, and `c IN` k values
+     k/distinct(c); a range on a column with bounds keeps the share of
+     them it covers; any other conjunct keeps half, the conventional guess.
+   - A join keeps 1/max(distinct(a), distinct(b)) of the product of its
+     sides' rows for each equivalence set it joins on `a = b`.
+   - An aggregate makes as many rows as the product of its keys' distinct
+     values, but no more than its input's.
+
+   Conjuncts are independent, as System R assumes: their shares multiply.
 4. **Cost is rows touched.** A plan costs the rows of all its joins, plus
    10 for each row a hash table builds, as measured by
    `crates/pipitdb-bench/build_cost.py`. A cross join is taken only if no

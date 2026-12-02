@@ -1,7 +1,7 @@
 //! `Estimate`: what planning knows about the rows a plan node will make,
-//! before the query runs, so it can choose between plans. It follows the
-//! rules Perfetto's dataframe planner uses to estimate the rows a query
-//! leaves. Each op works out its estimate from its inputs' estimates.
+//! before the query runs, so it can choose between plans. Each op works out
+//! its estimate from its inputs' estimates. `docs/join-planner.md` gives
+//! the model.
 
 use crate::column::Bounds;
 use crate::plan::ColumnId;
@@ -29,12 +29,6 @@ impl RowEstimate {
 pub struct Estimate {
     /// How many rows it will make.
     pub rows: RowEstimate,
-    /// When several selective filters run one after another, the rows
-    /// expected before the first of them. Each estimates from this count
-    /// rather than from the previous filter's result: filters on one table
-    /// tend to be correlated, so multiplying their selectivities would
-    /// estimate far too few rows.
-    selective_base: Option<u64>,
     /// The columns known to be keys, and what kind of key each is: the
     /// first `key_count` entries. Any more are dropped, which only means
     /// less is known.
@@ -47,6 +41,9 @@ pub struct Estimate {
     bounded_count: u8,
 }
 
+/// The share of rows a conjunct with no estimate keeps: the conventional guess.
+pub(crate) const KEPT: f64 = 0.5;
+
 /// The most keys an `Estimate` knows of.
 const KEYS_MAX: usize = 4;
 
@@ -57,7 +54,6 @@ impl Estimate {
     /// Nothing known.
     pub const UNKNOWN: Estimate = Estimate {
         rows: RowEstimate::UNKNOWN,
-        selective_base: None,
         keys: [(0, Key::None); KEYS_MAX],
         key_count: 0,
         bounds: [(0, Bounds { min: 0, max: 0 }); BOUNDS_MAX],
@@ -114,27 +110,26 @@ impl Estimate {
         }
     }
 
-    /// For an op other than a filter: filters after it don't share a
-    /// selective base with filters before it.
-    pub fn after_filters(mut self) -> Estimate {
-        self.selective_base = None;
-        self
+    /// How many distinct values `column` takes: all of them if it's a key,
+    /// else as many as its bounds hold, else twice the log of the most rows,
+    /// as Perfetto's dataframe planner guesses. Filters scale rows, not
+    /// values, so never more than the rows expected.
+    pub fn distinct(&self, column: ColumnId) -> u64 {
+        let known = if self.key(column) >= Key::Unique {
+            self.rows.max
+        } else {
+            self.span(column).unwrap_or(2 * u64::from(self.rows.max.max(1).ilog2()))
+        };
+        known.min(self.rows.estimated).max(1)
     }
 
-    /// Applies a filter whose selectivity can't be estimated: it is assumed
-    /// to keep half the rows.
+    /// Applies a filter whose selectivity can't be estimated: it keeps `KEPT`.
     pub fn keep_some(&mut self) {
-        if self.rows.estimated > 1 {
-            self.rows.estimated /= 2;
-        }
-    }
-
-    /// Applies a filter keeping the rows where `column` has one value. On a
-    /// unique column that leaves at most one row. Otherwise it leaves the
-    /// rows one value would have, assuming as many distinct values as its
-    /// bounds hold, or else twice the log of the row count.
-    pub fn keep_equal(&mut self, column: ColumnId) {
-        self.keep_values(column, 1);
+        #[expect(clippy::cast_possible_truncation, reason = "at most the rows")]
+        #[expect(clippy::cast_precision_loss, reason = "an estimate")]
+        #[expect(clippy::cast_sign_loss, reason = "a share of the rows")]
+        let rows = (self.rows.estimated as f64 * KEPT) as u64;
+        self.rows.estimated = rows.max(1).min(self.rows.estimated);
     }
 
     /// Applies a filter keeping the rows where `column` is from `min` to
@@ -163,26 +158,14 @@ impl Estimate {
     }
 
     /// Applies a filter keeping the rows where `column` has one of `count`
-    /// values: `keep_equal`'s estimate for each of them.
-    pub fn keep_in(&mut self, column: ColumnId, count: u64) {
-        self.keep_values(column, count);
-    }
-
-    fn keep_values(&mut self, column: ColumnId, count: u64) {
+    /// values: `count` of its distinct values' share of the rows.
+    pub fn keep_values(&mut self, column: ColumnId, count: u64) {
         if self.key(column) >= Key::Unique {
             self.rows.max = self.rows.max.min(count);
-            self.rows.estimated = self.rows.estimated.min(count);
-            return;
         }
-        if self.rows.estimated <= 1 {
-            return;
-        }
-        let base = *self.selective_base.get_or_insert(self.rows.estimated);
-        // No more values than its bounds hold, else twice the log of the rows.
-        let distinct = self.span(column).unwrap_or(2 * u64::from(base.ilog2()));
-        let per_value = base / distinct.max(1);
-        let kept = per_value.saturating_mul(count).clamp(1, base);
-        self.rows.estimated = self.rows.estimated.min(kept);
+        let distinct = self.distinct(column);
+        let kept = self.rows.estimated / distinct * count.min(distinct);
+        self.rows.estimated = kept.clamp(1, self.rows.max.max(1)).min(self.rows.estimated);
     }
 
     /// Applies a limit: skipping `skip` rows, then keeping at most `count`.
@@ -211,7 +194,7 @@ mod tests {
         assert_eq!(decade.span(0), Some(10));
         // A list of values keeps their share of the values its bounds hold.
         let mut two = years;
-        two.keep_in(0, 2);
+        two.keep_values(0, 2);
         assert_eq!(two.rows.estimated, 730);
         // Without bounds, a range keeps half.
         years.keep_within(1, 0, 10);
@@ -224,25 +207,25 @@ mod tests {
         ids.add_key(0, Key::Id);
         // A unique column has one row of each value.
         let mut one = ids;
-        one.keep_equal(0);
+        one.keep_values(0, 1);
         assert_eq!(one.rows, RowEstimate::exactly(1));
-        one.keep_in(0, 3);
+        one.keep_values(0, 3);
         assert_eq!(one.rows, RowEstimate::exactly(1));
         let mut three = ids;
-        three.keep_in(0, 3);
+        three.keep_values(0, 3);
         assert_eq!(three.rows, RowEstimate::exactly(3));
 
         // On another column, 1M rows / (2 * 20) per value, and a second
-        // filter doesn't multiply the first's selectivity.
+        // filter multiplies the first's selectivity.
         let mut equal = ids;
-        equal.keep_equal(1);
+        equal.keep_values(1, 1);
         assert_eq!(equal.rows.estimated, 26_214);
-        equal.keep_equal(2);
-        assert_eq!(equal.rows.estimated, 26_214);
+        equal.keep_values(2, 1);
+        assert_eq!(equal.rows.estimated, 655);
         assert_eq!(equal.rows.max, 1 << 20);
         // A range keeps half.
         equal.keep_some();
-        assert_eq!(equal.rows.estimated, 13_107);
+        assert_eq!(equal.rows.estimated, 327);
 
         let mut limited = ids;
         limited.keep_at_most(10, 100);

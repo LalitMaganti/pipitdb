@@ -29,7 +29,7 @@ impl<'c> Op<'c> for LimitOp {
 
     /// At most `count` rows, after skipping `offset`.
     fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
-        let mut out = inputs.first()?.after_filters();
+        let mut out = *inputs.first()?;
         out.demote_ids();
         out.keep_at_most(self.offset, self.count);
         Some(out)
