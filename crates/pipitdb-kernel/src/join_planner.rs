@@ -66,11 +66,14 @@ pub(crate) fn plan_regions(
             *at_mut!(parents, child as usize) = id;
         }
     }
+    let mut changed = false;
+    for id in 0..count {
+        changed |= simplify(plan, &parents, id);
+    }
     let mut marks = Array::from_fn(env, count, |_| NONE)?;
     for id in 0..count {
         *at_mut!(marks, id) = semi(env, plan, estimates, &parents, id)?;
     }
-    let mut changed = false;
     for id in 0..count {
         #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
         let id = id as PlanNodeId;
@@ -81,6 +84,53 @@ pub(crate) fn plan_regions(
     }
     Ok(changed)
 }
+
+/// Makes node `id` an inner join if it's a left join whose rows with no
+/// match a filter or inner join above rejects, by a conjunct that can't
+/// hold if a column of its second side is NULL. Returns whether it did.
+fn simplify(plan: &LogicalPlan<'_>, parents: &[u32], id: usize) -> bool {
+    let node = at!(plan.nodes, id);
+    let Some(join) = node.op.as_join().filter(|join| join.kind() == JoinKind::Left) else {
+        return false;
+    };
+    let mut rejected = false;
+    let mut above = *at!(parents, id);
+    while let Some(node) = plan.nodes.get(above as usize) {
+        let conjuncts = match (node.op.as_filter(), node.op.as_join()) {
+            (Some(filter), _) => &filter.conjuncts[..],
+            (_, Some(above)) if above.kind() == JoinKind::Inner => above.conjuncts(),
+            _ => break,
+        };
+        for &conjunct in conjuncts {
+            let nodes = plan.exprs.nodes(conjunct);
+            let strict = nodes.iter().all(|step| STRICT >> step.op as u64 & 1 != 0);
+            columns_of(nodes, conjunct.root, &mut |column| {
+                rejected |= strict && join.all_columns(1).contains(&column);
+            });
+        }
+        above = *at!(parents, above as usize);
+    }
+    if rejected {
+        join.make_inner();
+    }
+    rejected
+}
+
+/// The ops that make NULL of a NULL operand, a bit each: comparisons and
+/// arithmetic of columns and constants.
+const STRICT: u64 = 1 << ExprOp::Column as u64
+    | 1 << ExprOp::Constant as u64
+    | 1 << ExprOp::Add as u64
+    | 1 << ExprOp::Sub as u64
+    | 1 << ExprOp::Mul as u64
+    | 1 << ExprOp::Div as u64
+    | 1 << ExprOp::Mod as u64
+    | 1 << ExprOp::Eq as u64
+    | 1 << ExprOp::Ne as u64
+    | 1 << ExprOp::Lt as u64
+    | 1 << ExprOp::Le as u64
+    | 1 << ExprOp::Gt as u64
+    | 1 << ExprOp::Ge as u64;
 
 /// If node `id` is a mark join whose mark only a filter right above it
 /// reads, as a bare conjunct, on one equality with a unique column of its
