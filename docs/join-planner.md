@@ -21,9 +21,11 @@ on five principles.
    added as a filter on it, as DuckDB derives them.
 3. **Rows come from equivalence sets.** Equalities put columns in
    equivalence sets. A join divides its rows by each set's *domain*, the
-   fewest values its columns can take: what their bounds span, capped by
-   their relations' most rows, else a unique key's most rows, else the
-   estimated rows. Bounding every set by most rows made TPC-H 6% slower. A join of
+   fewest values its columns can take: their relations' most rows, or less
+   where their bounds span less. Filters shrink a relation's rows, not the
+   values its columns are drawn from, so a filter on one side of a join
+   carries through it; bounding by estimated rows instead lost that and
+   made TPC-H 5 12% slower. A join of
    one relation to one other can't divide by more than either's rows, as a
    composite key can't be more distinct than the rows that hold it. Any
    other conjunct keeps half the rows, the conventional guess where there
