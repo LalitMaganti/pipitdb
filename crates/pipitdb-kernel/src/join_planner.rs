@@ -339,7 +339,7 @@ fn soup(
         } else {
             let mut slim = SmallVec::new(env, EXPR_NODES_MAX)?;
             slim.extend_from_slice(nodes)?;
-            if !strip_or(values, nodes, &mut slim, expr.root, &parts) {
+            if !strip(values, nodes, &mut slim, expr.root, &parts, false) {
                 soup.push(plan.exprs.add(&slim)?)?;
             }
             for &part in parts.iter() {
@@ -351,38 +351,26 @@ fn soup(
     Ok(soup)
 }
 
-/// Takes `parts` out of each branch of the `OR`s at `node`, in `slim`.
-/// Returns whether a branch is left empty.
-fn strip_or(
+/// Takes `parts` out of the conjuncts at `node`, in `slim`, or, unless `and`,
+/// out of each branch of its `OR`s. Returns whether one is left empty.
+fn strip(
     values: &[i64],
     nodes: &[ExprStep],
     slim: &mut [ExprStep],
     node: u32,
     parts: &[u32],
-) -> bool {
-    let step = at!(nodes, node as usize);
-    if step.op != ExprOp::Or {
-        return strip_and(values, nodes, slim, node, parts);
-    }
-    let a = strip_or(values, nodes, slim, step.a, parts);
-    strip_or(values, nodes, slim, step.b, parts) || a
-}
-
-/// Takes `parts` out of the conjuncts at `node`, in `slim`. Returns
-/// whether none is left.
-fn strip_and(
-    values: &[i64],
-    nodes: &[ExprStep],
-    slim: &mut [ExprStep],
-    node: u32,
-    parts: &[u32],
+    and: bool,
 ) -> bool {
     let step = *at!(nodes, node as usize);
+    if !and && step.op == ExprOp::Or {
+        let a = strip(values, nodes, slim, step.a, parts, false);
+        return strip(values, nodes, slim, step.b, parts, false) || a;
+    }
     if step.op != ExprOp::And {
         return parts.iter().any(|&part| same(values, nodes, node, part));
     }
-    let a = strip_and(values, nodes, slim, step.a, parts);
-    let b = strip_and(values, nodes, slim, step.b, parts);
+    let a = strip(values, nodes, slim, step.a, parts, true);
+    let b = strip(values, nodes, slim, step.b, parts, true);
     if a != b {
         *at_mut!(slim, node as usize) = *at!(slim, if a { step.b } else { step.a } as usize);
     }
