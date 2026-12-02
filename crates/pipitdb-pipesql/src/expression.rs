@@ -34,9 +34,6 @@ pub fn is_null(compiler: &Compiler<'_, '_>, node: Node) -> bool {
 /// With a `NULL` too, it's never false, as in SQL: null where it isn't
 /// true.
 fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
-    if let Some(prefixes) = prefix_tests(compiler, node, depth)? {
-        return Ok(prefixes);
-    }
     let operand = compile(compiler, compiler.child(node, 0), depth + 1)?;
     let list = compiler.child(node, 1);
     let mut listed = compiler.builder.in_list(operand);
@@ -71,51 +68,6 @@ fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<
     }
     let (one, null) = (compiler.builder.int(1)?, compiler.builder.null()?);
     Ok(compiler.builder.case(&[(Some(tested), one)], null)?)
-}
-
-/// `substring(x, 1, n) IN ('a', ...)`, of `n`-byte ASCII strings, as
-/// `x LIKE 'a%' OR ...`, which tests a dictionary's entries, not rows.
-fn prefix_tests(
-    compiler: &mut Compiler<'_, '_>,
-    node: Node,
-    depth: usize,
-) -> Result<Option<Value>, Error> {
-    let (call, list) = (compiler.child(node, 0), compiler.child(node, 1));
-    if call.tag() != Tag::Call || call.child_count() != 4 || list.child_count() == 0 {
-        return Ok(None);
-    }
-    let name = compiler.bytes(compiler.child(call, 0).span());
-    let substring = name.eq_ignore_ascii_case(b"substring") || name.eq_ignore_ascii_case(b"substr");
-    if !substring || compiler.registry().function(name).is_none() {
-        return Ok(None);
-    }
-    let (start, length) = (compiler.child(call, 2), compiler.child(call, 3));
-    let Some(Literal::Int(1)) = literal(compiler, start)? else { return Ok(None) };
-    let Some(Literal::Int(n)) = literal(compiler, length)? else { return Ok(None) };
-    let plain = |byte: &u8| byte.is_ascii() && *byte != b'%' && *byte != b'_';
-    let mut patterns = SmallVec::fixed(compiler.env(), list.child_count() as usize)?;
-    for i in 0..list.child_count() {
-        let Some(Literal::String(text)) = literal(compiler, compiler.child(list, i))? else {
-            return Ok(None);
-        };
-        if i64::try_from(text.len()) != Ok(n) || !text.iter().all(plain) {
-            return Ok(None);
-        }
-        let mut pattern = SmallVec::fixed(compiler.env(), text.len() + 1)?;
-        pattern.extend_from_slice(&text)?;
-        pattern.push(b'%')?;
-        patterns.push(pattern)?;
-    }
-    let x = compile(compiler, compiler.child(call, 1), depth + 2)?;
-    let mut tests = None;
-    for pattern in patterns.iter() {
-        let like = compiler.builder.like(x, pattern)?;
-        tests = Some(match tests {
-            Some(before) => compiler.builder.binary(Binary::Or, before, like)?,
-            None => like,
-        });
-    }
-    Ok(tests)
 }
 
 /// Builds the expression `node`, `depth` deep, and returns its value. A

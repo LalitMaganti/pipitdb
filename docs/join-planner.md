@@ -31,3 +31,11 @@ memo, after Graefe's Cascades and Columbia, in `join_planner.rs`.
 
 A region of more than 14 relations, or 2^23 splits, is planned greedily
 (GOO, Fegaras 1998). One of more than 31 relations keeps its written plan.
+
+## Expressions
+
+A projection after a join sees batches that keep few of their rows. It
+evaluates its steps on every row unless gathering the kept rows is cheaper:
+gathering copies each column read once per kept row, while not gathering
+runs every step on each dropped row, so it gathers when
+`dropped × steps > kept × columns read`.

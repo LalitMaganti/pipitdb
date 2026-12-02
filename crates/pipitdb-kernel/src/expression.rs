@@ -242,9 +242,14 @@ impl Transform for Compute {
         state: &mut ComputeState,
         batch: &mut RowBatch,
     ) -> Result<(), Error> {
+        // Gathering costs a copy a kept row for each column read; not
+        // gathering costs every step at each dropped row.
         let selection = batch.selection();
-        let sparse = !selection.is_empty() && selection.len() < selection.rows() / 4;
-        if sparse && self.programs.iter().any(costly) {
+        let steps = self.programs.iter().flat_map(|p| p.steps.iter());
+        let reads = steps.clone().filter(|s| s.op == ExprOp::Column).count();
+        let kept = selection.len() as usize;
+        let dropped = selection.rows() as usize - kept;
+        if !selection.is_empty() && dropped * steps.count() > kept * reads {
             return self.process_kept(context, state, batch);
         }
         let mut start = 0;
@@ -317,15 +322,6 @@ impl Compute {
         }
         Ok(())
     }
-}
-
-/// Whether `program` costs more a row than gathering it.
-fn costly(program: &ExprProgram) -> bool {
-    let steps = &program.steps;
-    steps.iter().any(|s| match s.op {
-        ExprOp::And | ExprOp::Or | ExprOp::Not | ExprOp::Call | ExprOp::In | ExprOp::Like => true,
-        op => op.comparison().is_some() && at!(steps, s.a as usize).data_type == DataType::String,
-    })
 }
 
 /// The value of a program's last step, of `len`.
