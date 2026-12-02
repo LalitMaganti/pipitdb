@@ -18,7 +18,15 @@ on five principles.
    listed once with the relations it reads, whichever join or filter wrote
    it. A conjunct every branch of an `OR` has is factored out, and for each
    relation an `OR` reads, the `OR` of what each branch says of it alone is
-   added as a filter on it, as DuckDB derives them.
+   added as a filter on it, as DuckDB derives them. A conjunct of one
+   relation is copied to each relation whose columns an equality of the
+   soup makes equal to the ones it reads, as Postgres's equivalence classes
+   copy `c = constant`. Equalities hold only where their sides are equal and
+   not null, so the copy keeps every row they do if it reads its columns
+   only by comparisons, `IN`, `AND` and `OR`, which give equal values equal
+   answers; the soup holds only inner joins' conjuncts, so a left join's
+   nulls never reach one. The copy is placed, not only counted: it drops
+   rows before they're joined or built.
 3. **One answer to "how many distinct values?"** `Estimate::distinct`
    gives a column's distinct values: all its relation's most rows if it's
    a key, else as many as its bounds hold, else twice the log of the most
@@ -33,7 +41,12 @@ on five principles.
    - An aggregate makes as many rows as the product of its keys' distinct
      values, but no more than its input's.
 
+   - An `OR` keeps the sum of its branches' rows, up to all of them.
+
    Conjuncts are independent, as System R assumes: their shares multiply.
+   Each counts once, where it's placed: a conjunct of one relation in that
+   relation's rows, written, derived or copied. An `OR` that derived
+   filters keeps every row at its join, since they already count it.
 4. **Cost is rows touched.** A plan costs the rows of all its joins, plus
    10 for each row a hash table builds, as measured by
    `crates/pipitdb-bench/build_cost.py`. A cross join is taken only if no
