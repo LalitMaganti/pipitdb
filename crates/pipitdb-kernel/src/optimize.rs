@@ -232,6 +232,8 @@ fn give_bounds(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> 
             // A filter added below moves this node up one.
             id += usize::from(give_to_scan(env, plan, (node, input), column, bound)?);
             slot += 1;
+            // It's asked again, for another.
+            continue;
         }
         id += 1;
     }
@@ -261,14 +263,6 @@ fn give_to_scan(
                 return Ok(false);
             }
             let top = *at!(at!(plan.nodes, above as usize).children, input as usize);
-            // Bounds on one scan share one filter, so its rows are loaded once.
-            let shared = at!(plan.nodes, top as usize).op.as_filter();
-            if let Some(filter) = shared.filter(|filter| filter.only_bounds(&plan.exprs)) {
-                let mut conjuncts = SmallVec::fixed(env, filter.conjuncts.len() + 1)?;
-                conjuncts.extend_within(filter.conjuncts.iter().copied().chain([condition]));
-                at_mut!(plan.nodes, top as usize).op = DynOp::new(env, FilterOp { conjuncts })?;
-                return Ok(false);
-            }
             let filter = DynOp::new(env, FilterOp::new(env, &plan.exprs, condition)?)?;
             let children = Children::from_slice(&[top])?;
             insert_node(plan, above, PlanNode { op: filter, children })?;

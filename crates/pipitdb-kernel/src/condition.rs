@@ -1,9 +1,14 @@
 //! `Condition`: what a plan's filters keep of one column, pushed down to
 //! the scan that makes it, which may apply it as it reads.
 
-use crate::column::ColumnView;
 use crate::column::{Bounds, DataType};
+use crate::column::{ColumnView, Form};
+use core::cell::Cell;
+
+use crate::allocator::AllocError;
+use crate::containers::Bitmap;
 use crate::context::Context;
+use crate::env::Env;
 use crate::expression::{ExprOp, ExprStep};
 use crate::filter::{self, Range, float_key};
 use crate::selection::Selection;
@@ -127,6 +132,64 @@ impl Bound {
         if !self.nulls || !column.has_nulls() {
             filter::within(column, self.range, selection);
         }
+    }
+}
+
+/// The keys a join's build side holds, which a scan below its probe side
+/// tests rows against before they reach it: a bit for each key's hash, so
+/// some rows without a key are kept.
+pub struct KeySet {
+    bits: Bitmap,
+    /// How far a hash is shifted down to a bit.
+    shift: u32,
+    /// How many rows it has tested, and kept: it stops testing once it's
+    /// seen it keeps most.
+    tested: Cell<(u64, u64)>,
+}
+
+impl KeySet {
+    /// The set of `keys`, from `min` to `max`, if it's worth testing: if
+    /// they're few and most values between them aren't keys.
+    pub fn of(
+        env: &Env,
+        keys: impl Iterator<Item = i64> + Clone,
+        (min, max): (i64, i64),
+    ) -> Result<Option<KeySet>, AllocError> {
+        let count = keys.clone().count();
+        if count == 0 || count > 1 << 16 || count as u64 * 8 > max.abs_diff(min) {
+            return Ok(None);
+        }
+        // About 16 bits a key, for few false hits.
+        let len = (count * 16).next_power_of_two().max(64);
+        let bits = Bitmap::new(env, len)?;
+        let mut set = KeySet { bits, shift: 64 - len.trailing_zeros(), tested: Cell::new((0, 0)) };
+        for key in keys {
+            let bit = set.bit(key);
+            set.bits.set(bit);
+        }
+        Ok(Some(set))
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "below the bitmap's length")]
+    fn bit(&self, key: i64) -> usize {
+        (key.cast_unsigned().wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
+    }
+
+    /// Narrows `selection` to the rows of `column`, flat integers, that may
+    /// hold a key.
+    pub fn keep(&self, column: &ColumnView, selection: &mut Selection) {
+        let (tested, kept) = self.tested.get();
+        let flat = column.data_type() == DataType::Int64 && matches!(column.form(), Form::Flat);
+        if !flat || tested >= 1 << 16 && kept * 4 > tested * 3 {
+            return;
+        }
+        let (cells, words) = (column.values().int64s(), self.bits.words());
+        let before = selection.len();
+        selection.retain(|row| {
+            let bit = self.bit(cells.get(row as usize).copied().unwrap_or_default());
+            words.get(bit >> 6).is_some_and(|word| word >> (bit & 63) & 1 != 0)
+        });
+        self.tested.set((tested + u64::from(before), kept + u64::from(selection.len())));
     }
 }
 
@@ -570,5 +633,29 @@ mod tests {
         // A bound in another slot is another step's, for another scan.
         let other = Dynamic { slot: 0, ..scan };
         assert!(other.may_keep(&context, bounds, Some(0), 10));
+    }
+
+    #[test]
+    fn key_sets_keep_their_keys_and_drop_most_else() {
+        let env = Env::current();
+        let keys = (0..100).map(|key| key * 1000);
+        let set = KeySet::of(env, keys.clone(), (0, 99_000)).unwrap().unwrap();
+        // Too dense a set isn't worth testing.
+        assert!(KeySet::of(env, 0..100, (0, 99)).unwrap().is_none());
+        let mut values = crate::buffer::Buffer::allocate(env, 1000 * 8).unwrap();
+        let cells = values.as_mut_slice::<i64>();
+        for (cell, value) in cells.iter_mut().zip(0..) {
+            *cell = value * 37;
+        }
+        let column =
+            ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, None).unwrap();
+        let mut selection = Selection::all(1000);
+        set.keep(&column, &mut selection);
+        let kept = selection.kept();
+        let rows: StdVec<i64> = (0..selection.len()).map(|i| i64::from(kept.row(i)) * 37).collect();
+        for key in keys.filter(|key| key % 37 == 0 && *key < 37 * 1000) {
+            assert!(rows.contains(&key));
+        }
+        assert!(rows.len() < 100);
     }
 }
