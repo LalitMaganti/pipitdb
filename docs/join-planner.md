@@ -57,7 +57,8 @@ before forms are chosen.
   aggregate, a limit, a sort, a projection that computes a join key. A
   filter on columns of both sides of a join can't move below it, so for
   now it ends the region too. So, for now, does a join that isn't inner,
-  or has a condition that isn't an equality of two columns.
+  or has a condition that isn't an equality of two columns. A cross join
+  is inner, with no condition, so it is part of a region.
 - **Relation rows** come from the row estimate of the relation's subtree.
 - **Domains** come from what the estimate knows of the join columns. A
   column known to be unique in its relation, such as an id, has a domain

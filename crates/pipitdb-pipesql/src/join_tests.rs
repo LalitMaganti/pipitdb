@@ -421,7 +421,10 @@ fn joins_several_tables_in_any_order() {
     let tables = Tables((0..).zip(&owned).map(|(t, table)| (format!("t{t}"), table)).collect());
     let edges = [(0, 1), (1, 2), (2, 3)];
     let expected = joined_expected(&keys, &edges);
-    for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 2, 0, 3], [2, 1, 3, 0]] {
+    // [0, 2, 1, 3] and [3, 0, 1, 2] begin with a cross join, which is planned too.
+    for order in
+        [[0, 1, 2, 3], [3, 2, 1, 0], [1, 2, 0, 3], [2, 1, 3, 0], [0, 2, 1, 3], [3, 0, 1, 2]]
+    {
         // Each table after the first joins those before it on each edge
         // between them, one condition each.
         let mut query = format!("FROM t{}", order[0]);

@@ -73,13 +73,11 @@ pub(crate) fn plan_regions(
 }
 
 /// Whether `op` is a join the planner can reorder: an inner join on
-/// equalities between columns.
+/// equalities between columns, or on none, a cross join.
 fn plannable(exprs: &Exprs, op: &DynOp<'_>) -> bool {
     let Some(join) = op.as_join() else { return false };
-    let conjuncts = join.conjuncts();
     join.kind() == Kind::Inner
-        && !conjuncts.is_empty()
-        && conjuncts.iter().all(|&conjunct| equality(exprs.nodes(conjunct)).is_some())
+        && join.conjuncts().iter().all(|&conjunct| equality(exprs.nodes(conjunct)).is_some())
 }
 
 /// Plans the region whose root is join `root`, and rebuilds it if planning
