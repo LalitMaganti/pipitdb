@@ -49,6 +49,9 @@ struct Conjunct {
     /// For an equality of two relations' columns, the set of columns it
     /// makes equal; else `NONE`.
     set: u32,
+    /// For such an equality, each column's relation, a bit, and how many
+    /// values lie within its bounds, if known.
+    spans: [(u32, f64); 2],
 }
 
 /// Plans each region of inner joins in `plan`, with the filters above them,
@@ -266,7 +269,19 @@ fn plan_region(
         }
     }
     let soup = soup(env, plan, marks, &relation_of, root, joins.len() + filters)?;
-    let Some(memo) = Memo::new(env, &plan.exprs, estimates, &leaves, &relation_of, &soup)? else {
+    // Each leaf's estimate, and that of what's below its filters.
+    let mut leaf_estimates = SmallVec::new(env, PLAN_NODES_MAX)?;
+    for &leaf in leaves.iter() {
+        let mut base = leaf;
+        while let (Some(_), &[child]) = (
+            at!(plan.nodes, base as usize).op.as_filter(),
+            &at!(plan.nodes, base as usize).children[..],
+        ) {
+            base = child;
+        }
+        leaf_estimates.push([leaf, base].map(|id| *at!(estimates, id as usize)))?;
+    }
+    let Some(memo) = Memo::new(env, &plan.exprs, &leaf_estimates, &relation_of, &soup)? else {
         return Ok(false);
     };
     let splits = memo.splits(env)?;
@@ -541,17 +556,19 @@ struct Memo {
     max_rows: SmallVec<f64>,
     /// Each relation's rows.
     leaf_rows: SmallVec<f64>,
+    /// Each relation's distinct values of each equivalence set, relation
+    /// by relation; infinite if it has no column of the set.
+    distinct: Array<f64>,
 }
 
 impl Memo {
-    /// The memo of `leaves`, whose columns' relations are `relation_of`,
-    /// and of conjuncts `soup`. `None` if a conjunct reads a column of no
-    /// relation.
+    /// The memo of leaves of `estimates`, each's and that of what's below
+    /// its filters, whose columns' relations are `relation_of`, and of
+    /// conjuncts `soup`. `None` if a conjunct reads a column of no relation.
     fn new(
         env: &Env,
         exprs: &Exprs,
-        estimates: &[Estimate],
-        leaves: &[PlanNodeId],
+        estimates: &[[Estimate; 2]],
         relation_of: &[u32],
         soup: &[Expr],
     ) -> Result<Option<Memo>, AllocError> {
@@ -568,12 +585,15 @@ impl Memo {
             if relations >> 31 != 0 {
                 return Ok(None);
             }
-            let mut set = NONE;
+            let (mut set, mut spans) = (NONE, [(0, 0.0); 2]);
             if let Some(columns) = equality(nodes).filter(|_| relations.count_ones() == 2) {
                 set = merge(&mut set_of, &mut domains, &mut conjuncts, columns)?;
-                for column in columns {
+                for (column, side) in columns.into_iter().zip(&mut spans) {
                     let relation = *at!(relation_of, column as usize);
-                    let estimate = at!(estimates, *at!(leaves, relation as usize) as usize);
+                    let estimate = &at!(estimates, relation as usize)[0];
+                    #[expect(clippy::cast_precision_loss, reason = "an estimate")]
+                    let span = estimate.span(column).map_or(f64::INFINITY, |s| s as f64);
+                    *side = (1 << relation, span);
                     let rows = estimate.rows;
                     // As many values as within its bounds, or its rows.
                     let bound = match estimate.span(column) {
@@ -587,19 +607,25 @@ impl Memo {
                     *domain = domain.min(bound);
                 }
             }
-            conjuncts.push(Conjunct { expr, relations, set })?;
+            conjuncts.push(Conjunct { expr, relations, set, spans })?;
         }
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
-        let max_rows = SmallVec::fixed_from(
-            env,
-            leaves.iter().map(|&leaf| at!(estimates, leaf as usize).rows.max.max(1) as f64),
-        )?;
+        let max_rows =
+            SmallVec::fixed_from(env, estimates.iter().map(|e| e[0].rows.max.max(1) as f64))?;
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
-        let leaf_rows = SmallVec::fixed_from(
-            env,
-            leaves.iter().map(|&leaf| at!(estimates, leaf as usize).rows.estimated.max(1) as f64),
-        )?;
-        Ok(Some(Memo { conjuncts, domains, max_rows, leaf_rows }))
+        let leaf_rows =
+            SmallVec::fixed_from(env, estimates.iter().map(|e| e[0].rows.estimated.max(1) as f64))?;
+        let sets = domains.len();
+        let mut distinct = Array::from_fn(env, estimates.len() * sets, |_| f64::INFINITY)?;
+        for c in conjuncts.iter().filter(|c| c.set != NONE) {
+            let Some(columns) = equality(exprs.nodes(c.expr)) else { failed!() };
+            for column in columns {
+                let relation = *at!(relation_of, column as usize) as usize;
+                let at = at_mut!(distinct, relation * sets + c.set as usize);
+                *at = at.min(distinct_of(at!(estimates, relation), column));
+            }
+        }
+        Ok(Some(Memo { conjuncts, domains, max_rows, leaf_rows, distinct }))
     }
 
     /// The rows of group `one` joined to group `rest`, of `rows` rows each,
@@ -662,6 +688,7 @@ impl Memo {
             };
             *at_mut!(all_rows, group as usize) = rows;
         }
+        let distinct = self.group_distinct(env, &all_rows)?;
         let rows = |group: u32| *at!(all_rows, group as usize);
         // The relations a conjunct joins to some relation of each group,
         // and `CONNECTED` if conjuncts join all of them without a cross join.
@@ -694,7 +721,9 @@ impl Memo {
                 if left & low != 0 {
                     let right = group & !left;
                     let sides = at!(cost, left as usize) + at!(cost, right as usize);
-                    let total = sides + rows(group) + BUILD_COST * rows(left).min(rows(right));
+                    let built = rows(left).min(rows(right));
+                    let probed = self.probed(&distinct, left, right, rows);
+                    let total = sides + rows(group) + BUILD_COST * built + probed;
                     let [l, r] = [left, right].map(|side| *at!(joined, side as usize));
                     let joins = l & right != 0 && l & r & CONNECTED != 0;
                     let best = at_mut!(cheapest, usize::from(!joins));
@@ -720,6 +749,71 @@ impl Memo {
 }
 
 impl Memo {
+    /// Each group's distinct values of each equivalence set, group by
+    /// group, given each's rows: the fewer of each side's, and of what the
+    /// share of each relation's rows another set keeps would leave, so a
+    /// filter on one relation narrows the keys of those it joins.
+    fn group_distinct(&self, env: &Env, all_rows: &[f64]) -> Result<Array<f64>, AllocError> {
+        let sets = self.domains.len();
+        let mut distinct = Array::from_fn(env, all_rows.len() * sets, |_| f64::INFINITY)?;
+        let mut kept = SmallVec::fixed(env, self.leaf_rows.len())?;
+        for group in 1..all_rows.len() {
+            let low = group & group.wrapping_neg();
+            let at = |g: usize| g * sets..(g + 1) * sets;
+            if group == low {
+                let relation = low.trailing_zeros() as usize;
+                let leaf = at!(self.distinct, at(relation));
+                at_mut!(distinct, at(group)).copy_from_slice(leaf);
+                continue;
+            }
+            for s in 0..sets {
+                let fewer =
+                    at!(distinct, low * sets + s).min(*at!(distinct, (group & !low) * sets + s));
+                *at_mut!(distinct, group * sets + s) = fewer;
+            }
+            kept.clear();
+            for relation in (0..self.leaf_rows.len()).filter(|r| group >> r & 1 != 0) {
+                let leaf = at!(self.distinct, at(relation));
+                let shares = leaf.iter().zip(at!(distinct, at(group))).map(|(l, g)| g / l);
+                kept.push((relation, shares.fold(1.0, f64::min)))?;
+            }
+            let group_rows = *at!(all_rows, group);
+            for s in 0..sets {
+                let mut fewest = group_rows;
+                for &(relation, share) in kept.iter() {
+                    fewest = fewest.min(at!(self.distinct, relation * sets + s) * share);
+                }
+                let d = at_mut!(distinct, group * sets + s);
+                *d = d.min(fewest).max(1.0);
+            }
+        }
+        Ok(distinct)
+    }
+
+    /// The rows the larger side of `left` joined to `right` probes: if one
+    /// equality joins them, only the share of the probe column's bounds the
+    /// other side's keys span, as the join's bound skips the rest.
+    fn probed(&self, distinct: &[f64], left: u32, right: u32, rows: impl Fn(u32) -> f64) -> f64 {
+        let (built, probe) = if rows(left) <= rows(right) { (left, right) } else { (right, left) };
+        let group = left | right;
+        let mut key: Option<&Conjunct> = None;
+        for c in self.conjuncts.iter() {
+            if c.relations & !group != 0 || c.relations & left == 0 || c.relations & right == 0 {
+                continue;
+            }
+            if c.set == NONE || key.is_some_and(|k| k.set != c.set) {
+                return rows(probe);
+            }
+            key = Some(c);
+        }
+        let Some(key) = key else { return rows(probe) };
+        let found = key.spans.iter().find(|(r, s)| r & probe != 0 && s.is_finite());
+        let Some(&(_, span)) = found else { return rows(probe) };
+        let sets = self.domains.len();
+        let keys = *at!(distinct, built as usize * sets + key.set as usize);
+        rows(probe) * (keys / span).min(1.0)
+    }
+
     /// Each join of the cheapest plan found: its group and first side.
     fn splits(&self, env: &Env) -> Result<SmallVec<(u32, u32)>, AllocError> {
         let count = self.leaf_rows.len();
@@ -781,6 +875,18 @@ impl Memo {
         }
         Ok(joins)
     }
+}
+
+/// How many values `column` takes in a leaf of `estimates`, its own and
+/// that of what's below its filters: no more than its rows, its bounds, or
+/// the share of its bounds below that its filters keep, as if their rows
+/// were clustered by it.
+#[expect(clippy::cast_precision_loss, reason = "an estimate")]
+fn distinct_of([leaf, base]: &[Estimate; 2], column: ColumnId) -> f64 {
+    let rows = leaf.rows.estimated.max(1) as f64;
+    let share = rows / base.rows.estimated.max(1) as f64;
+    let span = |e: &Estimate| e.span(column).map_or(f64::INFINITY, |s| s as f64);
+    rows.min(span(leaf)).min(span(base) * share).max(1.0)
 }
 
 /// Merges the equivalence sets of `columns`, by `set_of`, and those of
