@@ -85,6 +85,8 @@ pub struct Chunk {
     pub max: Option<i64>,
     /// How many of its values are null, if recorded.
     pub nulls: Option<u64>,
+    /// How many distinct values that aren't null it has, if recorded.
+    pub distinct: Option<u64>,
     /// Whether `min` and `max` are values it holds, not only bounds of them.
     pub exact: bool,
 }
@@ -380,7 +382,7 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
     // Its codec, values, size, the offsets of its data and dictionary pages,
     // and its statistics, read where they are.
     let (mut last, mut meta) = (0, [None; 5]);
-    let (mut min, mut max, mut nulls, mut exact) = (None, None, None, false);
+    let (mut min, mut max, mut nulls, mut distinct, mut exact) = (None, None, None, None, false);
     let unsigned = |value: Option<i64>| u64::try_from(value?).ok();
     while let Some((id, kind)) = c.field(&mut last)? {
         let slot = match (id, kind) {
@@ -393,12 +395,13 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
                 // `Statistics`: the current max and min are fields 5 and 6,
                 // ordered as the column's values are. 1 and 2 are older and
                 // always ordered as signed, so are only right for signed
-                // integers. 3 counts nulls, and 9 NaNs. 7 and 8 say whether
-                // max and min are exact: writers don't truncate integers, so
-                // they are unless they say not.
-                let mut stats = [Value::Missing; 8];
-                c.fields(&[5, 6, 1, 2, 3, 7, 8, 9], &mut stats)?;
+                // integers. 3 counts nulls, 4 distinct values, and 9 NaNs. 7
+                // and 8 say whether max and min are exact: writers don't
+                // truncate integers, so they are unless they say not.
+                let mut stats = [Value::Missing; 9];
+                c.fields(&[5, 6, 1, 2, 3, 7, 8, 9, 4], &mut stats)?;
                 nulls = unsigned(stats[4].int());
+                distinct = unsigned(stats[8].int());
                 let nan = stats[7].int() != Some(0);
                 exact = stats[5].int() != Some(0) && stats[6].int() != Some(0);
                 let integer = |value: Value<'_>| integer(value.bytes()?, column);
@@ -428,6 +431,7 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
         min,
         max,
         nulls,
+        distinct,
         exact,
     })
 }

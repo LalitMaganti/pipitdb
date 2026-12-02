@@ -177,6 +177,7 @@ impl<'c> Op<'c> for AggregateOp {
 
     /// A row per distinct value of its keys, as many as its input's rows at
     /// most: with no keys, one. With one key, the key is unique in its output.
+    /// Each key keeps the distinct values a source counted.
     fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         let input = inputs.first().copied().unwrap_or(Estimate::UNKNOWN);
         let groups = self.keys.iter().fold(1_u64, |p, &k| p.saturating_mul(input.distinct(k)));
@@ -186,6 +187,11 @@ impl<'c> Op<'c> for AggregateOp {
             out.rests_on(input.source.max(input.distinct_source(key)));
         }
         out.rows.estimated = out.rows.estimated.min(groups);
+        for &key in self.keys.iter() {
+            if let Some(counted) = input.counted(key) {
+                out.add_distinct(key, counted);
+            }
+        }
         match *self.keys {
             [] => out.rows = RowEstimate::exactly(1),
             [key] => out.add_key(key, Key::Unique),

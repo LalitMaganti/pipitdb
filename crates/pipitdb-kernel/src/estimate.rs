@@ -39,6 +39,10 @@ pub struct Estimate {
     /// bounds: the first `bounded_count` entries. Any more are dropped.
     bounds: [(ColumnId, Bounds); BOUNDS_MAX],
     bounded_count: u8,
+    /// The columns whose distinct values a source counted, and those
+    /// counts: the first `counted` entries. Any more are dropped.
+    distinct: [(ColumnId, u64); BOUNDS_MAX],
+    counted: u8,
     /// The share of rows kept by the most selective filter whose
     /// selectivity was guessed rather than known.
     guessed: f64,
@@ -57,6 +61,8 @@ pub enum Source {
     Key,
     /// A column's bounds.
     Span,
+    /// A column's distinct values, as a source counted them.
+    Stats,
     /// A guess.
     Guess,
 }
@@ -78,6 +84,8 @@ impl Estimate {
         key_count: 0,
         bounds: [(0, Bounds { min: 0, max: 0 }); BOUNDS_MAX],
         bounded_count: 0,
+        distinct: [(0, 0); BOUNDS_MAX],
+        counted: 0,
         guessed: 1.0,
         #[cfg(feature = "explain")]
         source: Source::Guess,
@@ -104,7 +112,8 @@ impl Estimate {
         match self.known_distinct(column) {
             None => Source::Guess,
             Some(_) if self.key(column) >= Key::Unique => Source::Key,
-            Some(_) => Source::Span,
+            Some(_) if self.span(column).is_some() => Source::Span,
+            Some(_) => Source::Stats,
         }
     }
 
@@ -141,6 +150,20 @@ impl Estimate {
         Some(bounds.count())
     }
 
+    /// Records that `column` has `count` distinct values, as a source
+    /// counted them, if there's room.
+    pub fn add_distinct(&mut self, column: ColumnId, count: u64) {
+        let Some(slot) = self.distinct.get_mut(self.counted as usize) else { return };
+        *slot = (column, count);
+        self.counted += 1;
+    }
+
+    /// How many distinct values a source counted `column` to have.
+    pub(crate) fn counted(&self, column: ColumnId) -> Option<u64> {
+        let counted = at!(self.distinct, ..self.counted as usize);
+        counted.iter().find(|&&(c, _)| c == column).map(|&(_, count)| count)
+    }
+
     fn known_bounds(&self) -> &[(ColumnId, Bounds)] {
         at!(self.bounds, ..self.bounded_count as usize)
     }
@@ -163,12 +186,16 @@ impl Estimate {
     }
 
     /// How many distinct values `column` is known to take: all of them if
-    /// it's a key, else as many as its bounds hold.
+    /// it's a key, else as many as its bounds hold, or as a source counted,
+    /// whichever is fewer.
     fn known_distinct(&self, column: ColumnId) -> Option<u64> {
         if self.key(column) >= Key::Unique {
             return Some(self.rows.max);
         }
-        self.span(column)
+        match (self.span(column), self.counted(column)) {
+            (Some(span), Some(counted)) => Some(span.min(counted)),
+            (span, counted) => span.or(counted),
+        }
     }
 
     /// Applies a filter whose selectivity can't be estimated: it keeps `KEPT`.
@@ -296,6 +323,11 @@ mod tests {
         equal.add_bounds(3, Bounds { min: 0, max: 1 });
         equal.keep_values(3, 1);
         assert_eq!(equal.rows.estimated, 13_107);
+
+        // A counted column's values share its rows, and compound.
+        equal.add_distinct(4, 3);
+        equal.keep_values(4, 1);
+        assert_eq!(equal.rows.estimated, 4369);
 
         let mut limited = ids;
         limited.keep_at_most(10, 100);

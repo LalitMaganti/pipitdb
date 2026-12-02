@@ -616,7 +616,7 @@ impl<'c> Op<'c> for ScanOp<'c> {
     }
 
     /// The table's row count, which of the columns read are keys, and the
-    /// bounds of those it knows the bounds of. If the scan took pushed-down
+    /// bounds and distinct counts of those it knows them of. If the scan took pushed-down
     /// conditions, it may skip rows, so no key is known to be a sequence. It doesn't reduce its row count for those
     /// conditions: the filters they were copied from already do.
     fn estimate(&self, _: &Exprs, _: &[Estimate]) -> Option<Estimate> {
@@ -628,6 +628,9 @@ impl<'c> Op<'c> for ScanOp<'c> {
             let summary = self.scannable.summary(Some(scanned.column));
             if let Some(bounds) = summary.and_then(|summary| summary.bounds) {
                 out.add_bounds(scanned.binding, bounds);
+            }
+            if let Some(distinct) = summary.and_then(|summary| summary.distinct) {
+                out.add_distinct(scanned.binding, distinct);
             }
         }
         if self.conditions.as_ref().is_some_and(|conditions| !conditions.is_empty()) {

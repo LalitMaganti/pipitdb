@@ -538,27 +538,40 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
         }
     }
 
-    /// From the footers: the rows' count, and a column's least and greatest
-    /// values, if every row group's statistics hold them exactly.
+    /// From the footers: the rows' count, a column's least and greatest
+    /// values, if every row group's statistics hold them exactly, and its
+    /// distinct values, if `distinct` trusts the counts recorded.
     fn summary(&self, column: Option<u32>) -> Option<Summary> {
-        let (mut rows, mut bounds) = (0_i64, None::<Bounds>);
+        let (mut rows, mut bounds, mut bounded) = (0_i64, None::<Bounds>, true);
+        let (mut groups, mut least, mut most) = (0_u64, Some(u64::MAX), Some(0_u64));
         for file in self.files.iter() {
             for group in 0..file.footer.row_groups() {
                 // A damaged footer's counts can overflow: then they're unknown.
                 rows = rows.checked_add(i64::try_from(file.footer.group_rows(group)).ok()?)?;
                 let Some(c) = column else { continue };
                 let chunk = file.footer.chunk(group, c as usize);
-                if !chunk.exact || chunk.min.is_none() || chunk.max.is_none() {
-                    return None;
-                }
-                let next = bounds::of_chunk(*at!(file.footer.columns(), c as usize), chunk)?;
+                groups += 1;
+                least = least.zip(chunk.distinct).map(|(a, b)| a.min(b));
+                most = most.zip(chunk.distinct).map(|(a, b)| a.max(b));
+                let recorded = chunk.exact && chunk.min.is_some() && chunk.max.is_some();
+                let column = *at!(file.footer.columns(), c as usize);
+                let Some(next) = bounds::of_chunk(column, chunk).filter(|_| recorded) else {
+                    bounded = false;
+                    continue;
+                };
                 bounds = Some(bounds.map_or(next, |b| Bounds {
                     min: b.min.min(next.min),
                     max: b.max.max(next.max),
                 }));
             }
         }
-        Some(Summary { rows, bounds })
+        let bounds = bounds.filter(|_| bounded);
+        let distinct = distinct(groups, least, most, bounds.is_some());
+        if column.is_some() && bounds.is_none() && distinct.is_none() {
+            return None;
+        }
+        let distinct = distinct.map(|d| d.min(u64::try_from(rows).unwrap_or(0)));
+        Some(Summary { rows, bounds, distinct })
     }
 
     /// Skips the row groups whose footer statistics rule out a condition:
@@ -572,6 +585,25 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
         self.pruned(env, columns, conditions, |pruned| DynSource::new(env, pruned))
     }
 }
+
+/// A column's distinct values, from the `least` and `most` its `groups` row
+/// groups recorded. A clustered column's groups each hold a slice of its
+/// values, so their counts are trusted only if they agree within `AGREE`,
+/// as when each holds the same few values. With several groups, an integer
+/// column's bounds count its values better.
+fn distinct(groups: u64, least: Option<u64>, most: Option<u64>, bounded: bool) -> Option<u64> {
+    let (least, most) = (least?, most?);
+    match groups {
+        0 => None,
+        1 => Some(most),
+        _ if bounded || most > least.saturating_mul(AGREE) => None,
+        _ => Some(most),
+    }
+}
+
+/// How many times the least a row group's distinct count may be for the
+/// counts to agree: tuned.
+const AGREE: u64 = 2;
 
 #[cfg(test)]
 mod tests {
@@ -628,6 +660,16 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn trusts_row_groups_distinct_counts_only_if_they_agree() {
+        assert_eq!(distinct(1, Some(5), Some(5), true), Some(5));
+        assert_eq!(distinct(3, Some(3), Some(5), false), Some(5));
+        assert_eq!(distinct(3, Some(2), Some(5), false), None);
+        assert_eq!(distinct(3, Some(5), Some(5), true), None);
+        assert_eq!(distinct(3, None, Some(5), false), None);
+        assert_eq!(distinct(0, Some(u64::MAX), Some(0), false), None);
     }
 
     #[test]

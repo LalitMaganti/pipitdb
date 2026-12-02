@@ -163,14 +163,16 @@ impl Scannable for Table {
     /// for.
     fn summary(&self, column: Option<u32>) -> Option<Summary> {
         let rows: i64 = self.row_groups.iter().map(|group| i64::from(group.row_count)).sum();
-        let Some(column) = column else { return Some(Summary { rows, bounds: None }) };
+        let Some(column) = column else {
+            return Some(Summary { rows, bounds: None, distinct: None });
+        };
         if rows == 0 || self.column_key(column) != Key::Id {
             return None;
         }
         let Some(group) = self.row_groups.first() else { failed!() };
         let Form::Sequence(first) = at!(group.columns, column as usize).form() else { failed!() };
         let bounds = Bounds { min: first, max: first.checked_add(rows - 1)? };
-        Some(Summary { rows, bounds: Some(bounds) })
+        Some(Summary { rows, bounds: Some(bounds), distinct: None })
     }
 
     /// An id, if every row group stores the column as a sequence, each
