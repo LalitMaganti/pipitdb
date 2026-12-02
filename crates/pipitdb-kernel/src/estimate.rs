@@ -131,8 +131,8 @@ impl Estimate {
 
     /// Applies a filter keeping the rows where `column` has one value. On a
     /// unique column that leaves at most one row. Otherwise it leaves the
-    /// rows one value would have, assuming twice the log of the row count
-    /// distinct values.
+    /// rows one value would have, assuming as many distinct values as its
+    /// bounds hold, or else twice the log of the row count.
     pub fn keep_equal(&mut self, column: ColumnId) {
         self.keep_values(column, 1);
     }
@@ -178,7 +178,9 @@ impl Estimate {
             return;
         }
         let base = *self.selective_base.get_or_insert(self.rows.estimated);
-        let per_value = base / (2 * u64::from(base.ilog2())).max(1);
+        // No more values than its bounds hold, else twice the log of the rows.
+        let distinct = self.span(column).unwrap_or(2 * u64::from(base.ilog2()));
+        let per_value = base / distinct.max(1);
         let kept = per_value.saturating_mul(count).clamp(1, base);
         self.rows.estimated = self.rows.estimated.min(kept);
     }
@@ -207,6 +209,10 @@ mod tests {
         decade.keep_within(0, i64::MIN, 2009);
         assert_eq!(decade.rows.estimated, 3650);
         assert_eq!(decade.span(0), Some(10));
+        // A list of values keeps their share of the values its bounds hold.
+        let mut two = years;
+        two.keep_in(0, 2);
+        assert_eq!(two.rows.estimated, 730);
         // Without bounds, a range keeps half.
         years.keep_within(1, 0, 10);
         assert_eq!(years.rows.estimated, 36_500);

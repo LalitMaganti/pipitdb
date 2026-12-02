@@ -604,9 +604,9 @@ impl Memo {
 
     /// The rows of group `one` joined to group `rest`, of `rows` rows each,
     /// by the conjuncts that read both. Each equivalence set divides by its
-    /// domain once. If `one` is a single relation, sets joining it to one
-    /// relation of `rest` divide by no more than the fewer rows of the two
-    /// can have, as a composite key.
+    /// domain once. Sets joining `one` to a single relation of `rest` divide
+    /// by no more than the rows it can have, or `one` if fewer, as a
+    /// composite key.
     fn joined(&self, stamps: &mut [u32], one: u32, rest: u32, rows: [f64; 2]) -> f64 {
         let group = one | rest;
         let mut rows = rows[0] * rows[1];
@@ -626,11 +626,11 @@ impl Memo {
             }
         }
         let mut cap = f64::INFINITY;
-        if one.is_power_of_two() {
-            cap = *at!(self.max_rows, one.trailing_zeros() as usize);
-        }
         if other.is_power_of_two() {
-            cap = cap.min(*at!(self.max_rows, other.trailing_zeros() as usize));
+            cap = *at!(self.max_rows, other.trailing_zeros() as usize);
+            if one.is_power_of_two() {
+                cap = cap.min(*at!(self.max_rows, one.trailing_zeros() as usize));
+            }
         }
         if sets > 1 && cap <= largest * 8.0 {
             product = cap;
