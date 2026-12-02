@@ -51,64 +51,6 @@ impl AggregateInput<'_> {
     }
 }
 
-/// Loads a batch's column at the rows it keeps into the shape
-/// `AggregateInput` describes, pointing at the column's own values when it
-/// keeps every row and copying them otherwise.
-#[derive(Default)]
-pub(crate) struct AggregateInputLoader {
-    /// The values, if copied.
-    values: Option<Buffer>,
-    /// The rows' validity, from bit 0.
-    valid: Option<Buffer>,
-}
-
-impl AggregateInputLoader {
-    /// Loads the first `rows` rows `select` keeps of `column`, a flat
-    /// `Int64` or `Float64`, or the first `rows` of it if `select` is empty.
-    pub(crate) fn load<'a>(
-        &'a mut self,
-        context: &mut Context,
-        column: &'a ColumnView,
-        select: &[u16],
-        rows: usize,
-    ) -> Result<AggregateInput<'a>, Error> {
-        let AggregateInputLoader { values, valid } = self;
-        let values = gathered(context, select, column.values().words(), values)?;
-        *valid = valid_rows(context, column, select, rows)?;
-        Ok(AggregateInput { values, valid: valid.as_ref().map(Buffer::as_slice), rows })
-    }
-
-    /// As `load`, with no values: only which rows hold one, of a column of
-    /// any type and form, for `COUNT(x)`.
-    pub(crate) fn load_valid<'a>(
-        &'a mut self,
-        context: &mut Context,
-        column: &ColumnView,
-        select: &[u16],
-        rows: usize,
-    ) -> Result<AggregateInput<'a>, Error> {
-        self.valid = valid_rows(context, column, select, rows)?;
-        Ok(AggregateInput { values: &[], valid: self.valid.as_ref().map(Buffer::as_slice), rows })
-    }
-
-    /// As `load`, of a string column, flat, a dictionary or a constant: each
-    /// value as its word in the run's string pool, which is the same for the
-    /// same string in every batch, as a `DISTINCT` aggregate hashes it.
-    pub(crate) fn load_strings<'a>(
-        &'a mut self,
-        context: &mut Context,
-        interned: &mut Option<Interned>,
-        column: &ColumnView,
-        select: &[u16],
-        rows: usize,
-    ) -> Result<AggregateInput<'a>, Error> {
-        let words = self.values.insert(load_string_words(context, interned, column, select, rows)?);
-        self.valid = valid_rows(context, column, select, rows)?;
-        let values = at!(words.as_slice::<i64>(), ..rows);
-        Ok(AggregateInput { values, valid: self.valid.as_ref().map(Buffer::as_slice), rows })
-    }
-}
-
 /// Which of the first `rows` rows `select` keeps of `column`, of any form,
 /// hold a value, bit `i` for row `i`: `None` if every row does.
 fn valid_rows(
@@ -167,12 +109,6 @@ impl GroupStates<'_> {
             *at_mut!(seen.get_mut(group as usize), 0) |= u8::from(valid);
         }
     }
-}
-
-/// A byte, of 8 bits of which bit `i` is `bit(i)`, for each 8 of `count`.
-fn pack(count: usize, mut bits: impl Iterator<Item = bool>) -> impl Iterator<Item = u8> {
-    (0..count.div_ceil(8))
-        .map(move |_| (0..8).fold(0, |byte, i| byte | u8::from(bits.next().unwrap_or(false)) << i))
 }
 
 /// Keeps `GroupStates::seen` for one aggregate. A group exists only because
@@ -284,15 +220,11 @@ trait WordAggregate {
         states: GroupStates,
         overflow: &mut bool,
     );
-    /// Writes the result of each of `groups` to `values`, and to `valid`, a
-    /// bit each, whether it holds one.
-    fn finalize(
-        &self,
-        states: GroupStates,
-        groups: &[u32],
-        values: &mut Unwritten<i64>,
-        valid: &mut Unwritten<u8>,
-    );
+    /// Writes the result of each state of `states`, its words in turn, over
+    /// the first states, the `i`th's to word `i`, and clears its bit of
+    /// `valid`, which holds whether its group has seen a value, if it holds
+    /// none.
+    fn finalize(&self, states: &mut [i64], valid: &mut [u8]);
 }
 
 /// What a `DISTINCT` aggregate has read.
@@ -406,22 +338,26 @@ impl AggregateFunction for Words {
         states: GroupStates,
     ) -> Result<(), Error> {
         let AggregateRows { column, select, rows: count, groups } = rows;
-        let mut loader = AggregateInputLoader::default();
         let mut distinct = distinct;
-        let input = match (self.reads, column, distinct.as_deref_mut()) {
-            (_, Some(column), Some(Distinct { interned, .. }))
-                if column.data_type() == DataType::String =>
-            {
-                loader.load_strings(context, interned, column, select, count)?
+        // The values read, pointing at the column's own if it keeps every
+        // row and copied otherwise. A `DISTINCT` aggregate of strings reads
+        // each as its word in the run's string pool, which is the same for
+        // the same string in every batch.
+        let (mut copy, mut valid) = (None, None);
+        let mut values: &[i64] = &[];
+        if let Some(column) = column {
+            valid = valid_rows(context, column, select, count)?;
+            match distinct.as_deref_mut() {
+                Some(Distinct { interned, .. }) if column.data_type() == DataType::String => {
+                    let words = load_string_words(context, interned, column, select, count)?;
+                    values = at!(copy.insert(words).as_slice::<i64>(), ..count);
+                }
+                None if self.reads == Reads::Nulls => {}
+                _ => values = gathered(context, select, column.values().words(), &mut copy)?,
             }
-            (Reads::Nulls, Some(column), None) => {
-                loader.load_valid(context, column, select, count)?
-            }
-            (Reads::Nulls | Reads::Values, Some(column), _) => {
-                loader.load(context, column, select, count)?
-            }
-            _ => AggregateInput { values: &[], valid: None, rows: count },
-        };
+        }
+        let valid = valid.as_ref().map(Buffer::as_slice);
+        let input = AggregateInput { values, valid, rows: count };
         let mut overflow = false;
         if let Some(Distinct { set, float, .. }) = distinct {
             // Only the rows with values their group hasn't had, as if the
@@ -451,7 +387,18 @@ impl AggregateFunction for Words {
         let rows = groups.len();
         let mut values = context.values::<i64>(rows)?;
         let mut valid = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
-        self.function.finalize(states, groups, &mut values, &mut valid);
+        write_seen(&mut valid, groups, &states);
+        // A state of a word is its result's place, so it needs no copy.
+        let width = self.function.state_words();
+        if width == 1 {
+            gather(&states.states, groups, 1, &mut values);
+            self.function.finalize(values.written_mut(), valid.written_mut());
+        } else {
+            let mut words = context.values::<i64>(rows * width)?;
+            gather(&states.states, groups, width, &mut words);
+            self.function.finalize(words.written_mut(), valid.written_mut());
+            values.extend_from_slice(at!(words.written(), ..rows));
+        }
         let bits = valid.written();
         let (whole, last) = (rows / 8, rows % 8);
         let all = at!(bits, ..whole).iter().all(|&byte| byte == u8::MAX)
@@ -602,20 +549,55 @@ pub fn max(input: Option<DataType>) -> Option<DynAggregate> {
 
 /// Writes to `valid` a bit for each of `groups`, set if it's seen a value.
 fn write_seen(valid: &mut Unwritten<u8>, groups: &[u32], states: &GroupStates) {
-    let Some(seen) = &states.seen else {
-        valid.fill(u8::MAX);
+    valid.fill(u8::MAX);
+    let Some(seen) = &states.seen else { return };
+    let valid = BitSlice::of_mut(valid.written_mut());
+    for (i, byte) in seen.each(groups, 1).enumerate() {
+        if *at!(byte, 0) == 0 {
+            valid.clear(i);
+        }
+    }
+}
+
+/// Writes the first `width` words of the state of each of `groups` to
+/// `words`, in turn.
+#[inline(never)]
+fn gather(states: &Records<i64>, groups: &[u32], width: usize, words: &mut Unwritten<i64>) {
+    // Most states are a word, which is copied without a loop of its own.
+    if width == 1 {
+        words.extend(states.each(groups, 1).map(|state| *at!(state, 0)));
         return;
-    };
-    let seen = seen.each(groups, 1).map(|byte| *at!(byte, 0) != 0);
-    valid.extend(pack(groups.len(), seen));
+    }
+    for state in states.each(groups, width) {
+        words.extend(state.iter().copied());
+    }
+}
+
+/// Clears the bit of `valid` of each state of `states`, `width` words each,
+/// whose last word, a count of values, is 0.
+fn clear_empty(valid: &mut [u8], states: &[i64], width: usize) {
+    let valid = BitSlice::of_mut(valid);
+    for (i, state) in states.chunks_exact(width).enumerate() {
+        if *at!(state, width - 1) == 0 {
+            valid.clear(i);
+        }
+    }
+}
+
+/// Replaces state `i` of `states`, `N` words each, by `result` of it, at
+/// word `i`, in turn, so each is read before it's written over.
+fn in_place<const N: usize>(states: &mut [i64], result: impl Fn([i64; N]) -> i64) {
+    for i in 0..states.len() / N {
+        let state = *at!(states.as_chunks::<N>().0, i);
+        *at_mut!(states, i) = result(state);
+    }
 }
 
 /// Calls `add` with the first `words` words of the state of each row's
 /// group, its value, and whether it holds one, and marks the group seen if it
 /// does and `SEEN`, as the function tracks it: the loop each function's
 /// `update` shares. Its bounds are checked once, so the loop reads without
-/// checks, and there's a loop for each case, as one deciding them each row
-/// is slower.
+/// checks.
 #[inline]
 fn scatter<const SEEN: bool>(
     input: &AggregateInput,
@@ -628,17 +610,9 @@ fn scatter<const SEEN: bool>(
     let groups = at!(groups, ..rows);
     let states = GroupStates { seen: if SEEN { states.seen } else { None }, ..states };
     let valid = input.valid.map(|valid| BitSlice::of(valid).prefix(rows));
-    let values = at!(input.values, ..rows);
-    match valid {
-        None => {
-            let rows = values.iter().map(|&value| (value, true));
-            update_each(states, groups, words, (rows, None), add);
-        }
-        Some(valid) => {
-            let rows = values.iter().enumerate().map(|(row, &value)| (value, valid.get(row)));
-            update_each(states, groups, words, (rows, Some(valid)), add);
-        }
-    }
+    let values = at!(input.values, ..rows).iter().enumerate();
+    let rows = values.map(move |(row, &value)| (value, valid.is_none_or(|valid| valid.get(row))));
+    update_each(states, groups, words, (rows, valid), add);
 }
 
 /// As `scatter`, given each row's value and whether it holds one. Seen
@@ -663,7 +637,7 @@ fn update_each(
 /// once a null has arrived.
 #[inline(never)]
 fn mark_seen(mut seen: Records<u8>, groups: &[u32], valid: Option<Prefix<u64>>) {
-    let rows = (0..groups.len()).map(|row| valid.is_none_or(|valid| valid.get(row)));
+    let rows = (0..groups.len()).map(move |row| valid.is_none_or(|valid| valid.get(row)));
     seen.each_mut(groups, 1, rows, |seen, valid| *at_mut!(seen, 0) |= u8::from(valid));
 }
 
@@ -727,16 +701,7 @@ impl WordAggregate for CountStar {
         *states.word_mut(group) += i64::try_from(input.rows).unwrap_or(0);
     }
 
-    fn finalize(
-        &self,
-        states: GroupStates,
-        groups: &[u32],
-        values: &mut Unwritten<i64>,
-        valid: &mut Unwritten<u8>,
-    ) {
-        values.extend(states.states.each(groups, 1).map(|state| *at!(state, 0)));
-        valid.fill(u8::MAX);
-    }
+    fn finalize(&self, _: &mut [i64], _: &mut [u8]) {}
 }
 
 /// `COUNT(column)`: how many of a group's rows hold a value. Reads as
@@ -755,7 +720,7 @@ impl WordAggregate for Count {
     fn update(&self, input: &AggregateInput, groups: &[u32], states: GroupStates, _: &mut bool) {
         let groups = at!(groups, ..input.rows);
         let valid = input.valid.map(|valid| BitSlice::of(valid).prefix(input.rows));
-        let rows = (0..input.rows).map(|row| valid.is_none_or(|valid| valid.get(row)));
+        let rows = (0..input.rows).map(move |row| valid.is_none_or(|valid| valid.get(row)));
         let mut states = states.states;
         states.each_mut(groups, 1, rows, |count, valid| *at_mut!(count, 0) += i64::from(valid));
     }
@@ -770,15 +735,7 @@ impl WordAggregate for Count {
         *states.word_mut(group) += i64::try_from(input.count_valid()).unwrap_or(0);
     }
 
-    fn finalize(
-        &self,
-        states: GroupStates,
-        groups: &[u32],
-        values: &mut Unwritten<i64>,
-        valid: &mut Unwritten<u8>,
-    ) {
-        CountStar.finalize(states, groups, values, valid);
-    }
+    fn finalize(&self, _: &mut [i64], _: &mut [u8]) {}
 }
 
 /// `SUM`: the total of a group's values, null if it holds none.
@@ -823,16 +780,7 @@ impl WordAggregate for Sum {
         states.mark(group, input.count_valid() != 0);
     }
 
-    fn finalize(
-        &self,
-        states: GroupStates,
-        groups: &[u32],
-        values: &mut Unwritten<i64>,
-        valid: &mut Unwritten<u8>,
-    ) {
-        values.extend(states.states.each(groups, 1).map(|state| *at!(state, 0)));
-        write_seen(valid, groups, &states);
-    }
+    fn finalize(&self, _: &mut [i64], _: &mut [u8]) {}
 }
 
 /// `MIN` or `MAX`: a group's extreme value, null if it holds none. The state
@@ -890,15 +838,10 @@ impl WordAggregate for Extreme {
         states.mark(group, input.count_valid() != 0);
     }
 
-    fn finalize(
-        &self,
-        states: GroupStates,
-        groups: &[u32],
-        values: &mut Unwritten<i64>,
-        valid: &mut Unwritten<u8>,
-    ) {
-        values.extend(states.states.each(groups, 1).map(|state| self.decode(*at!(state, 0))));
-        write_seen(valid, groups, &states);
+    fn finalize(&self, states: &mut [i64], _: &mut [u8]) {
+        for state in states {
+            *state = self.decode(*state);
+        }
     }
 }
 
@@ -970,13 +913,14 @@ impl AggregateFunction for StringExtreme {
         let values = column.values();
         let strings = values.strings();
         let form = column.form();
+        let indices = match form {
+            Form::Flat => None,
+            Form::Dictionary(indices) => Some(indices),
+            Form::Constant | Form::Sequence(_) => failed!(),
+        };
         // The string at batch row `row`, or `None` if it's null.
         let string = |row: usize| {
-            let value = match form {
-                Form::Flat => row,
-                Form::Dictionary(indices) => *at!(indices, row) as usize,
-                Form::Constant | Form::Sequence(_) => failed!(),
-            };
+            let value = indices.map_or(row, |indices| *at!(indices, row) as usize);
             #[expect(clippy::cast_possible_truncation, reason = "a batch's value")]
             (!values.is_null(value as u32)).then(|| strings.get(value))
         };
@@ -1041,7 +985,7 @@ impl AggregateFunction for StringExtreme {
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
         let mut ids = context.values::<i64>(groups.len())?;
-        ids.extend(states.states.each(groups, 1).map(|state| *at!(state, 0)));
+        gather(&states.states, groups, 1, &mut ids);
         write_strings(context, ids.written())
     }
 }
@@ -1089,25 +1033,16 @@ impl WordAggregate for Avg {
         *at_mut!(state, AVG_COUNT) += i64::try_from(input.count_valid()).unwrap_or(0);
     }
 
-    fn finalize(
-        &self,
-        states: GroupStates,
-        groups: &[u32],
-        values: &mut Unwritten<i64>,
-        valid: &mut Unwritten<u8>,
-    ) {
-        let states = states.states;
-        values.extend(states.each(groups, AVG_COUNT + 1).map(|state| {
-            let (low, high) = (*at!(state, 0), *at!(state, 1));
+    fn finalize(&self, states: &mut [i64], valid: &mut [u8]) {
+        clear_empty(valid, states, AVG_COUNT + 1);
+        in_place(states, |state @ [low, high, count]: [i64; AVG_COUNT + 1]| {
             // i128 to f64 is a slow library call, and few sums need it.
             #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
-            let sum = if high == low >> 63 { low as f64 } else { int128(state) as f64 };
+            let sum = if high == low >> 63 { low as f64 } else { int128(&state) as f64 };
             #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
-            let mean = sum / *at!(state, AVG_COUNT) as f64;
+            let mean = sum / count as f64;
             mean.to_bits().cast_signed()
-        }));
-        let held = states.each(groups, AVG_COUNT + 1).map(|state| *at!(state, AVG_COUNT) != 0);
-        valid.extend(pack(groups.len(), held));
+        });
     }
 }
 
@@ -1154,21 +1089,13 @@ impl WordAggregate for DoubleSum {
         *at_mut!(state, 1) += i64::try_from(input.count_valid()).unwrap_or(0);
     }
 
-    fn finalize(
-        &self,
-        states: GroupStates,
-        groups: &[u32],
-        values: &mut Unwritten<i64>,
-        valid: &mut Unwritten<u8>,
-    ) {
-        let states = states.states;
-        values.extend(states.each(groups, 2).map(|state| {
+    fn finalize(&self, states: &mut [i64], valid: &mut [u8]) {
+        clear_empty(valid, states, 2);
+        in_place(states, |[sum, count]: [i64; 2]| {
             #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
-            let count = if self.mean { *at!(state, 1) as f64 } else { 1.0 };
-            (double(*at!(state, 0), true) / count).to_bits().cast_signed()
-        }));
-        let held = states.each(groups, 2).map(|state| *at!(state, 1) != 0);
-        valid.extend(pack(groups.len(), held));
+            let count = if self.mean { count as f64 } else { 1.0 };
+            (double(sum, true) / count).to_bits().cast_signed()
+        });
     }
 }
 
