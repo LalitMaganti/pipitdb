@@ -4,24 +4,18 @@ use pipit_kernel::containers::BitSlice;
 
 /// Moves the first `valid` of `values` to the rows `validity` says aren't
 /// null, in order, and sets the rest to `null`. From the end, so none is
-/// written over before it's moved.
-pub(crate) fn spread<T: Copy>(values: &mut [T], mut valid: usize, validity: &[u8], null: T) {
-    let mut row = values.len();
+/// written over before it's moved. Each value is `w` bytes.
+pub(crate) fn spread(values: &mut [u8], w: usize, mut valid: usize, validity: &[u8], null: u64) {
+    let (null, mut row) = (null.to_le_bytes(), values.len() / w);
     // Once the rows left are all valid, their values are already there.
     while row > valid {
-        if row.is_multiple_of(8) && *at!(validity, row / 8 - 1) == 0xFF {
-            values.copy_within(valid - 8..valid, row - 8);
-            valid -= 8;
-            row -= 8;
-            continue;
-        }
-        row -= 1;
-        let value = if BitSlice::of(validity).get(row) {
-            valid -= 1;
-            *at!(values, valid)
+        let n = if row.is_multiple_of(8) && *at!(validity, row / 8 - 1) == 0xFF { 8 } else { 1 };
+        if n == 8 || BitSlice::of(validity).get(row - 1) {
+            values.copy_within((valid - n) * w..valid * w, (row - n) * w);
+            (valid, row) = (valid - n, row - n);
         } else {
-            null
-        };
-        *at_mut!(values, row) = value;
+            row -= 1;
+            at_mut!(values, row * w..(row + 1) * w).copy_from_slice(at!(null, ..w));
+        }
     }
 }

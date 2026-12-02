@@ -13,11 +13,10 @@ use pipit_kernel::row_batch::BATCH_ROWS_MAX;
 
 use crate::footer::{Chunk, Column};
 use crate::hybrid::{Hybrid, Run};
-use core::ops::Range;
-
 use crate::thrift::Cursor;
 use crate::{Codec, Error};
 use crate::{bits, bounds, page, plain};
+use core::ops::Range;
 
 /// Page headers are read in windows of this size, larger if need be.
 const HEADER_BYTES: usize = 256;
@@ -393,7 +392,7 @@ impl<'s> ChunkReader<'s> {
                     position.value = plain::string_words(page, at, out, valid)?;
                     if let Some(bits) = bits {
                         let Ok(end) = u32::try_from(len) else { return Err(Error::Unsupported) };
-                        bits::spread(out, valid, bits, u64::from(end));
+                        bits::spread(words.as_mut_slice::<u8>(), 8, valid, bits, u64::from(end));
                     }
                     // SAFETY: `string_words` checked each word, and a null's
                     // is the empty string after the page.
@@ -407,7 +406,7 @@ impl<'s> ChunkReader<'s> {
                     let (column, at) = (self.column, position.value);
                     position.value = plain::words(column, page, at, at_mut!(words, ..valid))?;
                     if let Some(bits) = bits {
-                        bits::spread(words, valid, bits, 0);
+                        bits::spread(out.as_mut_slice::<u8>(), 8, valid, bits, 0);
                     }
                     bounds::bounded(
                         ColumnView::new(context, data_type, out, validity)?,
@@ -751,7 +750,7 @@ impl Position {
                 run = self.index.next_run(bytes, at_mut!(decoded, ..valid - at));
             }
             if let Some(bits) = &validity {
-                bits::spread(values, valid, bits.as_slice(), 0);
+                bits::spread(out.as_mut_slice::<u8>(), 8, valid, bits.as_slice(), 0);
             }
             let column = ColumnView::new(context, data_type, out, validity)?;
             return Ok(bounds::bounded(column, dictionary.bounds));
@@ -778,7 +777,7 @@ impl Position {
         Ok(match &validity {
             None => ColumnView::dictionary(context, &dictionary.values, indices)?,
             Some(bits) => {
-                bits::spread(out, valid, bits.as_slice(), null);
+                bits::spread(indices.as_mut_slice::<u8>(), 4, valid, bits.as_slice(), null.into());
                 ColumnView::dictionary(context, &dictionary.nullable, indices)?
             }
         })
@@ -836,9 +835,7 @@ impl Position {
                         let at = from + head + 8 * k;
                         let low = u16::from(*at!(levels, at / 8));
                         let high = u16::from(levels.get(at / 8 + 1).copied().unwrap_or(0));
-                        #[expect(clippy::cast_possible_truncation, reason = "a byte's bits")]
-                        let value = ((high << 8 | low) >> (at % 8)) as u8;
-                        *byte = value;
+                        [*byte, _] = ((high << 8 | low) >> (at % 8)).to_le_bytes();
                     }
                     copy(bits, head + 8 * whole..n);
                 }
