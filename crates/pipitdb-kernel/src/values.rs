@@ -33,9 +33,9 @@ impl Source for Values {
         }
         batch.reset(1);
         for &value in self.values.iter() {
-            let mut values = context.values_buffer(8)?;
-            *at_mut!(values.as_mut_slice::<i64>(), 0) = value;
-            let column = ColumnView::new(context, DataType::Int64, values, None)?;
+            let mut values = context.values::<i64>(1)?;
+            values.push(value);
+            let column = ColumnView::new(context, DataType::Int64, values.finish(), None)?;
             batch.push_column(context.env(), column)?;
         }
         Ok(true)
