@@ -294,10 +294,10 @@ pub fn compare_string(
     let equal = comparison == Comparison::Equal;
     let len = string.len();
     keep_valid(column, false, selection);
-    retain_strings(selection, strings, |cell| {
-        let same = cell.len() == len && (len == 0 || cell == string);
-        same == equal
-    });
+    if len == 0 {
+        return retain_strings(selection, strings, |cell| cell.is_empty() == equal);
+    }
+    retain_strings(selection, strings, |cell| (cell.len() == len && cell == string) == equal);
 }
 
 /// Narrows `selection` to the rows of `column`, a string column that isn't a
