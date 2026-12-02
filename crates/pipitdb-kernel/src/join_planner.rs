@@ -49,6 +49,9 @@ struct Conjunct {
     /// For an equality of two relations' columns, the set of columns it
     /// makes equal; else `NONE`.
     set: u32,
+    /// For such an equality, each column's relation and the integers within
+    /// its bounds, or 0 if unknown: a join on it alone bounds its probe scan.
+    spans: [(u32, f64); 2],
 }
 
 /// Plans each region of inner joins in `plan`, with the filters above them,
@@ -518,13 +521,16 @@ impl Memo {
             if relations >> 31 != 0 {
                 return Ok(None);
             }
-            let mut set = NONE;
+            let (mut set, mut spans) = (NONE, [(NONE, 0.0); 2]);
             if let Some(columns) = equality(nodes).filter(|_| relations.count_ones() == 2) {
                 set = merge(&mut set_of, &mut domains, &mut conjuncts, columns)?;
-                for column in columns {
+                for (column, span) in columns.into_iter().zip(spans.iter_mut()) {
                     let relation = *at!(relation_of, column as usize);
                     let estimate = at!(estimates, *at!(leaves, relation as usize) as usize);
                     let rows = estimate.rows;
+                    #[expect(clippy::cast_precision_loss, reason = "an estimate")]
+                    let known = estimate.span(column).map_or(0.0, |span| span as f64);
+                    *span = (relation, known);
                     // As many values as within its bounds, or its rows.
                     let bound = match estimate.span(column) {
                         Some(span) => span.min(rows.max),
@@ -537,7 +543,7 @@ impl Memo {
                     *domain = domain.min(bound);
                 }
             }
-            conjuncts.push(Conjunct { expr, relations, set })?;
+            conjuncts.push(Conjunct { expr, relations, set, spans })?;
         }
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
         let max_rows = SmallVec::fixed_from(
@@ -586,6 +592,21 @@ impl Memo {
             product = cap;
         }
         (rows / product).max(1.0)
+    }
+
+    /// The share of `probe`'s rows its join in `group` reads, given the
+    /// build side's `built` rows: if one equality joins them, its bound skips
+    /// probe rows outside the build keys' range, taken as dense.
+    fn bounded(&self, group: u32, probe: u32, built: f64) -> f64 {
+        let mut found = self.conjuncts.iter().filter(|c| {
+            c.relations & !group == 0 && c.relations & probe != 0 && c.relations & !probe != 0
+        });
+        let (Some(c), None) = (found.next(), found.next()) else { return 1.0 };
+        let Some(&(_, span)) = c.spans.iter().find(|&&(r, s)| s > 0.0 && probe >> r & 1 != 0)
+        else {
+            return 1.0;
+        };
+        (built / span).clamp(1.0 / span, 1.0)
     }
 
     /// Explores every way of joining each group, cross joins included, as
@@ -644,7 +665,10 @@ impl Memo {
                 if left & low != 0 {
                     let right = group & !left;
                     let sides = at!(cost, left as usize) + at!(cost, right as usize);
-                    let total = sides + rows(group) + BUILD_COST * rows(left).min(rows(right));
+                    let probe = if rows(left) < rows(right) { right } else { left };
+                    let [small, large] = sort(rows(left), rows(right));
+                    let probed = large * self.bounded(group, probe, small);
+                    let total = sides + rows(group) + BUILD_COST * small + probed;
                     let [l, r] = [left, right].map(|side| *at!(joined, side as usize));
                     let joins = l & right != 0 && l & r & CONNECTED != 0;
                     let best = at_mut!(cheapest, usize::from(!joins));
@@ -731,6 +755,11 @@ impl Memo {
         }
         Ok(joins)
     }
+}
+
+/// `a` and `b`, smaller first.
+fn sort(a: f64, b: f64) -> [f64; 2] {
+    if a <= b { [a, b] } else { [b, a] }
 }
 
 /// Merges the equivalence sets of `columns`, by `set_of`, and those of
