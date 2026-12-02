@@ -144,12 +144,14 @@ pub trait Scannable {
 }
 
 /// What's known of a scannable's rows without reading them: how many there
-/// are, and the least and greatest of a column's values, `None` if it has
-/// none that aren't null.
+/// are, the least and greatest of a column's values, `None` if it has none
+/// that aren't null or they're unknown, and about how many distinct values
+/// it has.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Summary {
     pub rows: i64,
     pub bounds: Option<Bounds>,
+    pub distinct: Option<u64>,
 }
 
 /// What kind of key a column is known to be, from least to most known, as

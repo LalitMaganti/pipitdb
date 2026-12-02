@@ -538,27 +538,37 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
         }
     }
 
-    /// From the footers: the rows' count, and a column's least and greatest
-    /// values, if every row group's statistics hold them exactly.
+    /// From the footers: the rows' count, a column's least and greatest
+    /// values if every row group's statistics hold them exactly, and the
+    /// most distinct values any row group's record, if all record them.
     fn summary(&self, column: Option<u32>) -> Option<Summary> {
-        let (mut rows, mut bounds) = (0_i64, None::<Bounds>);
+        let (mut rows, mut bounds, mut exact) = (0_i64, None::<Bounds>, true);
+        let mut distinct = Some(0);
         for file in self.files.iter() {
             for group in 0..file.footer.row_groups() {
                 // A damaged footer's counts can overflow: then they're unknown.
                 rows = rows.checked_add(i64::try_from(file.footer.group_rows(group)).ok()?)?;
                 let Some(c) = column else { continue };
                 let chunk = file.footer.chunk(group, c as usize);
-                if !chunk.exact || chunk.min.is_none() || chunk.max.is_none() {
-                    return None;
-                }
-                let next = bounds::of_chunk(*at!(file.footer.columns(), c as usize), chunk)?;
+                distinct = distinct.zip(chunk.distinct).map(|(a, b)| a.max(b));
+                exact &= chunk.exact && chunk.min.is_some() && chunk.max.is_some();
+                let column = *at!(file.footer.columns(), c as usize);
+                let Some(next) = bounds::of_chunk(column, chunk).filter(|_| exact) else {
+                    exact = false;
+                    continue;
+                };
                 bounds = Some(bounds.map_or(next, |b| Bounds {
                     min: b.min.min(next.min),
                     max: b.max.max(next.max),
                 }));
             }
         }
-        Some(Summary { rows, bounds })
+        let (bounds, distinct) = (bounds.filter(|_| exact), distinct.filter(|_| column.is_some()));
+        (column.is_none() || bounds.is_some() || distinct.is_some()).then_some(Summary {
+            rows,
+            bounds,
+            distinct,
+        })
     }
 
     /// Skips the row groups whose footer statistics rule out a condition:
@@ -948,7 +958,7 @@ mod tests {
         // `id` is 0 to 4999 in each file.
         assert_eq!(summary(Some(0)), Some((10000, Some((0, 4999)))));
         // `name` is a string, with no bounds.
-        assert_eq!(summary(Some(2)), None);
+        assert_eq!(summary(Some(2)).map(|s| s.1), None);
     }
 
     #[test]

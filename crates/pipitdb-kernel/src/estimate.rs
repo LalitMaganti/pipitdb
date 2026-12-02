@@ -45,6 +45,10 @@ pub struct Estimate {
     /// bounds: the first `bounded_count` entries. Any more are dropped.
     bounds: [(ColumnId, Bounds); BOUNDS_MAX],
     bounded_count: u8,
+    /// The columns whose distinct values are counted, and those counts:
+    /// the first `distinct_count` entries. Any more are dropped.
+    distincts: [(ColumnId, u64); BOUNDS_MAX],
+    distinct_count: u8,
 }
 
 /// The most keys an `Estimate` knows of.
@@ -62,6 +66,8 @@ impl Estimate {
         key_count: 0,
         bounds: [(0, Bounds { min: 0, max: 0 }); BOUNDS_MAX],
         bounded_count: 0,
+        distincts: [(0, 0); BOUNDS_MAX],
+        distinct_count: 0,
     };
 
     /// `rows` rows, with nothing known about their columns.
@@ -100,6 +106,23 @@ impl Estimate {
     pub fn span(&self, column: ColumnId) -> Option<u64> {
         let &(_, bounds) = self.known_bounds().iter().find(|&&(c, _)| c == column)?;
         Some(bounds.count())
+    }
+
+    /// Records that `column` has about `count` distinct values, if there's
+    /// room.
+    pub fn add_distinct(&mut self, column: ColumnId, count: u64) {
+        let Some(slot) = self.distincts.get_mut(self.distinct_count as usize) else { return };
+        *slot = (column, count);
+        self.distinct_count += 1;
+    }
+
+    /// How many distinct values `column` has: as many as its bounds hold,
+    /// else as counted. Bounds first: counts are of a row group's values,
+    /// too few where a column is clustered.
+    pub fn distinct(&self, column: ColumnId) -> Option<u64> {
+        let distincts = at!(self.distincts, ..self.distinct_count as usize);
+        let counted = || distincts.iter().find(|&&(c, _)| c == column).map(|&(_, n)| n);
+        self.span(column).or_else(counted)
     }
 
     fn known_bounds(&self) -> &[(ColumnId, Bounds)] {
@@ -178,8 +201,8 @@ impl Estimate {
             return;
         }
         let base = *self.selective_base.get_or_insert(self.rows.estimated);
-        // No more values than its bounds hold, else twice the log of the rows.
-        let distinct = self.span(column).unwrap_or(2 * u64::from(base.ilog2()));
+        // As many values as known, else twice the log of the rows.
+        let distinct = self.distinct(column).unwrap_or(2 * u64::from(base.ilog2()));
         let per_value = base / distinct.max(1);
         let kept = per_value.saturating_mul(count).clamp(1, base);
         self.rows.estimated = self.rows.estimated.min(kept);

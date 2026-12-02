@@ -1367,7 +1367,7 @@ mod tests {
 
         fn summary(&self, column: Option<u32>) -> Option<Summary> {
             let bounds = column.map(|_| Bounds { min: -3, max: 9 });
-            self.knows.then_some(Summary { rows: 7, bounds })
+            self.knows.then_some(Summary { rows: 7, bounds, distinct: None })
         }
     }
 

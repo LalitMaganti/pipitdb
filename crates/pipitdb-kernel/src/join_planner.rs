@@ -537,8 +537,8 @@ impl Memo {
                     let relation = *at!(relation_of, column as usize);
                     let estimate = at!(estimates, *at!(leaves, relation as usize) as usize);
                     let rows = estimate.rows;
-                    // As many values as within its bounds, or its rows.
-                    let bound = match estimate.span(column) {
+                    // As many values as it has distinct, or its rows.
+                    let bound = match estimate.distinct(column) {
                         Some(span) => span.min(rows.max),
                         None if estimate.key(column) >= Key::Unique => rows.max,
                         None => rows.estimated,
