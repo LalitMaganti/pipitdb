@@ -2,10 +2,10 @@
 //! order, as Perfetto's `core/exec/row_store` holds them.
 
 use crate::allocator::AllocError;
-use crate::buffer::{Buffer, Unwritten};
+use crate::buffer::Buffer;
 use crate::column::{
-    ColumnView, DataType, Form, GatherSource, PackedStrings, StringRef, copied_strings,
-    shared_strings,
+    ColumnView, DataType, Form, GatherSource, Packed, StringRef, copied_strings, shared_strings,
+    zeroed,
 };
 use crate::containers::{Array, BitSlice, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
@@ -171,9 +171,7 @@ impl RowStore {
         // Never read, but of the column's type, which `scatter` decodes it as;
         // one with bytes is never decoded.
         let data_type = if data_type.has_bytes() { DataType::Int64 } else { data_type };
-        let mut nothing = context.values::<i64>(BATCH_ROWS_MAX as usize)?;
-        nothing.fill_zeroed();
-        self.placeholders.push(ColumnView::new(context, data_type, nothing.finish(), None)?)?;
+        self.placeholders.push(nothing(context, data_type)?)?;
         self.dropped |= 1 << column;
         // In order of the columns, as `dropped` finds them, not as dropped.
         let Some(k) = self.dropped(column as usize) else { failed!() };
@@ -389,9 +387,7 @@ impl RowStore {
         // about as many held batches are let go of, whose buffers it reuses.
         let mut next: [usize; 256] = core::array::from_fn(|r| r << REGION_BITS);
         // What's held in place of a column copied, which is never read.
-        let mut nothing = context.values::<i64>(BATCH_ROWS_MAX as usize)?;
-        nothing.fill_zeroed();
-        let empty = ColumnView::new(context, DataType::Int64, nothing.finish(), None)?;
+        let empty = nothing(context, DataType::Int64)?;
         let mut slots = [0_usize; BATCH_ROWS_MAX as usize];
         for b in 0..rows.div_ceil(BATCH_ROWS_MAX as usize) {
             let first = b * BATCH_ROWS_MAX as usize;
@@ -566,9 +562,7 @@ impl Copies {
             let buffer = at_mut!(self.buffers, k * self.batches + batch);
             if buffer.is_none() {
                 // Zeroed, as rows arrive in any order.
-                let mut values = context.values::<i64>(len)?;
-                values.fill_zeroed();
-                *buffer = Some(values.finish());
+                *buffer = Some(zeroed(context, len)?);
             }
         }
         Ok(())
@@ -663,49 +657,38 @@ fn shares(batch: &RowBatch) -> bool {
 struct Packing {
     /// What type the column is.
     data_type: DataType,
-    /// Each row's word, until taken, unless it's a string column.
-    values: Option<Unwritten<i64>>,
+    /// The rows packed, until taken.
+    packed: Option<Packed>,
     /// A bit for each row, set if it isn't null.
     validity: Buffer,
     /// Whether any row is null.
     nulls: bool,
-    /// The strings, until taken, for a string column.
-    strings: Option<PackedStrings>,
     /// How many rows are packed.
     rows: u32,
 }
 
 impl Packing {
     fn new(context: &mut Context, data_type: DataType) -> Result<Packing, AllocError> {
-        let (mut values, mut strings) = (None, None);
-        if data_type.has_bytes() {
-            strings = Some(PackedStrings::new(context)?);
-        } else {
-            values = Some(context.values::<i64>(BATCH_ROWS_MAX as usize)?);
-        }
+        let packed = Some(Packed::new(context, data_type.has_bytes())?);
         let mut validity =
             context.small::<u8>(BitSlice::<u8>::words_for(BATCH_ROWS_MAX as usize))?;
         validity.fill(0);
         let validity = validity.finish();
-        Ok(Packing { data_type, values, validity, nulls: false, strings, rows: 0 })
+        Ok(Packing { data_type, packed, validity, nulls: false, rows: 0 })
     }
 
     /// Packs `column`'s rows `rows`, after those packed.
     fn append(&mut self, column: &ColumnView, kept: Kept, rows: Range<u32>) -> Result<(), Error> {
         let values = column.values();
+        let words = if self.data_type.has_bytes() { &[][..] } else { values.words() };
+        let Some(packed) = &mut self.packed else { failed!() };
         for i in rows {
             let row = kept.row(i);
             let at = self.rows as usize;
             let valid = !values.is_null(row);
             BitSlice::of_mut(self.validity.as_mut_slice::<u8>()).set_if(at, valid);
             self.nulls |= !valid;
-            match (&mut self.values, &mut self.strings) {
-                (Some(out), _) => out.push(*at!(values.words(), row as usize)),
-                (None, Some(strings)) => {
-                    strings.push(if valid { values.strings().get(row as usize) } else { &[] })?;
-                }
-                (None, None) => failed!(),
-            }
+            packed.push((values, words), row, valid)?;
             self.rows += 1;
         }
         Ok(())
@@ -714,19 +697,17 @@ impl Packing {
     /// The rows packed, as a flat column.
     fn take(&mut self, context: &mut Context) -> Result<ColumnView, Error> {
         let validity = self.nulls.then(|| self.validity.clone());
-        let column = match (self.values.take(), self.strings.take()) {
-            (Some(mut values), _) => {
-                // The rows not packed, when the last batch isn't full: a
-                // batch held has a batch's worth of words, as
-                // `GatherSource::fits` says.
-                values.fill_zeroed();
-                ColumnView::new(context, self.data_type, values.finish(), validity)?
-            }
-            (None, Some(strings)) => strings.finish(context, validity)?,
-            (None, None) => failed!(),
-        };
-        Ok(column.slice(0, self.rows))
+        let Some(packed) = self.packed.take() else { failed!() };
+        // A batch's worth of words, as `GatherSource::fits` needs.
+        Ok(packed.finish(context, self.data_type, validity)?.slice(0, self.rows))
     }
+}
+
+/// A batch's worth of zeroed words of `data_type`, never read.
+#[inline(never)]
+fn nothing(context: &mut Context, data_type: DataType) -> Result<ColumnView, AllocError> {
+    let words = zeroed(context, BATCH_ROWS_MAX as usize)?;
+    ColumnView::new(context, data_type, words, None)
 }
 
 /// A flat column of `data_type` holding, for each row `kept`, the row at

@@ -920,56 +920,75 @@ pub fn strings_valid(words: &[u64], bytes: &[u8]) -> bool {
     })
 }
 
-/// Strings packed a row at a time into a batch's worth of words, each
-/// written as its length then its bytes, after an empty string at 0 that
-/// empty strings point to: valid by how they're written, as only this
-/// writes them.
-pub(crate) struct PackedStrings {
-    /// A word for each string so far: where its length is in `bytes`.
+/// A column packed a row at a time into a batch's worth of words: values,
+/// or a string column's strings, each written as its length then its
+/// bytes, after an empty string at 0 that empty strings point to: valid by
+/// how they're written, as only this writes them.
+pub(crate) struct Packed {
+    /// A word for each row so far: its value, or where its string's length
+    /// is in `bytes`.
     words: Unwritten<i64>,
-    /// The empty string, then each string's length and bytes.
-    bytes: SmallVec<u8>,
+    /// For a string column, the empty string, then each string's length and
+    /// bytes.
+    bytes: Option<SmallVec<u8>>,
 }
 
-impl PackedStrings {
-    pub(crate) fn new(context: &mut Context) -> Result<PackedStrings, AllocError> {
+impl Packed {
+    pub(crate) fn new(context: &mut Context, strings: bool) -> Result<Packed, AllocError> {
         let words = context.values::<i64>(BATCH_ROWS_MAX as usize)?;
-        let mut bytes = SmallVec::new(context.env(), 1 << 31)?;
-        bytes.extend_from_slice(&[0; 4])?;
-        Ok(PackedStrings { words, bytes })
+        let mut bytes = None;
+        if strings {
+            let empty = bytes.insert(SmallVec::new(context.env(), 1 << 31)?);
+            empty.extend_from_slice(&[0; 4])?;
+        }
+        Ok(Packed { words, bytes })
     }
 
-    /// Adds `string`: out of memory if its bytes' offset or length is past
-    /// 32 bits.
-    pub(crate) fn push(&mut self, string: &[u8]) -> Result<(), AllocError> {
+    /// Adds row `row` of `values`, whose words are `words` unless they're
+    /// strings, empty if not `valid`: out of memory if a string's offset or
+    /// length is past 32 bits.
+    pub(crate) fn push(
+        &mut self,
+        (values, words): (Values, &[i64]),
+        row: u32,
+        valid: bool,
+    ) -> Result<(), AllocError> {
+        let Some(bytes) = &mut self.bytes else {
+            self.words.push(*at!(words, row as usize));
+            return Ok(());
+        };
+        let string = if valid { values.strings().get(row as usize) } else { &[] };
         if string.is_empty() {
             self.words.push(0);
             return Ok(());
         }
-        let (Ok(at), Ok(len)) = (u32::try_from(self.bytes.len()), u32::try_from(string.len()))
-        else {
+        let (Ok(at), Ok(len)) = (u32::try_from(bytes.len()), u32::try_from(string.len())) else {
             return Err(AllocError);
         };
-        self.bytes.extend_from_slice(&len.to_le_bytes())?;
-        self.bytes.extend_from_slice(string)?;
+        bytes.extend_from_slice(&len.to_le_bytes())?;
+        bytes.extend_from_slice(string)?;
         self.words.push(i64::from(at));
         Ok(())
     }
 
-    /// The strings, as a column of a batch's rows, those after the strings
-    /// added empty, with `validity`.
+    /// The rows, as a column of `data_type` of a batch's rows, those after
+    /// the rows added zero or empty, with `validity`.
     pub(crate) fn finish(
         mut self,
         context: &mut Context,
+        data_type: DataType,
         validity: Option<Buffer>,
     ) -> Result<ColumnView, AllocError> {
         self.words.fill_zeroed();
-        let mut bytes = context.bytes::<u8>(self.bytes.len())?;
-        bytes.extend_from_slice(&self.bytes);
-        let (words, bytes) = (self.words.finish(), bytes.finish());
+        let words = self.words.finish();
+        let Some(packed) = self.bytes else {
+            return ColumnView::new(context, data_type, words, validity);
+        };
+        let mut bytes = context.bytes::<u8>(packed.len())?;
+        bytes.extend_from_slice(&packed);
         // SAFETY: each word is where a string's length and that many bytes
         // were written, or the empty string's at 0, as only this writes them.
-        unsafe { ColumnView::strings_unchecked(context, words, bytes, validity) }
+        unsafe { ColumnView::strings_unchecked(context, words, bytes.finish(), validity) }
     }
 }
 
@@ -1008,9 +1027,7 @@ pub(crate) fn copied_strings<'s, I: Iterator<Item = &'s [u8]>>(
 ) -> Result<ColumnView, AllocError> {
     let mut bytes = context.bytes::<u8>(total as usize)?;
     bytes.extend_from_slice(&[0; 4]);
-    let mut words = context.values::<i64>(rows)?;
-    words.fill_zeroed();
-    let mut words = words.finish();
+    let mut words = zeroed(context, rows)?;
     let at = strings().map(|string| {
         let at = bytes.written().len();
         let (Ok(at32), Ok(len)) = (u32::try_from(at), u32::try_from(string.len())) else {
@@ -1021,10 +1038,17 @@ pub(crate) fn copied_strings<'s, I: Iterator<Item = &'s [u8]>>(
         i64::from(at32)
     });
     kept.scatter(at_mut!(words.as_mut_slice::<i64>(), ..rows), at);
-    bytes.fill_zeroed();
     // SAFETY: each word is where a string's length and that many bytes
     // were just written, or the empty string's, at 0.
     unsafe { ColumnView::strings_unchecked(context, words, bytes.finish(), validity) }
+}
+
+/// `len` words, zeroed.
+#[inline(never)]
+pub(crate) fn zeroed(context: &mut Context, len: usize) -> Result<Buffer, AllocError> {
+    let mut values = context.values::<i64>(len)?;
+    values.fill_zeroed();
+    Ok(values.finish())
 }
 
 /// Builds a string column a string at a time, each written as its length
