@@ -86,17 +86,33 @@ impl Hybrid {
 
     /// Fills `values` from the packed run's bits from `bit`, whose bytes
     /// `start_run` checked are there. Each value is read from a whole word
-    /// at its byte; only the last few, near the end, read byte by byte.
+    /// at its byte, 8 at a time; only the last few read byte by byte.
     #[expect(clippy::cast_possible_truncation, reason = "values are at most 32 bits")]
-    fn unpack(&self, bytes: &[u8], bit: usize, values: &mut [u32]) {
+    fn unpack(&self, bytes: &[u8], mut bit: usize, values: &mut [u32]) {
         let width = self.width as usize;
         let mask = (1_u64 << width) - 1;
-        // Values whose word of 8 bytes is all in `bytes`.
-        let last = bytes.len().checked_sub(8).map_or(0, |last| last * 8 + 1);
-        let fast = last.saturating_sub(bit).div_ceil(width);
-        let (head, tail) = values.split_at_mut(fast.min(values.len()));
-        let mut bit = bit;
-        for value in head {
+        // How many values from `bit` have `window` bytes from theirs in `bytes`.
+        let fit = |window: usize| {
+            let last = bytes.len().checked_sub(window).map_or(0, |last| last * 8 + 1);
+            last.saturating_sub(bit).div_ceil(width).min(values.len())
+        };
+        let (fast, groups) = (fit(8), fit(40) / 8);
+        let (head, tail) = values.split_at_mut(fast);
+        let (grouped, single) = head.split_at_mut(groups * 8);
+        for group in grouped.chunks_exact_mut(8) {
+            // 8 values span at most 32 bytes, so each one's word is within 40.
+            let window: &[u8; 40] =
+                at!(bytes, bit / 8..bit / 8 + 40).try_into().unwrap_or(&[0; 40]);
+            let skip = bit % 8;
+            for (i, value) in group.iter_mut().enumerate() {
+                let at = skip + i * width;
+                let word = at!(window, at / 8..at / 8 + 8);
+                let word = u64::from_le_bytes(word.try_into().unwrap_or_default());
+                *value = (word >> (at % 8) & mask) as u32;
+            }
+            bit += 8 * width;
+        }
+        for value in single {
             let word = at!(bytes, bit / 8..bit / 8 + 8);
             let word = u64::from_le_bytes(word.try_into().unwrap_or_default());
             *value = (word >> (bit % 8) & mask) as u32;
