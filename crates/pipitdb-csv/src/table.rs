@@ -285,7 +285,7 @@ impl Scannable for CsvTable<'_> {
         if rejected.iter().any(|&w| w != 0) {
             let skipped = rejected.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
             self.skipped.set(self.skipped.get() + skipped);
-            batch.selection_mut().keep_marked(&rejected.map(|w| !w));
+            batch.selection_mut().keep_marked(rejected.map(|w| (!w).to_le_bytes()).as_flattened());
         }
         Ok(true)
     }

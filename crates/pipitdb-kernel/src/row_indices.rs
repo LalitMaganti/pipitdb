@@ -228,12 +228,12 @@ impl RowIndices {
     /// each from the last; writes them from the first, and returns how
     /// many.
     #[expect(clippy::cast_possible_truncation, reason = "rows are below `BATCH_ROWS_MAX`")]
-    pub(crate) fn keep_marked(&mut self, len: u32, marked: &[u64]) -> u32 {
+    pub(crate) fn keep_marked(&mut self, len: u32, marked: &[u8]) -> u32 {
         check!(len <= self.bound());
         let indices = self.indices.as_mut_ptr().cast::<u16>();
         let mut kept = 0;
-        for (i, &word) in marked.iter().enumerate() {
-            let mut word = word;
+        for (i, &word) in marked.as_chunks::<8>().0.iter().enumerate() {
+            let mut word = u64::from_le_bytes(word);
             while word != 0 {
                 let row = i * 64 + word.trailing_zeros() as usize;
                 if row >= len as usize {

@@ -143,8 +143,8 @@ impl Selection {
     /// As `retain`, for a prefix: keeps the rows whose bits in `marked` are
     /// set, finding each from the last, so at a cost of the words and the
     /// rows kept.
-    pub fn keep_marked(&mut self, marked: &[u64]) {
-        check!(self.prefix && marked.len() * 64 >= self.len as usize);
+    pub fn keep_marked(&mut self, marked: &[u8]) {
+        check!(self.prefix && marked.len() / 8 * 64 >= self.len as usize);
         let kept = self.indices.keep_marked(self.len, marked);
         self.narrowed(kept);
     }

@@ -268,17 +268,12 @@ impl GroupTable {
         let hashes = at!(hashes, ..count);
         let nulls = nulls.map(|nulls| at!(nulls, ..count));
         let null = |row: usize| nulls.map_or(0, |nulls| *at!(nulls, row));
-        let mut sliced: [&[i64]; KEYS_MAX] = [&[]; KEYS_MAX];
-        for (sliced, keys) in sliced.iter_mut().zip(keys) {
-            *sliced = at!(keys, ..count);
-        }
-        let keys = at!(sliced, ..keys.len());
         let ahead = cfg!(target_arch = "x86_64") && self.table.slot_count() > CACHED_SLOTS;
         let first = self.first;
         // Only the null word and keys are compared and written.
         let shape = (first + keys.len(), self.frozen, ahead);
         let equal = |&row: &usize, stored: &[i64]| {
-            let stored_keys = at!(stored, first..first + keys.len());
+            let stored_keys = at!(stored, first..);
             (first == 0 || at!(stored, 0).cast_unsigned() == null(row))
                 && stored_keys.iter().zip(keys).all(|(&stored, keys)| stored == *at!(keys, row))
         };
@@ -508,13 +503,11 @@ pub(crate) fn write_strings(context: &mut Context, ids: &[i64]) -> Result<Column
     }
     // An empty string first, which every null and empty string is.
     let pool = context.string_pool()?;
-    let mut bytes = 4_u32;
-    for row in 0..rows {
-        let len = pool.get(id(row)).map_or(0, <[u8]>::len);
-        let len = u32::try_from(len).map_err(|_| Error::OutOfMemory)?;
-        let taken = if len == 0 { 0 } else { 4 + len };
-        bytes = bytes.checked_add(taken).ok_or(Error::OutOfMemory)?;
-    }
+    let bytes = (0..rows).fold(4_u64, |bytes, row| {
+        let len = pool.get(id(row)).map_or(0, <[u8]>::len) as u64;
+        bytes + if len == 0 { 0 } else { 4 + len }
+    });
+    let bytes = u32::try_from(bytes).map_err(|_| Error::OutOfMemory)?;
     let mut strings = StringsBuilder::new(context, rows, bytes as usize)?;
     let pool = context.string_pool()?;
     for row in 0..rows {
