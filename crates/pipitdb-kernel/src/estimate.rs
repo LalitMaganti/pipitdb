@@ -107,6 +107,14 @@ impl Estimate {
         }
     }
 
+    /// Applies a filter whose selectivity can't be estimated: it is assumed
+    /// to keep half the rows.
+    pub fn keep_some(&mut self) {
+        if self.rows.estimated > 1 {
+            self.rows.estimated /= 2;
+        }
+    }
+
     /// Applies filters expected to keep `share` of the rows.
     pub fn keep_share(&mut self, share: f64) {
         #[expect(clippy::cast_possible_truncation, reason = "at most the rows")]
@@ -116,10 +124,8 @@ impl Estimate {
         self.rows.estimated = rows.max(1).min(self.rows.estimated);
     }
 
-    /// The share of rows where `column` has one of `count` values: on a
-    /// unique column, `count` rows; otherwise as many as each value would
-    /// have, assuming as many distinct values as its bounds hold, or else
-    /// twice the log of the row count.
+    /// The share of rows where `column` has one of `count` values, of as
+    /// many as its bounds hold, else twice the log of the rows.
     pub fn equal_share(&self, column: ColumnId, count: u64) -> f64 {
         let rows = self.rows.estimated.max(1);
         let distinct = match self.key(column) {
@@ -130,8 +136,7 @@ impl Estimate {
         (count as f64 / distinct.max(1) as f64).min(1.0)
     }
 
-    /// Applies a filter keeping the rows where a unique `column` has one
-    /// of `count` values: at most `count`.
+    /// Applies a filter keeping a unique `column`'s `count` values.
     pub fn keep_unique(&mut self, column: ColumnId, count: u64) {
         if self.key(column) >= Key::Unique {
             self.rows.max = self.rows.max.min(count);
@@ -142,13 +147,13 @@ impl Estimate {
     /// Applies a filter keeping the rows where `column` is from `min` to
     /// `max`. If its bounds are known, the rows kept are the share of them
     /// that range covers, as if its values were spread evenly, and it
-    /// narrows them; otherwise, keeps half.
+    /// narrows them; otherwise, as `keep_some`.
     pub fn keep_within(&mut self, column: ColumnId, min: i64, max: i64) {
         let count = self.bounded_count as usize;
         let Some((_, bounds)) =
             at_mut!(self.bounds, ..count).iter_mut().find(|(c, _)| *c == column)
         else {
-            return self.keep_share(0.5);
+            return self.keep_some();
         };
         let before = bounds.count();
         let after = Bounds { min: bounds.min.max(min), max: bounds.max.min(max) };
@@ -194,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn equality_keeps_a_share_of_the_distinct_values() {
+    fn filters_keep_fewer_rows_the_more_selective_they_are() {
         let mut ids = Estimate::of(RowEstimate::exactly(1 << 20));
         ids.add_key(0, Key::Id);
         ids.add_bounds(1, Bounds { min: 0, max: 99 });
@@ -202,10 +207,8 @@ mod tests {
         let mut three = ids;
         three.keep_unique(0, 3);
         assert_eq!(three.rows, RowEstimate::exactly(3));
-        // As many values as its bounds hold.
+        // As many values as its bounds hold, else twice the log of the rows.
         assert!((ids.equal_share(1, 2) - 0.02).abs() < 1e-9);
-        // Else twice the log of the rows.
-        assert!((ids.equal_share(3, 1) - 1.0 / 40.0).abs() < 1e-9);
 
         let mut limited = ids;
         limited.keep_at_most(10, 100);

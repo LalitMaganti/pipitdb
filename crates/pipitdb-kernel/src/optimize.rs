@@ -397,11 +397,8 @@ pub fn choose_by_estimates(
             inputs.push(*at!(estimates, child as usize))?;
         }
         node.op.choose(exprs, &inputs);
-        let estimate = match node.op.as_filter() {
-            Some(filter) => filter.estimate_with(exprs, literals, &inputs),
-            None => None,
-        };
-        estimates.push(estimate.unwrap_or_else(|| node.op.estimate(exprs, &inputs)))?;
+        let filter = node.op.as_filter().and_then(|f| f.estimate(exprs, literals, &inputs));
+        estimates.push(filter.unwrap_or_else(|| node.op.estimate(exprs, &inputs)))?;
     }
     Ok(estimates)
 }

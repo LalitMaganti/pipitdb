@@ -718,13 +718,10 @@ pub(crate) fn is_bounded(exprs: &Exprs, conjunct: Expr) -> bool {
 }
 
 impl FilterOp {
-    /// Its input's estimate, less the rows its conjuncts are expected to
-    /// drop: for a column of known bounds compared with an integer, the
-    /// share of its bounds the comparison keeps; for equalities, `LIKE`s
-    /// and their combinations, the shares `selectivity` gives, combined with
-    /// exponential backoff, as conjuncts on one table tend to be correlated;
-    /// and half for the rest.
-    pub(crate) fn estimate_with(
+    /// Its input's estimate, less what its conjuncts drop: a bounded
+    /// column's range by its share of the bounds, others by `selectivity`,
+    /// backed off exponentially, as conjuncts on one table correlate.
+    pub(crate) fn estimate(
         &self,
         exprs: &Exprs,
         literals: Option<&StringPool>,
@@ -745,8 +742,7 @@ impl FilterOp {
             if let Some((c, count)) = equal(nodes, node) {
                 out.keep_unique(c, count);
             } else if !matches!(node.op, ExprOp::And | ExprOp::Or | ExprOp::Not | ExprOp::Like) {
-                // Nothing known of it, so nothing to back off from.
-                out.keep_share(0.5);
+                out.keep_some();
                 continue;
             }
             // The most selective shares, in order.
@@ -757,12 +753,7 @@ impl FilterOp {
                 }
             }
         }
-        let (mut kept, mut power) = (1.0, 0);
-        for share in shares {
-            kept *= root(share, power);
-            power += 1;
-        }
-        out.keep_share(kept);
+        out.keep_share(shares.iter().rev().fold(1.0, |rest, &share| share * sqrt(rest)));
         Some(out)
     }
 
@@ -806,22 +797,20 @@ fn equal(nodes: &[ExprStep], node: &ExprStep) -> Option<(ColumnId, u64)> {
     }
 }
 
-/// The column node `i` reads, if it's a column.
 fn column(nodes: &[ExprStep], i: u32) -> Option<ColumnId> {
     nodes.get(i as usize).filter(|n| n.op == ExprOp::Column).map(|n| n.a)
 }
 
-/// The share of `estimate`'s rows that node `i` of `nodes`, a condition,
-/// is expected to keep: as Postgres's `clauselist_selectivity` has it, but
-/// with each `LIKE` pattern's literal bytes keeping 70% each, as no
-/// statistics of strings are known.
+/// The share of `estimate`'s rows condition `i` of `nodes` is expected to
+/// keep, as Postgres has it, but with each literal byte of a `LIKE`
+/// pattern keeping 70%.
 fn selectivity(
     estimate: &Estimate,
     literals: Option<&StringPool>,
     nodes: &[ExprStep],
     i: u32,
 ) -> f64 {
-    let Some(node) = nodes.get(i as usize) else { return 0.5 };
+    let node = at!(nodes, i as usize);
     let share = |i| selectivity(estimate, literals, nodes, i);
     if let Some((c, count)) = equal(nodes, node) {
         return estimate.equal_share(c, count);
@@ -835,7 +824,7 @@ fn selectivity(
     match node.op {
         ExprOp::And => {
             let (a, b) = (share(node.a), share(node.b));
-            a.min(b) * root(a.max(b), 1)
+            a.min(b) * sqrt(a.max(b))
         }
         ExprOp::Or => {
             let (a, b) = (share(node.a), share(node.b));
@@ -845,32 +834,20 @@ fn selectivity(
         ExprOp::Like => {
             let pattern = literals.and_then(|literals| literals.get(Id::raw(node.b)));
             let Some(pattern) = pattern else { return 0.5 };
-            if !pattern.contains(&b'%') && !pattern.contains(&b'_') {
-                return column(nodes, node.a).map_or(0.5, |c| estimate.equal_share(c, 1));
-            }
             let literal = pattern.iter().filter(|&&b| b != b'%' && b != b'_').count();
-            let mut kept = 1.0;
-            for _ in 0..literal.min(32) {
-                kept *= 0.7;
-            }
-            kept
+            (0..literal.min(32)).fold(1.0, |kept, _| kept * 0.7)
         }
         _ => 0.5,
     }
 }
 
-/// `share`'s `2^power`th root, for `power` up to 3.
-fn root(share: f64, power: u32) -> f64 {
-    let mut root = share.max(0.0);
-    for _ in 0..power {
-        // Newton's method from a guess halving the exponent's bits.
-        let mut y = f64::from_bits((root.to_bits() >> 1) + (1023 << 51));
-        for _ in 0..4 {
-            y = f64::midpoint(y, root / y);
-        }
-        root = if root > 0.0 { y } else { 0.0 };
+/// `x`'s square root, by Newton's method from halving its exponent.
+fn sqrt(x: f64) -> f64 {
+    let mut y = f64::from_bits((x.to_bits() >> 1) + (1023 << 51));
+    for _ in 0..4 {
+        y = f64::midpoint(y, x / y);
     }
-    root
+    y
 }
 
 pub fn conjuncts_of(env: &Env, exprs: &Exprs, condition: Expr) -> Result<Conjuncts, AllocError> {
@@ -944,11 +921,6 @@ impl<'c> Op<'c> for FilterOp {
             read && !other
         };
         Ok(Given::Passed(kept(env, &self.conjuncts, &reads_only)?))
-    }
-
-    /// `estimate_with`, without literals.
-    fn estimate(&self, exprs: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
-        self.estimate_with(exprs, None, inputs)
     }
 
     /// Its input's, less some rows.
