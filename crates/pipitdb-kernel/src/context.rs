@@ -1,8 +1,6 @@
 //! `Context`: what a run's steps share, passed to each as it runs, so what
 //! they share can grow without changing every step's functions.
 
-#![allow(unsafe_code)]
-
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, HEADER_BYTES, Primitive, Unwritten};
 use crate::condition::Bound;
@@ -87,32 +85,6 @@ impl<'a> Context<'a> {
     /// What the run's memory comes from, for states to allocate with.
     pub fn env(&self) -> &'a Env {
         self.env
-    }
-
-    /// Memory for a batch's column of 8-byte values, `size_bytes` of them,
-    /// at most a batch's. Steps get all their columns' memory from these
-    /// functions, by kind, so how it's found can change in one place. It
-    /// isn't zeroed: whoever fills it writes every byte that's read.
-    pub fn values_buffer(&mut self, size_bytes: usize) -> Result<Buffer, AllocError> {
-        buffer(self.env, MemoryKind::Values, size_bytes)
-    }
-
-    /// As `values_buffer`, for 4-byte values, such as dictionary indices, or
-    /// string offsets, of which there's one more than rows.
-    pub fn indices_buffer(&mut self, size_bytes: usize) -> Result<Buffer, AllocError> {
-        buffer(self.env, MemoryKind::Indices, size_bytes)
-    }
-
-    /// As `values_buffer`, for small things a column needs: its header, its
-    /// validity bitmap, a lazy column's handle.
-    pub fn small_buffer(&mut self, size_bytes: usize) -> Result<Buffer, AllocError> {
-        buffer(self.env, MemoryKind::Small, size_bytes)
-    }
-
-    /// As `values_buffer`, for column data of no fixed size, such as
-    /// strings' bytes.
-    pub fn bytes_buffer(&mut self, size_bytes: usize) -> Result<Buffer, AllocError> {
-        buffer(self.env, MemoryKind::Base, size_bytes)
     }
 
     /// Room for a batch's column of `len` 8-byte values, at most a batch's,
@@ -226,13 +198,6 @@ impl<'a> Context<'a> {
         let Some(pool) = &mut self.string_pool else { failed!() };
         Ok(pool)
     }
-}
-
-/// `size_bytes` bytes from `env`, not zeroed.
-#[inline(never)]
-fn buffer(env: &Env, kind: MemoryKind, size_bytes: usize) -> Result<Buffer, AllocError> {
-    // SAFETY: whoever fills it writes every byte that's read.
-    unsafe { Buffer::allocate_uninit(env, self::kind(kind, size_bytes), size_bytes) }
 }
 
 /// The allocator of `kind` for `size_bytes`, or the small one if they fit
