@@ -550,20 +550,21 @@ impl Memo {
     /// `one` to one relation divide by no more than its rows, as a composite key.
     fn joined(&self, stamps: &mut [u32], one: u32, rest: u32, rows: [f64; 2]) -> f64 {
         let group = one | rest;
-        let mut rows = rows[0] * rows[1];
+        let mut joined = rows[0] * rows[1];
         let (mut product, mut other) = (1.0, 0);
         for c in self.conjuncts.iter() {
             if !c.joins(one, rest) {
                 continue;
             }
             if c.set == NONE {
-                rows *= KEPT;
+                joined *= KEPT;
                 continue;
             }
             other |= c.relations & rest;
             if core::mem::replace(at_mut!(stamps, c.set as usize), group) != group {
+                // Each side has at most its rows of values: divide by the larger.
                 let domain = *at!(self.domains, c.set as usize);
-                product *= domain;
+                product *= domain.min(rows[0].max(rows[1]));
             }
         }
         if other.is_power_of_two() {
@@ -572,7 +573,7 @@ impl Memo {
                 product = product.min(*at!(self.max_rows, one.trailing_zeros() as usize));
             }
         }
-        (rows / product).max(1.0)
+        (joined / product).max(1.0)
     }
 
     /// Returns each group's cheapest split: its first side's relations.
