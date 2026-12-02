@@ -4,6 +4,7 @@
 
 use core::mem::MaybeUninit;
 
+use crate::containers::BitSlice;
 use crate::eight::Halves;
 use crate::row_batch::BATCH_ROWS_MAX;
 
@@ -138,6 +139,42 @@ impl Selection {
         // A prefix all of whose rows are kept stays one, which needs no indices.
         self.prefix &= kept == self.len as usize;
         self.len = kept as u32;
+    }
+
+    /// As `retain`, giving `keep` each row's value of `cells`: checked once
+    /// to cover every row, so each row's read needn't be.
+    #[inline]
+    pub fn retain_cells<T: Copy>(&mut self, cells: &[T], mut keep: impl FnMut(T) -> bool) {
+        check!(cells.len() >= self.rows() as usize);
+        // SAFETY: every row kept is below `rows()`, which `cells` covers.
+        self.retain(|row| keep(unsafe { *cells.get_unchecked(usize::from(row)) }));
+    }
+
+    /// As `retain`, giving `keep` each row's bit of `bits` from bit
+    /// `start`: checked once to cover every row, so each row's read
+    /// needn't be.
+    #[inline]
+    pub fn retain_bits(&mut self, bits: &[u8], start: u32, mut keep: impl FnMut(bool) -> bool) {
+        check!(bits.len() * 8 >= (start + self.rows()) as usize);
+        let bits = BitSlice::of(bits);
+        // SAFETY: every row kept is below `rows()`, whose bits `bits` covers.
+        self.retain(|row| keep(unsafe { bits.get_unchecked((start + u32::from(row)) as usize) }));
+    }
+
+    /// Keeps the rows whose bit of `bits` is set at their value of
+    /// `cells`: checked once that `cells` covers every row and that `bits`
+    /// covers every value, so each row's reads needn't be.
+    #[inline]
+    pub fn retain_bits_at(&mut self, cells: &[u32], bits: &[u64]) {
+        let cells = at!(cells, ..self.rows() as usize);
+        let max = cells.iter().fold(0, |max, &cell| max.max(cell));
+        check!(cells.is_empty() || (max as usize) < bits.len() * 64);
+        let bits = BitSlice::of(bits);
+        // SAFETY: every row kept is below `rows()`, which `cells` covers, and
+        // every value of `cells` has a bit, checked above.
+        self.retain(|row| unsafe {
+            bits.get_unchecked(*cells.get_unchecked(usize::from(row)) as usize)
+        });
     }
 
     /// Whether the rows kept are the first `len()`, as before any filter.
