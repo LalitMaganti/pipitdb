@@ -735,6 +735,20 @@ fn logic(
         (!column.is_null(row)).then(|| *at!(column.int64s(), row as usize) != 0)
     };
     let mut values = context.values_buffer(rows as usize * 8)?;
+    if !a.has_nulls() && b.is_none_or(|b| !b.has_nulls()) {
+        let x = at!(a.int64s(), ..rows as usize);
+        let y = b.map_or(x, |b| at!(b.int64s(), ..rows as usize));
+        let out = at_mut!(values.as_mut_slice::<i64>(), ..rows as usize);
+        for ((o, &x), &y) in out.iter_mut().zip(x).zip(y) {
+            let (x, y) = (x != 0, y != 0);
+            *o = i64::from(match step.op {
+                ExprOp::And => x & y,
+                ExprOp::Or => x | y,
+                _ => !x,
+            });
+        }
+        return ColumnView::new(context, DataType::Int64, values, None);
+    }
     let mut validity = context.small_buffer(BitSlice::<u8>::words_for(rows as usize))?;
     validity.as_mut_slice::<u8>().fill(0);
     let known = BitSlice::of_mut(validity.as_mut_slice::<u8>());
