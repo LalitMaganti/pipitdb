@@ -242,14 +242,15 @@ impl Transform for Compute {
         state: &mut ComputeState,
         batch: &mut RowBatch,
     ) -> Result<(), Error> {
-        // Gathering costs a copy a kept row for each column read; not
-        // gathering costs every step at each dropped row.
+        // Gathering copies each column read at every kept row, and each
+        // result back at every row; not gathering runs every step at each
+        // dropped row.
         let selection = batch.selection();
         let steps = self.programs.iter().flat_map(|p| p.steps.iter());
         let reads = steps.clone().filter(|s| s.op == ExprOp::Column).count();
-        let kept = selection.len() as usize;
-        let dropped = selection.rows() as usize - kept;
-        if !selection.is_empty() && dropped * steps.count() > kept * reads {
+        let (kept, rows) = (selection.len() as usize, selection.rows() as usize);
+        let gather = kept * reads + rows * self.programs.len();
+        if !selection.is_empty() && (rows - kept) * steps.count() > gather {
             return self.process_kept(context, state, batch);
         }
         let mut start = 0;
