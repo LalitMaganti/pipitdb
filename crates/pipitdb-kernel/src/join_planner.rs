@@ -686,7 +686,7 @@ impl Memo {
             if joins.0.is_finite() {
                 *at_mut!(joined, group as usize) |= CONNECTED;
             }
-            let cheapest = if joins.0 <= cross.0 { joins } else { cross };
+            let cheapest = if joins.0.is_finite() { joins } else { cross };
             (*at_mut!(cost, group as usize), *at_mut!(best, group as usize)) = cheapest;
         }
         Ok(Some(best))
