@@ -85,33 +85,29 @@ impl Hybrid {
     }
 
     /// Fills `values` from the packed run's bits from `bit`, whose bytes
-    /// `start_run` checked are there. The bits stream through a word, topped
-    /// up 4 bytes at a time.
+    /// `start_run` checked are there. Each value is read from a whole word
+    /// at its byte; only the last few, near the end, read byte by byte.
     #[expect(clippy::cast_possible_truncation, reason = "values are at most 32 bits")]
     fn unpack(&self, bytes: &[u8], bit: usize, values: &mut [u32]) {
-        let width = self.width;
+        let width = self.width as usize;
         let mask = (1_u64 << width) - 1;
-        let (mut at, skip) = (bit / 8, bit % 8);
-        let (mut word, mut bits) = (0_u64, 0_u32);
-        let mut top_up = |word: &mut u64, bits: &mut u32| {
-            let next = match bytes.get(at..at + 4) {
-                Some(next) => u32::from_le_bytes([next[0], next[1], next[2], next[3]]),
-                // Near the end, fewer than 4 bytes may be left.
-                None => (0..4).fold(0, |next, i| {
-                    next | u32::from(bytes.get(at + i).copied().unwrap_or(0)) << (8 * i)
-                }),
-            };
-            *word |= u64::from(next) << *bits;
-            (*bits, at) = (*bits + 32, at + 4);
-        };
-        top_up(&mut word, &mut bits);
-        (word, bits) = (word >> skip, bits - skip as u32);
-        for value in values.iter_mut() {
-            if bits < width {
-                top_up(&mut word, &mut bits);
-            }
-            *value = (word & mask) as u32;
-            (word, bits) = (word >> width, bits - width);
+        // Values whose word of 8 bytes is all in `bytes`.
+        let last = bytes.len().checked_sub(8).map_or(0, |last| last * 8 + 1);
+        let fast = last.saturating_sub(bit).div_ceil(width);
+        let (head, tail) = values.split_at_mut(fast.min(values.len()));
+        let mut bit = bit;
+        for value in head {
+            let word = at!(bytes, bit / 8..bit / 8 + 8);
+            let word = u64::from_le_bytes(word.try_into().unwrap_or_default());
+            *value = (word >> (bit % 8) & mask) as u32;
+            bit += width;
+        }
+        for value in tail {
+            let word = (0..8).fold(0, |word, i| {
+                word | u64::from(bytes.get(bit / 8 + i).copied().unwrap_or(0)) << (8 * i)
+            });
+            *value = (word >> (bit % 8) & mask) as u32;
+            bit += width;
         }
     }
 
