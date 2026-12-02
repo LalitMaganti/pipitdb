@@ -42,6 +42,23 @@ pub struct Estimate {
     /// The share of rows kept by the most selective filter whose
     /// selectivity was guessed rather than known.
     guessed: f64,
+    /// The least trustworthy fact the estimate rests on.
+    #[cfg(feature = "explain")]
+    pub(crate) source: Source,
+}
+
+/// Where an estimate came from, from most to least trustworthy.
+#[cfg(feature = "explain")]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Source {
+    /// A row count a source recorded.
+    Recorded,
+    /// A key's distinct values: one per row.
+    Key,
+    /// A column's bounds.
+    Span,
+    /// A guess.
+    Guess,
 }
 
 /// The share of rows a conjunct with no estimate keeps: the conventional guess.
@@ -62,11 +79,33 @@ impl Estimate {
         bounds: [(0, Bounds { min: 0, max: 0 }); BOUNDS_MAX],
         bounded_count: 0,
         guessed: 1.0,
+        #[cfg(feature = "explain")]
+        source: Source::Guess,
     };
 
     /// `rows` rows, with nothing known about their columns.
     pub fn of(rows: RowEstimate) -> Estimate {
+        #[cfg(feature = "explain")]
+        if rows != RowEstimate::UNKNOWN {
+            return Estimate { rows, source: Source::Recorded, ..Estimate::UNKNOWN };
+        }
         Estimate { rows, ..Estimate::UNKNOWN }
+    }
+
+    /// Notes that the estimate rests on `source` too.
+    #[cfg(feature = "explain")]
+    pub(crate) fn rests_on(&mut self, source: Source) {
+        self.source = self.source.max(source);
+    }
+
+    /// Where `distinct(column)` comes from.
+    #[cfg(feature = "explain")]
+    pub(crate) fn distinct_source(&self, column: ColumnId) -> Source {
+        match self.known_distinct(column) {
+            None => Source::Guess,
+            Some(_) if self.key(column) >= Key::Unique => Source::Key,
+            Some(_) => Source::Span,
+        }
     }
 
     /// What kind of key `column` is known to be.
@@ -141,6 +180,8 @@ impl Estimate {
     /// nothing of how a relation's columns correlate, so guesses don't
     /// compound: only the most selective one applies.
     fn keep_guessed(&mut self, share: f64) {
+        #[cfg(feature = "explain")]
+        self.rests_on(Source::Guess);
         if share < self.guessed {
             #[expect(clippy::cast_possible_truncation, reason = "at most the rows")]
             #[expect(clippy::cast_precision_loss, reason = "an estimate")]
@@ -166,6 +207,8 @@ impl Estimate {
         let after = Bounds { min: bounds.min.max(min), max: bounds.max.min(max) };
         let kept = if after.min > after.max { 0 } else { after.count() };
         *bounds = after;
+        #[cfg(feature = "explain")]
+        self.rests_on(Source::Span);
         #[expect(clippy::cast_possible_truncation, reason = "at most the rows")]
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
         #[expect(clippy::cast_sign_loss, reason = "a share of the rows")]
@@ -187,6 +230,8 @@ impl Estimate {
             let share = count as f64 / self.distinct(column) as f64;
             return self.keep_guessed(share.min(1.0));
         }
+        #[cfg(feature = "explain")]
+        self.rests_on(self.distinct_source(column));
         let distinct = self.distinct(column);
         let kept = self.rows.estimated / distinct * count.min(distinct);
         self.rows.estimated = kept.clamp(1, self.rows.max.max(1)).min(self.rows.estimated);

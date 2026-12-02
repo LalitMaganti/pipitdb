@@ -181,6 +181,10 @@ impl<'c> Op<'c> for AggregateOp {
         let input = inputs.first().copied().unwrap_or(Estimate::UNKNOWN);
         let groups = self.keys.iter().fold(1_u64, |p, &k| p.saturating_mul(input.distinct(k)));
         let mut out = Estimate::of(input.rows);
+        #[cfg(feature = "explain")]
+        for &key in self.keys.iter() {
+            out.rests_on(input.source.max(input.distinct_source(key)));
+        }
         out.rows.estimated = out.rows.estimated.min(groups);
         match *self.keys {
             [] => out.rows = RowEstimate::exactly(1),

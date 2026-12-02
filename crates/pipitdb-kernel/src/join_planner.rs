@@ -4,6 +4,8 @@
 use crate::allocator::AllocError;
 use crate::containers::{Array, SMALL_VEC_MAX, SmallVec};
 use crate::env::Env;
+#[cfg(feature = "explain")]
+use crate::estimate::Source;
 use crate::estimate::{Estimate, KEPT};
 use crate::expression::{
     EXPR_NODES_MAX, Expr, ExprOp, ExprStep, Exprs, columns_of, conjuncts, disjuncts,
@@ -50,6 +52,9 @@ struct Conjunct {
     /// Whether it keeps every row in estimates: an `OR` whose derived
     /// filters are counted instead.
     free: bool,
+    /// Where its share of the rows comes from.
+    #[cfg(feature = "explain")]
+    source: Source,
 }
 
 impl Conjunct {
@@ -539,6 +544,9 @@ struct Memo {
     leaf_rows: SmallVec<f64>,
     /// The bytes of each relation's row a hash table stores.
     widths: SmallVec<f64>,
+    /// Where each relation's rows come from.
+    #[cfg(feature = "explain")]
+    leaf_sources: SmallVec<Source>,
 }
 
 impl Memo {
@@ -571,7 +579,15 @@ impl Memo {
             if relations.is_power_of_two() {
                 keep(at_mut!(leaf, relations.trailing_zeros() as usize), nodes, expr.root);
             }
-            conjuncts.push(Conjunct { expr, relations, set: NONE, distinct: 1.0, free })?;
+            conjuncts.push(Conjunct {
+                expr,
+                relations,
+                set: NONE,
+                distinct: 1.0,
+                free,
+                #[cfg(feature = "explain")]
+                source: if free { Source::Recorded } else { Source::Guess },
+            })?;
         }
         for c in conjuncts.iter_mut() {
             let nodes = exprs.nodes(c.expr);
@@ -581,6 +597,14 @@ impl Memo {
                 for column in columns {
                     let relation = *at!(relation_of, column as usize);
                     distinct = distinct.max(at!(leaf, relation as usize).distinct(column));
+                }
+                #[cfg(feature = "explain")]
+                {
+                    c.source = Source::Recorded;
+                    for column in columns {
+                        let leaf = at!(leaf, *at!(relation_of, column as usize) as usize);
+                        c.source = c.source.max(leaf.distinct_source(column));
+                    }
                 }
             }
             #[expect(clippy::cast_precision_loss, reason = "an estimate")]
@@ -595,7 +619,16 @@ impl Memo {
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
         let rows = leaf.iter().map(|estimate| estimate.rows.estimated.max(1) as f64);
         let leaf_rows = SmallVec::fixed_from(env, rows)?;
-        Ok(Some(Memo { conjuncts, sets, leaf_rows, widths }))
+        #[cfg(feature = "explain")]
+        let leaf_sources = SmallVec::fixed_from(env, leaf.iter().map(|estimate| estimate.source))?;
+        Ok(Some(Memo {
+            conjuncts,
+            sets,
+            leaf_rows,
+            widths,
+            #[cfg(feature = "explain")]
+            leaf_sources,
+        }))
     }
 
     /// The rows of group `one`, of `rows`, joined to group `rest`: each
@@ -617,6 +650,23 @@ impl Memo {
             }
         }
         (rows / product).max(1.0)
+    }
+
+    /// The rows of `group` joined as `splits` split it, and where they come
+    /// from. `stamps` must be fresh.
+    #[cfg(feature = "explain")]
+    fn planned(&self, splits: &[(u32, u32)], stamps: &mut [u32], group: u32) -> (f64, Source) {
+        if group.is_power_of_two() {
+            let relation = group.trailing_zeros() as usize;
+            return (*at!(self.leaf_rows, relation), *at!(self.leaf_sources, relation));
+        }
+        let Some(&(_, left)) = splits.iter().find(|&&(g, _)| g == group) else { failed!() };
+        let right = group & !left;
+        let (left_rows, left_source) = self.planned(splits, stamps, left);
+        let (right_rows, right_source) = self.planned(splits, stamps, right);
+        let joined = self.conjuncts.iter().filter(|c| c.joins(left, right));
+        let source = joined.fold(left_source.max(right_source), |s, c| s.max(c.source));
+        (self.joined(stamps, left, right, [left_rows, right_rows]), source)
     }
 
     /// Returns each group's cheapest split: its first side's relations.
@@ -824,7 +874,17 @@ impl Build<'_, '_, '_> {
             }
         }
         let columns = [self.columns(env, left)?, self.columns(env, right)?];
-        let op = JoinOp::new(env, JoinKind::Inner, exprs, columns)?;
+        #[cfg_attr(not(feature = "explain"), expect(unused_mut, reason = "set when explained"))]
+        let mut op = JoinOp::new(env, JoinKind::Inner, exprs, columns)?;
+        #[cfg(feature = "explain")]
+        {
+            let mut stamps = Array::<u32>::zeroed(env, self.memo.sets as usize)?;
+            let (rows, source) = self.memo.planned(splits, &mut stamps, group);
+            #[expect(clippy::cast_possible_truncation, reason = "an estimate")]
+            #[expect(clippy::cast_sign_loss, reason = "at least 1")]
+            let rows = rows as u64;
+            op.planned = Some((rows, source));
+        }
         let Some(slot) = slots.next() else { failed!() };
         let node = at_mut!(self.plan.nodes, slot as usize);
         node.op = DynOp::new(env, op)?;

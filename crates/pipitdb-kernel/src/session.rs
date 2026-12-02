@@ -144,6 +144,23 @@ impl Prepared<'_> {
     pub fn explain(&self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         self.plan.explain(out)
     }
+
+    /// Writes, for each plan node, the rows planning expected, the rows its
+    /// runs output since the last call, their q-error, the larger of the
+    /// two over the other, and where the estimate came from, such as
+    /// `Scan  est 100  true 80  q 1.2  [Recorded]`. Returns the joins'
+    /// q-errors. The format may change.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `out` fails with.
+    #[cfg(feature = "explain")]
+    pub fn explain_rows(
+        &self,
+        out: &mut impl core::fmt::Write,
+    ) -> Result<alloc::vec::Vec<f64>, core::fmt::Error> {
+        self.plan.explain_rows(out)
+    }
 }
 
 /// One run of a prepared query: its result, a batch at a time.

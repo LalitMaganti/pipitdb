@@ -21,6 +21,8 @@ pub mod env;
 mod erase;
 pub mod error;
 pub(crate) mod estimate;
+#[cfg(feature = "explain")]
+mod explain;
 pub(crate) mod expression;
 pub mod filter;
 pub(crate) mod flat_hash_map;

@@ -129,6 +129,33 @@ pub unsafe trait TableOf<T> {
 pub struct Erased<'a, Raw: 'a> {
     value: ErasedBox,
     table: &'a Raw,
+    /// For a step: the plan node whose rows it outputs, if any, and how
+    /// many rows it has output.
+    #[cfg(feature = "explain")]
+    pub(crate) counted: Counted,
+}
+
+/// A step's plan node, and the rows its runs output.
+#[cfg(feature = "explain")]
+pub(crate) struct Counted {
+    /// The node, or `u32::MAX` for none.
+    pub(crate) node: core::sync::atomic::AtomicU32,
+    /// The rows output.
+    pub(crate) rows: core::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "explain")]
+impl Counted {
+    /// Of no node, and no rows yet.
+    fn none() -> Counted {
+        Counted { node: u32::MAX.into(), rows: 0.into() }
+    }
+
+    /// Counts the rows `batch` keeps.
+    pub(crate) fn add(&self, batch: &RowBatch) {
+        let rows = u64::from(batch.selection().len());
+        self.rows.fetch_add(rows, core::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl<'a, Raw: 'a> Erased<'a, Raw> {
@@ -147,7 +174,12 @@ impl<'a, Raw: 'a> Erased<'a, Raw> {
     ) -> Erased<'a, Raw> {
         // SAFETY: as `TableOf` promises, the same table for `Opaque`.
         let table = unsafe { NonNull::from(table).cast::<Raw>().as_ref() };
-        Erased { value: value.erase(), table }
+        Erased {
+            value: value.erase(),
+            table,
+            #[cfg(feature = "explain")]
+            counted: Counted::none(),
+        }
     }
 
     /// The value, to pass to its table's functions.
@@ -639,7 +671,12 @@ impl Erased<'_, ScannableTable<'static, Opaque>> {
         // SAFETY: the table is made for a `Reads` of the scannable's type,
         // which `value` is, and its value lives as long as the source.
         let table = unsafe { NonNull::from(self.table.scan).cast().as_ref() };
-        Ok(Erased { value, table })
+        Ok(Erased {
+            value,
+            table,
+            #[cfg(feature = "explain")]
+            counted: Counted::none(),
+        })
     }
 
     /// A transform that loads its lazy columns, as `scan`.
@@ -651,7 +688,12 @@ impl Erased<'_, ScannableTable<'static, Opaque>> {
         let value = Box::new(env, Reads { value: self.value(), extra: lazy })?.erase();
         // SAFETY: as in `scan`.
         let table = unsafe { NonNull::from(self.table.materialize).cast().as_ref() };
-        Ok(Erased { value, table })
+        Ok(Erased {
+            value,
+            table,
+            #[cfg(feature = "explain")]
+            counted: Counted::none(),
+        })
     }
 }
 

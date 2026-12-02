@@ -83,6 +83,10 @@ pub struct JoinOp {
     /// The slot its build side publishes its one integer key's `Bound` in,
     /// for the probe side's scan, if planning gave it one.
     publish: Option<u32>,
+    /// The rows the join planner expects, and where that came from, if it
+    /// planned the join.
+    #[cfg(feature = "explain")]
+    pub(crate) planned: Option<(u64, crate::estimate::Source)>,
 }
 
 impl JoinOp {
@@ -111,6 +115,8 @@ impl JoinOp {
             build: 1,
             mark: None,
             publish: None,
+            #[cfg(feature = "explain")]
+            planned: None,
         })
     }
 
@@ -397,6 +403,8 @@ impl<'c> Op<'c> for JoinOp {
     fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         let mut out = *at!(inputs, self.probe() as usize);
         out.demote_ids();
+        #[cfg(feature = "explain")]
+        out.rests_on(crate::estimate::Source::Guess);
         Some(out)
     }
 

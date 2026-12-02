@@ -308,6 +308,8 @@ impl<'c> DynOp<'c> {
         }
         let Some(input) = inputs.first() else { return Estimate::UNKNOWN };
         let mut out = Estimate::of(input.rows);
+        #[cfg(feature = "explain")]
+        out.rests_on(input.source);
         for &(column, key) in input.known_keys() {
             if self.passes_through(column) {
                 out.add_key(column, key.min(Key::Unique));

@@ -13,7 +13,9 @@
 //!
 //! `QUERY` runs only that query, `REPEAT` runs each that many times and times
 //! the last, `QUIET` doesn't print rows, and `BUDGET` limits each timed
-//! query's memory, in bytes.
+//! query's memory, in bytes. Built with the `explain` feature, `EXPLAIN`
+//! prints each plan node's estimated and true rows after each run, then
+//! the geometric mean and maximum of the joins' q-errors.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -319,5 +321,22 @@ fn run(tables: &Tables, query: &str, env: &Env) -> Result<Vec<Output>, String> {
             }
         }
     }
+    #[cfg(feature = "explain")]
+    if std::env::var("EXPLAIN").is_ok() {
+        explain_rows(&prepared)?;
+    }
     Ok(columns)
+}
+
+/// Prints `prepared`'s estimated and true rows, then its joins' q-errors.
+#[cfg(feature = "explain")]
+fn explain_rows(prepared: &pipit_kernel::session::Prepared) -> Result<(), String> {
+    let mut out = String::new();
+    let joins = prepared.explain_rows(&mut out).map_err(|e| format!("{e:?}"))?;
+    #[expect(clippy::cast_precision_loss, reason = "a report")]
+    let geomean = (joins.iter().map(|q| q.ln()).sum::<f64>() / joins.len().max(1) as f64).exp();
+    let max = joins.iter().copied().fold(1.0, f64::max);
+    eprint!("{out}");
+    eprintln!("q-error: joins {}  geomean {geomean:.2}  max {max:.2}", joins.len());
+    Ok(())
 }

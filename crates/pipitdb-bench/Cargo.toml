@@ -41,6 +41,8 @@ dates = ["dep:pipitdb-dates"]
 # Snappy through Google's C++ library, for the benchmarks' compressed files.
 # Not in the size example, which can't take its `std`.
 snappy-cpp = ["pipitdb-parquet/snappy-cpp"]
+# Lets the suite print each plan node's estimated and true rows.
+explain = ["pipitdb-kernel/explain"]
 # Builds the size example, which `cargo test` can't: it has no unwinding.
 size = []
 # Lets the size example read CSV files too, to measure what that adds.

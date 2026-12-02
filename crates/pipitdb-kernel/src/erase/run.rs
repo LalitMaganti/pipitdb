@@ -250,9 +250,15 @@ impl<'p> RunCalls<'_, 'p> {
         context: &mut Context,
         batch: &mut RowBatch<'p>,
     ) -> Result<bool, Error> {
+        let source = self.pipeline.source();
         // SAFETY: the source's state, which its source made, lent one call
         // at a time.
-        unsafe { self.pipeline.source().next(context, self.memory.add(self.source_state), batch) }
+        let more = unsafe { source.next(context, self.memory.add(self.source_state), batch) };
+        #[cfg(feature = "explain")]
+        if let Ok(true) = more {
+            source.counted.add(batch);
+        }
+        more
     }
 
     /// As `Transform::process`, of step `i`, which must be a transform.
@@ -264,7 +270,11 @@ impl<'p> RunCalls<'_, 'p> {
     ) -> Result<(), Error> {
         let Step::Transform(transform) = at!(self.pipeline.steps(), i) else { failed!() };
         // SAFETY: as in `next`, of step `i`, which `at!` checked is a step.
-        unsafe { transform.process(context, state_at(self.memory, self.offsets, i), batch) }
+        let done =
+            unsafe { transform.process(context, state_at(self.memory, self.offsets, i), batch) };
+        #[cfg(feature = "explain")]
+        transform.counted.add(batch);
+        done
     }
 
     /// As `Operator::execute`, of step `i`, which must be an operator.
@@ -277,10 +287,13 @@ impl<'p> RunCalls<'_, 'p> {
     ) -> Result<Progress, Error> {
         let Step::Operator(operator) = at!(self.pipeline.steps(), i) else { failed!() };
         // SAFETY: as in `process`.
-        unsafe {
+        let progress = unsafe {
             let state = state_at(self.memory, self.offsets, i);
             operator.execute(context, state, input, output)
-        }
+        };
+        #[cfg(feature = "explain")]
+        operator.counted.add(output);
+        progress
     }
 
     /// As `Operator::finish`, of step `i`, which must be an operator.
@@ -298,6 +311,10 @@ impl<'p> RunCalls<'_, 'p> {
     ) -> Result<Progress, Error> {
         let Step::Operator(operator) = at!(self.pipeline.steps(), i) else { failed!() };
         // SAFETY: as in `process`.
-        unsafe { operator.finish(context, state_at(self.memory, self.offsets, i), output) }
+        let progress =
+            unsafe { operator.finish(context, state_at(self.memory, self.offsets, i), output) };
+        #[cfg(feature = "explain")]
+        operator.counted.add(output);
+        progress
     }
 }

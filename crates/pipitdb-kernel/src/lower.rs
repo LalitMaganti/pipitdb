@@ -55,6 +55,8 @@ pub struct PhysicalPlan<'c> {
     names: Names,
     columns: SmallVec<OutputColumn>,
     statement: Statement,
+    #[cfg(feature = "explain")]
+    expected: alloc::vec::Vec<crate::explain::Expected>,
 }
 
 impl<'c> PhysicalPlan<'c> {
@@ -67,6 +69,17 @@ impl<'c> PhysicalPlan<'c> {
         optimize(env, plan)?;
         let planned = plan_nodes(env, plan)?;
         lower(env, plan, &planned)
+    }
+
+    /// Writes, for each plan node, the rows planning expected and the rows
+    /// its runs output since the last call. Returns the joins' q-errors.
+    #[cfg(feature = "explain")]
+    pub(crate) fn explain_rows(
+        &self,
+        out: &mut impl core::fmt::Write,
+    ) -> Result<alloc::vec::Vec<f64>, core::fmt::Error> {
+        let sinks = self.sinks.pipelines().iter().map(|sink| &sink.pipeline);
+        crate::explain::write(out, &self.expected, sinks.chain([&self.pipeline]))
     }
 
     /// Starts a run of its statement, in `memory`, which the run grows if
@@ -147,9 +160,24 @@ impl<'p, 'c> Lowering<'p, 'c> {
         self.rows = output;
         self.depth += 1;
         node.op.lower(node, self)?;
+        #[cfg(feature = "explain")]
+        self.mark_output(id);
         self.depth -= 1;
         self.rows = output;
         Ok(())
+    }
+
+    /// Marks the last step added as outputting node `id`'s rows, unless a
+    /// node below it already outputs them.
+    #[cfg(feature = "explain")]
+    fn mark_output(&self, id: PlanNodeId) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let counted = match (self.steps.last(), &self.source) {
+            (Some(step), _) => crate::explain::counted(step),
+            (None, Some(source)) => &source.counted,
+            (None, None) => return,
+        };
+        let _ = counted.node.compare_exchange(u32::MAX, id, Relaxed, Relaxed);
     }
 
     /// Lowers input `input` of `node`, the node being lowered, then the
@@ -280,6 +308,8 @@ pub fn lower<'c>(
     plan: &mut LogicalPlan<'c>,
     planned: &Planned,
 ) -> Result<PhysicalPlan<'c>, LowerError> {
+    #[cfg(feature = "explain")]
+    let expected = crate::explain::expected(plan);
     let mut lowering = Lowering {
         plan: &*plan,
         planned,
@@ -308,7 +338,15 @@ pub fn lower<'c>(
     let Some(source) = lowering.source else { failed!() };
     let pipeline = Pipeline::new(source, lowering.steps);
     let (sinks, statement) = (lowering.sinks, plan.take_statement());
-    Ok(PhysicalPlan { pipeline, sinks, names, columns, statement })
+    Ok(PhysicalPlan {
+        pipeline,
+        sinks,
+        names,
+        columns,
+        statement,
+        #[cfg(feature = "explain")]
+        expected,
+    })
 }
 
 #[cfg(test)]
