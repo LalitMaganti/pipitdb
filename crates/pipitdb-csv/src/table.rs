@@ -411,19 +411,20 @@ impl CsvTable<'_> {
     ) -> Result<ColumnView, KernelError> {
         let kind = at!(self.sniffed.columns, column as usize).kind;
         let data_type = data_type(kind);
-        let mut validity = context.small_buffer(BitSlice::<u8>::words_for(count))?;
-        validity.as_mut_slice::<u8>().fill(0xFF);
+        let mut validity = context.small::<u8>(BitSlice::<u8>::words_for(count))?;
+        validity.fill(0xFF);
+        let mut validity = validity.finish();
         if data_type == DataType::String {
             return self.read_strings(context, state, (slot, column), count, rejected, validity);
         }
         let env = context.env();
         let bytes = state.rows.as_ref().map_or(&[][..], Rows::bytes);
         let mut nulls = false;
-        let mut values = context.values_buffer(count * 8)?;
-        for (r, out) in values.as_mut_slice::<u64>().iter_mut().enumerate() {
+        let mut values = context.values::<u64>(count)?;
+        for r in 0..count {
             let v = field(state, slot, column, r).map_or(&[][..], |f| text(bytes, f)).trim_ascii();
             let word = parse(kind, v, self.decimal_separator);
-            *out = word.unwrap_or(0);
+            values.push(word.unwrap_or(0));
             if word.is_none() {
                 nulls = true;
                 BitSlice::of_mut(validity.as_mut_slice::<u8>()).clear(r);
@@ -434,7 +435,7 @@ impl CsvTable<'_> {
             }
         }
         let validity = nulls.then_some(validity);
-        Ok(ColumnView::new(context, data_type, values, validity)?)
+        Ok(ColumnView::new(context, data_type, values.finish(), validity)?)
     }
 
     /// As `read_column`, for a column read as strings, with `validity` all
