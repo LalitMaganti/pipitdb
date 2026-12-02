@@ -57,6 +57,17 @@ impl Selection {
         self.indices.bound()
     }
 
+    /// The rows kept, as indices below `rows()`: the selection's, or for a
+    /// prefix, `every`, written with them.
+    pub(crate) fn kept_rows<'a>(&'a self, every: &'a mut RowIndices) -> &'a RowIndices {
+        if self.prefix {
+            every.write_first(self.rows(), self.len);
+            every
+        } else {
+            &self.indices
+        }
+    }
+
     /// How many rows are kept.
     pub fn len(&self) -> u32 {
         self.len
