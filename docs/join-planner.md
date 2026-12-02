@@ -42,3 +42,14 @@ conjuncts that read both its sides and nothing else, one equality per
 equivalence set. The planner places nothing else: the rest go in one filter
 above the region, and `place_filters`, which places every filter in the
 plan, sinks them to their relations.
+
+## Expressions
+
+A projection after a join sees batches that keep few of their rows. It
+gathers the kept rows first when that's less work: gathering copies each
+column read at every kept row and each result back at every row, while not
+gathering runs every step at each dropped row.
+
+A predicate on a dictionary column tests each entry once, not each row.
+`substring(x, 1, n) IN (...)` is rewritten as `LIKE` prefix tests so that
+it is such a predicate.
