@@ -742,16 +742,12 @@ pub struct FilterOp {
     pub conjuncts: Conjuncts,
 }
 
-/// Whether `conjunct` is a `Bounded` test, which drops nothing until a step
-/// publishes its bound.
-pub(crate) fn is_bounded(exprs: &Exprs, conjunct: Expr) -> bool {
-    at!(exprs.nodes(conjunct), conjunct.root as usize).op == ExprOp::Bounded
-}
-
 impl FilterOp {
-    /// Whether it tests only bounds.
+    /// Whether it tests only bounds, which drop nothing until a step
+    /// publishes them.
     pub(crate) fn only_bounds(&self, exprs: &Exprs) -> bool {
-        self.conjuncts.iter().all(|&c| is_bounded(exprs, c))
+        let bounded = |c: Expr| at!(exprs.nodes(c), c.root as usize).op == ExprOp::Bounded;
+        self.conjuncts.iter().all(|&c| bounded(c))
     }
 
     /// The filter of `condition`, of `exprs`: its top-level conjuncts.

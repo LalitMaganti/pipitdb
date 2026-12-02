@@ -51,6 +51,15 @@ impl Selection {
         }
     }
 
+    /// The kept rows by index, or none if they're a prefix, as
+    /// `GroupTable::find_or_create` takes them.
+    pub fn indices(&self) -> &[u16] {
+        match self.kept() {
+            Kept::Select(rows) => rows,
+            Kept::Prefix | Kept::None => &[],
+        }
+    }
+
     /// How many rows the batch has. Every kept row is below it, so a filter
     /// can check its column covers them once, rather than each row.
     pub fn rows(&self) -> u32 {

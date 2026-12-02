@@ -12,12 +12,14 @@ use crate::step::Breaker;
 
 /// The breaker that sorts rows by `keys`, the first first, which must be
 /// columns of numbers.
-pub fn sort(keys: SmallVec<SortKey>) -> Sort {
-    Sort { keys }
-}
-
 pub struct Sort {
     keys: SmallVec<SortKey>,
+}
+
+impl Sort {
+    pub fn new(keys: SmallVec<SortKey>) -> Sort {
+        Sort { keys }
+    }
 }
 
 impl Breaker for Sort {
@@ -66,7 +68,7 @@ mod tests {
     use crate::pipeline::Pipeline;
     use crate::selection::Kept;
     use crate::step::{DynSource, Source};
-    use crate::top_k::top_k;
+    use crate::top_k::TopK;
 
     /// Rows of a key, maybe null, a value and a name.
     type Row = (Option<i64>, i64, &'static str);
@@ -163,7 +165,7 @@ mod tests {
             ],
             drop: None,
         };
-        let sorted = run(rows, sort(by(KEY_THEN_VALUE)));
+        let sorted = run(rows, Sort::new(by(KEY_THEN_VALUE)));
         let names: Vec<Vec<u8>> = sorted.into_iter().map(|row| row.2).collect();
         // Nulls first, `5` before `3`; `b` and `e` tie and stay in order.
         assert_eq!(
@@ -224,7 +226,7 @@ mod tests {
             SmallVec::new(env, 1).unwrap(),
         );
         // By the double, then by row, descending, to break ties.
-        let (sinks, pipeline) = after_breaker(input, sort(by(&[(0, false), (1, true)])), []);
+        let (sinks, pipeline) = after_breaker(input, Sort::new(by(&[(0, false), (1, true)])), []);
         let mut execution = pipeline.start_with_sinks(env, None, &sinks, None).unwrap();
         let mut batch = RowBatch::new();
         let (mut rows, mut zero) = (Vec::new(), None);
@@ -265,7 +267,7 @@ mod tests {
         let rows: Vec<Row> =
             (0..60).map(|i| (None, i, NAMES[usize::try_from(i * 5 % 6).unwrap()])).collect();
         let rows = Rows { batches: alloc::vec![rows], drop: None };
-        let sorted = run(rows, sort(by(&[(2, false)])));
+        let sorted = run(rows, Sort::new(by(&[(2, false)])));
         // By name, then in the order rows came, as their values are.
         assert!(sorted.windows(2).all(|w| (&w[0].2, w[0].1) < (&w[1].2, w[1].1)));
     }
@@ -290,15 +292,15 @@ mod tests {
                 .collect();
             let batches: Vec<Vec<Row>> = rows.chunks(2048).map(<[Row]>::to_vec).collect();
             let rows = || Rows { batches: batches.clone(), drop: Some(5) };
-            let sorted = run(rows(), sort(by(KEY_THEN_VALUE)));
+            let sorted = run(rows(), Sort::new(by(KEY_THEN_VALUE)));
             assert!(sorted.windows(2).all(|w| (w[0].0, -w[0].1) <= (w[1].0, -w[1].1)));
-            let sorted = run(rows(), sort(by(&[(2, false)])));
+            let sorted = run(rows(), Sort::new(by(&[(2, false)])));
             // By name, then in the order rows came, as their values are.
             assert!(sorted.windows(2).all(|w| (&w[0].2, w[0].1) < (&w[1].2, w[1].1)));
             for keys in [KEY_THEN_VALUE, &[(0, false)], &[(2, false)], &[(2, true), (0, false)]] {
-                let all = run(rows(), sort(by(keys)));
+                let all = run(rows(), Sort::new(by(keys)));
                 for count in [0, 1, 100, 3000, u32::MAX] {
-                    let top = run(rows(), top_k(by(keys), count, None));
+                    let top = run(rows(), TopK::new(by(keys), count, None));
                     assert_eq!(top, all[..all.len().min(count as usize)], "{count}");
                 }
             }

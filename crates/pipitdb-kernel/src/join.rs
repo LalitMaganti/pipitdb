@@ -670,7 +670,7 @@ impl Strings {
         let start = self.entries.len();
         self.entries.extend_zeroed(selection.len() as usize)?;
         let entries = at_mut!(self.entries, start..);
-        self.table.find_or_create(context, &[column], selected(selection), entries)
+        self.table.find_or_create(context, &[column], selection.indices(), entries)
     }
 
     /// Its dictionary, a row for each of `rows`, build rows, of which those
@@ -691,7 +691,7 @@ impl Strings {
         } else {
             indices.fill(0);
             let out = indices.written_mut();
-            for &row in selected(selection) {
+            for &row in selection.indices() {
                 let row = usize::from(row);
                 *at_mut!(out, row) = *at!(self.entries, *at!(rows, row) as usize);
             }
@@ -765,7 +765,7 @@ fn find_groups(
     }
     let columns = at!(columns, ..positions.len());
     let selection = batch.selection();
-    table.find_or_create(context, columns, selected(selection), groups)?;
+    table.find_or_create(context, columns, selection.indices(), groups)?;
     if columns.iter().any(|column| column.values().validity().is_some()) {
         for (i, group) in groups.iter_mut().enumerate() {
             #[expect(clippy::cast_possible_truncation, reason = "at most a batch's")]
@@ -793,19 +793,6 @@ fn null_columns(context: &mut Context, types: &[DataType]) -> Result<SmallVec<Co
 /// `NONE`.
 fn last_of(table: &GroupTable, group: u32) -> u32 {
     u32::try_from(table.payload(group)).map_or(NONE, |last| last.wrapping_sub(1))
-}
-
-fn is_matched(matched: &[u64], row: u16) -> bool {
-    BitSlice::of(matched).get(usize::from(row))
-}
-
-/// The kept rows of `selection`, by index, or empty if they're a prefix,
-/// as `GroupTable::find_or_create` takes them.
-fn selected(selection: &Selection) -> &[u16] {
-    match selection.kept() {
-        Kept::Select(rows) => rows,
-        Kept::Prefix | Kept::None => &[],
-    }
 }
 
 impl HashBuild {
@@ -1280,7 +1267,7 @@ impl Join {
         }
         let matched = &probing.matched;
         let left = self.keeps_probe();
-        output.selection_mut().retain(|row| left && !is_matched(matched, row));
+        output.selection_mut().retain(|row| left && !BitSlice::of(matched).get(usize::from(row)));
         for null in probing.nulls.iter() {
             let null = null.slice(0, input.row_count());
             output.push_column(context.env(), null)?;
@@ -1430,7 +1417,7 @@ impl Join {
             // A mark join outputs no pairs: a row is done once it has one.
             if mark {
                 let matched = &probing.matched;
-                output.selection_mut().retain(|row| !is_matched(matched, row));
+                output.selection_mut().retain(|row| !BitSlice::of(matched).get(usize::from(row)));
             }
             let Some(more) = self.next_round(context, built, probing, output)? else { break };
             self.pair(context, built, probing, output)?;

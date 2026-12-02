@@ -10,7 +10,7 @@ use crate::error::Error;
 use crate::estimate::{Estimate, RowEstimate};
 use crate::expression::Exprs;
 use crate::group_table::KEYS_MAX;
-use crate::hash_aggregate::hash_aggregate;
+use crate::hash_aggregate::HashAggregate;
 use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{DeriveContext, OutputProperties};
@@ -253,7 +253,7 @@ impl<'c> Op<'c> for AggregateOp {
             nullable_keys |= u64::from(lowering.query_rows().nullable_of(key)) << k;
         }
         let spec = HashAggregateSpec { key_columns, string_keys, nullable_keys, aggregates };
-        lowering.add_breaker(hash_aggregate(spec))
+        lowering.add_breaker(HashAggregate::new(spec))
     }
 }
 

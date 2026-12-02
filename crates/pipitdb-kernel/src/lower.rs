@@ -10,14 +10,14 @@ use crate::error::Error;
 use crate::expression::Exprs;
 use crate::names::{Name, Names};
 use crate::optimize::optimize;
-use crate::output_properties::{InputStep, OutputProperties, Planned, plan_nodes};
+use crate::output_properties::{InputSort, OutputProperties, Planned, plan_nodes};
 use crate::pipeline::{Execution, Pipeline, Served, SinkId, Sinks};
 use crate::plan::{ColumnId, LogicalPlan, PLAN_NAME_BYTES_MAX, PlanNode, PlanNodeId};
 use crate::settings::PLAN_DEPTH_MAX;
-use crate::sort::sort;
+use crate::sort::Sort;
 use crate::statement::Statement;
 use crate::step::{Breaker, DynSink, DynSource, Sink, Step};
-use crate::top_k::top_k;
+use crate::top_k::TopK;
 
 /// Why a plan couldn't be planned or lowered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -159,22 +159,22 @@ impl<'p, 'c> Lowering<'p, 'c> {
         self.lower_node(*at!(node.children, input as usize))?;
         let planned = at!(at!(self.planned, id as usize).inputs, input as usize);
         self.rows = &planned.rows;
-        if let Some(step) = &planned.step {
-            self.apply(step)?;
+        if let Some(sort) = &planned.sort {
+            self.apply(sort)?;
         }
         Ok(())
     }
 
-    fn apply(&mut self, step: &InputStep) -> Result<(), LowerError> {
-        let InputStep::Sort { keys, keep, publish, .. } = step;
+    fn apply(&mut self, sort: &InputSort) -> Result<(), LowerError> {
+        let InputSort { keys, keep, publish, .. } = sort;
         let keys = keys.iter().map(|key| crate::sort::SortKey {
             column: self.query_position(key.column),
             descending: key.descending,
         });
         let keys = SmallVec::fixed_from(self.env, keys)?;
         match *keep {
-            Some(count) => self.add_breaker(top_k(keys, count, *publish)),
-            None => self.add_breaker(sort(keys)),
+            Some(count) => self.add_breaker(TopK::new(keys, count, *publish)),
+            None => self.add_breaker(Sort::new(keys)),
         }
     }
 
@@ -243,7 +243,7 @@ impl<'p, 'c> Lowering<'p, 'c> {
     pub fn query_sort_keep(&self) -> Option<u32> {
         let sort = self.query_rows().open_sort?;
         let node = at!(self.planned, sort.node as usize);
-        let Some(InputStep::Sort { keep, .. }) = &at!(node.inputs, sort.input as usize).step else {
+        let Some(InputSort { keep, .. }) = &at!(node.inputs, sort.input as usize).sort else {
             failed!()
         };
         *keep
