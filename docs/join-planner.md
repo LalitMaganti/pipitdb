@@ -35,7 +35,10 @@ A region of more than 14 relations, or 2^23 splits, is planned greedily
 ## Expressions
 
 A projection after a join sees batches that keep few of their rows. It
-evaluates its steps on every row unless gathering the kept rows is cheaper:
-gathering copies each column read once per kept row, while not gathering
-runs every step on each dropped row, so it gathers when
-`dropped × steps > kept × columns read`.
+gathers the kept rows first when that's less work: gathering copies each
+column read at every kept row and each result back at every row, while not
+gathering runs every step at each dropped row.
+
+A predicate on a dictionary column tests each entry once, not each row.
+`substring(x, 1, n) IN (...)` is rewritten as `LIKE` prefix tests so that
+it is such a predicate.
