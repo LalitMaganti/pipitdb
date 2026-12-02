@@ -561,6 +561,18 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
         Some(Summary { rows, bounds })
     }
 
+    /// The most distinct values any row group's statistics record, if all
+    /// record them.
+    fn column_distinct(&self, column: u32) -> Option<u64> {
+        let mut most = 0;
+        for file in self.files.iter() {
+            for group in 0..file.footer.row_groups() {
+                most = most.max(file.footer.chunk(group, column as usize).distinct?);
+            }
+        }
+        Some(most)
+    }
+
     /// Skips the row groups whose footer statistics rule out a condition:
     /// a static one's from the start, and a `Bound`'s as it reaches them.
     fn scan_within<'s>(

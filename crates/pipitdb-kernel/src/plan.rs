@@ -14,7 +14,7 @@ use crate::env::Env;
 use crate::erase::{Erased, OpTable, Opaque, ValueRef};
 use crate::error::Error;
 use crate::estimate::{Estimate, RowEstimate};
-use crate::expression::{Expr, ExprOp, Exprs, columns_of, conjuncts, mark_expr_columns};
+use crate::expression::{Expr, ExprOp, ExprStep, Exprs, columns_of, conjuncts, mark_expr_columns};
 use crate::function::DynFunction;
 use crate::join::JoinOp;
 use crate::lower::{LowerError, Lowering};
@@ -26,7 +26,7 @@ use crate::query::Named;
 use crate::scannable::{DynScannable, Key, Summary};
 use crate::statement::Statement;
 use crate::step::{DynTransform, Step};
-use crate::string_pool::Id;
+use crate::string_pool::{Id, StringPool};
 
 /// The most nodes a plan can have.
 pub const PLAN_NODES_MAX: usize = 1 << 16;
@@ -396,7 +396,7 @@ pub struct LogicalPlan<'c> {
     /// The nodes of its expressions.
     pub exprs: Exprs,
     /// What its runs read through their context, such as its literals.
-    statement: Statement,
+    pub(crate) statement: Statement,
 }
 
 impl<'c> LogicalPlan<'c> {
@@ -625,6 +625,9 @@ impl<'c> Op<'c> for ScanOp<'c> {
             if let Some(bounds) = summary.and_then(|summary| summary.bounds) {
                 out.add_bounds(scanned.binding, bounds);
             }
+            if let Some(distinct) = self.scannable.column_distinct(scanned.column) {
+                out.add_distinct(scanned.binding, distinct);
+            }
         }
         if self.conditions.as_ref().is_some_and(|conditions| !conditions.is_empty()) {
             out.demote_ids();
@@ -718,6 +721,54 @@ pub(crate) fn is_bounded(exprs: &Exprs, conjunct: Expr) -> bool {
 }
 
 impl FilterOp {
+    /// Its input's estimate, less the rows its conjuncts are expected to
+    /// drop: for a column of known bounds compared with an integer, the
+    /// share of its bounds the comparison keeps; for equalities, `LIKE`s
+    /// and their combinations, the shares `selectivity` gives, combined with
+    /// exponential backoff, as conjuncts on one table tend to be correlated;
+    /// and half for the rest.
+    pub(crate) fn estimate_with(
+        &self,
+        exprs: &Exprs,
+        literals: Option<&StringPool>,
+        inputs: &[Estimate],
+    ) -> Option<Estimate> {
+        let mut out = *inputs.first()?;
+        out.demote_ids();
+        let mut shares = [1.0_f64; 4];
+        for &conjunct in self.conjuncts.iter() {
+            let nodes = exprs.nodes(conjunct);
+            let node = at!(nodes, conjunct.root as usize);
+            if let Some((c, min, max)) = range(nodes, node)
+                && out.span(c).is_some()
+            {
+                out.keep_within(c, min, max);
+                continue;
+            }
+            if let Some((c, count)) = equal(nodes, node) {
+                out.keep_unique(c, count);
+            } else if !matches!(node.op, ExprOp::And | ExprOp::Or | ExprOp::Not | ExprOp::Like) {
+                // Nothing known of it, so nothing to back off from.
+                out.keep_share(0.5);
+                continue;
+            }
+            // The most selective shares, in order.
+            let mut share = selectivity(&out, literals, nodes, conjunct.root);
+            for slot in &mut shares {
+                if share < *slot {
+                    core::mem::swap(&mut share, slot);
+                }
+            }
+        }
+        let (mut kept, mut power) = (1.0, 0);
+        for share in shares {
+            kept *= root(share, power);
+            power += 1;
+        }
+        out.keep_share(kept);
+        Some(out)
+    }
+
     /// Whether it tests only bounds.
     pub(crate) fn only_bounds(&self, exprs: &Exprs) -> bool {
         self.conjuncts.iter().all(|&c| is_bounded(exprs, c))
@@ -730,6 +781,101 @@ impl FilterOp {
 }
 
 /// The top-level conjuncts of `condition`, of `exprs`: what its `AND`s join.
+/// `column op integer`, or `integer op column`, as the range of the
+/// column's values it keeps.
+fn range(nodes: &[ExprStep], node: &ExprStep) -> Option<(ColumnId, i64, i64)> {
+    let integer = |i: u32| {
+        let node = nodes.get(i as usize)?;
+        (node.op == ExprOp::Constant && node.data_type == DataType::Int64).then_some(node.int_value)
+    };
+    let (c, op, v) = match (column(nodes, node.a), column(nodes, node.b), node.op.comparison()) {
+        (Some(c), None, Some(op)) => (c, op, integer(node.b)?),
+        (None, Some(c), Some(op)) => (c, op.flipped(), integer(node.a)?),
+        _ => return None,
+    };
+    let (min, max) = op.range(v)?;
+    Some((c, min, max))
+}
+
+/// `column = constant`, or `column IN (...)`, as the column and how many
+/// values it keeps.
+fn equal(nodes: &[ExprStep], node: &ExprStep) -> Option<(ColumnId, u64)> {
+    let constant = |i: u32| nodes.get(i as usize).is_some_and(|n| n.op == ExprOp::Constant);
+    match (node.op, column(nodes, node.a), column(nodes, node.b)) {
+        (ExprOp::Eq, Some(c), None) if constant(node.b) => Some((c, 1)),
+        (ExprOp::Eq, None, Some(c)) if constant(node.a) => Some((c, 1)),
+        (ExprOp::In, Some(c), _) => Some((c, u64::from(node.c))),
+        _ => None,
+    }
+}
+
+/// The column node `i` reads, if it's a column.
+fn column(nodes: &[ExprStep], i: u32) -> Option<ColumnId> {
+    nodes.get(i as usize).filter(|n| n.op == ExprOp::Column).map(|n| n.a)
+}
+
+/// The share of `estimate`'s rows that node `i` of `nodes`, a condition,
+/// is expected to keep: as Postgres's `clauselist_selectivity` has it, but
+/// with each `LIKE` pattern's literal bytes keeping 70% each, as no
+/// statistics of strings are known.
+fn selectivity(
+    estimate: &Estimate,
+    literals: Option<&StringPool>,
+    nodes: &[ExprStep],
+    i: u32,
+) -> f64 {
+    let Some(node) = nodes.get(i as usize) else { return 0.5 };
+    let share = |i| selectivity(estimate, literals, nodes, i);
+    if let Some((c, count)) = equal(nodes, node) {
+        return estimate.equal_share(c, count);
+    }
+    if let Some((c, min, max)) = range(nodes, node) {
+        let mut kept = *estimate;
+        kept.keep_within(c, min, max);
+        #[expect(clippy::cast_precision_loss, reason = "an estimate")]
+        return kept.rows.estimated as f64 / estimate.rows.estimated.max(1) as f64;
+    }
+    match node.op {
+        ExprOp::And => {
+            let (a, b) = (share(node.a), share(node.b));
+            a.min(b) * root(a.max(b), 1)
+        }
+        ExprOp::Or => {
+            let (a, b) = (share(node.a), share(node.b));
+            a + b - a * b
+        }
+        ExprOp::Not => 1.0 - share(node.a),
+        ExprOp::Like => {
+            let pattern = literals.and_then(|literals| literals.get(Id::raw(node.b)));
+            let Some(pattern) = pattern else { return 0.5 };
+            if !pattern.contains(&b'%') && !pattern.contains(&b'_') {
+                return column(nodes, node.a).map_or(0.5, |c| estimate.equal_share(c, 1));
+            }
+            let literal = pattern.iter().filter(|&&b| b != b'%' && b != b'_').count();
+            let mut kept = 1.0;
+            for _ in 0..literal.min(32) {
+                kept *= 0.7;
+            }
+            kept
+        }
+        _ => 0.5,
+    }
+}
+
+/// `share`'s `2^power`th root, for `power` up to 3.
+fn root(share: f64, power: u32) -> f64 {
+    let mut root = share.max(0.0);
+    for _ in 0..power {
+        // Newton's method from a guess halving the exponent's bits.
+        let mut y = f64::from_bits((root.to_bits() >> 1) + (1023 << 51));
+        for _ in 0..4 {
+            y = f64::midpoint(y, root / y);
+        }
+        root = if root > 0.0 { y } else { 0.0 };
+    }
+    root
+}
+
 pub fn conjuncts_of(env: &Env, exprs: &Exprs, condition: Expr) -> Result<Conjuncts, AllocError> {
     let mut count = 0;
     conjuncts(exprs.nodes(condition), condition.root, &mut |_| count += 1);
@@ -803,51 +949,9 @@ impl<'c> Op<'c> for FilterOp {
         Ok(Given::Passed(kept(env, &self.conjuncts, &reads_only)?))
     }
 
-    /// Its input's estimate, less the rows its conjuncts are expected to
-    /// drop: for a column of known bounds compared with an integer, the
-    /// share of its bounds the comparison keeps; for the rest, by the rules
-    /// Perfetto's dataframe planner uses for its filters.
+    /// `estimate_with`, without literals.
     fn estimate(&self, exprs: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
-        let mut out = *inputs.first()?;
-        out.demote_ids();
-        for &conjunct in self.conjuncts.iter() {
-            let nodes = exprs.nodes(conjunct);
-            let node = at!(nodes, conjunct.root as usize);
-            let column = |i: u32| nodes.get(i as usize).filter(|n| n.op == ExprOp::Column);
-            let constant = |i: u32| nodes.get(i as usize).is_some_and(|n| n.op == ExprOp::Constant);
-            let integer = |i: u32| {
-                let node = nodes.get(i as usize)?;
-                (node.op == ExprOp::Constant && node.data_type == DataType::Int64)
-                    .then_some(node.int_value)
-            };
-            // A column compared with an integer, the comparison read with the
-            // column on its left.
-            let compared = match (column(node.a), column(node.b), node.op.comparison()) {
-                (Some(c), None, Some(op)) => integer(node.b).map(|v| (c.a, op, v)),
-                (None, Some(c), Some(op)) => integer(node.a).map(|v| (c.a, op.flipped(), v)),
-                _ => None,
-            };
-            if let Some((c, op, v)) = compared
-                && out.span(c).is_some()
-                && let Some((min, max)) = op.range(v)
-            {
-                out.keep_within(c, min, max);
-                continue;
-            }
-            match node.op {
-                ExprOp::Eq => match (column(node.a), column(node.b)) {
-                    (Some(c), None) if constant(node.b) => out.keep_equal(c.a),
-                    (None, Some(c)) if constant(node.a) => out.keep_equal(c.a),
-                    _ => out.keep_some(),
-                },
-                ExprOp::In => match column(node.a) {
-                    Some(c) => out.keep_in(c.a, u64::from(node.c)),
-                    None => out.keep_some(),
-                },
-                _ => out.keep_some(),
-            }
-        }
-        Some(out)
+        self.estimate_with(exprs, None, inputs)
     }
 
     /// Its input's, less some rows.

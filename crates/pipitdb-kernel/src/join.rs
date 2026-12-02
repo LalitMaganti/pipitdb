@@ -388,7 +388,7 @@ impl<'c> Op<'c> for JoinOp {
     /// as rows may be dropped. Not the build side's: one build row may be
     /// joined to many.
     fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
-        let mut out = at!(inputs, self.probe() as usize).after_filters();
+        let mut out = *at!(inputs, self.probe() as usize);
         out.demote_ids();
         Some(out)
     }

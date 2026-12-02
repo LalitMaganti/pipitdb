@@ -389,7 +389,7 @@ pub fn choose_by_estimates(
 ) -> Result<SmallVec<Estimate>, AllocError> {
     let mut estimates = SmallVec::fixed(env, plan.nodes.len())?;
     let mut inputs = SmallVec::new(env, PLAN_NODES_MAX)?;
-    let exprs = &plan.exprs;
+    let (exprs, literals) = (&plan.exprs, plan.statement.literals());
     for node in plan.nodes.iter_mut() {
         inputs.retain(|_| false);
         for &child in node.children.iter() {
@@ -397,7 +397,11 @@ pub fn choose_by_estimates(
             inputs.push(*at!(estimates, child as usize))?;
         }
         node.op.choose(exprs, &inputs);
-        estimates.push(node.op.estimate(exprs, &inputs))?;
+        let estimate = match node.op.as_filter() {
+            Some(filter) => filter.estimate_with(exprs, literals, &inputs),
+            None => None,
+        };
+        estimates.push(estimate.unwrap_or_else(|| node.op.estimate(exprs, &inputs)))?;
     }
     Ok(estimates)
 }
