@@ -526,8 +526,11 @@ impl Memo {
                 for column in columns {
                     let relation = *at!(relation_of, column as usize);
                     let estimate = at!(estimates, *at!(leaves, relation as usize) as usize);
+                    let bound = estimate
+                        .span(column)
+                        .map_or(estimate.rows.max, |span| span.min(estimate.rows.max));
                     #[expect(clippy::cast_precision_loss, reason = "an estimate")]
-                    let bound = estimate.rows.estimated.max(1) as f64;
+                    let bound = bound.max(1) as f64;
                     let domain = at_mut!(domains, set as usize);
                     *domain = domain.min(bound);
                 }
