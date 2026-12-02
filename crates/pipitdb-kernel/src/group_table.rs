@@ -2,17 +2,16 @@
 //! operators that group rows. A string key is grouped by its id in the
 //! run's `StringPool`.
 
-#![allow(unsafe_code)]
-
 use crate::aggregate_function::{gathered, is_valid};
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Unwritten};
-use crate::column::{ColumnView, DataType, Form};
-use crate::containers::{Array, BitSlice, Blocks, Records, SmallVec, address};
+use crate::column::{ColumnView, DataType, Form, StringsBuilder};
+use crate::containers::{
+    Array, BitSlice, HASHED_MAX, HashedRecords, Records, SmallVec, as_signed, compact_nonzero,
+};
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
-use crate::flat_hash_map::prefetch;
 use crate::murmur_hash::{SEED, combine};
 use crate::ordered::canonical;
 use crate::row_batch::BATCH_ROWS_MAX;
@@ -22,44 +21,17 @@ use crate::string_pool::{CACHED_SLOTS, Id, NO_NUMBER};
 pub(crate) const KEYS_MAX: usize = 64;
 
 /// The most groups a table can hold.
-pub(crate) const GROUPS_MAX: usize = 1 << 26;
-
-/// The top bits of a hash, which a slot keeps.
-fn salt(hash: u64) -> u64 {
-    hash >> GROUP_BITS << GROUP_BITS
-}
-
-/// How many of a slot's low bits hold the group number plus one.
-const GROUP_BITS: u32 = 27;
-
-/// How many rows ahead `fetch_ahead` fetches a row's slot, and its group's
-/// record.
-const SLOT_AHEAD: usize = 16;
-const RECORD_AHEAD: usize = 8;
-
-/// The slot that `hash` starts probing from, out of `slots`, a power of two.
-/// It's picked by the hash's top bits, which a slot stores, so growing the
-/// table doesn't need to hash any key again.
-#[inline]
-fn slot_of(hash: u64, slots: usize) -> usize {
-    #[expect(clippy::cast_possible_truncation, reason = "below `slots`")]
-    let at = (hash >> (u64::BITS - slots.trailing_zeros())) as usize;
-    at
-}
+pub(crate) const GROUPS_MAX: usize = HASHED_MAX;
 
 /// Hash table that assigns a number to each distinct key, in the order keys
 /// are first seen. As in DuckDB's aggregate hash table, each slot stores the
 /// top bits of the group's hash, and keys are only compared when those match.
 /// Nulls are equal to each other and to nothing else.
 pub(crate) struct GroupTable {
-    /// The hash table. An empty slot is 0. A used slot holds the top bits
-    /// of the group's hash, then the group number plus one in the low
-    /// `GROUP_BITS` bits.
-    slots: Array<u64>,
-    /// Each group's null bits, then its keys, then its payload, `stride`
-    /// words each. Keeping them together means comparing a group reads one
-    /// cache line.
-    records: Blocks<i64>,
+    /// The groups, found by hash: each group's null bits, then its keys, then
+    /// its payload, `stride` words each. Keeping them together means
+    /// comparing a group reads one cache line.
+    table: HashedRecords,
     /// How many words each group takes.
     stride: usize,
     /// Where a record's keys start: after its null word, if a key can be
@@ -122,8 +94,7 @@ impl GroupTable {
         let first = usize::from(nullable != 0);
         let stride = first + keys + payload_words;
         Ok(GroupTable {
-            slots: Array::zeroed(env, 0)?,
-            records: Blocks::new(env, stride)?,
+            table: HashedRecords::new(env, stride)?,
             stride,
             first,
             nullable,
@@ -138,19 +109,18 @@ impl GroupTable {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.records.len()
+        self.table.len()
     }
 
     /// Group `group`'s first payload word.
     pub(crate) fn payload(&self, group: u32) -> i64 {
-        *at!(self.records.record(group as usize), self.first + self.keys)
+        *at!(self.table.record(group as usize), self.first + self.keys)
     }
 
     /// Sets group `group`'s first payload word to `value`.
     pub(crate) fn set_payload(&mut self, group: u32, value: i64) {
-        check!((group as usize) < self.len() && self.stride > self.first + self.keys);
-        // SAFETY: the group has a record, of `stride` words, checked above.
-        unsafe { *self.records.record_ptr(group as usize).add(self.first + self.keys) = value };
+        let at = self.first + self.keys;
+        *at_mut!(self.table.record_mut(group as usize), at) = value;
     }
 
     /// From now on, `find_or_create` finds groups only, and gives a key not
@@ -162,7 +132,7 @@ impl GroupTable {
     /// Each group's payload, to read and change by number.
     pub(crate) fn payloads(&mut self) -> Records<'_, i64> {
         let start = self.first + self.keys;
-        self.records.records().fields(start, self.stride - start)
+        self.table.records().fields(start, self.stride - start)
     }
 
     /// Writes the group of each row `select` keeps of `columns`, all if it's
@@ -179,7 +149,7 @@ impl GroupTable {
         check!(columns.len() == self.keys);
         let count = groups.len();
         if (self.keys, self.string_keys) == (1, 1) {
-            self.records.reserve(context.env(), self.len() + count)?;
+            self.table.reserve(context.env(), self.len() + count)?;
             let (interned, column) = (at_mut!(self.dictionaries, 0), at!(columns, 0));
             let words = load_string_words(context, interned, column, select, count)?;
             return self.find_numbered(at!(words.as_slice(), ..count), groups);
@@ -295,37 +265,32 @@ impl GroupTable {
         groups: &mut [u32],
     ) -> Result<(), Error> {
         let count = groups.len();
-        check!(keys.iter().all(|keys| keys.len() >= count));
-        check!(nulls.is_none_or(|nulls| nulls.len() >= count));
-        check!(hashes.len() == count);
-        // A record may have no payload, when no aggregate is read.
-        check!(self.stride >= self.first + keys.len());
-        // SAFETY: checked above.
-        let null = |row: usize| nulls.map_or(0, |nulls| unsafe { *nulls.get_unchecked(row) });
-        let ahead = cfg!(target_arch = "x86_64") && self.slots.len() > CACHED_SLOTS;
-        let hash_of = |i: usize| hashes.get(i).copied();
-        for (row, group) in groups.iter_mut().enumerate() {
-            if ahead {
-                fetch_ahead(&self.slots, self.records.starts(), self.stride, hash_of, row);
-            }
-            let hash = *at!(hashes, row);
-            let first = self.first;
-            // SAFETY: a group in a slot has a record, and each key a word for
-            // each row, checked above.
-            let equal = |group: usize| unsafe {
-                let stored = self.records.record_ptr(group).cast_const();
-                (first == 0 || (*stored).cast_unsigned() == null(row))
-                    && keys
-                        .iter()
-                        .enumerate()
-                        .all(|(k, keys)| *stored.add(first + k) == *keys.get_unchecked(row))
-            };
-            *group = match probe(&self.slots, hash, equal) {
-                Ok(group) => group,
-                Err(_) if self.frozen => NONE,
-                Err(at) => self.add_row(at, hash, keys, row, null(row))?,
-            };
+        let hashes = at!(hashes, ..count);
+        let nulls = nulls.map(|nulls| at!(nulls, ..count));
+        let null = |row: usize| nulls.map_or(0, |nulls| *at!(nulls, row));
+        let mut sliced: [&[i64]; KEYS_MAX] = [&[]; KEYS_MAX];
+        for (sliced, keys) in sliced.iter_mut().zip(keys) {
+            *sliced = at!(keys, ..count);
         }
+        let keys = at!(sliced, ..keys.len());
+        let ahead = cfg!(target_arch = "x86_64") && self.table.slot_count() > CACHED_SLOTS;
+        let first = self.first;
+        // Only the null word and keys are compared and written.
+        let shape = (first + keys.len(), self.frozen, ahead);
+        let equal = |&row: &usize, stored: &[i64]| {
+            let stored_keys = at!(stored, first..first + keys.len());
+            (first == 0 || at!(stored, 0).cast_unsigned() == null(row))
+                && stored_keys.iter().zip(keys).all(|(&stored, keys)| stored == *at!(keys, row))
+        };
+        let add = |&row: &usize, _, record: &mut [i64]| {
+            if first == 1 {
+                *at_mut!(record, 0) = null(row).cast_signed();
+            }
+            for (word, keys) in at_mut!(record, first..).iter_mut().zip(keys) {
+                *word = *at!(keys, row);
+            }
+        };
+        self.table.find_or_add(hashes, groups, shape, |row| row, equal, add)?;
         Ok(())
     }
 
@@ -358,8 +323,15 @@ impl GroupTable {
     /// Adds a group for the string with word `word`, whose place in
     /// `number_groups` is `place`, and returns its number.
     fn add_numbered(&mut self, place: usize, word: i64) -> Result<u32, Error> {
+        let group = self.len();
+        if group >= GROUPS_MAX {
+            return Err(Error::OutOfMemory);
+        }
         // A string key is never null, so there's no null word.
-        let group = push(&mut self.records, 0, [word])?;
+        let mut records = self.table.records();
+        *at_mut!(records.push(), 0) = word;
+        #[expect(clippy::cast_possible_truncation, reason = "below `GROUPS_MAX`")]
+        let group = group as u32;
         *at_mut!(self.number_groups, place) = group + 1;
         Ok(group)
     }
@@ -378,95 +350,28 @@ impl GroupTable {
         // Masks a record's first word to its null bits, if it has them.
         let nulls = if first == 0 { 0 } else { -1 };
         let count = groups.len();
-        check!(hashes.len() == count && keys.iter().all(|keys| keys.len() >= count));
+        let hashes = at!(hashes, ..count);
+        let keys = keys.map(|keys| at!(keys, ..count));
         // `prefetch` does nothing on other targets, so they don't look ahead.
-        let ahead = cfg!(target_arch = "x86_64") && self.slots.len() > CACHED_SLOTS;
-        let hash_of = |i: usize| hashes.get(i).copied();
-        // Locals, so the loop keeps them in registers across its writes.
-        let GroupTable { slots, records, stride, frozen, .. } = self;
-        let (slots, stride): (&mut [u64], usize) = (slots, *stride);
-        // `grow` made room for every row, so no block moves while adding.
-        let starts: *const [*mut i64] = records.starts();
-        for (i, (&hash, group)) in hashes.iter().zip(groups).enumerate() {
-            // SAFETY: as above.
-            let starts = unsafe { &*starts };
-            if ahead {
-                fetch_ahead(slots, starts, stride, hash_of, i);
-            }
-            // A stored group is its null bits, zero here, if it has them, then
-            // its key.
-            // SAFETY: each key has a word for each row, checked above.
-            let key = keys.map(|keys| unsafe { *keys.get_unchecked(i) });
-            // SAFETY: a group in a slot has a record, with its keys.
-            let equal = |group: usize| unsafe {
-                let stored = address(starts, stride, group).cast_const();
-                *stored & nulls == 0 && *stored.add(first).cast::<[i64; N]>() == key
-            };
-            *group = match probe(slots, hash, equal) {
-                Ok(group) => group,
-                Err(_) if *frozen => NONE,
-                Err(at) => {
-                    let group = push(records, first, key)?;
-                    *at_mut!(slots, at) = salt(hash) | (u64::from(group) + 1);
-                    group
-                }
-            };
-        }
+        let ahead = cfg!(target_arch = "x86_64") && self.table.slot_count() > CACHED_SLOTS;
+        // A stored group is its null bits, zero here, if it has them, then its
+        // key: only those are compared and written.
+        let shape = (first + N, self.frozen, ahead);
+        let key = |row: usize| keys.map(|keys| *at!(keys, row));
+        let equal = |key: &[i64; N], stored: &[i64]| {
+            *at!(stored, 0) & nulls == 0 && at!(stored, first..first + N) == key
+        };
+        let add = |key: &[i64; N], _, record: &mut [i64]| {
+            at_mut!(record, first..first + N).copy_from_slice(key);
+        };
+        self.table.find_or_add(hashes, groups, shape, key, equal, add)?;
         Ok(())
     }
 
-    /// Adds a group for row `row` of `keys`, with null word `null`, hashed as
-    /// `hash`, in slot `at`, and returns its number.
-    fn add_row(
-        &mut self,
-        at: usize,
-        hash: u64,
-        keys: &[&[i64]],
-        row: usize,
-        null: u64,
-    ) -> Result<u32, Error> {
-        let group = self.len();
-        if group == GROUPS_MAX {
-            return Err(Error::OutOfMemory);
-        }
-        let first = self.first;
-        let record = self.records.push();
-        if first == 1 {
-            *at_mut!(record, 0) = null.cast_signed();
-        }
-        for (word, keys) in at_mut!(record, first..).iter_mut().zip(keys) {
-            *word = *at!(keys, row);
-        }
-        #[expect(clippy::cast_possible_truncation, reason = "below `GROUPS_MAX`")]
-        let group = group as u32;
-        *at_mut!(self.slots, at) = salt(hash) | (u64::from(group) + 1);
-        Ok(group)
-    }
-
-    /// Doubles the slots until at most two thirds are used by `groups`
-    /// groups, and puts each group back in its slot.
+    /// Makes room for `groups` groups, with at most two thirds of the slots
+    /// used.
     fn grow(&mut self, env: &Env, groups: usize) -> Result<(), Error> {
-        self.records.reserve(env, groups.min(GROUPS_MAX))?;
-        let mut capacity =
-            if self.slots.is_empty() { 2 * BATCH_ROWS_MAX as usize } else { self.slots.len() };
-        while groups * 3 > capacity * 2 {
-            capacity *= 2;
-        }
-        if capacity == self.slots.len() {
-            return Ok(());
-        }
-        let mut slots = Array::zeroed(env, capacity)?;
-        let mask = capacity - 1;
-        // No need to hash the keys again: `slot_of` only uses bits a slot has.
-        for &slot in self.slots.iter().filter(|&&slot| slot != 0) {
-            let mut at = slot_of(slot, capacity);
-            while *at!(slots, at) != 0 {
-                at = (at + 1) & mask;
-            }
-            *at_mut!(slots, at) = slot;
-        }
-        self.slots = slots;
-        Ok(())
+        Ok(self.table.grow(env, groups, 2 * BATCH_ROWS_MAX as usize)?)
     }
 
     /// Key `k` of the groups in `range`, as a column of its type.
@@ -484,7 +389,7 @@ impl GroupTable {
         };
         let mut nulls = false;
         values.extend(range.clone().map(|group| {
-            let record = self.records.record(group);
+            let record = self.table.record(group);
             nulls |= self.first == 1 && *at!(record, 0) >> k & 1 != 0;
             *at!(record, self.first + k)
         }));
@@ -501,7 +406,7 @@ impl GroupTable {
         validity.extend(range.clone().step_by(8).map(|start| {
             let groups = (start..range.end.min(start + 8)).enumerate();
             groups.fold(0, |bits, (i, group)| {
-                bits | u8::from(*at!(self.records.record(group), 0) >> k & 1 == 0) << i
+                bits | u8::from(*at!(self.table.record(group), 0) >> k & 1 == 0) << i
             })
         }));
         Ok(ColumnView::new(context, data_type, values, Some(validity.finish()))?)
@@ -601,34 +506,24 @@ pub(crate) fn write_strings(context: &mut Context, ids: &[i64]) -> Result<Column
         }));
         validity = Some(bits.finish());
     }
-    let mut words =
-        if large { context.bytes::<u64>(rows)? } else { context.values::<u64>(rows)? };
     // An empty string first, which every null and empty string is.
     let pool = context.string_pool()?;
     let mut bytes = 4_u32;
     for row in 0..rows {
         let len = pool.get(id(row)).map_or(0, <[u8]>::len);
         let len = u32::try_from(len).map_err(|_| Error::OutOfMemory)?;
-        words.push(if len == 0 { 0 } else { u64::from(bytes) });
         let taken = if len == 0 { 0 } else { 4 + len };
         bytes = bytes.checked_add(taken).ok_or(Error::OutOfMemory)?;
     }
-    let mut stored = context.bytes::<u8>(bytes as usize)?;
+    let mut strings = StringsBuilder::new(context, rows, bytes as usize)?;
     let pool = context.string_pool()?;
-    stored.extend_from_slice(&[0; 4]);
-    // In order, each where its word says, as the words were made in order.
     for row in 0..rows {
-        let string = pool.get(id(row)).unwrap_or_default();
-        if string.is_empty() {
-            continue;
+        match pool.get(id(row)).unwrap_or_default() {
+            [] => strings.push_empty(),
+            string => strings.push(string),
         }
-        #[expect(clippy::cast_possible_truncation, reason = "checked above")]
-        stored.extend_from_slice(&(string.len() as u32).to_le_bytes());
-        stored.extend_from_slice(string);
     }
-    let (words, stored) = (words.finish(), stored.finish());
-    // SAFETY: each word was written where its string is, just above.
-    Ok(unsafe { ColumnView::strings_unchecked(context, words, stored, validity)? })
+    Ok(strings.finish(context, validity)?)
 }
 
 /// Makes `copy` the `count` rows that `select` keeps of `column`, a double
@@ -693,73 +588,6 @@ fn load_key_words(
     Ok(())
 }
 
-/// Appends to `records` a group of keys `key` that aren't null, from word
-/// `first`, and returns its number.
-fn push<const N: usize>(
-    records: &mut Blocks<i64>,
-    first: usize,
-    key: [i64; N],
-) -> Result<u32, Error> {
-    let group = records.len();
-    if group == GROUPS_MAX {
-        return Err(Error::OutOfMemory);
-    }
-    // A record starts zeroed, so its null word says the keys aren't null.
-    at_mut!(records.push(), first..first + N).copy_from_slice(&key);
-    #[expect(clippy::cast_possible_truncation, reason = "below `GROUPS_MAX`")]
-    Ok(group as u32)
-}
-
-/// Fetches the slot of the row `SLOT_AHEAD` rows after row `i`, and the
-/// record of the group in the first slot of the row `RECORD_AHEAD` after,
-/// given each row's hash by `hash_of`, and where each block of records of
-/// `stride` words starts. A table too big for the cache misses it twice a
-/// row, for its slot and then its group's record.
-#[inline]
-fn fetch_ahead(
-    slots: &[u64],
-    starts: &[*mut i64],
-    stride: usize,
-    hash_of: impl Fn(usize) -> Option<u64>,
-    i: usize,
-) {
-    if let Some(next) = hash_of(i + SLOT_AHEAD) {
-        prefetch(slots.as_ptr().wrapping_add(slot_of(next, slots.len())));
-    }
-    if let Some(next) = hash_of(i + RECORD_AHEAD) {
-        let slot = *at!(slots, slot_of(next, slots.len()));
-        #[expect(clippy::cast_possible_truncation, reason = "below `GROUPS_MAX`")]
-        let group = (slot & !salt(slot)) as usize;
-        if group != 0 {
-            // SAFETY: a slot holds its group plus one, and a group in a slot
-            // has a record, so its block exists.
-            prefetch(unsafe { address(starts, stride, group - 1) }.cast_const());
-        }
-    }
-}
-
-/// The group `equal` says is the one hashed as `hash`, or the empty slot to
-/// put it in. `slots` are a power of two many.
-#[inline]
-fn probe(slots: &[u64], hash: u64, equal: impl Fn(usize) -> bool) -> Result<u32, usize> {
-    check!(slots.len().is_power_of_two());
-    let mask = slots.len() - 1;
-    let mut at = slot_of(hash, slots.len());
-    loop {
-        // SAFETY: masked below the slots' count, a power of two.
-        let slot = unsafe { *slots.get_unchecked(at) };
-        if slot == 0 {
-            return Err(at);
-        }
-        #[expect(clippy::cast_possible_truncation, reason = "below `GROUPS_MAX`")]
-        let group = (slot & !salt(slot)) as u32 - 1;
-        if salt(slot) == salt(hash) && equal(group as usize) {
-            return Ok(group);
-        }
-        at = (at + 1) & mask;
-    }
-}
-
 /// Writes the rows of `keys`, whose null words are `nulls` unless none are
 /// null, that start a run of one key to `starts`, and returns how many there
 /// are. Marks each row a key at a time, so each pass is a tight loop.
@@ -777,22 +605,13 @@ fn run_starts(keys: &[&[i64]], nulls: Option<&[u64]>, starts: &mut Unwritten<u32
         Some(first) => starts.extend(differs(first, count)),
         None => starts.fill(0),
     }
-    let starts = starts.written_mut();
+    let starts = at_mut!(starts.written_mut(), ..count);
     for words in columns {
         for (start, differ) in at_mut!(starts, 1..).iter_mut().zip(differs(words, count)) {
             *start |= differ;
         }
     }
-    let mut runs = 0;
-    for row in 0..count {
-        let start = *at!(starts, row) != 0;
-        #[expect(clippy::cast_possible_truncation, reason = "at most a batch's rows")]
-        let row_index = row as u32;
-        // SAFETY: `runs` is at most `row`, which is below `count`.
-        unsafe { *starts.get_unchecked_mut(runs) = row_index };
-        runs += usize::from(start);
-    }
-    runs
+    compact_nonzero(starts)
 }
 
 /// Whether each of the first `count` of `words` after the first differs
@@ -800,12 +619,6 @@ fn run_starts(keys: &[&[i64]], nulls: Option<&[u64]>, starts: &mut Unwritten<u32
 fn differs(words: &[i64], count: usize) -> impl Iterator<Item = u32> + '_ {
     let pairs = at!(words, ..count - 1).iter().zip(at!(words, 1..count));
     pairs.map(|(before, word)| u32::from(before != word))
-}
-
-/// `words` as signed words.
-fn as_signed(words: &[u64]) -> &[i64] {
-    // SAFETY: of one size and alignment, with every bit pattern valid.
-    unsafe { core::slice::from_raw_parts(words.as_ptr().cast(), words.len()) }
 }
 
 /// The hash of each row of `keys`, whose null words are `nulls` unless none
@@ -861,12 +674,5 @@ mod tests {
         let keys = table.write_keys(&mut context, 0, 0..3).unwrap();
         assert!(keys.data_type() == DataType::Float64);
         assert!(keys.float64s()[1].is_nan());
-    }
-
-    #[test]
-    fn picks_a_slot_by_the_hashs_top_bits() {
-        assert_eq!(slot_of(u64::MAX, 4096), 4095);
-        assert_eq!(slot_of(1 << 63, 4096), 2048);
-        assert_eq!(slot_of((1 << 52) - 1, 4096), 0);
     }
 }
