@@ -948,8 +948,7 @@ fn hold(
     Ok(true)
 }
 
-/// Widens each key's range in `ranges` to `batch`'s kept rows', and adds
-/// their keys to `sampled`, in turn, if any.
+/// Widens each key's range to `batch`'s kept rows', adding them to `sampled`.
 fn sample(
     context: &mut Context,
     ranges: &mut SmallVec<(i64, i64)>,
@@ -958,7 +957,6 @@ fn sample(
     batch: &RowBatch,
 ) -> Result<(), Error> {
     let selection = batch.selection();
-    let kept = selection.kept();
     let start = sampled.as_ref().map_or(0, |s| s.len());
     if let Some(sampled) = sampled {
         sampled.extend_zeroed(selection.len() as usize * keys.len())?;
@@ -967,11 +965,9 @@ fn sample(
         let mut column = batch.column(at).clone();
         column.make_in(context, Forms::FLAT)?;
         let values = column.int64s();
-        let rows = (0..selection.len()).map(|i| *at!(values, kept.row(i) as usize));
+        let rows = (0..selection.len()).map(|i| *at!(values, selection.kept().row(i) as usize));
         let range = at_mut!(ranges, key);
-        for value in rows.clone() {
-            *range = (range.0.min(value), range.1.max(value));
-        }
+        *range = rows.clone().fold(*range, |(lo, hi), key| (lo.min(key), hi.max(key)));
         if let Some(sampled) = sampled {
             let cells = at_mut!(sampled, start..).iter_mut().skip(key).step_by(keys.len());
             for (cell, value) in cells.zip(rows) {
@@ -1037,10 +1033,7 @@ impl Sink for HashBuild {
         let keys = self.keys.as_ref().map_or(0, |k| k.strings | k.floats);
         let numbers = |count| self.keys.is_some() && keys >> count == keys;
         if let Some((_, count)) = self.publish.filter(|&(_, count)| numbers(count)) {
-            built.ranges = SmallVec::fixed(env, count as usize)?;
-            for _ in 0..count {
-                built.ranges.push((i64::MAX, i64::MIN))?;
-            }
+            built.ranges = SmallVec::fixed_from(env, (0..count).map(|_| (i64::MAX, i64::MIN)))?;
             built.sampled = Some(SmallVec::new(env, 1 << 31)?);
         }
         if let Some(at) = self.strings {
@@ -1147,10 +1140,8 @@ impl Sink for HashBuild {
             }
             Sequence::Empty | Sequence::Broken => {}
         }
-        // Each key's least and greatest, and few keys' set, bound the probe
-        // side's: none pairs outside them, nor a null. An empty build stops
-        // the probe at the join, which a bound dropping every row first
-        // would hide from it.
+        // No probe key outside these pairs. An empty build publishes none:
+        // the join stops the probe, which dropping every row would hide.
         if let Some((slot, count)) = self.publish {
             let count = count as usize;
             for (slot, key) in (slot..).zip(0..count) {
