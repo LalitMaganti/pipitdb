@@ -15,6 +15,8 @@ pub(crate) fn spread(values: &mut [u8], w: usize, mut valid: usize, validity: &[
             match n * w {
                 4 => values.copy_within(from..from + 4, to),
                 8 => values.copy_within(from..from + 8, to),
+                32 => values.copy_within(from..from + 32, to),
+                64 => values.copy_within(from..from + 64, to),
                 len => values.copy_within(from..from + len, to),
             }
             (valid, row) = (valid - n, row - n);
