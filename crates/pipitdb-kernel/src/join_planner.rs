@@ -136,13 +136,12 @@ fn inner(
         });
         bare += u32::from(is_column(plan, conjunct, mark));
     }
-    // Column ids are unique, so only nodes above can read the mark.
     let mut needed = Needed::none(env, plan.columns.len(), &plan.exprs)?;
     plan.output.iter().for_each(|named| needed.need(named.column.0));
-    for (other, node) in plan.nodes.iter().enumerate() {
-        if other != parent as usize {
-            node.op.reads(&mut needed);
-        }
+    let mut above = *at!(parents, parent as usize);
+    while let Some(node) = plan.nodes.get(above as usize) {
+        node.op.reads(&mut needed);
+        above = *at!(parents, above as usize);
     }
     let read = needed.is_needed(mark);
     Ok(if unique && bare != 0 && reads == bare && !read { mark } else { NONE })
