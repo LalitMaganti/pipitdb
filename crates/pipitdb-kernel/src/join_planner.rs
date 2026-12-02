@@ -762,7 +762,7 @@ impl Memo {
         let mut kept = SmallVec::fixed(env, relations)?;
         let at = |g: usize| g * sets..(g + 1) * sets;
         for group in 1..1_usize << relations {
-            let low = self.loosest(group);
+            let low = group.isolate_lowest_one();
             let rest = group & !low;
             if rest == 0 {
                 let relation = low.trailing_zeros() as usize;
@@ -804,6 +804,7 @@ impl Memo {
     /// The relation of `group`, a bit, that the fewest conjuncts join to
     /// the rest, but one at least if any is: estimating its join to the
     /// rest least assumes keys of one relation are independent.
+    #[allow(dead_code)]
     fn loosest(&self, group: usize) -> usize {
         let mut loosest = (usize::MAX, group.isolate_lowest_one());
         for relation in (0..self.leaf_rows.len()).map(|r| 1 << r).filter(|r| group & r != 0) {
