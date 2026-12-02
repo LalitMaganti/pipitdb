@@ -456,13 +456,13 @@ impl ColumnView {
     }
 
     /// A row for each of `indices`, a `u32` each, into the values of
-    /// `dictionary`, a flat view.
+    /// `dictionary`, a flat or dictionary view.
     pub fn dictionary(
         context: &mut Context,
         dictionary: &ColumnView,
         indices: Buffer,
     ) -> Result<ColumnView, AllocError> {
-        check!(dictionary.header().kind == Kind::Flat);
+        check!(matches!(dictionary.header().kind, Kind::Flat | Kind::Dictionary));
         let Ok(row_count) = u32::try_from(indices.size_bytes() / 4) else {
             failed!();
         };
