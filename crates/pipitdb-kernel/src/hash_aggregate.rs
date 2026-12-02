@@ -7,7 +7,7 @@ use crate::aggregate_function::{
     AggregateInput, AggregateInputLoader, GroupStates, SeenBytes, StringExtreme,
     finalize_to_buffer, make_aggregate_function,
 };
-use crate::buffer::{Buffer, Unwritten};
+use crate::buffer::Unwritten;
 use crate::column::{ColumnView, DataType, Forms};
 use crate::containers::{SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
@@ -53,6 +53,9 @@ pub struct State {
     distinct: SmallVec<Option<Distinct>>,
     /// How many groups have been output.
     emitted: usize,
+    /// Each row's group, for the batch being read: kept between batches,
+    /// so it's written before it's read without being allocated for each.
+    numbers: SmallVec<u32>,
 }
 
 impl HashAggregate {
@@ -291,7 +294,8 @@ impl Breaker for HashAggregate {
             };
             distinct.push(set)?;
         }
-        Ok(State { groups, total, consumed: false, seen, distinct, emitted: 0 })
+        let numbers = SmallVec::new(env, BATCH_ROWS_MAX as usize)?;
+        Ok(State { groups, total, consumed: false, seen, distinct, emitted: 0, numbers })
     }
 
     fn consume(
@@ -309,24 +313,27 @@ impl Breaker for HashAggregate {
         // so a row starts a new group when its number equals the group count.
         // With no keys, every row is in the one group.
         state.consumed = true;
-        let mut numbers = None;
-        if !self.spec.key_columns.is_empty() {
+        let keyed = !self.spec.key_columns.is_empty();
+        if keyed {
             let mut keys = [input.column(0); KEYS_MAX];
             for (key, &column) in keys.iter_mut().zip(self.spec.key_columns.iter()) {
                 *key = input.column(column);
             }
             let keys = at!(keys, ..self.spec.key_columns.len());
-            let groups = numbers.insert(context.indices_buffer(rows * 4)?).as_mut_slice::<u32>();
+            if state.numbers.len() < rows {
+                state.numbers.extend_zeroed(rows - state.numbers.len())?;
+            }
+            let groups = at_mut!(state.numbers, ..rows);
             state.groups.find_or_create(context, keys, input.select(), groups)?;
         }
         let group_count = self.group_count(state);
-        let State { groups, total, seen, distinct, .. } = state;
+        let State { groups, total, seen, distinct, numbers, .. } = state;
+        let numbers = keyed.then(|| at!(numbers, ..rows));
         let total = [total.as_mut_ptr()];
         let base = self.state_base(groups, &total);
         let mut overflow = false;
         let mut offset = 0;
         for (a, call) in self.spec.aggregates.iter().enumerate() {
-            let numbers = numbers.as_ref().map(Buffer::as_slice::<u32>);
             if let Some(extreme) = string_extreme(*call) {
                 let states = Self::states(base, offset, None);
                 offset += StringExtreme::STATE_WORDS;

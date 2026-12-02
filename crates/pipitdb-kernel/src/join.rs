@@ -9,8 +9,7 @@
 //! each key is its row's number above the first, as a table's ids are.
 
 use crate::allocator::AllocError;
-use crate::buffer::Buffer;
-use crate::column::{self, ColumnView, DataType, Form, Forms};
+use crate::column::{ColumnView, DataType, Form, Forms};
 use crate::condition::Bound;
 use crate::containers::{Array, BitSlice, Bitmap, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
@@ -606,8 +605,9 @@ struct HashBuild {
 struct Building {
     /// The build side so far, until it's combined.
     built: Option<Built>,
-    /// Each batch's groups, as hashing finds them: a batch of `u32`s.
-    groups: Buffer,
+    /// Each batch's groups, as hashing finds them: up to a batch of `u32`s,
+    /// zeroed as they're first needed.
+    groups: SmallVec<u32>,
 }
 
 /// What draining the build side makes.
@@ -683,20 +683,20 @@ impl Strings {
         selection: &Selection,
     ) -> Result<ColumnView, Error> {
         let Some(dictionary) = &self.dictionary else { failed!() };
-        let mut indices = context.indices_buffer(size_of_val(rows))?;
-        let out = indices.as_mut_slice::<u32>();
+        let mut indices = context.indices::<u32>(rows.len())?;
         let kept = selection.len() as usize;
         if let Kept::Prefix = selection.kept() {
-            column::gather(at_mut!(out, ..kept), &self.entries, at!(rows, ..kept));
-            at_mut!(out, kept..).fill(0);
+            indices.extend_gathered(&self.entries, at!(rows, ..kept));
+            indices.fill(0);
         } else {
-            out.fill(0);
+            indices.fill(0);
+            let out = indices.written_mut();
             for &row in selected(selection) {
                 let row = usize::from(row);
                 *at_mut!(out, row) = *at!(self.entries, *at!(rows, row) as usize);
             }
         }
-        Ok(ColumnView::dictionary(context, dictionary, indices)?)
+        Ok(ColumnView::dictionary(context, dictionary, indices.finish())?)
     }
 }
 
@@ -820,7 +820,7 @@ impl HashBuild {
     fn hash(
         context: &mut Context,
         built: &mut Built,
-        next_of: &mut [u32],
+        next_of: &mut SmallVec<u32>,
         keys: &Keys,
         batch: &RowBatch,
         first: u32,
@@ -863,7 +863,11 @@ impl HashBuild {
             built.sequence = Sequence::Broken;
         }
         let Some(table) = &mut built.table else { failed!() };
-        let groups = at_mut!(next_of, ..selection.len() as usize);
+        let len = selection.len() as usize;
+        if next_of.len() < len {
+            next_of.extend_zeroed(len - next_of.len())?;
+        }
+        let groups = at_mut!(next_of, ..len);
         find_groups(context, table, batch, at!(keys.build, ..keys.count), groups)?;
         built.nulls |= groups.contains(&NONE);
         chain(table, &mut built.before, &mut built.repeats, groups, first)
@@ -873,12 +877,13 @@ impl HashBuild {
     fn hash_held(context: &mut Context, built: &mut Built) -> Result<(), Error> {
         let Built { table: Some(table), keys, before, repeats, .. } = built else { failed!() };
         let batch = BATCH_ROWS_MAX as usize;
-        let mut groups = context.indices_buffer(batch * size_of::<u32>())?;
+        let mut groups = SmallVec::new(context.env(), batch)?;
+        groups.extend_zeroed(keys.len().min(batch))?;
         for (held, first) in keys.chunks(batch).zip((0..).step_by(batch)) {
-            let mut values = context.values_buffer(size_of_val(held))?;
-            at_mut!(values.as_mut_slice::<i64>(), ..held.len()).copy_from_slice(held);
-            let column = ColumnView::new(context, DataType::Int64, values, None)?;
-            let groups = at_mut!(groups.as_mut_slice::<u32>(), ..held.len());
+            let mut values = context.values::<i64>(held.len())?;
+            values.extend_from_slice(held);
+            let column = ColumnView::new(context, DataType::Int64, values.finish(), None)?;
+            let groups = at_mut!(groups, ..held.len());
             table.find_or_create(context, &[&column], &[], groups)?;
             chain(table, before, repeats, groups, first)?;
         }
@@ -975,17 +980,17 @@ impl Sink for HashBuild {
         };
         if let Some(at) = self.strings {
             built.rows.drop_column(context, at, DataType::String)?;
-            let mut zeros = context.values_buffer(BATCH_ROWS_MAX as usize * 8)?;
-            zeros.as_mut_slice::<i64>().fill(0);
+            let mut zeros = context.values::<i64>(BATCH_ROWS_MAX as usize)?;
+            zeros.fill(0);
             built.strings = Some(Strings {
                 at,
                 table: GroupTable::new(env, 1, 1, 0, 0)?,
                 entries: SmallVec::new(env, 1 << 31)?,
-                filler: ColumnView::new(context, DataType::Int64, zeros, None)?,
+                filler: ColumnView::new(context, DataType::Int64, zeros.finish(), None)?,
                 dictionary: None,
             });
         }
-        let groups = context.indices_buffer(BATCH_ROWS_MAX as usize * size_of::<u32>())?;
+        let groups = SmallVec::new(env, BATCH_ROWS_MAX as usize)?;
         Ok(Building { built: Some(built), groups })
     }
 
@@ -1003,8 +1008,7 @@ impl Sink for HashBuild {
             return Ok(());
         }
         if let Some(keys) = &self.keys {
-            let groups = building.groups.as_mut_slice::<u32>();
-            Self::hash(context, built, groups, keys, batch, first)?;
+            Self::hash(context, built, &mut building.groups, keys, batch, first)?;
         }
         let build_columns = at!(self.build_columns, ..self.held);
         if build_columns.is_empty() {
@@ -1300,20 +1304,21 @@ impl Join {
         let rows = input.row_count();
         let matched = BitSlice::of(&probing.matched);
         let key = self.keys.as_ref().map(|keys| input.column(*at!(keys.probe, 0)));
-        let mut values = context.values_buffer(rows as usize * 8)?;
-        let mut validity = context.small_buffer(BitSlice::<u8>::words_for(rows as usize))?;
-        validity.as_mut_slice::<u8>().fill(0);
-        let known = BitSlice::of_mut(validity.as_mut_slice::<u8>());
+        let mut values = context.values::<i64>(rows as usize)?;
+        let mut validity = context.small::<u8>(BitSlice::<u8>::words_for(rows as usize))?;
+        validity.fill(0);
+        let known = BitSlice::of_mut(validity.written_mut());
         let mut unknown = false;
-        for (row, value) in (0..rows).zip(values.as_mut_slice::<i64>()) {
+        values.extend((0..rows).map(|row| {
             let found = matched.get(row as usize);
             let null = key.is_some_and(|key| key.is_null(row));
             let is_known = found || built.count == 0 || !built.nulls && !null;
-            *value = i64::from(found);
             unknown |= !is_known;
             known.set_if(row as usize, is_known);
-        }
-        Ok(ColumnView::new(context, DataType::Int64, values, unknown.then_some(validity))?)
+            i64::from(found)
+        }));
+        let validity = unknown.then(|| validity.finish());
+        Ok(ColumnView::new(context, DataType::Int64, values.finish(), validity)?)
     }
 }
 
