@@ -1026,7 +1026,7 @@ const BLOCKS_MAX: usize = 1 << 16;
 ///
 /// Record `i`'s block must exist.
 #[inline]
-pub(crate) unsafe fn address<T>(starts: &[*mut T], width: usize, i: usize) -> *mut T {
+unsafe fn address<T>(starts: &[*mut T], width: usize, i: usize) -> *mut T {
     if cfg!(debug_assertions) {
         check!(i >> BLOCK_SHIFT < starts.len());
     }
@@ -1127,7 +1127,7 @@ impl<T: Primitive> Blocks<T> {
 
     /// Where each block starts: record `i` is `width * (i % BLOCK_RECORDS)`
     /// values into block `i >> BLOCK_SHIFT`.
-    pub(crate) fn starts(&self) -> &[*mut T] {
+    fn starts(&self) -> &[*mut T] {
         let starts = &self.raw.starts;
         // SAFETY: pointers to bytes and to `T`s are alike, and every block
         // is aligned for any `Primitive`.
@@ -1145,21 +1145,13 @@ impl<T: Primitive> Blocks<T> {
         self.raw.reserve(env, len, FIRST_RECORDS)
     }
 
-    /// Adds a record, zeroed, in the room `reserve` made, and returns it.
-    pub(crate) fn push(&mut self) -> &mut [T] {
-        check!(self.raw.len < self.capacity());
-        self.raw.len += 1;
-        // SAFETY: there's room for it, checked above, and it's this one's.
-        unsafe { core::slice::from_raw_parts_mut(self.record_ptr(self.raw.len - 1), self.width) }
-    }
-
-    /// Record `i`'s first value, for loops that can't afford a check.
+    /// Record `i`'s first value.
     ///
     /// # Safety
     ///
     /// `i` must be below the capacity.
     #[inline]
-    pub(crate) unsafe fn record_ptr(&self, i: usize) -> *mut T {
+    unsafe fn record_ptr(&self, i: usize) -> *mut T {
         if cfg!(debug_assertions) {
             check!(i < self.capacity());
         }
@@ -1174,17 +1166,22 @@ impl<T: Primitive> Blocks<T> {
         unsafe { core::slice::from_raw_parts(self.record_ptr(i), self.width) }
     }
 
-    /// Every record there's room for, to read and change by number.
+    /// As `record`, to change it.
+    pub(crate) fn record_mut(&mut self, i: usize) -> &mut [T] {
+        check!(i < self.raw.len);
+        // SAFETY: the record exists, checked above, and the borrow is unique.
+        unsafe { core::slice::from_raw_parts_mut(self.record_ptr(i), self.width) }
+    }
+
+    /// Every record there's room for, to read and change by number, and to
+    /// add to.
     pub(crate) fn records(&mut self) -> Records<'_, T> {
         let capacity = self.capacity();
-        Records {
-            starts: self.starts(),
-            stride: self.width,
-            offset: 0,
-            width: self.width,
-            capacity,
-            borrows: PhantomData,
-        }
+        let RawBlocks { starts, len, .. } = &mut self.raw;
+        // SAFETY: as in `starts`.
+        let starts = unsafe { core::slice::from_raw_parts(starts.as_ptr().cast(), starts.len()) };
+        let width = self.width;
+        Records { starts, stride: width, offset: 0, width, capacity, len, borrows: PhantomData }
     }
 }
 
@@ -1210,6 +1207,8 @@ pub(crate) struct Records<'a, T: Primitive> {
     width: usize,
     /// How many records there's room for.
     capacity: usize,
+    /// How many records have been added.
+    len: &'a mut usize,
     /// Borrows the records, uniquely.
     borrows: PhantomData<&'a mut T>,
 }
@@ -1223,7 +1222,29 @@ impl<'a, T: Primitive> Records<'a, T> {
 
     /// The same records, borrowed for less long.
     pub(crate) fn reborrow(&mut self) -> Records<'_, T> {
-        Records { starts: self.starts, borrows: PhantomData, ..*self }
+        Records {
+            starts: self.starts,
+            stride: self.stride,
+            offset: self.offset,
+            width: self.width,
+            capacity: self.capacity,
+            len: &mut *self.len,
+            borrows: PhantomData,
+        }
+    }
+
+    /// How many records have been added.
+    pub(crate) fn len(&self) -> usize {
+        *self.len
+    }
+
+    /// Adds a record, zeroed, in the room there is, and returns its values.
+    pub(crate) fn push(&mut self) -> &mut [T] {
+        let i = *self.len;
+        check!(i < self.capacity);
+        *self.len += 1;
+        // SAFETY: the record exists, checked above, and the borrow is unique.
+        unsafe { core::slice::from_raw_parts_mut(self.at(i), self.width) }
     }
 
     /// Record `i`'s values.
@@ -1345,6 +1366,219 @@ word!(u8, u64);
 /// Bits in words of `W`, borrowed, as a slice is a `Vec`'s.
 #[repr(transparent)]
 pub struct BitSlice<W: Word = u64>([W]);
+
+/// How many records a `HashedRecords` can hold: a slot keeps a record's
+/// number plus one in its low `NUMBER_BITS` bits.
+pub(crate) const HASHED_MAX: usize = 1 << 26;
+
+/// How many of a slot's low bits hold its record's number plus one.
+const NUMBER_BITS: u32 = 27;
+
+/// How many rows ahead `HashedRecords::find_or_add` fetches a row's slot,
+/// and its record.
+const SLOT_AHEAD: usize = 16;
+const RECORD_AHEAD: usize = 8;
+
+/// The top bits of a hash, which a slot keeps.
+#[inline]
+fn salt(hash: u64) -> u64 {
+    hash >> NUMBER_BITS << NUMBER_BITS
+}
+
+/// The slot that `hash` starts probing from, out of `slots`, a power of two,
+/// so below it. It's picked by the hash's top bits, which a slot stores, so
+/// growing doesn't need to hash any key again.
+#[inline]
+fn slot_of(hash: u64, slots: usize) -> usize {
+    #[expect(clippy::cast_possible_truncation, reason = "below `slots`")]
+    let at = (hash >> (u64::BITS - slots.trailing_zeros())) as usize;
+    at
+}
+
+/// Records found by their hashes, as a group table's groups are: slots, a
+/// power of two many, each 0 or a record's number plus one under its hash's
+/// top bits, and the records. Only this writes slots, each as its record is
+/// added, and records are never taken away, so every slot names a record,
+/// and probing reaches records from slots without a check.
+pub(crate) struct HashedRecords {
+    /// Each slot: 0, or a hash's top bits and a record's number plus one.
+    slots: Array<u64>,
+    /// The records, of which those named by slots were added by `find_or_add`.
+    records: Blocks<i64>,
+}
+
+impl HashedRecords {
+    /// No records yet, each of `width` words.
+    pub(crate) fn new(env: &Env, width: usize) -> Result<HashedRecords, AllocError> {
+        Ok(HashedRecords { slots: Array::zeroed(env, 0)?, records: Blocks::new(env, width)? })
+    }
+
+    /// How many records there are.
+    pub(crate) fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// How many slots there are.
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Record `i`.
+    pub(crate) fn record(&self, i: usize) -> &[i64] {
+        self.records.record(i)
+    }
+
+    /// As `record`, to change it.
+    pub(crate) fn record_mut(&mut self, i: usize) -> &mut [i64] {
+        self.records.record_mut(i)
+    }
+
+    /// The records, to read and change by number, and add to without a slot.
+    pub(crate) fn records(&mut self) -> Records<'_, i64> {
+        self.records.records()
+    }
+
+    /// Makes room for `len` records.
+    pub(crate) fn reserve(&mut self, env: &Env, len: usize) -> Result<(), AllocError> {
+        self.records.reserve(env, len)
+    }
+
+    /// Makes room for `len` records, at most `HASHED_MAX`, and doubles the
+    /// slots until at most two thirds are used by them, at least `least`,
+    /// putting each slot back where it goes.
+    pub(crate) fn grow(&mut self, env: &Env, len: usize, least: usize) -> Result<(), AllocError> {
+        self.records.reserve(env, len.min(HASHED_MAX))?;
+        let mut capacity = if self.slots.is_empty() { least } else { self.slots.len() };
+        while len * 3 > capacity * 2 {
+            capacity *= 2;
+        }
+        if capacity == self.slots.len() {
+            return Ok(());
+        }
+        let mut slots = Array::zeroed(env, capacity)?;
+        let mask = capacity - 1;
+        // No need to hash the keys again: `slot_of` only uses bits a slot has.
+        for &slot in self.slots.iter().filter(|&&slot| slot != 0) {
+            let mut at = slot_of(slot, capacity);
+            while *at!(slots, at) != 0 {
+                at = (at + 1) & mask;
+            }
+            *at_mut!(slots, at) = slot;
+        }
+        self.slots = slots;
+        Ok(())
+    }
+
+    /// Finds the record of each row, given its hash in `hashes`, and writes
+    /// its number to `groups`: the one `equal(key(row), record)` says is
+    /// its, of the first `width` words, or else a new one, which
+    /// `add(key(row), row, record)` writes, or `u32::MAX` if `frozen`.
+    /// Fetches rows ahead if `ahead`, for a table too big for the cache.
+    /// Room must have been made for every row's record, by `grow`.
+    #[inline]
+    pub(crate) fn find_or_add<K>(
+        &mut self,
+        hashes: &[u64],
+        groups: &mut [u32],
+        (width, frozen, ahead): (usize, bool, bool),
+        key: impl Fn(usize) -> K,
+        equal: impl Fn(&K, &[i64]) -> bool,
+        mut add: impl FnMut(&K, usize, &mut [i64]),
+    ) -> Result<(), AllocError> {
+        let count = groups.len();
+        let hashes = at!(hashes, ..count);
+        let HashedRecords { slots, records } = self;
+        let slots: &mut [u64] = slots;
+        check!(slots.len().is_power_of_two());
+        let mask = slots.len() - 1;
+        let mut records = records.records();
+        check!(width <= records.width);
+        for (row, (&hash, group)) in hashes.iter().zip(groups.iter_mut()).enumerate() {
+            if ahead {
+                fetch_ahead(slots, &records, hashes, row);
+            }
+            let key = key(row);
+            let mut at = slot_of(hash, slots.len());
+            *group = loop {
+                // SAFETY: `at` is below the slots' count, a power of two, as
+                // `slot_of` and the mask make it.
+                let slot = unsafe { *slots.get_unchecked(at) };
+                if slot == 0 {
+                    if frozen {
+                        break u32::MAX;
+                    }
+                    let number = records.len();
+                    if number >= HASHED_MAX {
+                        return Err(AllocError);
+                    }
+                    add(&key, row, at_mut!(records.push(), ..width));
+                    #[expect(clippy::cast_possible_truncation, reason = "below `HASHED_MAX`")]
+                    let number = number as u32;
+                    // SAFETY: as above.
+                    unsafe { *slots.get_unchecked_mut(at) = salt(hash) | u64::from(number + 1) };
+                    break number;
+                }
+                #[expect(clippy::cast_possible_truncation, reason = "below `HASHED_MAX`")]
+                let number = (slot & !salt(slot)) as u32 - 1;
+                if salt(slot) == salt(hash) {
+                    // SAFETY: every slot names a record, which has `width`
+                    // words, checked above.
+                    let stored =
+                        unsafe { core::slice::from_raw_parts(records.at(number as usize), width) };
+                    if equal(&key, stored) {
+                        break number;
+                    }
+                }
+                at = (at + 1) & mask;
+            };
+        }
+        Ok(())
+    }
+}
+
+/// Fetches the slot of the row `SLOT_AHEAD` rows after row `row`, and the
+/// record of the slot of the row `RECORD_AHEAD` after: a table too big for
+/// the cache misses it twice a row, for its slot and then its record.
+#[inline]
+fn fetch_ahead(slots: &[u64], records: &Records<i64>, hashes: &[u64], row: usize) {
+    if let Some(&next) = hashes.get(row + SLOT_AHEAD) {
+        crate::flat_hash_map::prefetch(slots.as_ptr().wrapping_add(slot_of(next, slots.len())));
+    }
+    if let Some(&next) = hashes.get(row + RECORD_AHEAD) {
+        // SAFETY: below the slots' count, as `slot_of` makes it.
+        let slot = unsafe { *slots.get_unchecked(slot_of(next, slots.len())) };
+        #[expect(clippy::cast_possible_truncation, reason = "below `HASHED_MAX`")]
+        let number = (slot & !salt(slot)) as usize;
+        if number != 0 {
+            // SAFETY: every slot names a record.
+            crate::flat_hash_map::prefetch(unsafe { records.at(number - 1) }.cast_const());
+        }
+    }
+}
+
+/// Writes the index of each of `values` that isn't zero to the front of
+/// `values`, in order, and returns how many there are: each index is written
+/// at or before where its value was read, so none is written over first.
+pub(crate) fn compact_nonzero(values: &mut [u32]) -> usize {
+    let mut kept = 0;
+    for row in 0..values.len() {
+        // SAFETY: `kept` is at most `row`, which is below the length.
+        unsafe {
+            let keep = *values.get_unchecked(row) != 0;
+            #[expect(clippy::cast_possible_truncation, reason = "at most a batch's rows")]
+            let index = row as u32;
+            *values.get_unchecked_mut(kept) = index;
+            kept += usize::from(keep);
+        }
+    }
+    kept
+}
+
+/// `words` as signed words.
+pub(crate) fn as_signed(words: &[u64]) -> &[i64] {
+    // SAFETY: of one size and alignment, with every bit pattern valid.
+    unsafe { core::slice::from_raw_parts(words.as_ptr().cast(), words.len()) }
+}
 
 /// The first `len` bits of a `BitSlice`, checked once to be there, so
 /// reading one checks only that it's below `len`, which a loop to `len`
@@ -1566,6 +1800,13 @@ mod tests {
     use core::ptr::NonNull;
 
     use crate::allocator::{AllocError, Allocator, Heap};
+
+    #[test]
+    fn picks_a_slot_by_the_hashs_top_bits() {
+        assert_eq!(super::slot_of(u64::MAX, 4096), 4095);
+        assert_eq!(super::slot_of(1 << 63, 4096), 2048);
+        assert_eq!(super::slot_of((1 << 52) - 1, 4096), 0);
+    }
 
     /// Allows `left` allocations, counting those still live. An `Env`
     /// over it takes one, for itself, and holds it while it lives.
@@ -1905,7 +2146,7 @@ mod tests {
             let mut blocks = Blocks::<u64>::new(env, 2).unwrap();
             for i in 0..11 {
                 blocks.reserve(env, i + 1).unwrap();
-                blocks.push().copy_from_slice(&[i as u64, 0]);
+                blocks.records().push().copy_from_slice(&[i as u64, 0]);
             }
             assert_eq!(blocks.len(), 11);
             assert_eq!(
