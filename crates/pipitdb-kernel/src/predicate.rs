@@ -522,14 +522,15 @@ pub(crate) fn literal(literals: Option<&StringPool>, id: i64) -> &[u8] {
     string
 }
 
-/// The forms a filter of `conjuncts` takes `column` in: dictionaries of
-/// strings if each conjunct that reads the column reads no other, as its
-/// tests are made on the entries, once each; sequences if only with integers, whose rows it keeps by their numbers; and
-/// any form if it only tests it for null, which reads neither.
+/// The forms a filter of `conjuncts` takes `column` in: sequences if it
+/// only compares the column with integers, whose rows it keeps by their
+/// numbers; any form if it only tests it for null, which reads neither; and
+/// else dictionaries if each conjunct that reads it reads no other, as their
+/// tests are made on the entries, once each.
 pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Forms {
     // `None` before any test but for null, then the kind, if one.
     let mut found = None;
-    let (mut nulls, mut strings, mut alone) = (false, false, true);
+    let (mut nulls, mut any, mut alone) = (false, false, true);
     let mut test = |tested| {
         found = Some(match found {
             Some(before) if before != tested => None,
@@ -543,7 +544,7 @@ pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Form
             read |= c == column;
             other |= c != column;
         });
-        alone &= !(read && other);
+        (any, alone) = (any || read, alone && !(read && other));
         let reads = |i: u32| {
             let node = at!(nodes, i as usize);
             node.op == ExprOp::Column && node.a == column
@@ -557,8 +558,6 @@ pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Form
             test(Some(DataType::Int64));
         }
         for node in nodes {
-            strings |=
-                node.op == ExprOp::Column && node.a == column && node.data_type == DataType::String;
             for (first, count) in node.operands() {
                 for read in (first..first + count).filter(|&read| reads(read)) {
                     test(match node.op {
@@ -584,7 +583,7 @@ pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Form
     match found {
         None if nulls => Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY | Forms::SEQUENCE,
         Some(Some(DataType::Int64)) => Forms::FLAT | Forms::CONSTANT | Forms::SEQUENCE,
-        _ if strings && alone => Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY,
+        _ if any && alone => Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY,
         _ => Forms::FLAT | Forms::CONSTANT,
     }
 }
@@ -1084,7 +1083,7 @@ mod tests {
     }
 
     #[test]
-    fn takes_dictionaries_of_strings_only_conjuncts_of_their_own_read() {
+    fn takes_dictionaries_only_of_columns_it_compares_with_strings() {
         let env = Env::current();
         let step = |op, data_type, a, b| ExprStep {
             op,
@@ -1096,41 +1095,31 @@ mod tests {
             double_value: 0.0,
         };
         let (int, string) = (DataType::Int64, DataType::String);
-        // `s = 'b'`, `n = 1`, `t = 'b' AND t IS NULL` and `u = v`, of columns
-        // 0 to 4.
-        let conjuncts: [&[ExprStep]; 4] = [
-            &[
-                step(ExprOp::Column, string, 0, 0),
-                step(ExprOp::Constant, string, 0, 0),
-                step(ExprOp::Eq, int, 0, 1),
-            ],
-            &[
-                step(ExprOp::Column, int, 1, 0),
-                step(ExprOp::Constant, int, 0, 0),
-                step(ExprOp::Eq, int, 0, 1),
-            ],
-            &[
-                step(ExprOp::Column, string, 2, 0),
-                step(ExprOp::Constant, string, 0, 0),
-                step(ExprOp::Eq, int, 0, 1),
-                step(ExprOp::IsNull, int, 0, 0),
-                step(ExprOp::And, int, 2, 3),
-            ],
-            &[
-                step(ExprOp::Column, string, 3, 0),
-                step(ExprOp::Column, string, 4, 0),
-                step(ExprOp::Eq, int, 0, 1),
-            ],
+        // `s = 'b'`, `n = 1` and `t = 'b' AND t IS NULL`, of columns 0, 1 and 2.
+        let nodes = [
+            step(ExprOp::Column, int, 0, 0),
+            step(ExprOp::Constant, string, 0, 0),
+            step(ExprOp::Eq, int, 0, 1),
+            step(ExprOp::Column, int, 1, 0),
+            step(ExprOp::Constant, int, 0, 0),
+            step(ExprOp::Eq, int, 3, 4),
+            step(ExprOp::Column, int, 2, 0),
+            step(ExprOp::Constant, string, 0, 0),
+            step(ExprOp::Eq, int, 6, 7),
+            step(ExprOp::Column, int, 2, 0),
+            step(ExprOp::IsNull, int, 9, 0),
+            step(ExprOp::And, int, 8, 10),
+            step(ExprOp::And, int, 2, 5),
+            step(ExprOp::And, int, 12, 11),
         ];
         let mut exprs = Exprs::new(env).unwrap();
-        let exprs_of: StdVec<_> = conjuncts.iter().map(|nodes| exprs.add(nodes).unwrap()).collect();
-        let forms: StdVec<_> =
-            (0..5).map(|column| tested_forms(&exprs, &exprs_of, column)).collect();
+        let expr = exprs.add(&nodes).unwrap();
+        // A string column, an integer one, one also tested for nulls, which
+        // doesn't count, and one it doesn't read.
+        let conjuncts = [2, 5, 11].map(|root| Expr { root, ..expr });
+        let forms: StdVec<_> = (0..4).map(|c| tested_forms(&exprs, &conjuncts, c)).collect();
         let (strings, ints) = (Forms::DICTIONARY | Forms::CONSTANT, Forms::SEQUENCE);
-        let dictionaries = [true, false, true, false, false];
-        assert!(forms.iter().map(|&forms| forms.contains(strings)).eq(dictionaries));
-        assert!(
-            forms.iter().map(|&forms| forms.contains(ints)).eq([false, true, false, false, false])
-        );
+        assert!(forms.iter().map(|&forms| forms.contains(strings)).eq([true, false, true, false]));
+        assert!(forms.iter().map(|&forms| forms.contains(ints)).eq([false, true, false, false]));
     }
 }
