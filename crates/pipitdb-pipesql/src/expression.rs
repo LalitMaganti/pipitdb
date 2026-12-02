@@ -93,15 +93,22 @@ fn prefix_tests(
     let (start, length) = (compiler.child(call, 2), compiler.child(call, 3));
     let Some(Literal::Int(1)) = literal(compiler, start)? else { return Ok(None) };
     let Some(Literal::Int(n)) = literal(compiler, length)? else { return Ok(None) };
-    let mut patterns = SmallVec::fixed(compiler.env(), list.child_count() as usize)?;
+    let plain = |byte: &u8| byte.is_ascii() && *byte != b'%' && *byte != b'_';
     for i in 0..list.child_count() {
-        let Some(Literal::String(mut pattern)) = literal(compiler, compiler.child(list, i))? else {
+        let Some(Literal::String(text)) = literal(compiler, compiler.child(list, i))? else {
             return Ok(None);
         };
-        let plain = |byte: &u8| byte.is_ascii() && *byte != b'%' && *byte != b'_';
-        if i64::try_from(pattern.len()) != Ok(n) || !pattern.iter().all(plain) {
+        if i64::try_from(text.len()) != Ok(n) || !text.iter().all(plain) {
             return Ok(None);
         }
+    }
+    let mut patterns = SmallVec::fixed(compiler.env(), list.child_count() as usize)?;
+    for i in 0..list.child_count() {
+        let Some(Literal::String(text)) = literal(compiler, compiler.child(list, i))? else {
+            return Ok(None);
+        };
+        let mut pattern = SmallVec::fixed(compiler.env(), text.len() + 1)?;
+        pattern.extend_from_slice(&text)?;
         pattern.push(b'%')?;
         patterns.push(pattern)?;
     }
