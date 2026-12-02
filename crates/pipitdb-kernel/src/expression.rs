@@ -204,8 +204,6 @@ pub(crate) struct Prepared {
     pub(crate) computes: bool,
     /// The step a filter's test of it reads, if a filter tests it.
     pub(crate) tests: Option<u32>,
-    /// The one column a filter's step reads, if it reads one and no other.
-    pub(crate) column: Option<u32>,
     /// A computed constant step's value at every row a batch can have.
     constant: Option<ColumnView>,
     /// An `In` step's integers, as the keys of the doubles they equal, if

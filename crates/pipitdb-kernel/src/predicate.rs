@@ -70,9 +70,6 @@ impl Filter {
 
 /// A step narrowing reaches, as a test or an `AND`, `OR` or `NOT`.
 const NARROWED: u8 = 1;
-/// A step that reads no column, or more than one.
-const NONE: u32 = u32::MAX;
-const MANY: u32 = u32::MAX - 1;
 /// A step narrowing computes, as a test reads it, or what it reads does.
 const COMPUTED: u8 = 2;
 
@@ -115,25 +112,9 @@ impl Transform for Filter {
         let Some(&([depth, _], _)) = found.last() else { failed!() };
         context.reserve_selections(depth as usize)?;
         let eager = mark_roles(steps, found);
-        // The column each step reads: `NONE`, one, or `MANY`.
-        let mut reads =
-            SpillVec::<u32, STEPS_INLINE>::filled(env, 4 * EXPR_NODES_MAX, steps.len(), NONE)?;
         let mut prepared = SmallVec::fixed(env, steps.len())?;
         for (i, (step, &(_, role))) in steps.iter().zip(found.iter()).enumerate() {
             let mut made = prepare(context, &self.program, step, role & COMPUTED != 0)?;
-            let mut one = if step.op == ExprOp::Column { step.a } else { NONE };
-            for (first, count) in step.operands() {
-                for operand in first..first + count {
-                    let read = *at!(reads, operand as usize);
-                    one = match () {
-                        () if one == NONE || read == one => read,
-                        () if read == NONE => one,
-                        () => MANY,
-                    };
-                }
-            }
-            *at_mut!(reads, i) = one;
-            made.column = (one < MANY).then_some(one);
             #[expect(clippy::cast_possible_truncation, reason = "at most `4 * EXPR_NODES_MAX`")]
             if role & NARROWED != 0 {
                 made.tests = tested(steps, i as u32);
@@ -315,7 +296,9 @@ impl Narrowing<'_, '_> {
         if tested.op == ExprOp::Bounded && !selection.is_empty() {
             self.context.await_bound(tested.b)?;
         }
-        if let Some(c) = prepared.column
+        let mut c = None;
+        if reads_only(&program.steps, step, &mut c)
+            && let Some(c) = c
             && matches!(at!(self.columns, c as usize).form(), Form::Dictionary(_))
         {
             match self.by_entry(step, read, c, want, selection) {
@@ -369,19 +352,6 @@ impl Narrowing<'_, '_> {
         let env = context.env();
         let find = |bits: &mut [u64]| {
             let values = column.entries(context)?;
-            // The steps `read` reads: all it computes.
-            let mut needed = SmallVec::fixed_from(env, core::iter::repeat_n(false, read + 1))?;
-            *at_mut!(needed, read) = true;
-            for i in (0..=read).rev() {
-                if !*at!(needed, i) {
-                    continue;
-                }
-                for (first, count) in at!(steps, i).operands() {
-                    for operand in first..first + count {
-                        *at_mut!(needed, operand as usize) = true;
-                    }
-                }
-            }
             let mut registers = SmallVec::fixed_from(env, core::iter::repeat_n(None, read + 1))?;
             let mut first = 0;
             while first < values.row_count() {
@@ -390,7 +360,8 @@ impl Narrowing<'_, '_> {
                 let columns =
                     SmallVec::fixed_from(env, core::iter::repeat_n(chunk.clone(), c as usize + 1))?;
                 let mut kept = Selection::all(len);
-                for i in (0..=read).filter(|&i| *at!(needed, i)) {
+                #[expect(clippy::cast_possible_truncation, reason = "at most `4 * EXPR_NODES_MAX`")]
+                for i in (0..=read).filter(|&i| reads_only(steps, i as u32, &mut Some(c))) {
                     run(context, program, prepared, &mut registers, &columns, &kept, i..i + 1)?;
                 }
                 let value = match at!(registers, read) {
@@ -417,6 +388,14 @@ impl Narrowing<'_, '_> {
         at_mut!(prepared, step as usize).entries = entries;
         found
     }
+}
+
+/// Whether step `step` of `steps` reads no column but `column`, set to the
+/// first it reads if `None`.
+fn reads_only(steps: &[ExprStep], step: u32, column: &mut Option<u32>) -> bool {
+    let mut only = true;
+    columns_of(steps, step, &mut |c| only &= *column.get_or_insert(c) == c);
+    only
 }
 
 /// Narrows `selection` to the rows of `column`, which isn't a dictionary,
@@ -525,12 +504,12 @@ pub(crate) fn literal(literals: Option<&StringPool>, id: i64) -> &[u8] {
 /// The forms a filter of `conjuncts` takes `column` in: sequences if it
 /// only compares the column with integers, whose rows it keeps by their
 /// numbers; any form if it only tests it for null, which reads neither; and
-/// else dictionaries if each conjunct that reads it reads no other, as their
-/// tests are made on the entries, once each.
+/// else dictionaries if each test that reads it reads no other, as those
+/// are made on the entries, once each.
 pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Forms {
     // `None` before any test but for null, then the kind, if one.
     let mut found = None;
-    let (mut nulls, mut any, mut alone) = (false, false, true);
+    let (mut nulls, mut alone) = (false, true);
     let mut test = |tested| {
         found = Some(match found {
             Some(before) if before != tested => None,
@@ -539,12 +518,7 @@ pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Form
     };
     for &conjunct in conjuncts {
         let nodes = exprs.nodes(conjunct);
-        let (mut read, mut other) = (false, false);
-        columns_of(nodes, conjunct.root, &mut |c| {
-            read |= c == column;
-            other |= c != column;
-        });
-        (any, alone) = (any || read, alone && !(read && other));
+        alone &= tested_alone(nodes, conjunct.root, column);
         let reads = |i: u32| {
             let node = at!(nodes, i as usize);
             node.op == ExprOp::Column && node.a == column
@@ -583,9 +557,25 @@ pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Form
     match found {
         None if nulls => Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY | Forms::SEQUENCE,
         Some(Some(DataType::Int64)) => Forms::FLAT | Forms::CONSTANT | Forms::SEQUENCE,
-        _ if any && alone => Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY,
+        Some(_) if alone => Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY,
         _ => Forms::FLAT | Forms::CONSTANT,
     }
+}
+
+/// Whether each test of `column` under `node`, below its `AND`s, `OR`s and
+/// `NOT`s, reads no other column.
+fn tested_alone(nodes: &[ExprStep], node: u32, column: ColumnId) -> bool {
+    let step = at!(nodes, node as usize);
+    if matches!(step.op, ExprOp::And | ExprOp::Or | ExprOp::Not) {
+        let mut operands = step.operands().into_iter().flat_map(|(a, n)| a..a + n);
+        return operands.all(|operand| tested_alone(nodes, operand, column));
+    }
+    let (mut read, mut other) = (false, false);
+    columns_of(nodes, node, &mut |c| {
+        read |= c == column;
+        other |= c != column;
+    });
+    !(read && other)
 }
 
 #[cfg(test)]

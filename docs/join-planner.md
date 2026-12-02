@@ -56,9 +56,9 @@ gathering runs every step at each dropped row.
 Logic of columns with no nulls skips three-valued logic, and steps of
 integer constants are computed once (`Compute` in `expression.rs`).
 
-A predicate on a dictionary column tests each entry once, not each row.
-`substring(x, 1, n) IN (...)` is rewritten as `LIKE` prefix tests so that
-it is such a predicate.
+A filter's test of anything computed from one dictionary column, such as
+`substring(x, 1, n) IN (...)`, is made on its entries, once each, and rows
+are kept by their entry's.
 
 ## Key summaries
 
