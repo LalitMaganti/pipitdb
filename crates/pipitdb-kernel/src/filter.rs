@@ -9,10 +9,10 @@
 use crate::containers::{Array, BitSlice};
 use core::cmp::Ordering;
 
-use crate::allocator::AllocError;
 use crate::column::{ColumnView, DataType, Form, Forms};
 use crate::eight;
 use crate::env::Env;
+use crate::error::Error;
 use crate::flat_hash_map::{FlatHashMap, Key};
 use crate::murmur_hash;
 pub use crate::ordered::float_key;
@@ -332,18 +332,6 @@ pub fn keep_strings(column: &ColumnView, holds: &dyn Fn(&[u8]) -> bool, selectio
     retain_valid(column, selection, |row| holds(strings.get(usize::from(row))));
 }
 
-/// What `Entries::find` sets an entry's bit for.
-#[derive(Clone, Copy)]
-pub enum EntryTest<'a> {
-    /// Being null if wanted, or else not.
-    Null,
-    /// Not being null, and the function being true for its string.
-    String(&'a dyn Fn(&[u8]) -> bool),
-    /// Not being null, and its string comparing so with this one: the
-    /// commonest test, made without a call.
-    Compare(Comparison, &'a [u8]),
-}
-
 /// Which entries of a dictionary a condition is `want` for, a bit for each:
 /// found once for each dictionary, and kept while batches share it, as a
 /// chunk's do, so a dictionary of a few strings over many rows costs a few
@@ -364,35 +352,22 @@ pub struct Entries {
 }
 
 impl Entries {
-    /// Finds the bits for `column`'s dictionary and `want`, set by `test`,
-    /// unless found already.
+    /// Finds the bits for `column`'s dictionary and `want`, unless found
+    /// already: `find` sets those of the entries the condition is `want` for.
+    /// Nothing is kept if it fails.
     pub fn find(
         &mut self,
         env: &Env,
         column: &ColumnView,
         want: bool,
-        test: EntryTest<'_>,
-    ) -> Result<&Self, AllocError> {
+        find: impl FnOnce(&mut [u64]) -> Result<(), Error>,
+    ) -> Result<&Self, Error> {
         let found = self.want == want
             && self.dictionary.as_ref().is_some_and(|dictionary| dictionary.shares_values(column));
         if !found {
-            let values = column.values();
-            let mut bits: Array<u64> =
-                Array::zeroed(env, BitSlice::<u64>::words_for(values.len() as usize))?;
-            let strings = (!matches!(test, EntryTest::Null)).then(|| values.strings());
-            for e in 0..values.len() {
-                let null = values.is_null(e);
-                let passes = match (test, strings) {
-                    (EntryTest::String(holds), Some(strings)) => {
-                        !null && holds(strings.get(e as usize))
-                    }
-                    (EntryTest::Compare(comparison, string), Some(strings)) => {
-                        !null && comparison.holds_for(strings.get(e as usize), string)
-                    }
-                    _ => null == want,
-                };
-                BitSlice::of_mut(&mut bits).set_if(e as usize, passes);
-            }
+            let len = column.values().len() as usize;
+            let mut bits: Array<u64> = Array::zeroed(env, BitSlice::<u64>::words_for(len))?;
+            find(&mut bits)?;
             self.matched = BitSlice::of(&bits).count_ones();
             if self.matched == 1 {
                 for (word, &set) in (0..).zip(bits.iter()) {

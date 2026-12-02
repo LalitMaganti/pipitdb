@@ -7,24 +7,25 @@
 //! keeps SQL's three-valued logic without building booleans. What isn't a
 //! test is computed, only once narrowing reaches it.
 
-use crate::allocator::AllocError;
 use crate::buffer::Buffer;
 use crate::column::DataType;
 use crate::column::{ColumnView, Form, Forms};
+use crate::containers::BitSlice;
 use crate::containers::{SmallVec, SpillVec};
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
 use crate::expression::{
-    ComputeState, EXPR_NODES_MAX, Expr, ExprOp, ExprProgram, ExprStep, Exprs, Prepared, listed,
-    prepare, run, type_conjuncts,
+    ComputeState, EXPR_NODES_MAX, Expr, ExprOp, ExprProgram, ExprStep, Exprs, Prepared, columns_of,
+    listed, prepare, run, type_conjuncts,
 };
-use crate::filter::{self, Comparison, EntryTest};
+use crate::filter::{self, Comparison};
 use crate::flat_hash_map::FlatHashMap;
 use crate::lower::LowerError;
 use crate::murmur_hash;
 use crate::output_properties::OutputProperties;
 use crate::plan::ColumnId;
+use crate::row_batch::BATCH_ROWS_MAX;
 use crate::row_batch::RowBatch;
 use crate::selection::Selection;
 use crate::step::Transform;
@@ -69,6 +70,9 @@ impl Filter {
 
 /// A step narrowing reaches, as a test or an `AND`, `OR` or `NOT`.
 const NARROWED: u8 = 1;
+/// A step that reads no column, or more than one.
+const NONE: u32 = u32::MAX;
+const MANY: u32 = u32::MAX - 1;
 /// A step narrowing computes, as a test reads it, or what it reads does.
 const COMPUTED: u8 = 2;
 
@@ -111,9 +115,25 @@ impl Transform for Filter {
         let Some(&([depth, _], _)) = found.last() else { failed!() };
         context.reserve_selections(depth as usize)?;
         let eager = mark_roles(steps, found);
+        // The column each step reads: `NONE`, one, or `MANY`.
+        let mut reads =
+            SpillVec::<u32, STEPS_INLINE>::filled(env, 4 * EXPR_NODES_MAX, steps.len(), NONE)?;
         let mut prepared = SmallVec::fixed(env, steps.len())?;
         for (i, (step, &(_, role))) in steps.iter().zip(found.iter()).enumerate() {
             let mut made = prepare(context, &self.program, step, role & COMPUTED != 0)?;
+            let mut one = if step.op == ExprOp::Column { step.a } else { NONE };
+            for (first, count) in step.operands() {
+                for operand in first..first + count {
+                    let read = *at!(reads, operand as usize);
+                    one = match () {
+                        () if one == NONE || read == one => read,
+                        () if read == NONE => one,
+                        () => MANY,
+                    };
+                }
+            }
+            *at_mut!(reads, i) = one;
+            made.column = (one < MANY).then_some(one);
             #[expect(clippy::cast_possible_truncation, reason = "at most `4 * EXPR_NODES_MAX`")]
             if role & NARROWED != 0 {
                 made.tests = tested(steps, i as u32);
@@ -287,8 +307,23 @@ impl Narrowing<'_, '_> {
     /// isn't a batch's column is computed first, for every row.
     fn leaf(&mut self, step: u32, want: bool, selection: &mut Selection) -> Result<(), Error> {
         let program = self.program;
-        let test = at!(self.state.prepared, step as usize).tests;
-        let read = test.unwrap_or(step) as usize;
+        let prepared = at!(self.state.prepared, step as usize);
+        let (test, read) = (prepared.tests, prepared.tests.unwrap_or(step) as usize);
+        let tested = at!(program.steps, step as usize);
+        // A bound's publisher is built once a batch is tested by it, not
+        // before, so a query that reads no rows builds none.
+        if tested.op == ExprOp::Bounded && !selection.is_empty() {
+            self.context.await_bound(tested.b)?;
+        }
+        if let Some(c) = prepared.column
+            && matches!(at!(self.columns, c as usize).form(), Form::Dictionary(_))
+        {
+            match self.by_entry(step, read, c, want, selection) {
+                // A value no row has may fail: then the rows are tested.
+                Err(error) if error != Error::OutOfMemory => {}
+                done => return done,
+            }
+        }
         let operand = at!(program.steps, read);
         let column = if operand.op == ExprOp::Column {
             at!(self.columns, operand.a as usize)
@@ -307,55 +342,113 @@ impl Narrowing<'_, '_> {
             filter::compare(column, comparison, 0, selection);
             return Ok(());
         }
-        let test = at!(program.steps, step as usize);
-        // A bound's publisher is built once a batch is tested by it, not
-        // before, so a query that reads no rows builds none.
-        if test.op == ExprOp::Bounded && !selection.is_empty() {
-            self.context.await_bound(test.b)?;
-        }
         let prepared = at_mut!(self.state.prepared, step as usize);
-        Ok(self::test(self.context, program, prepared, test, column, want, selection)?)
+        self::test(self.context, program, prepared, tested, column, want, selection);
+        Ok(())
     }
 }
 
-/// Narrows `selection` to the rows of `column` that `step`, a test of
-/// `program`, is `want` for: an `IN`, a `LIKE`, a null test, or a comparison
-/// with a constant. A dictionary's entries are each tested once, and the
-/// rows kept by their entry's; `prepared` keeps them, and the list's set.
+impl Narrowing<'_, '_> {
+    /// Narrows `selection` to the rows step `step` is `want` for, where the
+    /// step it tests, `read`, reads only column `c`, a dictionary: by testing
+    /// each entry once, a batch of them at a time, and keeping rows by theirs.
+    fn by_entry(
+        &mut self,
+        step: u32,
+        read: usize,
+        c: u32,
+        want: bool,
+        selection: &mut Selection,
+    ) -> Result<(), Error> {
+        let (context, program) = (&mut *self.context, self.program);
+        let (column, steps) = (at!(self.columns, c as usize), &program.steps);
+        let prepared = &mut self.state.prepared;
+        let tested = at!(steps, step as usize);
+        let is_test = at!(prepared, step as usize).tests.is_some();
+        let mut entries = core::mem::take(&mut at_mut!(prepared, step as usize).entries);
+        let env = context.env();
+        let find = |bits: &mut [u64]| {
+            let values = column.entries(context)?;
+            // The steps `read` reads: all it computes.
+            let mut needed = SmallVec::fixed_from(env, core::iter::repeat_n(false, read + 1))?;
+            *at_mut!(needed, read) = true;
+            for i in (0..=read).rev() {
+                if !*at!(needed, i) {
+                    continue;
+                }
+                for (first, count) in at!(steps, i).operands() {
+                    for operand in first..first + count {
+                        *at_mut!(needed, operand as usize) = true;
+                    }
+                }
+            }
+            let mut registers = SmallVec::fixed_from(env, core::iter::repeat_n(None, read + 1))?;
+            let mut first = 0;
+            while first < values.row_count() {
+                let len = (values.row_count() - first).min(BATCH_ROWS_MAX);
+                let chunk = values.slice(first, len);
+                let columns =
+                    SmallVec::fixed_from(env, core::iter::repeat_n(chunk.clone(), c as usize + 1))?;
+                let mut kept = Selection::all(len);
+                for i in (0..=read).filter(|&i| *at!(needed, i)) {
+                    run(context, program, prepared, &mut registers, &columns, &kept, i..i + 1)?;
+                }
+                let value = match at!(registers, read) {
+                    Some(value) => value,
+                    None => &chunk,
+                };
+                if is_test {
+                    let prepared = at_mut!(prepared, step as usize);
+                    test(context, program, prepared, tested, value, want, &mut kept);
+                } else {
+                    let comparison = if want { Comparison::NotEqual } else { Comparison::Equal };
+                    filter::compare(value, comparison, 0, &mut kept);
+                }
+                for i in 0..kept.len() {
+                    BitSlice::of_mut(bits).set_if((first + kept.kept().row(i)) as usize, true);
+                }
+                first += len;
+            }
+            Ok(())
+        };
+        let found = entries.find(env, column, want, find).map(|found| {
+            filter::keep_entries(column, found, selection);
+        });
+        at_mut!(prepared, step as usize).entries = entries;
+        found
+    }
+}
+
+/// Narrows `selection` to the rows of `column`, which isn't a dictionary,
+/// that `step`, a test of `program`, is `want` for: an `IN`, a `LIKE`, a
+/// null test, or a comparison with a constant. `prepared` keeps the list's set.
 pub(crate) fn test(
     context: &Context,
     program: &ExprProgram,
-    prepared: &mut Prepared,
+    prepared: &Prepared,
     step: &ExprStep,
     column: &ColumnView,
     want: bool,
     selection: &mut Selection,
-) -> Result<(), AllocError> {
-    let (env, literals) = (context.env(), context.literals());
-    let dictionary = || matches!(column.form(), Form::Dictionary(_));
+) {
+    let literals = context.literals();
     match step.op {
         ExprOp::IsNull | ExprOp::IsNotNull => {
-            let nulls = want == (step.op == ExprOp::IsNull);
-            if !dictionary() {
-                filter::is_null(column, nulls, selection);
-                return Ok(());
-            }
-            keep_entries(env, prepared, column, nulls, EntryTest::Null, selection)
+            filter::is_null(column, want == (step.op == ExprOp::IsNull), selection);
         }
         ExprOp::Like => {
             let pattern = literal(literals, i64::from(step.b));
             if let Some(needle) = crate::like::contained(pattern) {
                 let bytes = column.values().strings().bytes();
                 let contains = crate::like::Contains::new(bytes, needle);
-                let holds = |cell: &[u8]| contains.within(cell) == want;
-                return strings(env, prepared, column, want, &holds, selection);
+                filter::keep_strings(column, &|cell| contains.within(cell) == want, selection);
+            } else {
+                let like = crate::like::matcher(pattern);
+                filter::keep_strings(column, &|cell| like(cell, pattern) == want, selection);
             }
-            let like = crate::like::matcher(pattern);
-            let holds = |cell: &[u8]| like(cell, pattern) == want;
-            strings(env, prepared, column, want, &holds, selection)
         }
         ExprOp::In if column.data_type() == DataType::String => {
-            in_strings(env, literals, program, prepared, step, column, want, selection)
+            in_strings(literals, program, prepared, step, column, want, selection);
         }
         ExprOp::Bounded => {
             // Only planning makes it, a conjunct of its own.
@@ -368,12 +461,10 @@ pub(crate) fn test(
             if let Some(keys) = context.keys(step.b) {
                 keys.keep(column, selection);
             }
-            Ok(())
         }
         ExprOp::In => {
             let values = listed(program, prepared.keys.as_ref(), step);
             filter::is_in(column, values, prepared.set.as_ref(), want, selection);
-            Ok(())
         }
         _ => {
             let Some(comparison) = step.op.comparison() else { failed!() };
@@ -385,34 +476,27 @@ pub(crate) fn test(
                 (comparison.flipped(), at!(program.steps, step.a as usize))
             };
             let comparison = if want { comparison } else { comparison.negated() };
-            if constant.data_type != DataType::String {
-                filter::compare(column, comparison, constant.int_value, selection);
-                return Ok(());
-            }
-            let string = literal(literals, i64::from(constant.a));
-            if !dictionary() {
+            if constant.data_type == DataType::String {
+                let string = literal(literals, i64::from(constant.a));
                 filter::compare_string(column, comparison, string, selection);
-                return Ok(());
+            } else {
+                filter::compare(column, comparison, constant.int_value, selection);
             }
-            let test = EntryTest::Compare(comparison, string);
-            keep_entries(env, prepared, column, want, test, selection)
         }
     }
 }
 
 /// Narrows `selection` to the rows `step`, `column IN (...)` of the strings
 /// whose ids are its values, is `want` for, as `test` does.
-#[expect(clippy::too_many_arguments, reason = "`test`'s, passed on")]
 fn in_strings(
-    env: &Env,
     literals: Option<&StringPool>,
     program: &ExprProgram,
-    prepared: &mut Prepared,
+    prepared: &Prepared,
     step: &ExprStep,
     column: &ColumnView,
     want: bool,
     selection: &mut Selection,
-) -> Result<(), AllocError> {
+) {
     let values = listed(program, None, step);
     let string = move |id: i64| literal(literals, id);
     let scanned = |cell: &[u8]| values.iter().any(|&packed| string(packed) == cell);
@@ -428,46 +512,7 @@ fn in_strings(
         }
         None => &scanned,
     };
-    let holds = |cell: &[u8]| listed(cell) == want;
-    if !matches!(column.form(), Form::Dictionary(_)) {
-        filter::keep_strings(column, &holds, selection);
-        return Ok(());
-    }
-    let entries = prepared.entries.find(env, column, want, EntryTest::String(&holds))?;
-    filter::keep_entries(column, entries, selection);
-    Ok(())
-}
-
-/// Narrows `selection` to the rows of `column`, a string column, whose string
-/// `holds` is true for, as a test wanted `want`.
-fn strings(
-    env: &Env,
-    prepared: &mut Prepared,
-    column: &ColumnView,
-    want: bool,
-    holds: &dyn Fn(&[u8]) -> bool,
-    selection: &mut Selection,
-) -> Result<(), AllocError> {
-    if !matches!(column.form(), Form::Dictionary(_)) {
-        filter::keep_strings(column, holds, selection);
-        return Ok(());
-    }
-    keep_entries(env, prepared, column, want, EntryTest::String(holds), selection)
-}
-
-/// Narrows `selection` to the rows of `column`, a dictionary, whose entry
-/// passes a test, wanted `want`, as `Entries::find` tests it.
-fn keep_entries(
-    env: &Env,
-    prepared: &mut Prepared,
-    column: &ColumnView,
-    want: bool,
-    test: EntryTest<'_>,
-    selection: &mut Selection,
-) -> Result<(), AllocError> {
-    let entries = prepared.entries.find(env, column, want, test)?;
-    filter::keep_entries(column, entries, selection);
-    Ok(())
+    filter::keep_strings(column, &|cell| listed(cell) == want, selection);
 }
 
 /// The literal whose id in `literals` is `id`, which must be one.
@@ -477,14 +522,14 @@ pub(crate) fn literal(literals: Option<&StringPool>, id: i64) -> &[u8] {
     string
 }
 
-/// The forms a filter of `conjuncts` takes `column` in: dictionaries if it
-/// only compares the column with strings, whose entries it tests once each;
-/// sequences if only with integers, whose rows it keeps by their numbers; and
+/// The forms a filter of `conjuncts` takes `column` in: dictionaries of
+/// strings if each conjunct that reads the column reads no other, as its
+/// tests are made on the entries, once each; sequences if only with integers, whose rows it keeps by their numbers; and
 /// any form if it only tests it for null, which reads neither.
 pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Forms {
     // `None` before any test but for null, then the kind, if one.
     let mut found = None;
-    let mut nulls = false;
+    let (mut nulls, mut strings, mut alone) = (false, false, true);
     let mut test = |tested| {
         found = Some(match found {
             Some(before) if before != tested => None,
@@ -493,6 +538,12 @@ pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Form
     };
     for &conjunct in conjuncts {
         let nodes = exprs.nodes(conjunct);
+        let (mut read, mut other) = (false, false);
+        columns_of(nodes, conjunct.root, &mut |c| {
+            read |= c == column;
+            other |= c != column;
+        });
+        alone &= !(read && other);
         let reads = |i: u32| {
             let node = at!(nodes, i as usize);
             node.op == ExprOp::Column && node.a == column
@@ -506,6 +557,8 @@ pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Form
             test(Some(DataType::Int64));
         }
         for node in nodes {
+            strings |=
+                node.op == ExprOp::Column && node.a == column && node.data_type == DataType::String;
             for (first, count) in node.operands() {
                 for read in (first..first + count).filter(|&read| reads(read)) {
                     test(match node.op {
@@ -530,8 +583,8 @@ pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Form
     }
     match found {
         None if nulls => Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY | Forms::SEQUENCE,
-        Some(Some(DataType::String)) => Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY,
         Some(Some(DataType::Int64)) => Forms::FLAT | Forms::CONSTANT | Forms::SEQUENCE,
+        _ if strings && alone => Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY,
         _ => Forms::FLAT | Forms::CONSTANT,
     }
 }
@@ -1031,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn takes_dictionaries_only_of_columns_it_compares_with_strings() {
+    fn takes_dictionaries_of_strings_only_conjuncts_of_their_own_read() {
         let env = Env::current();
         let step = |op, data_type, a, b| ExprStep {
             op,
@@ -1043,30 +1096,41 @@ mod tests {
             double_value: 0.0,
         };
         let (int, string) = (DataType::Int64, DataType::String);
-        // `s = 'b' AND n = 1 AND (t = 'b' AND t IS NULL)`, of columns 0, 1 and 2.
-        let nodes = [
-            step(ExprOp::Column, int, 0, 0),
-            step(ExprOp::Constant, string, 0, 0),
-            step(ExprOp::Eq, int, 0, 1),
-            step(ExprOp::Column, int, 1, 0),
-            step(ExprOp::Constant, int, 0, 0),
-            step(ExprOp::Eq, int, 3, 4),
-            step(ExprOp::Column, int, 2, 0),
-            step(ExprOp::Constant, string, 0, 0),
-            step(ExprOp::Eq, int, 6, 7),
-            step(ExprOp::Column, int, 2, 0),
-            step(ExprOp::IsNull, int, 9, 0),
-            step(ExprOp::And, int, 8, 10),
-            step(ExprOp::And, int, 2, 5),
-            step(ExprOp::And, int, 12, 11),
+        // `s = 'b'`, `n = 1`, `t = 'b' AND t IS NULL` and `u = v`, of columns
+        // 0 to 4.
+        let conjuncts: [&[ExprStep]; 4] = [
+            &[
+                step(ExprOp::Column, string, 0, 0),
+                step(ExprOp::Constant, string, 0, 0),
+                step(ExprOp::Eq, int, 0, 1),
+            ],
+            &[
+                step(ExprOp::Column, int, 1, 0),
+                step(ExprOp::Constant, int, 0, 0),
+                step(ExprOp::Eq, int, 0, 1),
+            ],
+            &[
+                step(ExprOp::Column, string, 2, 0),
+                step(ExprOp::Constant, string, 0, 0),
+                step(ExprOp::Eq, int, 0, 1),
+                step(ExprOp::IsNull, int, 0, 0),
+                step(ExprOp::And, int, 2, 3),
+            ],
+            &[
+                step(ExprOp::Column, string, 3, 0),
+                step(ExprOp::Column, string, 4, 0),
+                step(ExprOp::Eq, int, 0, 1),
+            ],
         ];
         let mut exprs = Exprs::new(env).unwrap();
-        let expr = exprs.add(&nodes).unwrap();
-        // A string column, an integer one, one also tested for nulls, which
-        // doesn't count, and one it doesn't read.
-        let forms: StdVec<_> = (0..4).map(|column| tested_forms(&exprs, &[expr], column)).collect();
+        let exprs_of: StdVec<_> = conjuncts.iter().map(|nodes| exprs.add(nodes).unwrap()).collect();
+        let forms: StdVec<_> =
+            (0..5).map(|column| tested_forms(&exprs, &exprs_of, column)).collect();
         let (strings, ints) = (Forms::DICTIONARY | Forms::CONSTANT, Forms::SEQUENCE);
-        assert!(forms.iter().map(|&forms| forms.contains(strings)).eq([true, false, true, false]));
-        assert!(forms.iter().map(|&forms| forms.contains(ints)).eq([false, true, false, false]));
+        let dictionaries = [true, false, true, false, false];
+        assert!(forms.iter().map(|&forms| forms.contains(strings)).eq(dictionaries));
+        assert!(
+            forms.iter().map(|&forms| forms.contains(ints)).eq([false, true, false, false, false])
+        );
     }
 }

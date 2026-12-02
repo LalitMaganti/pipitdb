@@ -471,6 +471,14 @@ impl ColumnView {
         ColumnView::with_header(context, header, row_count)
     }
 
+    /// The values a dictionary view's rows map to, a flat view.
+    pub fn entries(&self, context: &mut Context) -> Result<ColumnView, AllocError> {
+        check!(self.header().kind == Kind::Dictionary);
+        let header = Header { kind: Kind::Flat, ..self.shared(None) };
+        let len = header.len;
+        ColumnView::with_header(context, header, len)
+    }
+
     /// `row_count` integers from `first`, one more each row, such as ids:
     /// with no values, so they cost nothing to read, and their bounds known.
     pub fn sequence(

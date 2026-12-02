@@ -204,6 +204,8 @@ pub(crate) struct Prepared {
     pub(crate) computes: bool,
     /// The step a filter's test of it reads, if a filter tests it.
     pub(crate) tests: Option<u32>,
+    /// The one column a filter's step reads, if it reads one and no other.
+    pub(crate) column: Option<u32>,
     /// A computed constant step's value at every row a batch can have.
     constant: Option<ColumnView>,
     /// An `In` step's integers, as the keys of the doubles they equal, if
@@ -455,9 +457,7 @@ pub(crate) fn run(
                 let Some(constant) = &at!(prepared, i).constant else { failed!() };
                 constant.slice(0, rows)
             }
-            ExprOp::In | ExprOp::Like => {
-                test(context, program, at_mut!(prepared, i), step, registers)?
-            }
+            ExprOp::In | ExprOp::Like => test(context, program, at!(prepared, i), step, registers)?,
             ExprOp::ToDouble | ExprOp::Key => {
                 let a = register(registers, step.a);
                 let mut values = context.values_buffer(rows as usize * 8)?;
@@ -694,14 +694,14 @@ fn null_test(
 fn test(
     context: &mut Context,
     program: &ExprProgram,
-    prepared: &mut Prepared,
+    prepared: &Prepared,
     step: &ExprStep,
     registers: &[Option<ColumnView>],
 ) -> Result<ColumnView, AllocError> {
     let a = register(registers, step.a);
     let rows = a.row_count();
     let mut listed = Selection::all(rows);
-    crate::predicate::test(context, program, prepared, step, a, true, &mut listed)?;
+    crate::predicate::test(context, program, prepared, step, a, true, &mut listed);
     let mut values = context.values_buffer(rows as usize * 8)?;
     let out = values.as_mut_slice::<i64>();
     out.fill(0);
