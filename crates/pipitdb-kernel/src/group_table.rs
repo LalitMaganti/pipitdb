@@ -268,6 +268,7 @@ impl GroupTable {
         match (keys, nulls) {
             (&[a], None) => self.find_values(hashes, [a], groups),
             (&[a, b], None) => self.find_values(hashes, [a, b], groups),
+            (&[a, b, c], None) => self.find_values(hashes, [a, b, c], groups),
             _ => self.find_hashed(hashes, keys, nulls, groups),
         }
     }
