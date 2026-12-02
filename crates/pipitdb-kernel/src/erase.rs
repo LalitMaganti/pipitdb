@@ -548,7 +548,6 @@ pub struct ScannableTable<'a, V> {
     pub column_type: for<'v> fn(ValueRef<'v, V>, u32) -> DataType,
     pub column_nullable: for<'v> fn(ValueRef<'v, V>, u32) -> bool,
     pub column_key: for<'v> fn(ValueRef<'v, V>, u32) -> Key,
-    pub column_distinct: for<'v> fn(ValueRef<'v, V>, u32) -> Option<u64>,
     pub forms: for<'v> fn(ValueRef<'v, V>, u32) -> Forms,
     pub summary: for<'v> fn(ValueRef<'v, V>, Option<u32>) -> Option<Summary>,
     pub sorted_by: SortedBy<V>,
@@ -610,10 +609,6 @@ impl Erased<'_, ScannableTable<'static, Opaque>> {
 
     pub(crate) fn column_key(&self, column: u32) -> Key {
         (self.table.column_key)(self.value(), column)
-    }
-
-    pub(crate) fn column_distinct(&self, column: u32) -> Option<u64> {
-        (self.table.column_distinct)(self.value(), column)
     }
 
     pub(crate) fn forms(&self, column: u32) -> Forms {

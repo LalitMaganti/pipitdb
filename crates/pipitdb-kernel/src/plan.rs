@@ -625,9 +625,6 @@ impl<'c> Op<'c> for ScanOp<'c> {
             if let Some(bounds) = summary.and_then(|summary| summary.bounds) {
                 out.add_bounds(scanned.binding, bounds);
             }
-            if let Some(distinct) = self.scannable.column_distinct(scanned.column) {
-                out.add_distinct(scanned.binding, distinct);
-            }
         }
         if self.conditions.as_ref().is_some_and(|conditions| !conditions.is_empty()) {
             out.demote_ids();

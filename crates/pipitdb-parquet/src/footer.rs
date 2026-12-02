@@ -87,8 +87,6 @@ pub struct Chunk {
     pub nulls: Option<u64>,
     /// Whether `min` and `max` are values it holds, not only bounds of them.
     pub exact: bool,
-    /// How many distinct values it has, if recorded.
-    pub distinct: Option<u64>,
 }
 
 pub struct ParquetFile {
@@ -383,7 +381,6 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
     // and its statistics, read where they are.
     let (mut last, mut meta) = (0, [None; 5]);
     let (mut min, mut max, mut nulls, mut exact) = (None, None, None, false);
-    let mut distinct = None;
     let unsigned = |value: Option<i64>| u64::try_from(value?).ok();
     while let Some((id, kind)) = c.field(&mut last)? {
         let slot = match (id, kind) {
@@ -396,13 +393,12 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
                 // `Statistics`: the current max and min are fields 5 and 6,
                 // ordered as the column's values are. 1 and 2 are older and
                 // always ordered as signed, so are only right for signed
-                // integers. 3 counts nulls, 4 distinct values, and 9 NaNs. 7 and 8 say whether
+                // integers. 3 counts nulls, and 9 NaNs. 7 and 8 say whether
                 // max and min are exact: writers don't truncate integers, so
                 // they are unless they say not.
-                let mut stats = [Value::Missing; 9];
-                c.fields(&[5, 6, 1, 2, 3, 7, 8, 9, 4], &mut stats)?;
+                let mut stats = [Value::Missing; 8];
+                c.fields(&[5, 6, 1, 2, 3, 7, 8, 9], &mut stats)?;
                 nulls = unsigned(stats[4].int());
-                distinct = unsigned(stats[8].int());
                 let nan = stats[7].int() != Some(0);
                 exact = stats[5].int() != Some(0) && stats[6].int() != Some(0);
                 let integer = |value: Value<'_>| integer(value.bytes()?, column);
@@ -433,7 +429,6 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
         max,
         nulls,
         exact,
-        distinct,
     })
 }
 

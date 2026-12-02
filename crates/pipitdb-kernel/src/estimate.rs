@@ -39,10 +39,6 @@ pub struct Estimate {
     /// bounds: the first `bounded_count` entries. Any more are dropped.
     bounds: [(ColumnId, Bounds); BOUNDS_MAX],
     bounded_count: u8,
-    /// The columns whose distinct values are counted, and those counts:
-    /// the first `distinct_count` entries. Any more are dropped.
-    distincts: [(ColumnId, u64); BOUNDS_MAX],
-    distinct_count: u8,
 }
 
 /// The most keys an `Estimate` knows of.
@@ -59,8 +55,6 @@ impl Estimate {
         key_count: 0,
         bounds: [(0, Bounds { min: 0, max: 0 }); BOUNDS_MAX],
         bounded_count: 0,
-        distincts: [(0, 0); BOUNDS_MAX],
-        distinct_count: 0,
     };
 
     /// `rows` rows, with nothing known about their columns.
@@ -101,23 +95,6 @@ impl Estimate {
         Some(bounds.count())
     }
 
-    /// Records that `column` has about `count` distinct values, if there's
-    /// room.
-    pub fn add_distinct(&mut self, column: ColumnId, count: u64) {
-        let Some(slot) = self.distincts.get_mut(self.distinct_count as usize) else { return };
-        *slot = (column, count);
-        self.distinct_count += 1;
-    }
-
-    /// How many distinct values `column` has: as many as its bounds hold,
-    /// else as its count says. Bounds come first, as counts are of a row
-    /// group's, which are too few where a column is clustered.
-    pub fn distinct(&self, column: ColumnId) -> Option<u64> {
-        let distincts = at!(self.distincts, ..self.distinct_count as usize);
-        let counted = || distincts.iter().find(|&&(c, _)| c == column).map(|&(_, n)| n);
-        self.span(column).or_else(counted)
-    }
-
     fn known_bounds(&self) -> &[(ColumnId, Bounds)] {
         at!(self.bounds, ..self.bounded_count as usize)
     }
@@ -141,12 +118,12 @@ impl Estimate {
 
     /// The share of rows where `column` has one of `count` values: on a
     /// unique column, `count` rows; otherwise as many as each value would
-    /// have, assuming as many distinct values as known, or else twice the
-    /// log of the row count.
+    /// have, assuming as many distinct values as its bounds hold, or else
+    /// twice the log of the row count.
     pub fn equal_share(&self, column: ColumnId, count: u64) -> f64 {
         let rows = self.rows.estimated.max(1);
         let distinct = match self.key(column) {
-            Key::None => self.distinct(column).unwrap_or(2 * u64::from(rows.ilog2())),
+            Key::None => self.span(column).unwrap_or(2 * u64::from(rows.ilog2())),
             _ => rows,
         };
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
@@ -221,15 +198,12 @@ mod tests {
         let mut ids = Estimate::of(RowEstimate::exactly(1 << 20));
         ids.add_key(0, Key::Id);
         ids.add_bounds(1, Bounds { min: 0, max: 99 });
-        ids.add_distinct(1, 10);
-        ids.add_distinct(2, 4);
         // A unique column has one row of each value.
         let mut three = ids;
         three.keep_unique(0, 3);
         assert_eq!(three.rows, RowEstimate::exactly(3));
-        // Bounds first, then counts.
-        assert!((ids.equal_share(1, 1) - 0.01).abs() < 1e-9);
-        assert!((ids.equal_share(2, 2) - 0.5).abs() < 1e-9);
+        // As many values as its bounds hold.
+        assert!((ids.equal_share(1, 2) - 0.02).abs() < 1e-9);
         // Else twice the log of the rows.
         assert!((ids.equal_share(3, 1) - 1.0 / 40.0).abs() < 1e-9);
 

@@ -58,11 +58,6 @@ pub trait Scannable {
         Key::None
     }
 
-    /// About how many distinct values `column` has, if known.
-    fn column_distinct(&self, _column: u32) -> Option<u64> {
-        None
-    }
-
     /// A read of `columns`, in that order, from the first row, each with
     /// the forms it may be written in, some of those `forms` says it can
     /// write it in. What depends only on which columns are read
@@ -193,7 +188,6 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
         column_type: |scannable, column| scannable.column_type(column),
         column_nullable: |scannable, column| scannable.column_nullable(column),
         column_key: |scannable, column| scannable.column_key(column),
-        column_distinct: |scannable, column| scannable.column_distinct(column),
         forms: |scannable, column| scannable.forms(column),
         summary: |scannable, column| scannable.summary(column),
         sorted_by: |scannable| ValueRef::get(scannable).sorted_by(),
@@ -263,10 +257,6 @@ impl<'a> DynScannable<'a> {
 
     pub fn column_key(&self, column: u32) -> Key {
         self.0.column_key(column)
-    }
-
-    pub fn column_distinct(&self, column: u32) -> Option<u64> {
-        self.0.column_distinct(column)
     }
 
     /// The forms `column` can be written in.
