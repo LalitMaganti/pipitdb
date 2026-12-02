@@ -519,8 +519,12 @@ impl Memo {
                 for column in columns {
                     let relation = *at!(relation_of, column as usize);
                     let estimate = at!(estimates, *at!(leaves, relation as usize) as usize);
-                    // No more values than within its bounds, or its rows.
-                    let bound = estimate.span(column).unwrap_or(u64::MAX).min(estimate.rows.estimated);
+                    // Within its bounds, or its most rows if it's unique, else its rows.
+                    let bound = match estimate.span(column) {
+                        Some(span) => span.min(estimate.rows.max),
+                        None if estimate.key(column) >= Key::Unique => estimate.rows.max,
+                        None => estimate.rows.estimated,
+                    };
                     #[expect(clippy::cast_precision_loss, reason = "an estimate")]
                     let bound = bound.max(1) as f64;
                     let domain = at_mut!(domains, set as usize);
