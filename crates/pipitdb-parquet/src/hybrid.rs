@@ -99,7 +99,7 @@ impl Hybrid {
         let (fast, groups) = (fit(8), fit(40) / 8);
         let (head, tail) = values.split_at_mut(fast);
         let (grouped, single) = head.split_at_mut(groups * 8);
-        for group in grouped.chunks_exact_mut(8) {
+        for group in grouped.as_chunks_mut::<8>().0 {
             // 8 values span at most 32 bytes, so each one's word is within 40.
             let window: &[u8; 40] =
                 at!(bytes, bit / 8..bit / 8 + 40).try_into().unwrap_or(&[0; 40]);
