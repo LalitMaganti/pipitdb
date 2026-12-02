@@ -2,6 +2,9 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(all(feature = "snappy-cpp", not(target_family = "wasm")))]
+use pipit_kernel::buffer::Unwritten;
+
 use crate::{Codec, Error};
 
 /// Parquet's codec numbers.
@@ -14,6 +17,23 @@ impl Codec for Codecs {
     fn decompress(&self, codec: u8, input: &[u8], output: &mut [u8]) -> Result<(), Error> {
         match codec {
             SNAPPY if snappy(input, output) => Ok(()),
+            SNAPPY => Err(Error::Corrupt),
+            _ => Err(Error::Unsupported),
+        }
+    }
+
+    /// With Google's library, writes into the room directly, rather than
+    /// zeroing it first.
+    #[cfg(all(feature = "snappy-cpp", not(target_family = "wasm")))]
+    fn decompress_into(
+        &self,
+        codec: u8,
+        input: &[u8],
+        len: usize,
+        into: &mut Unwritten<u8>,
+    ) -> Result<(), Error> {
+        match codec {
+            SNAPPY if snappy_into(input, len, into) => Ok(()),
             SNAPPY => Err(Error::Corrupt),
             _ => Err(Error::Unsupported),
         }
@@ -44,6 +64,34 @@ fn snappy(input: &[u8], output: &mut [u8]) -> bool {
         )
     };
     status == snappy_src::snappy_status_SNAPPY_OK && len == output.len()
+}
+
+/// Decompresses Snappy's `input`, `len` bytes, next into `into`, or says it
+/// couldn't, writing none.
+#[cfg(all(feature = "snappy-cpp", not(target_family = "wasm")))]
+fn snappy_into(input: &[u8], len: usize, into: &mut Unwritten<u8>) -> bool {
+    let mut done = false;
+    into.write_in_place(|room| {
+        let room = at_mut!(room, ..len);
+        let mut written = len;
+        // SAFETY: the C library reads `input` and writes at most `written`
+        // bytes of `room`, as their lengths say.
+        let status = unsafe {
+            snappy_src::snappy_uncompress(
+                input.as_ptr().cast(),
+                input.len(),
+                room.as_mut_ptr().cast(),
+                &raw mut written,
+            )
+        };
+        done = status == snappy_src::snappy_status_SNAPPY_OK && written == len;
+        if !done {
+            return &mut [];
+        }
+        // SAFETY: the library wrote all `len` bytes.
+        unsafe { core::slice::from_raw_parts_mut(room.as_mut_ptr().cast::<u8>(), len) }
+    });
+    done
 }
 
 #[cfg(test)]

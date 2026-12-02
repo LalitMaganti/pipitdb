@@ -391,13 +391,14 @@ impl ColumnView {
         ColumnView::built_strings(context, built, nulls.then(|| bits.finish()))
     }
 
-    /// The strings `string_buffers` built.
-    pub(crate) fn built_strings(
+    /// The strings `string_buffers` or `PlainStrings` built.
+    pub fn built_strings(
         context: &mut Context,
         Built(words, bytes): Built,
         validity: Option<Buffer>,
     ) -> Result<ColumnView, AllocError> {
-        // SAFETY: `string_buffers` wrote each word where its string is.
+        // SAFETY: only `string_buffers` and `PlainStrings` make a `Built`, and
+        // each makes every word where its string is.
         unsafe { ColumnView::strings_unchecked(context, words, bytes, validity) }
     }
 
@@ -1020,8 +1021,48 @@ impl StringsBuilder {
 }
 
 /// Words, and the bytes where each one's string is, as `string_buffers`
-/// writes them: valid, so read without checks.
-pub(crate) struct Built(Buffer, Buffer);
+/// or `PlainStrings` makes them: valid, so read without checks.
+#[derive(Clone)]
+pub struct Built(Buffer, Buffer);
+
+/// Finds the words of strings already in bytes one after another, each its
+/// length and then its bytes, as Parquet's plain encoding lays them out:
+/// each word is checked as it's found, so they're valid by how they're
+/// found, and the strings are read where they are.
+pub struct PlainStrings<'b> {
+    /// A word for each string so far.
+    words: Unwritten<u64>,
+    /// The bytes the strings are in.
+    bytes: &'b [u8],
+}
+
+impl<'b> PlainStrings<'b> {
+    pub fn new(words: Unwritten<u64>, bytes: &'b [u8]) -> PlainStrings<'b> {
+        PlainStrings { words, bytes }
+    }
+
+    /// Adds the string at `at`, and returns where the next one starts, or
+    /// `None` if it isn't all in the bytes.
+    #[inline]
+    pub fn push(&mut self, at: usize) -> Option<usize> {
+        let length = self.bytes.get(at..)?.first_chunk::<4>()?;
+        let end = (at + 4).checked_add(u32::from_le_bytes(*length) as usize)?;
+        let word = u32::try_from(at).ok()?;
+        if end > self.bytes.len() {
+            return None;
+        }
+        self.words.push(u64::from(word));
+        Some(end)
+    }
+
+    /// The words, into `bytes`, which must be the bytes the strings were
+    /// found in, once every word is added.
+    pub fn finish(self, bytes: Buffer) -> Built {
+        let found = bytes.as_slice::<u8>();
+        check!(found.as_ptr() == self.bytes.as_ptr() && found.len() >= self.bytes.len());
+        Built(self.words.finish(), bytes)
+    }
+}
 
 /// The words and bytes of `count` strings, string `i` being `string(i)`, in
 /// buffers from `context`. Every empty string is one, first in the bytes.
