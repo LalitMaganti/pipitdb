@@ -11,6 +11,7 @@ use crate::env::Env;
 use crate::estimate::Estimate;
 use crate::expression::Exprs;
 use crate::expression::{Expr, ExprOp, ExprStep, columns_of};
+use crate::join::JoinOp;
 use crate::join_planner::plan_regions;
 use crate::plan::{Children, ColumnId, Given, LogicalPlan, PLAN_NODES_MAX, PlanNode, PlanNodeId};
 use crate::plan::{DynOp, FilterOp};
@@ -388,7 +389,9 @@ pub fn choose_by_estimates(
     let mut estimates = SmallVec::fixed(env, plan.nodes.len())?;
     let mut inputs = SmallVec::new(env, PLAN_NODES_MAX)?;
     let exprs = &plan.exprs;
+    let wanted = wanted_distinct(env, plan.columns.len(), exprs, &plan.nodes)?;
     for node in plan.nodes.iter_mut() {
+        node.op.want_distinct(&wanted);
         inputs.retain(|_| false);
         for &child in node.children.iter() {
             // Children are added before their parents.
@@ -398,6 +401,37 @@ pub fn choose_by_estimates(
         estimates.push(node.op.estimate(exprs, &inputs))?;
     }
     Ok(estimates)
+}
+
+/// The columns that filters' and joins' equalities and `IN` lists test,
+/// whose distinct values their estimates divide by.
+fn wanted_distinct(
+    env: &Env,
+    columns: usize,
+    exprs: &Exprs,
+    nodes: &[PlanNode<'_>],
+) -> Result<Bitmap, AllocError> {
+    let mut wanted = Bitmap::new(env, columns)?;
+    for node in nodes {
+        let filter = node.op.as_filter().map(|filter| &filter.conjuncts[..]);
+        let join = node.op.as_join().map(JoinOp::conjuncts);
+        for &conjunct in filter.or(join).unwrap_or_default() {
+            let nodes = exprs.nodes(conjunct);
+            let Some(root) = nodes.last() else { continue };
+            let operands = match root.op {
+                ExprOp::Eq => [root.a, root.b],
+                ExprOp::In => [root.a, root.a],
+                _ => continue,
+            };
+            for operand in operands {
+                let Some(step) = nodes.get(operand as usize) else { continue };
+                if step.op == ExprOp::Column && (step.a as usize) < columns {
+                    wanted.set(step.a as usize);
+                }
+            }
+        }
+    }
+    Ok(wanted)
 }
 
 /// Each node's parent, and which of its children it is; `None` for the

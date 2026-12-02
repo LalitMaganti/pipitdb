@@ -9,7 +9,7 @@ use core::marker::PhantomData;
 use crate::allocator::AllocError;
 use crate::column::{DataType, Forms};
 use crate::condition::{CONDITIONS_MAX, Condition};
-use crate::containers::{BitSlice, InlineVec, SMALL_VEC_MAX, SmallVec};
+use crate::containers::{BitSlice, Bitmap, InlineVec, SMALL_VEC_MAX, SmallVec};
 use crate::env::Env;
 use crate::erase::{Erased, OpTable, Opaque, ValueRef};
 use crate::error::Error;
@@ -226,6 +226,13 @@ pub trait Op<'c> {
         let _ = (exprs, inputs);
     }
 
+    /// Hears which columns an estimate would divide by the distinct values
+    /// of, as equalities and `IN` lists do, so it can count those of its
+    /// own that cost a read to count. By default, it has none.
+    fn want_distinct(&mut self, wanted: &Bitmap) {
+        let _ = wanted;
+    }
+
     /// What this needs of the rows of input `input`. By default, nothing.
     fn needs(&self, input: u32) -> InputNeeds<'_> {
         let _ = input;
@@ -286,6 +293,7 @@ impl<'c, T: Op<'c> + 'c> Functions<'c, T> {
         moves_condition: |op, column| op.moves_condition(column),
         estimate: |op, exprs, inputs| op.estimate(exprs, inputs),
         choose: |mut op, exprs, inputs| op.choose(exprs, inputs),
+        want_distinct: |mut op, wanted| op.want_distinct(wanted),
         as_join: |op| ValueRef::get(op).as_join(),
         defers: |op| op.defers(),
         as_filter: |op| ValueRef::get(op).as_filter(),
@@ -501,12 +509,15 @@ pub struct ScanOp<'c> {
     /// Whether `columns` are in the order of their bindings, as a builder's
     /// are.
     sorted: bool,
+    /// A bit for each of the first 64 `columns` whose distinct values an
+    /// estimate wants counted.
+    wanted: u64,
 }
 
 impl<'c> ScanOp<'c> {
     pub fn new(scannable: &'c DynScannable<'c>, columns: SmallVec<ScanColumn>) -> ScanOp<'c> {
         let sorted = columns.windows(2).all(|pair| at!(pair, 0).binding < at!(pair, 1).binding);
-        ScanOp { scannable, columns, conditions: None, sorted }
+        ScanOp { scannable, columns, conditions: None, sorted, wanted: 0 }
     }
 
     /// Where the column bound to `column` is among those it reads: by
@@ -606,6 +617,14 @@ impl<'c> Op<'c> for ScanOp<'c> {
         DynOp::new(env, MaterializeOp { scannable: self.scannable, columns })
     }
 
+    fn want_distinct(&mut self, wanted: &Bitmap) {
+        for (i, scanned) in self.columns.iter().enumerate().take(64) {
+            if wanted.get(scanned.binding as usize) {
+                self.wanted |= 1 << i;
+            }
+        }
+    }
+
     /// Its scannable's.
     fn summary(&self, column: Option<ColumnId>) -> Option<Summary> {
         let scanned = match column {
@@ -630,6 +649,18 @@ impl<'c> Op<'c> for ScanOp<'c> {
                 out.add_bounds(scanned.binding, bounds);
             }
             if let Some(distinct) = summary.and_then(|summary| summary.distinct) {
+                out.add_distinct(scanned.binding, distinct);
+            }
+        }
+        // Counted only if nothing else is known, as counting may read.
+        for (i, scanned) in self.columns.iter().enumerate().take(64) {
+            let known = out.key(scanned.binding) != Key::None
+                || out.span(scanned.binding).is_some()
+                || out.counted(scanned.binding).is_some();
+            if self.wanted & (1 << i) == 0 || known {
+                continue;
+            }
+            if let Some(distinct) = self.scannable.distinct(scanned.column) {
                 out.add_distinct(scanned.binding, distinct);
             }
         }

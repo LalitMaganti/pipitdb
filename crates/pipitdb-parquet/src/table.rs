@@ -1,6 +1,7 @@
 //! `ParquetTable`: Parquet files with the same columns, scanned as one table.
 
 use core::ops::Deref;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use pipit_kernel::allocator::AllocError;
 use pipit_kernel::bytes::{ByteRange, ByteSource, Plan};
@@ -15,7 +16,8 @@ use pipit_kernel::step::{DynSource, Source};
 
 use crate::chunk::ChunkReader;
 use crate::footer::ParquetFile;
-use crate::{Codec, Error, bounds};
+use crate::thrift::Cursor;
+use crate::{Codec, Error, bounds, page};
 use pipit_kernel::env::Env;
 
 /// The most files a table can have.
@@ -36,7 +38,16 @@ const PLAN_RANGES_MAX: usize = 1 << 12;
 pub struct ParquetTable<'a, S = &'a dyn ByteSource> {
     files: SmallVec<File<S>>,
     codecs: &'a dyn Codec,
+    /// Each column's distinct values, as `distinct` counted them, plus one:
+    /// 0 if not counted yet, `UNCOUNTED` if they can't be.
+    counted: SmallVec<AtomicU64>,
 }
+
+/// `counted`'s mark for a column whose distinct values can't be counted.
+const UNCOUNTED: u64 = u64::MAX;
+
+/// A dictionary page's header fits in this many bytes.
+const HEADER_BYTES: usize = 64;
 
 struct File<S> {
     source: S,
@@ -300,7 +311,9 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> ParquetTable<'a, S> {
         if files.is_empty() {
             return Err(Error::Unsupported);
         }
-        Ok(ParquetTable { files, codecs })
+        let columns = files.first().map_or(0, |file| file.footer.columns().len());
+        let counted = SmallVec::fixed_from(env, (0..columns).map(|_| AtomicU64::new(0)))?;
+        Ok(ParquetTable { files, codecs, counted })
     }
 
     /// The first of its files, by index, with a chunk compressed by a codec
@@ -574,6 +587,22 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
         Some(Summary { rows, bounds, distinct })
     }
 
+    /// From the header of the dictionary page that starts the column's first
+    /// row group, read once, if footers record no counts of their own, and
+    /// it records that every data page indexes the dictionary: writers fall
+    /// back to plain pages when a dictionary grows too large.
+    fn distinct(&self, column: u32) -> Option<u64> {
+        let counted = at!(self.counted, column as usize);
+        match counted.load(Ordering::Relaxed) {
+            0 => {}
+            UNCOUNTED => return None,
+            count => return Some(count - 1),
+        }
+        let count = self.dictionary_values(column as usize);
+        counted.store(count.map_or(UNCOUNTED, |count| count + 1), Ordering::Relaxed);
+        count
+    }
+
     /// Skips the row groups whose footer statistics rule out a condition:
     /// a static one's from the start, and a `Bound`'s as it reaches them.
     fn scan_within<'s>(
@@ -583,6 +612,29 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
         conditions: &[Condition],
     ) -> Result<Option<DynSource<'s>>, AllocError> {
         self.pruned(env, columns, conditions, |pruned| DynSource::new(env, pruned))
+    }
+}
+
+impl<'a, S: Deref<Target = dyn ByteSource + 'a>> ParquetTable<'a, S> {
+    /// As `distinct`, read.
+    fn dictionary_values(&self, column: usize) -> Option<u64> {
+        let recorded = |file: &File<S>| {
+            let footer = &file.footer;
+            (0..footer.row_groups()).any(|group| footer.chunk(group, column).distinct.is_some())
+        };
+        if self.files.iter().any(recorded) {
+            return None;
+        }
+        let file = self.files.first().filter(|file| file.footer.row_groups() > 0)?;
+        let chunk = file.footer.chunk(0, column);
+        if !chunk.dictionary {
+            return None;
+        }
+        let mut bytes = [0; HEADER_BYTES];
+        let bytes = at_mut!(bytes, ..usize::try_from(chunk.len).unwrap_or(0).min(HEADER_BYTES));
+        file.source.read(chunk.start, bytes).ok()?;
+        let header = page::header(&mut Cursor::new(bytes))?;
+        (header.kind == 2).then_some(header.values as u64)
     }
 }
 
@@ -991,6 +1043,24 @@ mod tests {
         assert_eq!(summary(Some(0)), Some((10000, Some((0, 4999)))));
         // `name` is a string, with no bounds.
         assert_eq!(summary(Some(2)), None);
+    }
+
+    #[test]
+    fn counts_distinct_values_from_footers_or_dictionaries() {
+        const DICT: &[u8] = include_bytes!("../tests/data/dict.parquet");
+        const ARROW: &[u8] = include_bytes!("../tests/data/doubles_arrow.parquet");
+        let env = pipit_testing::env();
+        let table = ParquetTable::open(env, &Uncompressed, &[&DICT]).unwrap();
+        let recorded = |column| table.summary(Some(column)).and_then(|s| s.distinct);
+        // Each row group records 10 ids, 6 quarters and 13 names, but the
+        // ids' bounds count them better.
+        assert_eq!([recorded(0), recorded(1), recorded(2)], [None, Some(6), Some(13)]);
+        assert_eq!(table.distinct(2), None);
+        // Arrow records no counts, but its dictionary pages hold them.
+        let table = ParquetTable::open(env, &Uncompressed, &[&ARROW]).unwrap();
+        assert_eq!(table.summary(Some(0)).and_then(|s| s.distinct), None);
+        assert_eq!(table.distinct(0), Some(2));
+        assert_eq!(table.distinct(0), Some(2));
     }
 
     #[test]

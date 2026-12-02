@@ -87,6 +87,9 @@ pub struct Chunk {
     pub nulls: Option<u64>,
     /// How many distinct values that aren't null it has, if recorded.
     pub distinct: Option<u64>,
+    /// Whether it starts with a dictionary page and records that every data
+    /// page indexes it: then that page's header counts its distinct values.
+    pub dictionary: bool,
     /// Whether `min` and `max` are values it holds, not only bounds of them.
     pub exact: bool,
 }
@@ -384,8 +387,21 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
     let (mut last, mut meta) = (0, [None; 5]);
     let (mut min, mut max, mut nulls, mut distinct, mut exact) = (None, None, None, None, false);
     let unsigned = |value: Option<i64>| u64::try_from(value?).ok();
+    let (mut indexed, mut plain) = (false, false);
     while let Some((id, kind)) = c.field(&mut last)? {
         let slot = match (id, kind) {
+            (13, LIST) => {
+                // `PageEncodingStats`: a page type, 0 or 3 for data, and
+                // its encoding, 2 or 8 for a dictionary's indices.
+                indexed = true;
+                let mut stats = [Value::Missing; 2];
+                for _ in 0..c.list()?.1 {
+                    c.fields(&[1, 2], &mut stats)?;
+                    let data = matches!(stats[0].int(), Some(0 | 3));
+                    plain |= data && !matches!(stats[1].int(), Some(2 | 8));
+                }
+                continue;
+            }
             (4, 3..=6) => 0,
             (5, 3..=6) => 1,
             (7, 3..=6) => 2,
@@ -432,6 +448,7 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
         max,
         nulls,
         distinct,
+        dictionary: meta[4].is_some() && indexed && !plain,
         exact,
     })
 }

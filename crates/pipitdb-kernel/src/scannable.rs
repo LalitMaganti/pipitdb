@@ -106,6 +106,15 @@ pub trait Scannable {
         None
     }
 
+    /// How many distinct values that aren't null `column` has, when
+    /// `summary` doesn't know but counting costs only a small read, as a
+    /// dictionary page's header does. Only for cost: it may be wrong. By
+    /// default, `None`.
+    fn distinct(&self, column: u32) -> Option<u64> {
+        let _ = column;
+        None
+    }
+
     /// The forms `column` can be written in. By default, flat only.
     fn forms(&self, column: u32) -> Forms {
         let _ = column;
@@ -194,6 +203,7 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
         column_key: |scannable, column| scannable.column_key(column),
         forms: |scannable, column| scannable.forms(column),
         summary: |scannable, column| scannable.summary(column),
+        distinct: |scannable, column| scannable.distinct(column),
         sorted_by: |scannable| ValueRef::get(scannable).sorted_by(),
         scan_within: |scannable, env, columns, conditions| {
             ValueRef::get(scannable).scan_within(env, columns, conditions)
@@ -266,6 +276,10 @@ impl<'a> DynScannable<'a> {
     /// The forms `column` can be written in.
     pub fn summary(&self, column: Option<u32>) -> Option<Summary> {
         self.0.summary(column)
+    }
+
+    pub fn distinct(&self, column: u32) -> Option<u64> {
+        self.0.distinct(column)
     }
 
     pub fn forms(&self, column: u32) -> Forms {

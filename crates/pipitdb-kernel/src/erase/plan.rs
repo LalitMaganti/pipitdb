@@ -3,7 +3,7 @@
 use super::{Erased, Opaque, TableOf, ValueMut, ValueRef};
 use crate::allocator::AllocError;
 use crate::column::Forms;
-use crate::containers::SmallVec;
+use crate::containers::{Bitmap, SmallVec};
 use crate::env::Env;
 use crate::error::Error;
 use crate::estimate::Estimate;
@@ -33,6 +33,7 @@ pub struct OpTable<'c, V> {
     pub moves_condition: for<'v> fn(ValueRef<'v, V>, ColumnId) -> Option<u32>,
     pub estimate: for<'v> fn(ValueRef<'v, V>, &Exprs, &[Estimate]) -> Option<Estimate>,
     pub choose: for<'v> fn(ValueMut<'v, V>, &Exprs, &[Estimate]),
+    pub want_distinct: for<'v> fn(ValueMut<'v, V>, &Bitmap),
     pub as_join: for<'v> fn(ValueRef<'v, V>) -> Option<&'v JoinOp>,
     pub defers: for<'v> fn(ValueRef<'v, V>) -> bool,
     pub as_filter: for<'v> fn(ValueRef<'v, V>) -> Option<&'v FilterOp>,
@@ -158,6 +159,11 @@ impl<'c> Erased<'c, OpTable<'c, Opaque>> {
     /// The op's own estimate, if it gives one.
     pub(crate) fn op_estimate(&self, exprs: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         (self.table.estimate)(self.value(), exprs, inputs)
+    }
+
+    #[inline]
+    pub(crate) fn want_distinct(&mut self, wanted: &Bitmap) {
+        (self.table.want_distinct)(self.value_mut(), wanted);
     }
 
     #[inline]
