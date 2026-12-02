@@ -791,7 +791,7 @@ impl Memo {
                 for &(relation, share) in kept.iter() {
                     let leaf = at!(self.distinct, relation * sets + s);
                     if leaf.is_finite() {
-                        fewest = fewest.min(leaf * share);
+                        fewest = fewest.min(at!(self.leaf_rows, relation) * share);
                     }
                 }
                 let d = at_mut!(distinct, group * sets + s);
