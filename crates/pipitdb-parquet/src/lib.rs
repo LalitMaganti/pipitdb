@@ -13,6 +13,8 @@ mod bounds;
 pub mod chunk;
 #[cfg(feature = "snappy")]
 pub mod codecs;
+#[cfg(all(feature = "snappy-cpp", not(target_family = "wasm")))]
+mod ffi;
 pub mod footer;
 mod hybrid;
 mod page;
