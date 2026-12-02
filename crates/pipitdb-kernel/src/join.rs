@@ -11,7 +11,7 @@
 use crate::allocator::AllocError;
 use crate::buffer::Buffer;
 use crate::column::{self, ColumnView, DataType, Form, Forms};
-use crate::condition::{Bound, KeySet};
+use crate::condition::{Bound, KEYS_MAX, KeySet};
 use crate::containers::{Array, BitSlice, Bitmap, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::error::Error;
@@ -85,8 +85,6 @@ pub struct JoinOp {
     publish: Option<u32>,
     /// How many keys planning gave slots to.
     published: u32,
-    /// Whether its build side is estimated much smaller than its probe side.
-    selective: bool,
 }
 
 impl JoinOp {
@@ -116,7 +114,6 @@ impl JoinOp {
             mark: None,
             publish: None,
             published: 0,
-            selective: false,
         })
     }
 
@@ -261,10 +258,6 @@ impl<'c> Op<'c> for JoinOp {
         else {
             return None;
         };
-        // A composite key's are published only where they're likely to pay.
-        if self.conjuncts.len() > 1 && !self.selective {
-            return None;
-        }
         let [a, b] = equality(exprs.nodes(condition))?;
         let probe = self.probe();
         let key = if at!(self.columns, probe as usize).contains(&a) { a } else { b };
@@ -394,8 +387,6 @@ impl<'c> Op<'c> for JoinOp {
         };
         // As written if nothing tells them apart.
         self.build = u32::from(rank(0, &first) <= rank(1, &second));
-        let [build, probe] = [at!(inputs, self.build as usize), at!(inputs, self.probe() as usize)];
-        self.selective = build.rows.estimated.saturating_mul(2) <= probe.rows.estimated;
     }
 
     /// As many rows as the probe side, or fewer, and its keys but for ids,
@@ -668,7 +659,9 @@ struct Built {
     /// The build column of strings held as a dictionary, rather than in
     /// `rows`.
     strings: Option<Strings>,
-    /// With more than one key published, few build rows' keys.
+    /// With keys published, each one's least and greatest.
+    ranges: SmallVec<(i64, i64)>,
+    /// With keys published, each build row's, while few enough for a `KeySet`.
     sampled: Option<SmallVec<i64>>,
 }
 
@@ -955,27 +948,35 @@ fn hold(
     Ok(true)
 }
 
-/// The most build rows whose keys a join with more than one publishes.
-const SAMPLED_MAX: u32 = 1 << 16;
-
-/// Adds each of `batch`'s kept rows' keys to `sampled`, in turn.
+/// Widens each key's range in `ranges` to `batch`'s kept rows', and adds
+/// their keys to `sampled`, in turn, if any.
 fn sample(
     context: &mut Context,
-    sampled: &mut SmallVec<i64>,
+    ranges: &mut SmallVec<(i64, i64)>,
+    sampled: &mut Option<SmallVec<i64>>,
     keys: &[u32],
     batch: &RowBatch,
 ) -> Result<(), Error> {
     let selection = batch.selection();
-    let start = sampled.len();
-    sampled.extend_zeroed(selection.len() as usize * keys.len())?;
+    let kept = selection.kept();
+    let start = sampled.as_ref().map_or(0, |s| s.len());
+    if let Some(sampled) = sampled {
+        sampled.extend_zeroed(selection.len() as usize * keys.len())?;
+    }
     for (key, &at) in keys.iter().enumerate() {
         let mut column = batch.column(at).clone();
         column.make_in(context, Forms::FLAT)?;
         let values = column.int64s();
-        let kept = selection.kept();
-        let cells = at_mut!(sampled, start..).iter_mut().skip(key).step_by(keys.len());
-        for (cell, i) in cells.zip(0..) {
-            *cell = *at!(values, kept.row(i) as usize);
+        let rows = (0..selection.len()).map(|i| *at!(values, kept.row(i) as usize));
+        let range = at_mut!(ranges, key);
+        for value in rows.clone() {
+            *range = (range.0.min(value), range.1.max(value));
+        }
+        if let Some(sampled) = sampled {
+            let cells = at_mut!(sampled, start..).iter_mut().skip(key).step_by(keys.len());
+            for (cell, value) in cells.zip(rows) {
+                *cell = value;
+            }
         }
     }
     Ok(())
@@ -1030,11 +1031,16 @@ impl Sink for HashBuild {
             sequence: if self.one_integer() { Sequence::Empty } else { Sequence::Broken },
             keys: SmallVec::new(env, 1 << 31)?,
             strings: None,
+            ranges: SmallVec::new(env, 1)?,
             sampled: None,
         };
         let keys = self.keys.as_ref().map_or(0, |k| k.strings | k.floats);
         let numbers = |count| self.keys.is_some() && keys >> count == keys;
-        if self.publish.is_some_and(|(_, count)| count > 1 && numbers(count)) {
+        if let Some((_, count)) = self.publish.filter(|&(_, count)| numbers(count)) {
+            built.ranges = SmallVec::fixed(env, count as usize)?;
+            for _ in 0..count {
+                built.ranges.push((i64::MAX, i64::MIN))?;
+            }
             built.sampled = Some(SmallVec::new(env, 1 << 31)?);
         }
         if let Some(at) = self.strings {
@@ -1066,13 +1072,13 @@ impl Sink for HashBuild {
         if selection.is_empty() {
             return Ok(());
         }
-        if let (Some((_, count)), Some(sampled)) = (self.publish, &mut built.sampled) {
-            if built.count > SAMPLED_MAX {
+        if let Some((_, count)) = self.publish.filter(|_| !built.ranges.is_empty()) {
+            if built.count as usize > KEYS_MAX {
                 built.sampled = None;
-            } else {
-                let Some(keys) = &self.keys else { failed!() };
-                sample(context, sampled, at!(keys.build, ..count as usize), batch)?;
             }
+            let Some(keys) = &self.keys else { failed!() };
+            let keys = at!(keys.build, ..count as usize);
+            sample(context, &mut built.ranges, &mut built.sampled, keys, batch)?;
         }
         if let Some(keys) = &self.keys {
             let groups = building.groups.as_mut_slice::<u32>();
@@ -1130,25 +1136,9 @@ impl Sink for HashBuild {
     fn finalize(&self, context: &mut Context, state: &mut Option<Built>) -> Result<(), Error> {
         let Some(built) = state else { failed!() };
         // One integer key, each in one build row, is found by its value.
-        // Its least and greatest bound the probe side's, where the keys are
-        // known: none pairs outside them, nor a null.
-        let mut bound = None;
         match built.sequence {
-            Sequence::From(min) => {
-                built.direct = Some(Direct::sequence(min, built.count));
-                let max = min.saturating_add(i64::from(built.count.saturating_sub(1)));
-                bound = Some((min, max));
-            }
+            Sequence::From(min) => built.direct = Some(Direct::sequence(min, built.count)),
             Sequence::Held => {
-                let fold = |(lo, hi): (i64, i64), &key: &i64| (lo.min(key), hi.max(key));
-                bound = Some(built.keys.iter().fold((i64::MAX, i64::MIN), fold));
-                if let (Some((slot, _)), Some(range)) = (self.publish, bound)
-                    && let Some(keys) =
-                        KeySet::of(context.env(), built.keys.iter().copied(), range)?
-                {
-                    context.reserve_bound(slot)?;
-                    context.set_keys(slot, Some(keys));
-                }
                 built.direct = Direct::of(context.env(), &built.keys)?;
                 if built.direct.is_none() {
                     Self::hash_held(context, built)?;
@@ -1157,27 +1147,25 @@ impl Sink for HashBuild {
             }
             Sequence::Empty | Sequence::Broken => {}
         }
-        if let (Some((slot, count)), Some(sampled)) = (self.publish, &built.sampled) {
+        // Each key's least and greatest, and few keys' set, bound the probe
+        // side's: none pairs outside them, nor a null. An empty build stops
+        // the probe at the join, which a bound dropping every row first
+        // would hide from it.
+        if let Some((slot, count)) = self.publish {
             let count = count as usize;
             for (slot, key) in (slot..).zip(0..count) {
-                let column = sampled.iter().skip(key).step_by(count).copied();
-                let fold = |(lo, hi): (i64, i64), key: i64| (lo.min(key), hi.max(key));
-                let (min, max) = column.clone().fold((i64::MAX, i64::MIN), fold);
                 context.reserve_bound(slot)?;
-                if min <= max {
-                    context.set_bound(slot, Some(Bound::between(min, max, false)));
+                let Some(&(min, max)) = built.ranges.get(key).filter(|(min, max)| min <= max)
+                else {
+                    continue;
+                };
+                context.set_bound(slot, Some(Bound::between(min, max, false)));
+                if let Some(sampled) = &built.sampled {
+                    let column = sampled.iter().skip(key).step_by(count).copied();
                     context.set_keys(slot, KeySet::of(context.env(), column, (min, max))?);
                 }
             }
-        } else if let Some((slot, _)) = self.publish {
-            let bound = match bound {
-                Some((min, max)) if min <= max => Some(Bound::between(min, max, false)),
-                // An empty build stops the probe at the join, which a bound
-                // dropping every row first would hide from it.
-                _ => None,
-            };
-            context.reserve_bound(slot)?;
-            context.set_bound(slot, bound);
+            built.sampled = None;
         }
         if built.direct.is_some() {
             built.table = None;

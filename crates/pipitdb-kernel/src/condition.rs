@@ -11,6 +11,7 @@ use crate::context::Context;
 use crate::env::Env;
 use crate::expression::{ExprOp, ExprStep};
 use crate::filter::{self, Range, float_key};
+use crate::row_batch::BATCH_ROWS_MAX;
 use crate::selection::Selection;
 
 /// The most conditions a scan has.
@@ -135,7 +136,8 @@ impl Bound {
     }
 }
 
-/// A Bloom filter of a join's build side's keys, for a scan below its probe side.
+/// A Bloom filter of a join's build side's keys, for a scan below its probe
+/// side: with the keys' `Bound`, the join's summary of them.
 pub struct KeySet {
     bits: Bitmap,
     /// How far a hash is shifted down to a bit.
@@ -144,19 +146,26 @@ pub struct KeySet {
     tested: Cell<(u64, u64)>,
 }
 
+/// Bits a key: with one hash, about 1/16 of other keys hit.
+const BITS_PER_KEY: usize = 16;
+
+/// The most keys a set holds: its bits fit in 128 KiB, about a core's L2,
+/// as a set that misses cache costs about what the probe it spares does.
+pub const KEYS_MAX: usize = (128 << 13) / BITS_PER_KEY;
+
 impl KeySet {
-    /// The set of `keys`, from `min` to `max`, if they're few and sparse.
+    /// The set of `keys`, from `min` to `max`, if it would drop most of the
+    /// values between them.
     pub fn of(
         env: &Env,
         keys: impl Iterator<Item = i64> + Clone,
         (min, max): (i64, i64),
     ) -> Result<Option<KeySet>, AllocError> {
         let count = keys.clone().count();
-        if count == 0 || count > 1 << 16 || count as u64 * 8 > max.abs_diff(min) {
+        if count == 0 || count > KEYS_MAX || count as u64 * 2 > max.abs_diff(min) {
             return Ok(None);
         }
-        // About 16 bits a key, for few false hits.
-        let len = (count * 16).next_power_of_two().max(64);
+        let len = (count * BITS_PER_KEY).next_power_of_two().max(64);
         let bits = Bitmap::new(env, len)?;
         let mut set = KeySet { bits, shift: 64 - len.trailing_zeros(), tested: Cell::new((0, 0)) };
         for key in keys {
@@ -176,7 +185,8 @@ impl KeySet {
     pub fn keep(&self, column: &ColumnView, selection: &mut Selection) {
         let (tested, kept) = self.tested.get();
         let flat = column.data_type() == DataType::Int64 && matches!(column.form(), Form::Flat);
-        if !flat || tested >= 1 << 16 && kept * 4 > tested * 3 {
+        // Once a batch shows it keeps most rows, testing costs more than it saves.
+        if !flat || tested >= u64::from(BATCH_ROWS_MAX) && kept * 2 > tested {
             return;
         }
         let (cells, words) = (column.values().int64s(), self.bits.words());
