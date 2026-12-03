@@ -1436,7 +1436,7 @@ mod tests {
             reads.need(self.column);
         }
 
-        fn accepts(&self, _: &Exprs, column: ColumnId) -> Forms {
+        fn accepts(&self, _: &Exprs, column: ColumnId, _: DataType) -> Forms {
             if column == self.column { self.accepts } else { Forms::FLAT }
         }
 

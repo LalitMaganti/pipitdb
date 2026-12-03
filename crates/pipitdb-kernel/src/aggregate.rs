@@ -19,7 +19,7 @@ use core::marker::PhantomData;
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Unwritten};
 use crate::column::{ColumnView, DataType, Forms, gathered};
-use crate::containers::{BitSlice, Blocks, Prefix, Records, SMALL_VEC_MAX, SmallVec};
+use crate::containers::{BitSlice, Blocks, Prefix, Records, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
 use crate::erase::{AggregateTable, Copied, Opaque};
@@ -36,7 +36,6 @@ use crate::output_properties::{DeriveContext, OutputProperties};
 use crate::plan::{ColumnId, DynOp, Op, PlanNode, Scope};
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::scannable::Key as ScanKey;
-use crate::selection::Kept;
 use crate::step::{Breaker, DynSource};
 use crate::string_pool::CACHED_SLOTS;
 use crate::values::Values;
@@ -396,6 +395,18 @@ pub struct AggregateOp {
     pub from_summary: Option<SmallVec<i64>>,
 }
 
+impl AggregateOp {
+    /// The forms it reads a column of `data_type` in: those of a key that
+    /// isn't also an input, if `key`.
+    fn forms(data_type: DataType, key: bool) -> Forms {
+        match data_type {
+            DataType::String if key => Forms::FLAT | Forms::DICTIONARY | Forms::CONSTANT,
+            DataType::String => Forms::FLAT | Forms::DICTIONARY,
+            DataType::Int64 | DataType::Float64 => Forms::FLAT,
+        }
+    }
+}
+
 impl<'c> Op<'c> for AggregateOp {
     /// Drops the aggregates nothing reads, keeping one if there are no keys:
     /// a batch with no columns has no rows.
@@ -439,16 +450,15 @@ impl<'c> Op<'c> for AggregateOp {
         }
     }
 
-    /// Its keys in dictionaries and constants too, and what aggregates read
-    /// in dictionaries: a string key's entries are each interned once,
-    /// rather than each row's, and `MIN` and `MAX` compare each once. Only
-    /// strings come in them; other columns are made flat.
-    fn accepts(&self, _: &Exprs, column: ColumnId) -> Forms {
-        if self.keys.contains(&column) {
-            Forms::FLAT | Forms::DICTIONARY | Forms::CONSTANT
-        } else {
-            Forms::FLAT | Forms::DICTIONARY
-        }
+    /// A string key's dictionaries and constants, as the group table looks
+    /// each entry up once rather than each row's, and a string input's
+    /// dictionaries, as `MIN` and `MAX` compare each entry once. Every other
+    /// column flat, as dictionaries of numbers save nothing. A key that's also
+    /// an input takes no constants, which `MIN` and `MAX` don't read.
+    fn accepts(&self, _: &Exprs, column: ColumnId, data_type: DataType) -> Forms {
+        let key = self.keys.contains(&column);
+        let input = self.aggregates.iter().any(|aggregate| aggregate.input == Some(column));
+        AggregateOp::forms(data_type, key && !input)
     }
 
     /// False for every column: what comes out is one row per group, and any
@@ -559,11 +569,11 @@ impl<'c> Op<'c> for AggregateOp {
 // =============================================================================
 // The breaker: HashAggregate
 //
-// For each batch, it makes the columns it reads flat (`ReadColumns`), finds
-// each row's group in the `GroupTable`, then for each aggregate reads its
-// column as its function asks and adds the rows to the groups' accumulators
-// (`AggregateCall::update`). Serving writes each group's keys, then each
-// aggregate's results.
+// For each batch, it finds each row's group in the `GroupTable`, then for each
+// aggregate reads its column as its function asks and adds the rows to the
+// groups' accumulators (`AggregateCall::update`). Columns arrive in the forms
+// `AggregateOp::accepts` asked for. Serving writes each group's keys, then
+// each aggregate's results.
 // =============================================================================
 
 /// Groups rows by their keys and outputs a row for each group: its keys,
@@ -630,13 +640,6 @@ impl HashAggregate {
         if self.keyed() { state.groups.len() } else { 1 }
     }
 
-    /// Where the columns it reads are in batches: the keys, then the
-    /// aggregates'.
-    fn read(&self) -> impl Iterator<Item = u32> + '_ {
-        let inputs = self.aggregates.iter().filter_map(|call| call.input);
-        self.key_columns.iter().copied().chain(inputs)
-    }
-
     /// Each aggregate, with its function's info and where its accumulator
     /// starts in a group's record.
     fn calls(&self) -> impl Iterator<Item = (&AggregateCall, AggregateInfo, usize)> + '_ {
@@ -668,19 +671,20 @@ impl HashAggregate {
         &self,
         context: &mut Context,
         state: &mut HashAggregateState,
-        batch: &ReadColumns,
+        batch: &RowBatch,
         rows: usize,
     ) -> Result<(), Error> {
         let mut keys = [batch.column(0); KEYS_MAX];
         for (key, &column) in keys.iter_mut().zip(self.key_columns.iter()) {
             *key = batch.column(column);
+            check!(key.is_in(AggregateOp::forms(key.data_type(), true)));
         }
         let keys = at!(keys, ..self.key_columns.len());
         if state.numbers.len() < rows {
             state.numbers.extend_zeroed(rows - state.numbers.len())?;
         }
         let numbers = at_mut!(state.numbers, ..rows);
-        state.groups.find_or_create(context, keys, batch.select(), numbers)
+        state.groups.find_or_create(context, keys, batch.selection().indices(), numbers)
     }
 }
 
@@ -720,9 +724,8 @@ impl Breaker for HashAggregate {
             return Ok(());
         }
         state.consumed = true;
-        let batch = ReadColumns::new(context, input, self.read(), self.key_columns.len())?;
         if self.keyed() {
-            self.number_rows(context, state, &batch, rows)?;
+            self.number_rows(context, state, input, rows)?;
         }
         let group_count = self.group_count(state);
         let HashAggregateState { groups, total, non_null, distinct, numbers, .. } = state;
@@ -730,7 +733,7 @@ impl Breaker for HashAggregate {
         let numbers = self.keyed().then(|| at!(numbers, ..rows));
         let mut base = self.accumulator_records(groups, total);
         for (a, (call, info, offset)) in self.calls().enumerate() {
-            let column = call.input.map(|input| batch.column(input));
+            let column = call.input.map(|position| input.column(position));
             let nulls =
                 info.tracks_non_null && column.is_some_and(|c| c.values().validity().is_some());
             let non_null = at_mut!(non_null, a).get(
@@ -741,7 +744,7 @@ impl Breaker for HashAggregate {
             )?;
             let words = base.reborrow().fields(offset, info.accumulator_words);
             let distinct = at_mut!(distinct, a).as_mut();
-            call.update(context, &batch, numbers, distinct, Accumulators { words, non_null })?;
+            call.update(context, input, numbers, distinct, Accumulators { words, non_null })?;
         }
         Ok(())
     }
@@ -793,67 +796,6 @@ impl Breaker for HashAggregate {
     }
 }
 
-/// A batch whose columns this reads are flat, but for strings: they're in
-/// whatever form the first op to read them takes, so those that aren't are
-/// made flat.
-struct ReadColumns<'b, 'r> {
-    /// The batch, whose columns that are flat are read as they are.
-    batch: &'b RowBatch<'r>,
-    /// A flat copy of each column that isn't, with its position: often
-    /// none, which allocates nothing.
-    copies: SmallVec<(u32, ColumnView)>,
-}
-
-impl<'b, 'r> ReadColumns<'b, 'r> {
-    /// The first `keys` of `read` are keys: a string one can be a constant,
-    /// as the group table interns it once a batch. Other strings can be in a
-    /// dictionary.
-    fn new(
-        context: &mut Context,
-        batch: &'b RowBatch<'r>,
-        read: impl Iterator<Item = u32>,
-        keys: usize,
-    ) -> Result<ReadColumns<'b, 'r>, Error> {
-        let mut flat = ReadColumns { batch, copies: SmallVec::new(context.env(), SMALL_VEC_MAX)? };
-        for (i, position) in read.enumerate() {
-            let column = batch.column(position);
-            let forms = match column.data_type() {
-                DataType::String if i < keys => Forms::FLAT | Forms::DICTIONARY | Forms::CONSTANT,
-                DataType::String => Forms::FLAT | Forms::DICTIONARY,
-                _ => Forms::FLAT,
-            };
-            if !column.is_in(forms) && flat.copy(position).is_none() {
-                let mut copy = column.clone();
-                copy.make_in(context, forms)?;
-                flat.copies.push((position, copy))?;
-            }
-        }
-        Ok(flat)
-    }
-
-    /// The flat copy of the column at `position`, if one was made.
-    fn copy(&self, position: u32) -> Option<&ColumnView> {
-        self.copies.iter().find(|(at, _)| *at == position).map(|(_, copy)| copy)
-    }
-
-    fn column(&self, position: u32) -> &ColumnView {
-        self.copy(position).unwrap_or_else(|| self.batch.column(position))
-    }
-
-    /// How many rows are kept.
-    fn rows(&self) -> usize {
-        self.batch.selection().len() as usize
-    }
-
-    /// The rows kept, by index, or none if all are.
-    fn select(&self) -> &[u16] {
-        match self.batch.selection().kept() {
-            Kept::Select(select) => select,
-            Kept::Prefix | Kept::None => &[],
-        }
-    }
-}
-
 impl AggregateCall {
     /// Adds `batch`'s rows to `accumulators`, each in its group from
     /// `groups`, or all in group 0 if `None`. With `distinct`, only values
@@ -863,14 +805,18 @@ impl AggregateCall {
     fn update(
         &self,
         context: &mut Context,
-        batch: &ReadColumns,
+        batch: &RowBatch,
         groups: Option<&[u32]>,
         distinct: Option<&mut DistinctValues>,
         accumulators: Accumulators,
     ) -> Result<(), Error> {
-        let (select, rows) = (batch.select(), GroupedValues::rows(batch.rows(), groups));
+        let select = batch.selection().indices();
+        let rows = GroupedValues::rows(batch.selection().len() as usize, groups);
         let reads = self.function.info().reads;
         let column = self.input.map(|position| batch.column(position));
+        if let Some(column) = column {
+            check!(column.is_in(AggregateOp::forms(column.data_type(), false)));
+        }
         let Some(column) = column.filter(|_| reads != ColumnRead::Nothing) else {
             return self.function.update(context, &rows, accumulators);
         };

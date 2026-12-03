@@ -301,20 +301,20 @@ impl<'c> Op<'c> for JoinOp {
         }
     }
 
-    /// Sequences of what can be its keys, as a table's ids come: a build
-    /// side's it holds no hash table for. Dictionaries and constants of them
-    /// too: a string key's entries are each interned once, rather than each
-    /// row's. A build column's dictionaries and constants too, as one it
-    /// outputs as a dictionary interns each entry once.
-    fn accepts(&self, exprs: &Exprs, column: ColumnId) -> Forms {
+    /// An integer key's sequences, as a table's ids come: a build side's it
+    /// holds no hash table for. A string key's dictionaries and constants,
+    /// as its entries are each interned once, rather than each row's. A
+    /// string build column's dictionaries and constants, as one it outputs as
+    /// a dictionary interns each entry once. Every other column flat.
+    fn accepts(&self, exprs: &Exprs, column: ColumnId, data_type: DataType) -> Forms {
         let key = self.conjuncts.iter().any(|&conjunct| {
             equality(exprs.nodes(conjunct)).is_some_and(|columns| columns.contains(&column))
         });
-        let forms = Forms::FLAT | Forms::DICTIONARY | Forms::CONSTANT;
-        if key {
-            forms | Forms::SEQUENCE
-        } else if self.is_build_column(column) {
-            forms
+        let string = data_type == DataType::String;
+        if string && (key || self.is_build_column(column)) {
+            Forms::FLAT | Forms::DICTIONARY | Forms::CONSTANT
+        } else if key {
+            Forms::FLAT | Forms::SEQUENCE
         } else {
             Forms::FLAT
         }
@@ -746,27 +746,18 @@ fn find_groups(
     positions: &[u32],
     groups: &mut [u32],
 ) -> Result<(), Error> {
-    // Flat, or a string's dictionary or constant, as a group table takes them.
-    let mut copies = [const { None }; JOIN_KEYS_MAX];
-    for (copy, &position) in copies.iter_mut().zip(positions) {
-        let column = batch.column(position);
-        let string = column.data_type() == DataType::String;
-        let forms =
-            if string { Forms::FLAT | Forms::DICTIONARY | Forms::CONSTANT } else { Forms::FLAT };
-        if !column.is_in(forms) {
-            let mut flat = column.clone();
-            flat.make_in(context, Forms::FLAT)?;
-            *copy = Some(flat);
-        }
-    }
     let mut columns = [batch.column(0); JOIN_KEYS_MAX];
-    for ((column, copy), &position) in columns.iter_mut().zip(&copies).zip(positions) {
-        *column = copy.as_ref().unwrap_or_else(|| batch.column(position));
+    for (column, &position) in columns.iter_mut().zip(positions) {
+        *column = batch.column(position);
     }
     let columns = at!(columns, ..positions.len());
     let selection = batch.selection();
     table.find_or_create(context, columns, selection.indices(), groups)?;
-    if columns.iter().any(|column| column.values().validity().is_some()) {
+    // A sequence, as an integer key can be, has no nulls.
+    let nulls = |column: &&ColumnView| {
+        !column.is_in(Forms::SEQUENCE) && column.values().validity().is_some()
+    };
+    if columns.iter().any(nulls) {
         for (i, group) in groups.iter_mut().enumerate() {
             #[expect(clippy::cast_possible_truncation, reason = "at most a batch's")]
             let row = selection.kept().row(i as u32);
@@ -842,7 +833,7 @@ impl HashBuild {
             Sequence::Held | Sequence::Broken => {}
         }
         if built.sequence == Sequence::Held {
-            if hold(context, &mut built.keys, key, selection)? {
+            if hold(&mut built.keys, key, selection)? {
                 return Ok(());
             }
             // The rows before are hashed now, and the rest as they come.
@@ -883,28 +874,29 @@ impl HashBuild {
 /// unless one is null or they're too far apart for `Direct`: then adds
 /// none, and returns false.
 fn hold(
-    context: &mut Context,
     keys: &mut SmallVec<i64>,
     column: &ColumnView,
     selection: &Selection,
 ) -> Result<bool, Error> {
-    let mut flat = None;
-    if !column.is_in(Forms::FLAT) {
-        flat = Some(column.clone());
-        let Some(flat) = &mut flat else { failed!() };
-        flat.make_in(context, Forms::FLAT)?;
-    }
-    let column = flat.as_ref().unwrap_or(column);
     let kept = selection.kept();
     let rows = (0..selection.len()).map(|i| kept.row(i));
-    if column.validity().is_some() && rows.clone().any(|row| column.is_null(row)) {
-        return Ok(false);
-    }
-    let values = column.int64s();
+    // A sequence's values are its rows' numbers above its first.
+    let (first, values) = if let Form::Sequence(first) = column.form() {
+        (Some(first), &[][..])
+    } else {
+        check!(column.is_in(Forms::FLAT));
+        if column.validity().is_some() && rows.clone().any(|row| column.is_null(row)) {
+            return Ok(false);
+        }
+        (None, column.int64s())
+    };
     let start = keys.len();
     keys.extend_zeroed(selection.len() as usize)?;
     for (key, row) in at_mut!(keys, start..).iter_mut().zip(rows) {
-        *key = *at!(values, row as usize);
+        *key = match first {
+            Some(first) => first.wrapping_add(i64::from(row)),
+            None => *at!(values, row as usize),
+        };
     }
     let bounds = |(min, max): (i64, i64), &key: &i64| (key.min(min), key.max(max));
     let (min, max) = at!(keys, start..).iter().fold((i64::MAX, i64::MIN), bounds);
@@ -1022,10 +1014,11 @@ impl Sink for HashBuild {
         if build_columns.iter().enumerate().all(|c| flat(c) && borrowed(c)) {
             columns.push_borrowed(context.env(), build_columns.iter().enumerate().map(column))?;
         } else {
-            // A row store holds flat columns, and keys can come as sequences.
+            // A row store holds flat columns. An integer key can come as a
+            // sequence, and a string as a dictionary that isn't the one the
+            // join outputs, if it outputs more than one.
             for c in build_columns.iter().enumerate() {
-                let mut column = column(c).clone();
-                column.make_in(context, Forms::FLAT)?;
+                let column = column(c).in_forms(context, Forms::FLAT)?.into_owned();
                 columns.push_column(context.env(), column)?;
             }
         }
@@ -1164,35 +1157,34 @@ impl Join {
     /// row after this round's.
     fn next_round(
         &self,
-        context: &mut Context,
         built: &Built,
         probing: &mut Probing,
         pairs: &mut RowBatch,
-    ) -> Result<Option<bool>, Error> {
+    ) -> Option<bool> {
         if self.keys.is_none() {
             if probing.next == built.count {
-                return Ok(None);
+                return None;
             }
             at_mut!(probing.paired, ..pairs.row_count() as usize).fill(probing.next);
             probing.next += 1;
-            return Ok((!pairs.selection().is_empty()).then_some(probing.next < built.count));
+            return (!pairs.selection().is_empty()).then_some(probing.next < built.count);
         }
         if let (Some(direct), Some(keys)) = (&built.direct, &self.keys) {
             // One round: each row's build row found by its key's value.
             if probing.next > 0 {
-                return Ok(None);
+                return None;
             }
             probing.next = 1;
             let paired = at_mut!(probing.paired, ..pairs.row_count() as usize);
-            direct.pair(context, *at!(keys.probe, 0), paired, pairs)?;
-            return Ok((!pairs.selection().is_empty()).then_some(false));
+            direct.pair(*at!(keys.probe, 0), paired, pairs);
+            return (!pairs.selection().is_empty()).then_some(false);
         }
         let (paired, next_of, before) = (&mut probing.paired, &mut probing.next_of, &built.before);
         if !built.repeats {
             // One round, the first: a row without a build row takes the
             // first's, as every row is gathered.
             if probing.next > 0 {
-                return Ok(None);
+                return None;
             }
             probing.next = 1;
             pairs.selection_mut().retain(|row| {
@@ -1200,7 +1192,7 @@ impl Join {
                 *at_mut!(paired, usize::from(row)) = if build_row == NONE { 0 } else { build_row };
                 build_row != NONE
             });
-            return Ok((!pairs.selection().is_empty()).then_some(false));
+            return (!pairs.selection().is_empty()).then_some(false);
         }
         // Rows left out keep the build rows they had, which every row has,
         // as they're gathered too.
@@ -1216,7 +1208,7 @@ impl Join {
             more |= next != NONE;
             true
         });
-        Ok((!pairs.selection().is_empty()).then_some(more))
+        (!pairs.selection().is_empty()).then_some(more)
     }
 
     /// Adds to `pairs` the build columns of each row's build row this
@@ -1419,7 +1411,7 @@ impl Join {
                 let matched = &probing.matched;
                 output.selection_mut().retain(|row| !BitSlice::of(matched).get(usize::from(row)));
             }
-            let Some(more) = self.next_round(context, built, probing, output)? else { break };
+            let Some(more) = self.next_round(built, probing, output) else { break };
             self.pair(context, built, probing, output)?;
             let selection = output.selection();
             // Only a left or mark join outputs rows by whether they matched.

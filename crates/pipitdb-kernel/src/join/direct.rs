@@ -4,9 +4,7 @@
 use crate::allocator::AllocError;
 use crate::column::{ColumnView, Form, Forms};
 use crate::containers::Array;
-use crate::context::Context;
 use crate::env::Env;
-use crate::error::Error;
 use crate::filter::{self, Range};
 use crate::group_table::NONE;
 use crate::key_set::KeySet;
@@ -60,15 +58,8 @@ impl Direct {
 
     /// Narrows `pairs` to its rows whose key, at `key`, has a build row,
     /// writing each one's to `paired`.
-    pub(super) fn pair(
-        &self,
-        context: &mut Context,
-        key: u32,
-        paired: &mut [u32],
-        pairs: &mut RowBatch,
-    ) -> Result<(), Error> {
-        let mut key = pairs.column(key).clone();
-        key.make_in(context, Forms::FLAT)?;
+    pub(super) fn pair(&self, key: u32, paired: &mut [u32], pairs: &mut RowBatch) {
+        let key = pairs.column(key).clone();
         let Range { lo, span } = self.keys.range();
         filter::keep_within(&key, self.keys.range(), pairs.selection_mut());
         // Each row's place above the smallest key, in one loop that
@@ -82,16 +73,24 @@ impl Direct {
             let above = if above < u64::from(keys) { above as u32 } else { 0 };
             above
         };
-        for (paired, &value) in paired.iter_mut().zip(key.int64s()) {
-            *paired = above_of(value);
+        // A sequence's values are its rows' numbers above its first.
+        if let Form::Sequence(first) = key.form() {
+            for (paired, row) in paired.iter_mut().zip(0..) {
+                *paired = above_of(first.wrapping_add(row));
+            }
+        } else {
+            check!(key.is_in(Forms::FLAT));
+            for (paired, &value) in paired.iter_mut().zip(key.int64s()) {
+                *paired = above_of(value);
+            }
         }
-        let Some(rows) = self.rows.as_deref() else { return Ok(()) };
+        let Some(rows) = self.rows.as_deref() else { return };
         let Some(present) = self.keys.present() else {
             // Every key within the range has a build row, at its place.
             for paired in paired.iter_mut() {
                 *paired = *at!(rows, *paired as usize);
             }
-            return Ok(());
+            return;
         };
         // Most rows often have no build row, so those go before the rest's
         // rows are found.
@@ -101,7 +100,6 @@ impl Direct {
             let paired = at_mut!(paired, selection.kept().row(i) as usize);
             *paired = *at!(rows, present.rank(*paired as usize) as usize);
         }
-        Ok(())
     }
 }
 

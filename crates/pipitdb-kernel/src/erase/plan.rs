@@ -2,7 +2,7 @@
 
 use super::{Erased, Opaque, TableOf, ValueMut, ValueRef};
 use crate::allocator::AllocError;
-use crate::column::Forms;
+use crate::column::{DataType, Forms};
 use crate::containers::SmallVec;
 use crate::env::Env;
 use crate::error::Error;
@@ -21,7 +21,7 @@ pub struct OpTable<'c, V> {
     pub prune: for<'v> fn(ValueMut<'v, V>, &mut Needed) -> Pruned,
     pub reads: for<'v> fn(ValueRef<'v, V>, &mut Needed),
     pub scope: for<'v> fn(ValueRef<'v, V>, &mut Scope<'_>) -> Result<(), Error>,
-    pub accepts: for<'v> fn(ValueRef<'v, V>, &Exprs, ColumnId) -> Forms,
+    pub accepts: for<'v> fn(ValueRef<'v, V>, &Exprs, ColumnId, DataType) -> Forms,
     pub passes_through: for<'v> fn(ValueRef<'v, V>, ColumnId) -> bool,
     pub allow: for<'v> fn(ValueMut<'v, V>, ColumnId, Forms) -> Forms,
     pub give_condition: GiveCondition<V>,
@@ -95,8 +95,8 @@ impl<'c> Erased<'c, OpTable<'c, Opaque>> {
     }
 
     #[inline]
-    pub(crate) fn accepts(&self, exprs: &Exprs, column: ColumnId) -> Forms {
-        (self.table.accepts)(self.value(), exprs, column)
+    pub(crate) fn accepts(&self, exprs: &Exprs, column: ColumnId, data_type: DataType) -> Forms {
+        (self.table.accepts)(self.value(), exprs, column, data_type)
     }
 
     #[inline]

@@ -1,6 +1,8 @@
 //! `Table`: named columns in row groups, the shape of a Parquet file's
 //! footer, held in memory, which queries can scan.
 
+use alloc::borrow::Cow;
+
 use crate::allocator::AllocError;
 use crate::column::{Bounds, ColumnView, DataType, Form, Forms};
 use crate::containers::SmallVec;
@@ -221,14 +223,10 @@ impl Scannable for Table {
             }
             for &(i, forms) in columns {
                 let view = at!(row_group.columns, i as usize);
-                if view.is_in(forms) {
+                match view.in_forms(context, forms)? {
                     // Borrowed: the table outlives the batch.
-                    batch.push_borrowed(context.env(), [view])?;
-                } else {
-                    // A form `forms` rules out: a flat copy instead.
-                    let mut flat = view.clone();
-                    flat.make_in(context, forms)?;
-                    batch.push_column(context.env(), flat)?;
+                    Cow::Borrowed(view) => batch.push_borrowed(context.env(), [view])?,
+                    Cow::Owned(flat) => batch.push_column(context.env(), flat)?,
                 }
             }
             return Ok(true);

@@ -553,6 +553,16 @@ fn load_key_words(
     copy: &mut Option<Buffer>,
     nulls: Option<&mut Option<Buffer>>,
 ) -> Result<(), Error> {
+    // A sequence's values are its rows' numbers above its first, and none
+    // is null.
+    if let Form::Sequence(first) = column.form() {
+        let mut words = context.values::<i64>(count)?;
+        let row_of = |i: usize| if select.is_empty() { i } else { usize::from(*at!(select, i)) };
+        #[expect(clippy::cast_possible_wrap, reason = "a batch's row")]
+        words.extend((0..count).map(|i| first.wrapping_add(row_of(i) as i64)));
+        *copy = Some(words.finish());
+        return Ok(());
+    }
     let values = column.values().words();
     // A key that can't be null is read without its validity, if it has one.
     let (Some(validity), Some(nulls)) = (column.validity(), nulls) else {

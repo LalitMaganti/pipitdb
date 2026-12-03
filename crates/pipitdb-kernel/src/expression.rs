@@ -375,10 +375,10 @@ pub(crate) fn run(
         }
         let value = match step.op {
             ExprOp::Column => {
-                let mut column = at!(columns, step.a as usize).clone();
+                // Flat, as a filter takes a column it tests in other forms too.
+                let column = at!(columns, step.a as usize);
                 check!(column.data_type() == step.data_type);
-                column.make_in(context, Forms::FLAT)?;
-                column
+                column.in_forms(context, Forms::FLAT)?.into_owned()
             }
             ExprOp::Constant | ExprOp::Null => {
                 let Some(constant) = &at!(prepared, i).constant else { failed!() };

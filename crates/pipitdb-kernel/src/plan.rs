@@ -83,9 +83,9 @@ pub trait Op<'c> {
     /// looking a row's entry up, as comparing strings, hashing into a group
     /// or adding to a set do, and not where it costs about as much, as
     /// comparing an integer does (ClickBench's integer filters were 11-63%
-    /// slower through dictionaries).
-    fn accepts(&self, exprs: &Exprs, column: ColumnId) -> Forms {
-        let _ = (exprs, column);
+    /// slower through dictionaries). `data_type` is `column`'s type.
+    fn accepts(&self, exprs: &Exprs, column: ColumnId, data_type: DataType) -> Forms {
+        let _ = (exprs, column, data_type);
         Forms::FLAT
     }
 
@@ -299,7 +299,7 @@ impl<'c, T: Op<'c> + 'c> Functions<'c, T> {
         prune: |mut op, needed| op.prune(needed),
         reads: |op, reads| op.reads(reads),
         scope: |op, scope| op.scope(scope),
-        accepts: |op, exprs, column| op.accepts(exprs, column),
+        accepts: |op, exprs, column, data_type| op.accepts(exprs, column, data_type),
         passes_through: |op, column| op.passes_through(column),
         allow: |mut op, column, allowed| op.allow(column, allowed),
         give_condition: |mut op, exprs, env, column| op.give_condition(exprs, env, column),
@@ -808,7 +808,7 @@ impl<'c> Op<'c> for FilterOp {
 
     /// Constants, which it tests once, and dictionaries and sequences where
     /// its tests gain from them: see `tested_forms` and `Op::accepts`.
-    fn accepts(&self, exprs: &Exprs, column: ColumnId) -> Forms {
+    fn accepts(&self, exprs: &Exprs, column: ColumnId, _: DataType) -> Forms {
         tested_forms(exprs, &self.conjuncts, column)
     }
 
