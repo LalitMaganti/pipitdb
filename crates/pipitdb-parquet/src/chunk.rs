@@ -292,10 +292,7 @@ impl<'s> ChunkReader<'s> {
             position.validity(context, self.column.optional, page, rows, decoded)?;
         let bits = validity.as_ref().map(Buffer::as_slice::<u8>);
         let dictionary = if position.indexed { self.dictionary.as_ref() } else { None };
-        let bounds = match dictionary {
-            Some(dictionary) => dictionary.bounds,
-            None => self.bounds,
-        };
+        let bounds = *dictionary.map_or(&self.bounds, |dictionary| &dictionary.bounds);
         // The rows not kept hold a value within the bounds, so they're still
         // true of every value.
         let mut out = context.values::<i64>(rows)?;
@@ -581,20 +578,22 @@ impl<'s> ChunkReader<'s> {
         into: Option<Buffer>,
     ) -> Result<(Buffer, usize), Error> {
         let len = usize::try_from(body.len).map_err(|_| Error::Corrupt)?;
-        if self.codec == 0 {
-            let mut page = reusable(context, into, len + 4)?;
-            self.source.read_into(body.at, len, &mut page)?;
-            return Ok((empty_after(page), len));
-        }
-        let mut stored = reusable(context, self.stored.take(), len)?;
-        self.source.read_into(body.at, len, &mut stored)?;
-        let stored = stored.finish();
-        let size = usize::try_from(body.size).map_err(|_| Error::Corrupt)?;
+        let size = if self.codec == 0 { body.len } else { body.size };
+        let size = usize::try_from(size).map_err(|_| Error::Corrupt)?;
         let mut page = reusable(context, into, size + 4)?;
-        let from = at!(stored.as_slice(), ..len);
-        self.codecs.decompress_into(self.codec, from, size, &mut page)?;
-        self.stored = Some(stored);
-        Ok((empty_after(page), size))
+        if self.codec == 0 {
+            self.source.read_into(body.at, len, &mut page)?;
+        } else {
+            let mut stored = reusable(context, self.stored.take(), len)?;
+            self.source.read_into(body.at, len, &mut stored)?;
+            let stored = stored.finish();
+            let from = at!(stored.as_slice(), ..len);
+            self.codecs.decompress_into(self.codec, from, size, &mut page)?;
+            self.stored = Some(stored);
+        }
+        // An empty string's length after the body, for a null string's word.
+        page.extend_from_slice(&[0; 4]);
+        Ok((page.finish(), size))
     }
 
     /// `len` bytes of the chunk from `at`.
@@ -622,13 +621,6 @@ impl<'s> ChunkReader<'s> {
             window *= 4;
         }
     }
-}
-
-/// `page`, its body written, with an empty string's length after it, for a
-/// null string's word.
-fn empty_after(mut page: Unwritten<u8>) -> Buffer {
-    page.extend_from_slice(&[0; 4]);
-    page.finish()
 }
 
 /// Room for `len` bytes: in `buffer` if nothing else holds it and it has
