@@ -304,31 +304,28 @@ impl GroupTable {
         if len > self.number_groups.len() {
             self.number_groups.extend_zeroed(len - self.number_groups.len())?;
         }
+        let GroupTable { table, number_groups, frozen, .. } = self;
+        let mut records = table.records();
         for (&word, group) in words.iter().zip(groups.iter_mut()) {
-            let place = place(word);
-            *group = match at!(self.number_groups, place).checked_sub(1) {
+            let known = at_mut!(number_groups, place(word));
+            *group = match known.checked_sub(1) {
                 Some(known) => known,
-                None if self.frozen => NONE,
-                None => self.add_numbered(place, word)?,
+                None if *frozen => NONE,
+                None => {
+                    let number = records.len();
+                    if number >= GROUPS_MAX {
+                        return Err(Error::OutOfMemory);
+                    }
+                    // A string key is never null, so there's no null word.
+                    *at_mut!(records.push(), 0) = word;
+                    #[expect(clippy::cast_possible_truncation, reason = "below `GROUPS_MAX`")]
+                    let number = number as u32;
+                    *known = number + 1;
+                    number
+                }
             };
         }
         Ok(())
-    }
-
-    /// Adds a group for the string with word `word`, whose place in
-    /// `number_groups` is `place`, and returns its number.
-    fn add_numbered(&mut self, place: usize, word: i64) -> Result<u32, Error> {
-        let group = self.len();
-        if group >= GROUPS_MAX {
-            return Err(Error::OutOfMemory);
-        }
-        // A string key is never null, so there's no null word.
-        let mut records = self.table.records();
-        *at_mut!(records.push(), 0) = word;
-        #[expect(clippy::cast_possible_truncation, reason = "below `GROUPS_MAX`")]
-        let group = group as u32;
-        *at_mut!(self.number_groups, place) = group + 1;
-        Ok(group)
     }
 
     /// As `find_or_create`, for `N` keys with no nulls, given each row's
@@ -341,7 +338,6 @@ impl GroupTable {
         groups: &mut [u32],
     ) -> Result<(), Error> {
         let first = self.first;
-        check!(self.stride >= first + N);
         // Masks a record's first word to its null bits, if it has them.
         let nulls = if first == 0 { 0 } else { -1 };
         let count = groups.len();

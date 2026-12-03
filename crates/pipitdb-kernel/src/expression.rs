@@ -390,16 +390,16 @@ pub(crate) fn run(
             }
             ExprOp::ToDouble | ExprOp::Key => {
                 let a = register(registers, step.a);
+                let key = step.op == ExprOp::Key;
                 let mut values = context.values::<i64>(rows as usize)?;
-                if step.op == ExprOp::Key {
-                    values.extend(a.float64s().iter().map(|&x| float_key(x)));
-                } else {
-                    values.extend(a.int64s().iter().map(|&x| {
-                        #[expect(clippy::cast_precision_loss, reason = "as SQLite converts")]
-                        let x = x as f64;
-                        x.to_bits().cast_signed()
-                    }));
-                }
+                values.extend(a.values().words().iter().map(|&x| {
+                    if key {
+                        return float_key(f64::from_bits(x.cast_unsigned()));
+                    }
+                    #[expect(clippy::cast_precision_loss, reason = "as SQLite converts")]
+                    let x = x as f64;
+                    x.to_bits().cast_signed()
+                }));
                 let validity = validity(context, a, None, None)?;
                 ColumnView::new(context, step.data_type, values.finish(), validity)?
             }
@@ -476,14 +476,14 @@ fn arithmetic(
     let division = matches!(step.op, ExprOp::Div | ExprOp::Mod);
     let divisor = division.then(|| (b.values().words(), doubles));
     let validity = validity(context, a, Some(b), divisor)?;
-    if doubles {
-        let mut values = context.values::<f64>(rows)?;
-        double_arithmetic(step.op, a.float64s(), b.float64s(), &mut values);
-        return Ok(ColumnView::new(context, step.data_type, values.finish(), validity)?);
-    }
     let mut values = context.values::<i64>(rows)?;
-    let (x, y) = (a.int64s(), b.int64s());
-    let all_fit = int_arithmetic(step.op, x, y, &mut values);
+    let (x, y) = (a.values().words(), b.values().words());
+    let all_fit = if doubles {
+        double_arithmetic(step.op, x, y, &mut values);
+        true
+    } else {
+        int_arithmetic(step.op, x, y, &mut values)
+    };
     let out = ColumnView::new(context, step.data_type, values.finish(), validity)?;
     if !all_fit && kept_row_fails(step.op, (x, y), &out, selection) {
         return Err(Error::Overflow);
@@ -522,12 +522,15 @@ fn int_arithmetic(op: ExprOp, x: &[i64], y: &[i64], o: &mut Unwritten<i64>) -> b
     }
 }
 
-fn double_arithmetic(op: ExprOp, x: &[f64], y: &[f64], o: &mut Unwritten<f64>) {
+/// As `int_arithmetic`, for doubles, given and written as their bits.
+fn double_arithmetic(op: ExprOp, x: &[i64], y: &[i64], o: &mut Unwritten<i64>) {
+    let d = |bits: i64| f64::from_bits(bits.cast_unsigned());
+    let bits = |value: f64| (value.to_bits().cast_signed(), false);
     match op {
-        ExprOp::Add => each(x, y, o, |a, b| (a + b, false)),
-        ExprOp::Sub => each(x, y, o, |a, b| (a - b, false)),
-        ExprOp::Mul => each(x, y, o, |a, b| (a * b, false)),
-        ExprOp::Div => each(x, y, o, |a, b| (a / b, false)),
+        ExprOp::Add => each(x, y, o, |a, b| bits(d(a) + d(b))),
+        ExprOp::Sub => each(x, y, o, |a, b| bits(d(a) - d(b))),
+        ExprOp::Mul => each(x, y, o, |a, b| bits(d(a) * d(b))),
+        ExprOp::Div => each(x, y, o, |a, b| bits(d(a) / d(b))),
         _ => failed!(),
     };
 }
