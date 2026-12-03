@@ -53,15 +53,16 @@ use crate::values::Values;
 // and store the same accumulator a row.
 // =============================================================================
 
-/// An aggregate function, such as `SUM`. The breaker that runs it keeps an
-/// accumulator for each group, starting zeroed, of as many words as `info`
-/// says, and adds each batch's values to it with `update`, then outputs every
-/// group's result with `finalize`. Each call takes a whole batch, so it costs
+/// An aggregate function, such as `SUM`. Each group has an accumulator of
+/// `info().accumulator_words` words, zeroed to start. `update` adds a batch of
+/// values to their groups' accumulators, and `finalize` turns accumulators
+/// into results. Both take a whole batch at a time, so calling them costs
 /// once a batch rather than once a row.
 pub trait AggregateFunction {
+    /// Facts about the function that don't depend on the data.
     fn info(&self) -> AggregateInfo;
 
-    /// Adds `values` to their groups' `accumulators`.
+    /// Adds each of `values` to its group's accumulator.
     fn update(
         &self,
         context: &mut Context,
@@ -69,7 +70,7 @@ pub trait AggregateFunction {
         accumulators: Accumulators,
     ) -> Result<(), Error>;
 
-    /// Each of `groups`' results, from its accumulator.
+    /// The result of each group in `groups`, in order, from its accumulator.
     fn finalize(
         &self,
         context: &mut Context,
@@ -78,84 +79,86 @@ pub trait AggregateFunction {
     ) -> Result<ColumnView, Error>;
 }
 
-/// What's known of an aggregate function without running it, which planning
-/// and the breaker read.
+/// Facts about an aggregate function that don't depend on the data.
 #[derive(Clone, Copy)]
 pub struct AggregateInfo {
-    /// The type of what it makes.
+    /// The type of the results.
     pub output: DataType,
-    /// Whether what it makes can be null: a count's never is.
+    /// Whether a result can be null.
     pub nullable: bool,
-    /// Whether it's the same of each group's distinct values as of all its
-    /// values, as `MIN` and `MAX` are.
+    /// Whether `DISTINCT` never changes the result, so it can be skipped.
     pub ignores_distinct: bool,
-    /// Which value of an input's summary it is, for a whole input, if any.
+    /// Which value of a table's summary equals the result over the whole
+    /// table, if any, so it can be answered without reading rows.
     pub from_summary: Option<SummaryValue>,
     /// How many words each group's accumulator takes.
     pub(crate) accumulator_words: usize,
-    /// What `update` reads of the function's column.
+    /// What `update` needs from the function's column.
     pub(crate) reads: ColumnRead,
-    /// Whether `update` and `finalize` need `Accumulators::non_null`.
+    /// Whether the function needs `Accumulators::non_null`, to tell groups
+    /// that only had nulls apart.
     pub(crate) tracks_non_null: bool,
 }
 
-/// A value of an input's summary, which an aggregate of the whole input is.
+/// A value a table's summary holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SummaryValue {
+    /// How many rows there are.
     Rows,
+    /// The least value of a column.
     Min,
+    /// The greatest value of a column.
     Max,
 }
 
-/// What an aggregate function reads of its column.
+/// What an aggregate function's `update` needs from its column.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ColumnRead {
-    /// Nothing, as `COUNT(*)`.
+    /// Nothing: only how many rows each group has.
     Nothing,
-    /// Only which rows are null, as `COUNT(x)`.
+    /// Which rows are null.
     Nulls,
-    /// Its values, each a word: an integer, or a double's bits.
+    /// The values, as 64-bit words: integers, or doubles' bits.
     Values,
-    /// The column itself, as `MIN` and `MAX` of strings.
+    /// The string column itself.
     Strings,
 }
 
-/// One batch's values of an aggregate's column, as its function reads them:
-/// each row's group, and what the function reads of the column.
+/// A batch of values for `AggregateFunction::update`: each row's group, and
+/// what the function reads from its column, as `ColumnRead` says.
 #[derive(Clone, Copy)]
 pub struct GroupedValues<'a> {
     /// How many rows there are.
     pub(crate) rows: usize,
-    /// Each row's group, or `None` if every row is in group 0, as without
-    /// keys.
+    /// Each row's group, or `None` if every row is in group 0, as when there
+    /// are no keys.
     pub(crate) groups: Option<&'a [u32]>,
-    /// A value a row, if the function reads `Values`.
+    /// Each row's value, if the function reads `Values`. Empty otherwise.
     pub(crate) values: &'a [i64],
-    /// Bit `r` set if row `r` holds a value, or `None` if every row does.
+    /// Bit `r` is set if row `r` isn't null, or `None` if no row is.
     pub(crate) valid: Option<&'a [u64]>,
-    /// If the function reads `Strings`, the column, and the rows of it
-    /// read, in turn: the first `rows` if empty.
+    /// If the function reads `Strings`: the column, and which of its rows to
+    /// read, in order. Empty means the first `rows`.
     pub(crate) strings: Option<(&'a ColumnView, &'a [u16])>,
 }
 
 impl<'a> GroupedValues<'a> {
-    /// `rows` rows, each in its group of `groups`, with nothing read of a
-    /// column.
+    /// `rows` rows, in `groups`, with nothing read from a column.
     pub(crate) fn rows(rows: usize, groups: Option<&'a [u32]>) -> GroupedValues<'a> {
         GroupedValues { rows, groups, values: &[], valid: None, strings: None }
     }
 
-    /// The values, as far as there are rows.
+    /// Each row's value.
     pub(crate) fn values(&self) -> &[i64] {
         at!(self.values, ..self.rows)
     }
 
-    /// Whether row `row` holds a value.
+    /// Whether row `row` isn't null.
     pub(crate) fn is_valid(&self, row: usize) -> bool {
         self.valid.is_none_or(|valid| BitSlice::of(valid).get(row))
     }
 
-    /// How many rows hold a value.
+    /// How many rows aren't null.
     pub(crate) fn count_valid(&self) -> i64 {
         let Some(valid) = self.valid else { return i64::try_from(self.rows).unwrap_or(0) };
         let words = at!(valid, ..BitSlice::<u64>::words_for(self.rows)).iter().enumerate();
@@ -167,9 +170,9 @@ impl<'a> GroupedValues<'a> {
         i64::from(counts.sum::<u32>())
     }
 
-    /// The sum of the values that aren't null, exactly. The high and low 32
-    /// bits of the values are summed apart, which can't overflow for a batch
-    /// and vectorizes, unlike checking each addition.
+    /// The exact sum of the values that aren't null. The high and low halves
+    /// of the values are summed separately, which can't overflow within a
+    /// batch and vectorizes, unlike checking each addition.
     pub(crate) fn sum(&self) -> i128 {
         check!(self.rows <= BATCH_ROWS_MAX as usize);
         let values = self.values();
@@ -202,13 +205,14 @@ impl<'a> GroupedValues<'a> {
     }
 }
 
-/// A group's result, from its accumulator's words: `None` for null.
+/// Computes a group's result from its accumulator's words, or `None` for
+/// null.
 pub(crate) type ResultOf<'a> = &'a dyn Fn(&[i64]) -> Option<i64>;
 
-/// One aggregate function's accumulator for each group: its words of the
-/// group's record. If the function tracks it, `non_null` holds whether each
-/// group has had a value that isn't null, a byte each, 1 once it has, or is
-/// `None` if every group has.
+/// One aggregate function's accumulators, one per group, each a few words of
+/// the group's record. For a function that sets `tracks_non_null`,
+/// `non_null` records which groups have had a value that isn't null: a byte
+/// per group, 1 once it has. It's `None` while every group has.
 pub struct Accumulators<'a> {
     pub(crate) words: Records<'a, i64>,
     pub(crate) non_null: Option<Records<'a, u8>>,
@@ -224,17 +228,18 @@ impl Accumulators<'_> {
         at_mut!(self.words.get_mut(group as usize), 0)
     }
 
-    /// Marks that `group` has had a value that isn't null, if `valid`.
+    /// Records that `group` had a value that isn't null, if `valid`.
     pub(crate) fn mark(&mut self, group: u32, valid: bool) {
         if let Some(non_null) = &mut self.non_null {
             *at_mut!(non_null.get_mut(group as usize), 0) |= u8::from(valid);
         }
     }
 
-    /// Calls `add` with the first `words` words of the accumulator of each
-    /// row of `values`' group, of `groups`, its value, and whether it holds
-    /// one, and marks the group if it does and `NON_NULL`. Its bounds are
-    /// checked once, so the loop reads without checks.
+    /// For each row of `values`, calls `add` with the first `words` words of
+    /// its group's accumulator, `groups` giving each row's group, then the
+    /// row's value and whether it isn't null. If `NON_NULL`, also records
+    /// which groups had a value. Bounds are checked once, before the loop, so
+    /// the loop runs without checks.
     #[inline]
     pub(crate) fn scatter<const NON_NULL: bool>(
         self,
@@ -251,26 +256,26 @@ impl Accumulators<'_> {
         let Accumulators { words: mut accumulators, non_null } = self;
         accumulators
             .each_mut(groups, words, rows, |words, (value, valid)| add(words, value, valid));
-        // Groups are marked after, as they're kept only once a null has
+        // Recorded after the loop, as `non_null` is only kept once a null has
         // arrived.
         if NON_NULL && let Some(non_null) = non_null {
             Accumulators::mark_non_null(non_null, groups, valid);
         }
     }
 
-    /// Marks each row's group in `non_null` if the row holds a value, as
-    /// `valid` says, all if it's `None`. Out of line, as it's shared, and
-    /// runs only once a null has arrived.
+    /// Records in `non_null` the group of each row that isn't null, as
+    /// `valid` says: every row, if it's `None`. Out of line, as it's shared,
+    /// and only runs once a null has arrived.
     #[inline(never)]
     fn mark_non_null(mut non_null: Records<u8>, groups: &[u32], valid: Option<Prefix<u64>>) {
         let rows = (0..groups.len()).map(move |row| valid.is_none_or(|valid| valid.get(row)));
         non_null.each_mut(groups, 1, rows, |byte, valid| *at_mut!(byte, 0) |= u8::from(valid));
     }
 
-    /// Each of `groups`' results, of type `output`: `result` of its
-    /// accumulator, or null if that's `None`; or, without `result`, its
-    /// accumulator's one word. Either is null if the group hasn't had a value
-    /// that isn't null.
+    /// The column of results, of type `output`, for each group in `groups`,
+    /// in order. A group's result is `result` of its accumulator, or without
+    /// `result`, its accumulator's only word. It's null if `result` returns
+    /// `None`, or if the group never had a value that isn't null.
     #[inline(never)]
     pub(crate) fn finish(
         &self,
@@ -311,8 +316,8 @@ impl Accumulators<'_> {
         Ok(ColumnView::new(context, output, values.finish(), validity)?)
     }
 
-    /// Writes the first `width` words of the accumulator of each of `groups`
-    /// to `words`, in turn.
+    /// Appends to `words` the first `width` words of the accumulator of each
+    /// group in `groups`, in order.
     #[inline(never)]
     pub(crate) fn gather(&self, groups: &[u32], width: usize, words: &mut Unwritten<i64>) {
         // Most accumulators are a word, which is copied without a loop of its
@@ -331,11 +336,10 @@ impl Accumulators<'_> {
 // A function of any type: DynAggregate
 // =============================================================================
 
-/// An `AggregateFunction` of any type, held in place, and the functions that
-/// know its type.
+/// Any `AggregateFunction`, held by value, with a table of its functions.
 pub type DynAggregate = Copied<'static, AggregateTable<Opaque>>;
 
-/// Holds `T`'s table.
+/// Holds `T`'s table of functions.
 struct Aggregates<T>(PhantomData<T>);
 
 impl<T: AggregateFunction> Aggregates<T> {
@@ -365,10 +369,10 @@ impl<T: AggregateFunction + Copy + 'static> From<T> for DynAggregate {
 // reading any rows. Lowering makes it a `HashAggregate`.
 // =============================================================================
 
-/// One aggregate: a function, the column it reads, `None` only for
-/// `COUNT(*)`, whether it reads only each group's distinct values, and the
-/// column it makes. In a plan, `input` is a plan column; once lowered, it's
-/// where that column is in batches.
+/// One aggregate: a function, the column it reads (`None` only for
+/// `COUNT(*)`), whether only distinct values count, and the column its
+/// results go to. In a plan, `input` is a plan column. Once lowered, it's that
+/// column's position in batches.
 #[derive(Clone, Copy)]
 pub struct AggregateCall {
     pub function: DynAggregate,
@@ -377,16 +381,18 @@ pub struct AggregateCall {
     pub binding: ColumnId,
 }
 
-/// Outputs a row for each group: its keys, then its aggregates, in the order
-/// groups were first seen. With no keys, all rows are one group, and there's
-/// a row even if there are none.
+/// Groups its child's rows by `keys`, and outputs a row for each group: its
+/// keys, then each aggregate's result, in the order groups first appeared.
+/// With no keys, all rows are one group, and there's an output row even if
+/// there are no input rows.
 pub struct AggregateOp {
-    /// The `Int64` and string columns rows are grouped by.
+    /// The columns to group by: integers or strings.
     pub keys: SmallVec<ColumnId>,
-    /// What each group's rows make.
+    /// The aggregates to compute for each group.
     pub aggregates: SmallVec<AggregateCall>,
-    /// Each aggregate's value, if known from its child's summary without
-    /// reading any rows: then it has no child, and outputs one row of them.
+    /// The aggregates' results, if the child's summary gives them without
+    /// reading any rows. Then the op has no child, and outputs one row of
+    /// these.
     pub from_summary: Option<SmallVec<i64>>,
 }
 
@@ -588,18 +594,18 @@ pub struct HashAggregate {
 pub struct HashAggregateState {
     /// The groups, by their keys.
     groups: GroupTable,
-    /// With no keys, the accumulator of the single group.
+    /// Without keys, the one group's accumulators.
     total: Blocks<i64>,
-    /// Whether any input row was read.
+    /// Whether any input row has arrived.
     consumed: bool,
     /// For each aggregate, which groups have had a value that isn't null.
     non_null: SmallVec<NonNullGroups>,
-    /// For each `DISTINCT` aggregate, what it's read.
+    /// For each `DISTINCT` aggregate, the values it has already counted.
     distinct: SmallVec<Option<DistinctValues>>,
-    /// How many groups have been output.
+    /// How many groups have been output so far.
     emitted: usize,
-    /// Each row's group, for the batch being read: kept between batches,
-    /// so it's written before it's read without being allocated for each.
+    /// Each row's group in the batch being read. Kept between batches, so it
+    /// isn't allocated for each.
     numbers: SmallVec<u32>,
 }
 
@@ -632,7 +638,7 @@ impl HashAggregate {
     }
 
     /// Each aggregate, with its function's info and where its accumulator
-    /// starts in a group's.
+    /// starts in a group's record.
     fn calls(&self) -> impl Iterator<Item = (&AggregateCall, AggregateInfo, usize)> + '_ {
         self.aggregates.iter().scan(0, |offset, call| {
             let (info, start) = (call.function.info(), *offset);
@@ -641,9 +647,9 @@ impl HashAggregate {
         })
     }
 
-    /// Each group's accumulators: its record's payload, or `total`'s one
-    /// record, without keys.
-    fn state_base<'s>(
+    /// Every group's record of accumulators: the group table's payloads, or
+    /// without keys, `total`'s one record.
+    fn accumulator_records<'s>(
         &self,
         groups: &'s mut GroupTable,
         total: &'s mut Blocks<i64>,
@@ -655,9 +661,9 @@ impl HashAggregate {
         }
     }
 
-    /// Writes each of `batch`'s `rows` rows' group to `state.numbers`,
-    /// adding the groups not seen before. Groups are numbered in the order
-    /// first seen.
+    /// Writes the group of each of `batch`'s `rows` rows to `state.numbers`,
+    /// adding groups not seen before. Groups are numbered in the order they
+    /// first appear.
     fn number_rows(
         &self,
         context: &mut Context,
@@ -722,7 +728,7 @@ impl Breaker for HashAggregate {
         let HashAggregateState { groups, total, non_null, distinct, numbers, .. } = state;
         // Without keys, every row is in the one group.
         let numbers = self.keyed().then(|| at!(numbers, ..rows));
-        let mut base = self.state_base(groups, total);
+        let mut base = self.accumulator_records(groups, total);
         for (a, (call, info, offset)) in self.calls().enumerate() {
             let column = call.input.map(|input| batch.column(input));
             let nulls =
@@ -765,7 +771,7 @@ impl Breaker for HashAggregate {
         numbers.extend((first..).map(|group| group as u32));
         let numbers = numbers.written();
         let HashAggregateState { groups: table, total, non_null, consumed, .. } = state;
-        let mut base = self.state_base(table, total);
+        let mut base = self.accumulator_records(table, total);
         for (a, (call, info, offset)) in self.calls().enumerate() {
             // Without keys there is a group even with no rows, which has no
             // value.
@@ -849,11 +855,10 @@ impl<'b, 'r> ReadColumns<'b, 'r> {
 }
 
 impl AggregateCall {
-    /// Adds `batch`'s rows, each in its group of `groups`, all in group 0 if
-    /// `None`, to `accumulators`: every row, or if `distinct`, only those whose
-    /// value their group hasn't had before. Reads what the function asks of
-    /// its column: nothing, which rows are null, their values, or the column
-    /// itself.
+    /// Adds `batch`'s rows to `accumulators`, each in its group from
+    /// `groups`, or all in group 0 if `None`. With `distinct`, only values
+    /// new to their group are added. Reads only what the function needs from
+    /// its column.
     #[inline(never)]
     fn update(
         &self,
@@ -889,8 +894,8 @@ impl AggregateCall {
         self.update_distinct(context, column, rows, distinct, accumulators)
     }
 
-    /// Adds only the rows of `rows` whose value their group hasn't had
-    /// before, as if the batch were only those.
+    /// Adds only the rows of `rows` whose value is new to their group, as if
+    /// the batch held only those.
     fn update_distinct(
         &self,
         context: &mut Context,
@@ -914,15 +919,16 @@ impl AggregateCall {
 // for `DISTINCT` (`DistinctValues`).
 // =============================================================================
 
-/// Keeps `Accumulators::non_null` for one aggregate. A group exists only
-/// because a row of it arrived, so while no input row has been null every group
-/// has had a value and nothing is kept. From the first null, a byte a group: a
-/// byte rather than a bit, so neighbouring groups' updates don't wait on each
+/// For one aggregate, which groups have had a value that isn't null: what
+/// `Accumulators::non_null` is made from. A group only exists once a row of it
+/// arrives, so until a null arrives, every group has had a value and nothing
+/// needs keeping. From the first null on, it keeps a byte per group: a byte
+/// rather than a bit, so updates to neighbouring groups don't wait on each
 /// other.
 struct NonNullGroups {
-    /// A byte a group, once tracking.
+    /// A byte per group, once tracking.
     bytes: Blocks<u8>,
-    /// Whether an input row has been null.
+    /// Whether a null has arrived.
     tracking: bool,
     /// How many groups there were when last asked.
     groups: usize,
@@ -933,9 +939,9 @@ impl NonNullGroups {
         Ok(NonNullGroups { bytes: Blocks::new(env, 1)?, tracking: false, groups: 0 })
     }
 
-    /// What to pass as `Accumulators::non_null`, if the function `tracks`
-    /// it, for a batch with `groups` groups in all, whose input holds nulls
-    /// if `nulls`.
+    /// What to pass as `Accumulators::non_null`, if the function `tracks` it,
+    /// for a batch after which there are `groups` groups. `nulls` says whether
+    /// the batch has nulls.
     fn get(
         &mut self,
         env: &Env,
@@ -965,32 +971,33 @@ impl NonNullGroups {
     }
 }
 
-/// What a `DISTINCT` aggregate has read.
+/// The values a `DISTINCT` aggregate has already counted, for each group.
 struct DistinctValues {
-    /// The values of each group.
+    /// Each (group, value) pair counted.
     set: FlatHashMap<(u32, i64), ()>,
-    /// If it reads strings, the words of their last dictionary's entries.
+    /// For strings: the pool words of the last dictionary's entries, so each
+    /// entry is looked up once.
     interned: Option<Interned>,
 }
 
-/// A group and a value of it, as `DistinctValues` keeps the ones it's read.
+/// A `DistinctValues` key: a group, and one of its values.
 impl Key for (u32, i64) {
     fn hash(&self) -> u64 {
         murmur_hash::mix(self.1.cast_unsigned() ^ murmur_hash::mix(u64::from(self.0)))
     }
 }
 
-/// How many rows ahead `DistinctValues::first_values` fetches a row's slot.
-const SLOT_AHEAD: usize = 16;
-
 impl DistinctValues {
+    /// How many rows ahead `first_values` prefetches a row's slot in the set.
+    const PREFETCH_AHEAD: usize = 16;
+
     fn new(env: &Env) -> Result<DistinctValues, AllocError> {
         Ok(DistinctValues { set: FlatHashMap::for_len(env, 0)?, interned: None })
     }
 
-    /// The words of `column` at the `rows` rows `select` keeps: its values,
-    /// or a string's word in the run's string pool, which is the same for
-    /// the same string in every batch.
+    /// `column`'s words at the `rows` rows `select` keeps: the values
+    /// themselves, or for strings, each string's word in the run's string
+    /// pool, which is the same for the same string in every batch.
     fn words<'a>(
         &mut self,
         context: &mut Context,
@@ -1006,10 +1013,10 @@ impl DistinctValues {
         Ok(at!(copy.insert(words).as_slice::<i64>(), ..rows))
     }
 
-    /// The values of `input`'s rows that aren't null and that their group
-    /// hadn't had before, adding them to the set; and each one's group. If
-    /// `float`, the values are doubles' bits, which are made `canonical`
-    /// first, so -0 is 0 and every NaN is one value.
+    /// The values of `input` that aren't null and are new to their group,
+    /// which are added to the set, with each one's group. If `float`, the
+    /// values are doubles' bits, first made `canonical`, so -0 equals 0 and
+    /// every NaN is one value.
     #[inline(never)]
     fn first_values(
         &mut self,
@@ -1034,8 +1041,8 @@ impl DistinctValues {
         let valid = input.valid;
         let group_of = |row: usize| input.groups.map_or(0, |groups| *at!(groups, row));
         for (row, &value) in all.iter().enumerate() {
-            if ahead && let Some(&next) = all.get(row + SLOT_AHEAD) {
-                let key = (group_of(row + SLOT_AHEAD), next);
+            if ahead && let Some(&next) = all.get(row + Self::PREFETCH_AHEAD) {
+                let key = (group_of(row + Self::PREFETCH_AHEAD), next);
                 set.prefetch(key.hash());
             }
             let group = group_of(row);
