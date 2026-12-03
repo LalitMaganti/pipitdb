@@ -3,6 +3,7 @@
 #![allow(unsafe_code)]
 
 use crate::containers::{BitSlice, SmallVec};
+use alloc::borrow::Cow;
 use core::cell::Cell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
@@ -643,6 +644,21 @@ impl ColumnView {
             *self = self.flatten(context)?;
         }
         Ok(())
+    }
+
+    /// This view in one of `forms`, which holds `FLAT`: itself if its form is
+    /// one, or else a flat copy. For a reader that must take a form the core
+    /// couldn't rule out ahead.
+    #[inline]
+    pub fn in_forms(
+        &self,
+        context: &mut Context,
+        forms: Forms,
+    ) -> Result<Cow<'_, ColumnView>, AllocError> {
+        if self.is_in(forms) {
+            return Ok(Cow::Borrowed(self));
+        }
+        Ok(Cow::Owned(self.flatten(context)?))
     }
 
     /// Whether this view's values are `other`'s: the same values of the same

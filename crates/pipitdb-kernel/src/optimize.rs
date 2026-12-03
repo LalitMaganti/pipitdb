@@ -420,20 +420,21 @@ enum Load {
 /// above the root, or nowhere; whether that's higher than `maker`'s parent;
 /// and the forms accepted by every op on the way that reads it.
 fn first_read(
-    exprs: &Exprs,
-    nodes: &[PlanNode<'_>],
+    plan: &LogicalPlan<'_>,
     parents: &[Option<(PlanNodeId, usize)>],
     reads: &[Needed<'_>],
     output: &Needed<'_>,
     maker: usize,
     column: ColumnId,
 ) -> (Load, bool, Forms) {
+    let (exprs, nodes) = (&plan.exprs, &plan.nodes);
+    let data_type = at!(plan.columns, column as usize).data_type;
     let (mut at, mut above_parent) = (*at!(parents, maker), false);
     let (mut first, mut accepted) = (None, ANY_FORM);
     while let Some((parent, slot)) = at {
         let op = &at!(nodes, parent as usize).op;
         if at!(reads, parent as usize).is_needed(column) {
-            accepted = accepted & op.accepts(exprs, column);
+            accepted = accepted & op.accepts(exprs, column, data_type);
             first.get_or_insert((Load::Below(parent, slot), above_parent));
         }
         if !op.passes_through(column) {
@@ -483,7 +484,7 @@ pub fn choose_forms(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocEr
     for maker in 0..nodes {
         for column in (0..).take(columns) {
             let (load, above_parent, accepted) =
-                first_read(&plan.exprs, &plan.nodes, &parents, &reads, &output, maker, column);
+                first_read(plan, &parents, &reads, &output, maker, column);
             // A column nothing reads may be lazy too, and isn't loaded.
             let worth = above_parent || load == Load::Never;
             let allowed = if worth { accepted | Forms::LAZY } else { accepted };
@@ -604,7 +605,7 @@ mod tests {
     }
 
     impl<'c> Op<'c> for Reader {
-        fn accepts(&self, _: &Exprs, _: ColumnId) -> Forms {
+        fn accepts(&self, _: &Exprs, _: ColumnId, _: DataType) -> Forms {
             self.accepts
         }
 
