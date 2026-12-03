@@ -328,11 +328,6 @@ fn scatter<const SEEN: bool>(
     let groups = at!(groups, ..rows);
     let states = GroupStates { seen: if SEEN { states.seen } else { None }, ..states };
     let valid = input.valid.map(|valid| BitSlice::of(valid).prefix(rows));
-    // Without values, as `COUNT` reads only which rows hold one.
-    if input.values.is_empty() {
-        let rows = (0..rows).map(|row| (0, valid.is_none_or(|valid| valid.get(row))));
-        return update_each(states, groups, words, (rows, valid), add);
-    }
     let values = at!(input.values, ..rows);
     match valid {
         None => {
@@ -466,9 +461,11 @@ impl AggregateFunction for Count {
     }
 
     fn update(&self, input: &AggregateInput, groups: &[u32], states: GroupStates, _: &mut bool) {
-        scatter::<false>(input, groups, states, 1, |count, _, valid| {
-            *at_mut!(count, 0) += i64::from(valid);
-        });
+        let groups = at!(groups, ..input.rows);
+        let valid = input.valid.map(|valid| BitSlice::of(valid).prefix(input.rows));
+        let rows = (0..input.rows).map(|row| valid.is_none_or(|valid| valid.get(row)));
+        let mut states = states.states;
+        states.each_mut(groups, 1, rows, |count, valid| *at_mut!(count, 0) += i64::from(valid));
     }
 
     fn update_group(
