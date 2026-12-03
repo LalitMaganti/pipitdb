@@ -46,7 +46,6 @@ impl AggregateFunction for Count {
             from_summary: self.rows.then_some(SummaryValue::Rows),
             accumulator_words: 1,
             reads: if self.rows { ColumnRead::Nothing } else { ColumnRead::Nulls },
-            tracks_non_null: false,
         }
     }
 
@@ -112,18 +111,17 @@ impl Sum {
 }
 
 impl AggregateFunction for Sum {
-    /// An integer `SUM`'s accumulator is the running total, with `non_null`
-    /// telling apart groups that only had nulls. A double `SUM` keeps the
-    /// same accumulator as a double `AVG`.
+    /// An integer `SUM`'s accumulator is the running total, then whether the
+    /// group has had a value. A double `SUM` keeps the same accumulator as a
+    /// double `AVG`.
     fn info(&self) -> AggregateInfo {
         AggregateInfo {
             output: if self.double { DataType::Float64 } else { DataType::Int64 },
             nullable: true,
             ignores_distinct: false,
             from_summary: None,
-            accumulator_words: if self.double { Avg::DOUBLE_WORDS } else { 1 },
+            accumulator_words: if self.double { Avg::DOUBLE_WORDS } else { 2 },
             reads: ColumnRead::Values,
-            tracks_non_null: !self.double,
         }
     }
 
@@ -139,18 +137,20 @@ impl AggregateFunction for Sum {
         }
         let mut overflow = false;
         if let Some(groups) = input.groups {
-            accumulators.scatter::<true>(input, groups, 1, |total, value, valid| {
+            accumulators.scatter(input, groups, 2, |total, value, valid| {
                 // A null row's value is added too, masked out, to avoid a
                 // branch.
                 let (sum, o) = at!(total, 0).overflowing_add(value & mask(valid));
                 (*at_mut!(total, 0), overflow) = (sum, overflow | o);
+                *at_mut!(total, 1) |= i64::from(valid);
             });
         } else {
             let sum = i64::try_from(input.sum());
-            let (total, o) = accumulators.word(0).overflowing_add(sum.unwrap_or(0));
-            *accumulators.word_mut(0) = total;
+            let total = at_mut!(accumulators.of(0), ..2);
+            let (added, o) = at!(total, 0).overflowing_add(sum.unwrap_or(0));
+            *at_mut!(total, 0) = added;
             overflow = sum.is_err() || o;
-            accumulators.mark(0, input.count_valid() != 0);
+            *at_mut!(total, 1) |= i64::from(input.count_valid() != 0);
         }
         if overflow { Err(Error::Overflow) } else { Ok(()) }
     }
@@ -164,7 +164,8 @@ impl AggregateFunction for Sum {
         if self.double {
             return Avg::finalize_doubles(context, &accumulators, groups, false);
         }
-        accumulators.finish(context, DataType::Int64, groups, None)
+        let result = |words: &[i64]| (*at!(words, 1) != 0).then(|| *at!(words, 0));
+        accumulators.finish(context, DataType::Int64, groups, Some(&result))
     }
 }
 
@@ -226,7 +227,7 @@ impl Avg {
             *at_mut!(state, 1) += input.count_valid();
             return;
         };
-        accumulators.scatter::<false>(input, groups, Avg::DOUBLE_WORDS, |state, value, valid| {
+        accumulators.scatter(input, groups, Avg::DOUBLE_WORDS, |state, value, valid| {
             let sum = double(*at!(state, 0), true) + double(value, valid);
             *at_mut!(state, 0) = sum.to_bits().cast_signed();
             *at_mut!(state, 1) += i64::from(valid);
@@ -263,7 +264,6 @@ impl AggregateFunction for Avg {
             from_summary: None,
             accumulator_words: if self.double { Avg::DOUBLE_WORDS } else { Avg::INT_WORDS },
             reads: ColumnRead::Values,
-            tracks_non_null: false,
         }
     }
 
@@ -284,7 +284,7 @@ impl AggregateFunction for Avg {
             *at_mut!(state, Avg::INT_COUNT) += input.count_valid();
             return Ok(());
         };
-        accumulators.scatter::<false>(input, groups, Avg::INT_WORDS, |state, value, valid| {
+        accumulators.scatter(input, groups, Avg::INT_WORDS, |state, value, valid| {
             Avg::set_sum(state, Avg::sum(state) + i128::from(value & mask(valid)));
             *at_mut!(state, Avg::INT_COUNT) += i64::from(valid);
         });
@@ -396,12 +396,12 @@ impl AggregateFunction for Max {
 ///
 /// For numbers, the accumulator is the value with its bits flipped by
 /// `mask`, chosen so that, compared as unsigned words, the larger accumulator
-/// holds the wanted value, and 0 is below every value. So a zeroed
-/// accumulator holds nothing, and updating takes the larger of two. Doubles'
-/// bits are first made to order as integers' do, with `key_if`.
+/// holds the wanted value, so updating takes the larger of two; then whether
+/// the group has had a value. Doubles' bits are first made to order as
+/// integers' do, with `key_if`.
 ///
 /// For strings, the accumulator is the string's id in the run's string pool,
-/// 0 for none, so `non_null` isn't needed. While a batch is read, it may hold
+/// 0 for none. While a batch is read, it may hold
 /// `BATCH_ROW` plus the row of the batch's best string so far instead. Only
 /// each group's best of the batch is interned, at the end of the batch, so
 /// strings beaten within it never are.
@@ -425,9 +425,8 @@ impl Extreme {
             nullable: true,
             ignores_distinct: true,
             from_summary: Some(if self.max { SummaryValue::Max } else { SummaryValue::Min }),
-            accumulator_words: 1,
+            accumulator_words: if strings { 1 } else { 2 },
             reads: if strings { ColumnRead::Strings } else { ColumnRead::Values },
-            tracks_non_null: !strings,
         }
     }
 
@@ -462,17 +461,19 @@ impl Extreme {
             return self.update_strings(context, input, accumulators);
         }
         let Some(groups) = input.groups else {
-            let mut best = accumulators.word(0).cast_unsigned();
+            let accumulator = at_mut!(accumulators.of(0), ..2);
+            let mut best = at!(accumulator, 0).cast_unsigned();
             for (row, &value) in input.values().iter().enumerate() {
                 best = best.max(self.encode(value, input.is_valid(row)));
             }
-            *accumulators.word_mut(0) = best.cast_signed();
-            accumulators.mark(0, input.count_valid() != 0);
+            *at_mut!(accumulator, 0) = best.cast_signed();
+            *at_mut!(accumulator, 1) |= i64::from(input.count_valid() != 0);
             return Ok(());
         };
-        accumulators.scatter::<true>(input, groups, 1, |state, value, valid| {
-            let state = at_mut!(state, 0);
-            *state = state.cast_unsigned().max(self.encode(value, valid)).cast_signed();
+        accumulators.scatter(input, groups, 2, |state, value, valid| {
+            let best = at_mut!(state, 0);
+            *best = best.cast_unsigned().max(self.encode(value, valid)).cast_signed();
+            *at_mut!(state, 1) |= i64::from(valid);
         });
         Ok(())
     }
@@ -599,7 +600,7 @@ impl Extreme {
             context,
             self.input,
             groups,
-            Some(&|words| Some(self.decode(*at!(words, 0)))),
+            Some(&|words| (*at!(words, 1) != 0).then(|| self.decode(*at!(words, 0)))),
         )
     }
 }

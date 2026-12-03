@@ -11,15 +11,15 @@
 //! read, each function turns its accumulators into a column of results.
 //!
 //! In order: the interface a function implements, `DynAggregate`, the plan's
-//! `AggregateOp`, the breaker, and what the breaker keeps besides
-//! accumulators. The built-in functions are in `aggregate_builtin`.
+//! `AggregateOp`, the breaker, and what the breaker keeps for `DISTINCT`. The
+//! built-in functions are in `aggregate_builtin`.
 
 use core::marker::PhantomData;
 
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Unwritten};
 use crate::column::{ColumnView, DataType, Forms, gathered};
-use crate::containers::{BitSlice, Blocks, Prefix, Records, SmallVec};
+use crate::containers::{BitSlice, Blocks, Records, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
 use crate::erase::{AggregateTable, Copied, Opaque};
@@ -94,9 +94,6 @@ pub struct AggregateInfo {
     pub(crate) accumulator_words: usize,
     /// What `update` needs from the function's column.
     pub(crate) reads: ColumnRead,
-    /// Whether the function needs `Accumulators::non_null`, to tell groups
-    /// that only had nulls apart.
-    pub(crate) tracks_non_null: bool,
 }
 
 /// A value a table's summary holds.
@@ -209,12 +206,9 @@ impl<'a> GroupedValues<'a> {
 pub(crate) type ResultOf<'a> = &'a dyn Fn(&[i64]) -> Option<i64>;
 
 /// One aggregate function's accumulators, one per group, each a few words of
-/// the group's record. For a function that sets `tracks_non_null`,
-/// `non_null` records which groups have had a value that isn't null: a byte
-/// per group, 1 once it has. It's `None` while every group has.
+/// the group's record.
 pub struct Accumulators<'a> {
     pub(crate) words: Records<'a, i64>,
-    pub(crate) non_null: Option<Records<'a, u8>>,
 }
 
 impl Accumulators<'_> {
@@ -227,20 +221,17 @@ impl Accumulators<'_> {
         at_mut!(self.words.get_mut(group as usize), 0)
     }
 
-    /// Records that `group` had a value that isn't null, if `valid`.
-    pub(crate) fn mark(&mut self, group: u32, valid: bool) {
-        if let Some(non_null) = &mut self.non_null {
-            *at_mut!(non_null.get_mut(group as usize), 0) |= u8::from(valid);
-        }
+    /// `group`'s accumulator.
+    pub(crate) fn of(&mut self, group: u32) -> &mut [i64] {
+        self.words.get_mut(group as usize)
     }
 
     /// For each row of `values`, calls `add` with the first `words` words of
     /// its group's accumulator, `groups` giving each row's group, then the
-    /// row's value and whether it isn't null. If `NON_NULL`, also records
-    /// which groups had a value. Bounds are checked once, before the loop, so
-    /// the loop runs without checks.
+    /// row's value and whether it isn't null. Bounds are checked once, before
+    /// the loop, so the loop runs without checks.
     #[inline]
-    pub(crate) fn scatter<const NON_NULL: bool>(
+    pub(crate) fn scatter(
         self,
         values: &GroupedValues,
         groups: &[u32],
@@ -252,29 +243,15 @@ impl Accumulators<'_> {
         let valid = values.valid.map(|valid| BitSlice::of(valid).prefix(rows));
         let each = values.values().iter().enumerate();
         let rows = each.map(move |(row, &value)| (value, valid.is_none_or(|valid| valid.get(row))));
-        let Accumulators { words: mut accumulators, non_null } = self;
+        let mut accumulators = self.words;
         accumulators
             .each_mut(groups, words, rows, |words, (value, valid)| add(words, value, valid));
-        // Recorded after the loop, as `non_null` is only kept once a null has
-        // arrived.
-        if NON_NULL && let Some(non_null) = non_null {
-            Accumulators::mark_non_null(non_null, groups, valid);
-        }
-    }
-
-    /// Records in `non_null` the group of each row that isn't null, as
-    /// `valid` says: every row, if it's `None`. Out of line, as it's shared,
-    /// and only runs once a null has arrived.
-    #[inline(never)]
-    fn mark_non_null(mut non_null: Records<u8>, groups: &[u32], valid: Option<Prefix<u64>>) {
-        let rows = (0..groups.len()).map(move |row| valid.is_none_or(|valid| valid.get(row)));
-        non_null.each_mut(groups, 1, rows, |byte, valid| *at_mut!(byte, 0) |= u8::from(valid));
     }
 
     /// The column of results, of type `output`, for each group in `groups`,
     /// in order. A group's result is `result` of its accumulator, or without
     /// `result`, its accumulator's only word. It's null if `result` returns
-    /// `None`, or if the group never had a value that isn't null.
+    /// `None`.
     #[inline(never)]
     pub(crate) fn finish(
         &self,
@@ -288,13 +265,6 @@ impl Accumulators<'_> {
         let mut valid = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
         valid.fill(u8::MAX);
         let bits = BitSlice::of_mut(valid.written_mut());
-        if let Some(non_null) = &self.non_null {
-            for (i, byte) in non_null.each(groups, 1).enumerate() {
-                if *at!(byte, 0) == 0 {
-                    bits.clear(i);
-                }
-            }
-        }
         match result {
             None => self.gather(groups, 1, &mut values),
             Some(result) => {
@@ -606,10 +576,6 @@ pub struct HashAggregateState {
     groups: GroupTable,
     /// Without keys, the one group's accumulators.
     total: Blocks<i64>,
-    /// Whether any input row has arrived.
-    consumed: bool,
-    /// For each aggregate, which groups have had a value that isn't null.
-    non_null: SmallVec<NonNullGroups>,
     /// For each `DISTINCT` aggregate, the values it has already counted.
     distinct: SmallVec<Option<DistinctValues>>,
     /// How many groups have been output so far.
@@ -701,16 +667,13 @@ impl Breaker for HashAggregate {
         // One record, of every aggregate's accumulator, as a group's payload
         // is.
         let total = Blocks::one(env, self.accumulator_words.max(1))?;
-        let mut non_null = SmallVec::fixed(env, spec.aggregates.len())?;
         let mut distinct = SmallVec::fixed(env, spec.aggregates.len())?;
         for call in spec.aggregates.iter() {
             check!(!call.distinct || call.input.is_some());
-            non_null.push(NonNullGroups::new(env)?)?;
             distinct.push(if call.distinct { Some(DistinctValues::new(env)?) } else { None })?;
         }
         let numbers = SmallVec::new(env, BATCH_ROWS_MAX as usize)?;
-        let (consumed, emitted) = (false, 0);
-        Ok(HashAggregateState { groups, total, consumed, non_null, distinct, emitted, numbers })
+        Ok(HashAggregateState { groups, total, distinct, emitted: 0, numbers })
     }
 
     fn consume(
@@ -723,28 +686,17 @@ impl Breaker for HashAggregate {
         if rows == 0 {
             return Ok(());
         }
-        state.consumed = true;
         if self.keyed() {
             self.number_rows(context, state, input, rows)?;
         }
-        let group_count = self.group_count(state);
-        let HashAggregateState { groups, total, non_null, distinct, numbers, .. } = state;
+        let HashAggregateState { groups, total, distinct, numbers, .. } = state;
         // Without keys, every row is in the one group.
         let numbers = self.keyed().then(|| at!(numbers, ..rows));
         let mut base = self.accumulator_records(groups, total);
         for (a, (call, info, offset)) in self.calls().enumerate() {
-            let column = call.input.map(|position| input.column(position));
-            let nulls =
-                info.tracks_non_null && column.is_some_and(|c| c.values().validity().is_some());
-            let non_null = at_mut!(non_null, a).get(
-                context.env(),
-                info.tracks_non_null,
-                group_count,
-                nulls,
-            )?;
             let words = base.reborrow().fields(offset, info.accumulator_words);
             let distinct = at_mut!(distinct, a).as_mut();
-            call.update(context, input, numbers, distinct, Accumulators { words, non_null })?;
+            call.update(context, input, numbers, distinct, Accumulators { words })?;
         }
         Ok(())
     }
@@ -773,19 +725,11 @@ impl Breaker for HashAggregate {
         #[expect(clippy::cast_possible_truncation, reason = "below `GROUPS_MAX`")]
         numbers.extend((first..).map(|group| group as u32));
         let numbers = numbers.written();
-        let HashAggregateState { groups: table, total, non_null, consumed, .. } = state;
+        let HashAggregateState { groups: table, total, .. } = state;
         let mut base = self.accumulator_records(table, total);
-        for (a, (call, info, offset)) in self.calls().enumerate() {
-            // Without keys there is a group even with no rows, which has no
-            // value.
-            let non_null = at_mut!(non_null, a).get(
-                context.env(),
-                info.tracks_non_null,
-                groups,
-                !*consumed,
-            )?;
+        for (call, info, offset) in self.calls() {
             let words = base.reborrow().fields(offset, info.accumulator_words);
-            let accumulators = Accumulators { words, non_null };
+            let accumulators = Accumulators { words };
             output.push_column(
                 context.env(),
                 call.function.finalize(context, accumulators, numbers)?,
@@ -860,62 +804,9 @@ impl AggregateCall {
 }
 
 // =============================================================================
-// What the breaker keeps for an aggregate, besides its accumulators: which
-// groups have had a value (`NonNullGroups`), and the values each group has had,
-// for `DISTINCT` (`DistinctValues`).
+// What the breaker keeps for a `DISTINCT` aggregate, besides its
+// accumulators: the values each group has had (`DistinctValues`).
 // =============================================================================
-
-/// For one aggregate, which groups have had a value that isn't null: what
-/// `Accumulators::non_null` is made from. A group only exists once a row of it
-/// arrives, so until a null arrives, every group has had a value and nothing
-/// needs keeping. From the first null on, it keeps a byte per group: a byte
-/// rather than a bit, so updates to neighbouring groups don't wait on each
-/// other.
-struct NonNullGroups {
-    /// A byte per group, once tracking.
-    bytes: Blocks<u8>,
-    /// Whether a null has arrived.
-    tracking: bool,
-    /// How many groups there were when last asked.
-    groups: usize,
-}
-
-impl NonNullGroups {
-    fn new(env: &Env) -> Result<NonNullGroups, AllocError> {
-        Ok(NonNullGroups { bytes: Blocks::new(env, 1)?, tracking: false, groups: 0 })
-    }
-
-    /// What to pass as `Accumulators::non_null`, if the function `tracks` it,
-    /// for a batch after which there are `groups` groups. `nulls` says whether
-    /// the batch has nulls.
-    fn get(
-        &mut self,
-        env: &Env,
-        tracks: bool,
-        groups: usize,
-        nulls: bool,
-    ) -> Result<Option<Records<'_, u8>>, AllocError> {
-        if !tracks {
-            return Ok(None);
-        }
-        if !self.tracking && !nulls {
-            self.groups = groups;
-            return Ok(None);
-        }
-        // New groups' bytes start zeroed.
-        self.bytes.reserve(env, groups)?;
-        let mut bytes = self.bytes.records();
-        if !self.tracking {
-            // Every group so far had only values.
-            self.tracking = true;
-            for group in 0..self.groups {
-                *at_mut!(bytes.get_mut(group), 0) = 1;
-            }
-        }
-        self.groups = groups;
-        Ok(Some(bytes))
-    }
-}
 
 /// The values a `DISTINCT` aggregate has already counted, for each group.
 struct DistinctValues {
