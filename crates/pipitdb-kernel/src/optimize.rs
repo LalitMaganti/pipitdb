@@ -21,6 +21,8 @@ pub fn optimize(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError>
     prune_columns(env, plan)?;
     answer_from_summaries(env, plan)?;
     place_filters(env, plan)?;
+    // Joins stop carrying the columns of filters placed below them.
+    prune_columns(env, plan)?;
     push_down_conditions(env, plan)?;
     // Runs after pushdown, which can make scans skip rows, and before
     // forms, which depend on what is chosen here. Regions planned anew
