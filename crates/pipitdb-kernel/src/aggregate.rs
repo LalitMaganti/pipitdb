@@ -742,64 +742,49 @@ impl Breaker for HashAggregate {
 
 impl AggregateCall {
     /// Adds `batch`'s rows to `accumulators`, each in its group from
-    /// `groups`, or all in group 0 if `None`. With `distinct`, only values
-    /// new to their group are added. Reads only what the function needs from
-    /// its column.
+    /// `groups`, or all in group 0 if `None`. Reads what the function needs
+    /// of its column, keeps only the values new to their group if `distinct`,
+    /// then updates.
     #[inline(never)]
     fn update(
         &self,
         context: &mut Context,
         batch: &RowBatch,
         groups: Option<&[u32]>,
-        distinct: Option<&mut DistinctValues>,
+        mut distinct: Option<&mut DistinctValues>,
         accumulators: Accumulators,
     ) -> Result<(), Error> {
-        let select = batch.selection().indices();
-        let rows = GroupedValues::rows(batch.selection().len() as usize, groups);
-        let reads = self.function.info().reads;
+        let (select, rows) = (batch.selection().indices(), batch.selection().len() as usize);
+        // `DISTINCT` compares values: a string's is its word in the run's
+        // string pool.
+        let reads =
+            if distinct.is_some() { ColumnRead::Values } else { self.function.info().reads };
         let column = self.input.map(|position| batch.column(position));
-        if let Some(column) = column {
+        let valid;
+        let (mut copy, mut kept) = (None, None);
+        let mut values = GroupedValues::rows(rows, groups);
+        if let Some(column) = column.filter(|_| reads != ColumnRead::Nothing) {
             check!(column.is_in(AggregateOp::forms(column.data_type(), false)));
-        }
-        let Some(column) = column.filter(|_| reads != ColumnRead::Nothing) else {
-            return self.function.update(context, &rows, accumulators);
-        };
-        if reads == ColumnRead::Strings {
-            let rows = GroupedValues { strings: Some((column, select)), ..rows };
-            return self.function.update(context, &rows, accumulators);
-        }
-        let valid = column.valid_rows(context, select, rows.rows)?;
-        let rows = GroupedValues { valid: valid.as_ref().map(Buffer::as_slice), ..rows };
-        let mut copy = None;
-        let Some(distinct) = distinct else {
-            let values = if reads == ColumnRead::Values {
-                gathered(context, select, column.values().words(), &mut copy)?
+            if reads == ColumnRead::Strings {
+                values.strings = Some((column, select));
             } else {
-                &[]
-            };
-            return self.function.update(context, &GroupedValues { values, ..rows }, accumulators);
-        };
-        let values = distinct.words(context, column, select, rows.rows, &mut copy)?;
-        let rows = GroupedValues { values, ..rows };
-        self.update_distinct(context, column, rows, distinct, accumulators)
-    }
-
-    /// Adds only the rows of `rows` whose value is new to their group, as if
-    /// the batch held only those.
-    fn update_distinct(
-        &self,
-        context: &mut Context,
-        column: &ColumnView,
-        rows: GroupedValues,
-        distinct: &mut DistinctValues,
-        accumulators: Accumulators,
-    ) -> Result<(), Error> {
-        let float = column.data_type() == DataType::Float64;
-        let (values, firsts) = distinct.first_values(context, &rows, float)?;
-        let (values, firsts) = (values.written(), firsts.written());
-        let firsts = rows.groups.map(|_| firsts);
-        let rows = GroupedValues { values, ..GroupedValues::rows(values.len(), firsts) };
-        self.function.update(context, &rows, accumulators)
+                valid = column.valid_rows(context, select, rows)?;
+                values.valid = valid.as_ref().map(Buffer::as_slice);
+            }
+            if reads == ColumnRead::Values {
+                values.values = match distinct.as_deref_mut() {
+                    Some(distinct) if column.data_type() == DataType::String => {
+                        distinct.string_words(context, column, select, rows, &mut copy)?
+                    }
+                    _ => gathered(context, select, column.values().words(), &mut copy)?,
+                };
+            }
+            if let Some(distinct) = distinct {
+                let float = column.data_type() == DataType::Float64;
+                values = distinct.filter(context, &values, float, &mut kept)?;
+            }
+        }
+        self.function.update(context, &values, accumulators)
     }
 }
 
@@ -832,28 +817,40 @@ impl DistinctValues {
         Ok(DistinctValues { set: FlatHashMap::for_len(env, 0)?, interned: None })
     }
 
-    /// `column`'s words at the `rows` rows `select` keeps: the values
-    /// themselves, or for strings, each string's word in the run's string
-    /// pool, which is the same for the same string in every batch.
-    fn words<'a>(
+    /// The string column `column`'s words at the `rows` rows `select` keeps:
+    /// each string's word in the run's string pool, which is the same for the
+    /// same string in every batch.
+    fn string_words<'a>(
         &mut self,
         context: &mut Context,
-        column: &'a ColumnView,
+        column: &ColumnView,
         select: &[u16],
         rows: usize,
         copy: &'a mut Option<Buffer>,
     ) -> Result<&'a [i64], Error> {
-        if column.data_type() != DataType::String {
-            return Ok(gathered(context, select, column.values().words(), copy)?);
-        }
         let words = load_string_words(context, &mut self.interned, column, select, rows)?;
         Ok(at!(copy.insert(words).as_slice::<i64>(), ..rows))
     }
 
-    /// The values of `input` that aren't null and are new to their group,
-    /// which are added to the set, with each one's group. If `float`, the
-    /// values are doubles' bits, first made `canonical`, so -0 equals 0 and
-    /// every NaN is one value.
+    /// The rows of `input` whose value isn't null and is new to its group,
+    /// as `GroupedValues` of their own, in `kept`. Adds their values to the
+    /// set. If `float`, the values are doubles' bits, first made `canonical`,
+    /// so -0 equals 0 and every NaN is one value.
+    fn filter<'a>(
+        &mut self,
+        context: &mut Context,
+        input: &GroupedValues,
+        float: bool,
+        kept: &'a mut Option<(Unwritten<i64>, Unwritten<u32>)>,
+    ) -> Result<GroupedValues<'a>, Error> {
+        let (values, firsts) = kept.insert(self.first_values(context, input, float)?);
+        let (values, firsts) = (values.written(), firsts.written());
+        let groups = input.groups.map(|_| firsts);
+        Ok(GroupedValues { values, ..GroupedValues::rows(values.len(), groups) })
+    }
+
+    /// `filter`'s values and their groups. Out of line, as inlined into the
+    /// breaker it made `clickbench.q8` 1% slower.
     #[inline(never)]
     fn first_values(
         &mut self,
