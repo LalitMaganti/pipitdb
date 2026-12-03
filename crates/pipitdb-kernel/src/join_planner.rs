@@ -12,7 +12,9 @@ use crate::expression::{
 };
 use crate::join::{JoinKind, JoinOp, equality};
 use crate::optimize::Needed;
-use crate::plan::{Children, ColumnId, DynOp, FilterOp, LogicalPlan, PLAN_NODES_MAX, keep};
+use crate::plan::{
+    Children, ColumnId, DynOp, EmptyOp, FilterOp, LogicalPlan, PLAN_NODES_MAX, keep,
+};
 use crate::plan::{PlanNode, PlanNodeId};
 use crate::scannable::Key;
 
@@ -265,23 +267,25 @@ fn plan_region(
     else {
         return Ok(false);
     };
-    let splits = memo.splits(env)?;
-    let mut slots = joins.iter().copied();
-    let mut build = Build { plan, leaves: &leaves, relation_of: &relation_of, memo: &memo };
-    let all = u32::MAX >> (32 - leaves.len());
-    let mut top = build.build(env, &splits, &mut slots, all)?;
-    // Conjuncts of one relation, or none, go in a filter above.
-    let mut conjuncts = SmallVec::new(env, SMALL_VEC_MAX)?;
-    for c in memo.conjuncts.iter().filter(|c| c.relations.count_ones() <= 1) {
-        conjuncts.push(c.expr)?;
-    }
-    if !conjuncts.is_empty() {
-        let op = DynOp::new(env, FilterOp { conjuncts })?;
-        #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
-        let id = plan.nodes.len() as PlanNodeId;
-        plan.nodes.push(PlanNode { op, children: Children::from_slice(&[top])? })?;
-        top = id;
-    }
+    let top = if memo.empty {
+        empty(env, plan, *at!(joins, 0))?
+    } else {
+        let splits = memo.splits(env)?;
+        let mut slots = joins.iter().copied();
+        let mut build = Build { plan, leaves: &leaves, relation_of: &relation_of, memo: &memo };
+        let all = u32::MAX >> (32 - leaves.len());
+        let mut top = build.build(env, &splits, &mut slots, all)?;
+        // Conjuncts of one relation, or none, go in a filter above.
+        let mut conjuncts = SmallVec::new(env, SMALL_VEC_MAX)?;
+        for c in memo.conjuncts.iter().filter(|c| c.relations.count_ones() <= 1) {
+            conjuncts.push(c.expr)?;
+        }
+        if !conjuncts.is_empty() {
+            let op = DynOp::new(env, FilterOp { conjuncts })?;
+            top = push(plan, op, &[top])?;
+        }
+        top
+    };
     match parent {
         NONE => plan.root = top,
         parent => {
@@ -292,6 +296,32 @@ fn plan_region(
         }
     }
     Ok(true)
+}
+
+/// Adds a node of `op` reading `children`, and returns its id.
+fn push<'c>(
+    plan: &mut LogicalPlan<'c>,
+    op: DynOp<'c>,
+    children: &[PlanNodeId],
+) -> Result<PlanNodeId, AllocError> {
+    #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
+    let id = plan.nodes.len() as PlanNodeId;
+    plan.nodes.push(PlanNode { op, children: Children::from_slice(children)? })?;
+    Ok(id)
+}
+
+/// Adds a node of no rows of the columns join `top` outputs, and returns
+/// its id: the region it tops has no rows if a relation, inner or semi
+/// joined, has none.
+fn empty(env: &Env, plan: &mut LogicalPlan<'_>, top: PlanNodeId) -> Result<PlanNodeId, AllocError> {
+    let Some(join) = at!(plan.nodes, top as usize).op.as_join() else { failed!() };
+    #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
+    let outputs = (0..plan.columns.len() as ColumnId).filter(|&c| join.outputs(c));
+    let mut columns = SmallVec::new(env, SMALL_VEC_MAX)?;
+    for column in outputs {
+        columns.push(column)?;
+    }
+    push(plan, DynOp::new(env, EmptyOp { columns })?, &[])
 }
 
 /// The bytes of a row of each of `count` relations that a hash table would
@@ -551,6 +581,8 @@ struct Memo {
     /// Where each relation's rows come from.
     #[cfg(feature = "explain")]
     leaf_sources: SmallVec<Source>,
+    /// Whether a relation has no rows, so neither does the region.
+    empty: bool,
 }
 
 impl Memo {
@@ -623,6 +655,7 @@ impl Memo {
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
         let rows = leaf.iter().map(|estimate| estimate.rows.estimated.max(1) as f64);
         let leaf_rows = SmallVec::fixed_from(env, rows)?;
+        let empty = leaf.iter().any(|estimate| estimate.rows.max == 0);
         #[cfg(feature = "explain")]
         let leaf_sources = SmallVec::fixed_from(env, leaf.iter().map(|estimate| estimate.source))?;
         Ok(Some(Memo {
@@ -632,6 +665,7 @@ impl Memo {
             widths,
             #[cfg(feature = "explain")]
             leaf_sources,
+            empty,
         }))
     }
 

@@ -1,5 +1,5 @@
 //! `Values`: a source of one row of given values, such as an aggregate's,
-//! known without reading any rows.
+//! known without reading any rows; and `Empty`, of none.
 
 use crate::column::{ColumnView, DataType};
 use crate::containers::SmallVec;
@@ -39,5 +39,21 @@ impl Source for Values {
             batch.push_column(context.env(), column)?;
         }
         Ok(true)
+    }
+}
+
+/// Outputs no rows.
+pub struct Empty;
+
+impl Source for Empty {
+    const NAME: &'static str = "Empty";
+    type State = ();
+
+    fn new_state(&self, _: &mut Context) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn next(&self, _: &mut Context, (): &mut (), _: &mut RowBatch) -> Result<bool, Error> {
+        Ok(false)
     }
 }

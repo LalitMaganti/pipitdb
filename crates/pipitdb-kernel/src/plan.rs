@@ -27,8 +27,9 @@ use crate::predicate::{Filter, tested_forms};
 use crate::query::Named;
 use crate::scannable::{DynScannable, Key, Summary};
 use crate::statement::Statement;
-use crate::step::{DynTransform, Step};
+use crate::step::{DynSource, DynTransform, Step};
 use crate::string_pool::Id;
+use crate::values::Empty;
 
 /// The most nodes a plan can have.
 pub const PLAN_NODES_MAX: usize = 1 << 16;
@@ -740,6 +741,45 @@ impl<'c> Op<'c> for MaterializeOp<'c> {
         let forms = SmallVec::fixed_from(lowering.env(), forms)?;
         let transform = self.scannable.materialize(lowering.env(), positions, forms)?;
         lowering.add_operator(Step::Transform(transform))
+    }
+}
+
+/// Makes no rows of `columns`: what a part of a plan whose facts rule out
+/// every row is folded to.
+pub struct EmptyOp {
+    pub columns: SmallVec<ColumnId>,
+}
+
+impl<'c> Op<'c> for EmptyOp {
+    fn scope(&self, scope: &mut Scope<'_>) -> Result<(), Error> {
+        for &column in self.columns.iter() {
+            scope.make(column);
+        }
+        Ok(())
+    }
+
+    fn prune(&mut self, needed: &mut Needed) -> Pruned {
+        self.columns.retain(|&column| needed.is_needed(column));
+        Pruned::Keep
+    }
+
+    fn reads(&self, _: &mut Needed) {}
+
+    fn estimate(&self, _: &Exprs, _: &[Estimate]) -> Option<Estimate> {
+        Some(Estimate::of(RowEstimate::exactly(0)))
+    }
+
+    fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
+        let mut out = OutputProperties::none(c.env());
+        for &column in self.columns.iter() {
+            out.push_column(c.column_of(column))?;
+        }
+        Ok(out)
+    }
+
+    fn lower(&self, _: &PlanNode<'c>, lowering: &mut Lowering<'_, 'c>) -> Result<(), LowerError> {
+        lowering.set_source(DynSource::new(lowering.env(), Empty)?);
+        Ok(())
     }
 }
 

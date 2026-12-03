@@ -213,7 +213,8 @@ impl Estimate {
     /// Applies a filter keeping the rows where `column` is from `min` to
     /// `max`. If its bounds are known, the rows kept are the share of them
     /// that range covers, as if its values were spread evenly, and it
-    /// narrows them; otherwise, as `keep_some`.
+    /// narrows them, keeping none if the range misses them; otherwise, as
+    /// `keep_some`.
     pub fn keep_within(&mut self, column: ColumnId, min: i64, max: i64) {
         let count = self.bounded_count as usize;
         let Some((_, bounds)) =
@@ -223,7 +224,11 @@ impl Estimate {
         };
         let before = bounds.count();
         let after = Bounds { min: bounds.min.max(min), max: bounds.max.min(max) };
-        let kept = if after.min > after.max { 0 } else { after.count() };
+        if after.min > after.max {
+            self.rows = RowEstimate::exactly(0);
+            return;
+        }
+        let kept = after.count();
         *bounds = after;
         #[cfg(feature = "explain")]
         self.rests_on(Source::Span);

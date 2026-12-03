@@ -300,6 +300,43 @@ fn stops_below_an_empty_join_and_finishes_above_it() {
 }
 
 #[test]
+fn plans_a_relation_filtered_outside_its_bounds_as_empty() {
+    let (p, _) = sequences(["pk", "pv"], &[(0, 3)]);
+    let (b, _) = sequences(["bk", "bv"], &[(0, 3)]);
+    let (e, _) = sequences(["ek", "ev"], &[(0, 3)]);
+    let tables = Tables(std::vec![("p".into(), &p), ("b".into(), &b), ("e".into(), &e)]);
+    let none = "FROM e |> JOIN b ON ek = bk |> WHERE ek = 7 |> SELECT ek";
+    let cases: [(String, &[&[Option<i64>]]); 7] = [
+        // Inner and semi joins have no rows, and an aggregate one, or none
+        // by group.
+        (
+            format!("FROM p |> JOIN ({none}) AS x ON pk = x.ek |> AGGREGATE count(*), min(pk)"),
+            &[&[Some(0), None]],
+        ),
+        (
+            format!("FROM p |> JOIN ({none}) AS x ON pk = x.ek |> AGGREGATE count(*) GROUP BY pk"),
+            &[],
+        ),
+        (format!("FROM p |> WHERE pk IN ({none}) |> SELECT pk"), &[]),
+        // A left join keeps its probe rows, and anti and mark joins every row.
+        (
+            format!("FROM p |> LEFT JOIN ({none}) AS x ON pk = x.ek |> SELECT pk, x.ek"),
+            &[&[Some(0), None], &[Some(1), None], &[Some(2), None]],
+        ),
+        (format!("FROM p |> WHERE NOT EXISTS ({none}) |> AGGREGATE count(*)"), &[&[Some(3)]]),
+        (format!("FROM p |> WHERE pk NOT IN ({none}) |> AGGREGATE count(*)"), &[&[Some(3)]]),
+        // A scalar subquery is null.
+        (
+            format!("FROM p |> SELECT ({none}) AS s |> AGGREGATE count(*), count(s)"),
+            &[&[Some(3), Some(0)]],
+        ),
+    ];
+    for (query, expected) in cases {
+        assert_eq!(run(&tables, &query), expected, "{query}");
+    }
+}
+
+#[test]
 fn keeps_a_null_test_on_the_build_side_above_a_left_join() {
     // `bv IS NULL` keeps only the probe rows nothing matched: moved to the
     // build side, it would drop every build row first.

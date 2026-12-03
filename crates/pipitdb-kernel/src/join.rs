@@ -15,7 +15,7 @@ use crate::condition::Bound;
 use crate::containers::{Array, BitSlice, Bitmap, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::error::Error;
-use crate::estimate::Estimate;
+use crate::estimate::{Estimate, RowEstimate};
 use crate::expression::{
     ComputeState, Expr, ExprOp, ExprStep, Exprs, columns_of, constant, mark_expr_columns,
 };
@@ -399,10 +399,13 @@ impl<'c> Op<'c> for JoinOp {
 
     /// As many rows as the probe side, or fewer, and its keys but for ids,
     /// as rows may be dropped. Not the build side's: one build row may be
-    /// joined to many.
+    /// joined to many. None if it's inner and a side has none.
     fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         let mut out = *at!(inputs, self.probe() as usize);
         out.demote_ids();
+        if self.kind.get() == JoinKind::Inner && inputs.iter().any(|input| input.rows.max == 0) {
+            out.rows = RowEstimate::exactly(0);
+        }
         #[cfg(feature = "explain")]
         out.rests_on(crate::estimate::Source::Guess);
         Some(out)
