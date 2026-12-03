@@ -1,5 +1,6 @@
-//! The built-in aggregate functions: `COUNT`, `SUM`, `AVG`, `MIN` and
-//! `MAX`, each an `AggregateFunction` bound to the type it reads.
+//! The built-in aggregate functions: `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`.
+//! Each is made for the type of the column it reads, and becomes a
+//! `DynAggregate` through `From`.
 
 use core::cmp::Ordering;
 
@@ -20,16 +21,16 @@ use crate::string_pool::Id;
 // COUNT
 // =============================================================================
 
-/// `COUNT(x)`: how many of a group's rows hold a value, or `COUNT(*)`: how
-/// many rows it holds.
+/// `COUNT(x)`: how many of a group's values aren't null. Or `COUNT(*)`: how
+/// many rows the group has.
 #[derive(Clone, Copy)]
 pub struct Count {
-    /// Whether it counts rows, as `COUNT(*)`, rather than values.
+    /// Whether it counts rows, as `COUNT(*)` does, rather than values.
     rows: bool,
 }
 
 impl Count {
-    /// `COUNT(x)` of values of `input`, of any type, or `COUNT(*)` if
+    /// `COUNT(x)` of a column of type `input`, or `COUNT(*)` if `input` is
     /// `None`.
     pub fn new(input: Option<DataType>) -> Count {
         Count { rows: input.is_none() }
@@ -90,7 +91,8 @@ impl AggregateFunction for Count {
 // SUM
 // =============================================================================
 
-/// `SUM(x)`: the total of a group's values, null if it holds none.
+/// `SUM(x)`: the total of a group's values that aren't null, or null if it has
+/// none.
 #[derive(Clone, Copy)]
 pub struct Sum {
     /// Whether its values are doubles, rather than integers.
@@ -98,7 +100,8 @@ pub struct Sum {
 }
 
 impl Sum {
-    /// `SUM(x)` of values of `input`, or `None` if it doesn't add them.
+    /// `SUM(x)` of a column of type `input`, or `None` for strings, which
+    /// can't be summed.
     pub fn new(input: DataType) -> Option<Sum> {
         match input {
             DataType::Int64 => Some(Sum { double: false }),
@@ -109,15 +112,16 @@ impl Sum {
 }
 
 impl AggregateFunction for Sum {
-    /// An integer total's accumulator is the total, whether its group has had a
-    /// value kept apart. A double's is as `AVG`'s.
+    /// An integer `SUM`'s accumulator is the running total, with `non_null`
+    /// telling apart groups that only had nulls. A double `SUM` keeps the
+    /// same accumulator as a double `AVG`.
     fn info(&self) -> AggregateInfo {
         AggregateInfo {
             output: if self.double { DataType::Float64 } else { DataType::Int64 },
             nullable: true,
             ignores_distinct: false,
             from_summary: None,
-            accumulator_words: if self.double { DOUBLE_WORDS } else { 1 },
+            accumulator_words: if self.double { Avg::DOUBLE_WORDS } else { 1 },
             reads: ColumnRead::Values,
             tracks_non_null: !self.double,
         }
@@ -168,7 +172,8 @@ impl AggregateFunction for Sum {
 // AVG
 // =============================================================================
 
-/// `AVG(x)`: the mean of a group's values, a double, null if it holds none.
+/// `AVG(x)`: the mean of a group's values that aren't null, as a double, or
+/// null if it has none.
 #[derive(Clone, Copy)]
 pub struct Avg {
     /// Whether its values are doubles, rather than integers.
@@ -176,7 +181,8 @@ pub struct Avg {
 }
 
 impl Avg {
-    /// `AVG(x)` of values of `input`, or `None` if it doesn't average them.
+    /// `AVG(x)` of a column of type `input`, or `None` for strings, which
+    /// can't be averaged.
     pub fn new(input: DataType) -> Option<Avg> {
         match input {
             DataType::Int64 => Some(Avg { double: false }),
@@ -185,36 +191,49 @@ impl Avg {
         }
     }
 
-    /// The two words of an integer accumulator's sum, low then high, as one.
+    /// How many words an integer accumulator takes: the sum's low and high
+    /// halves, then the count. The sum takes two words so it can't overflow:
+    /// a mean can fit where its sum doesn't, as with `AVG(UserID)` over
+    /// ClickBench's 100M rows.
+    const INT_WORDS: usize = 3;
+
+    /// Where an integer accumulator's count is.
+    const INT_COUNT: usize = 2;
+
+    /// How many words a double accumulator takes: the sum's bits, then the
+    /// count. A count of 0 means the result is null.
+    const DOUBLE_WORDS: usize = 2;
+
+    /// An integer accumulator's sum, from its two words.
     fn sum(state: &[i64]) -> i128 {
         i128::from(*at!(state, 1)) << 64 | i128::from(at!(state, 0).cast_unsigned())
     }
 
-    /// Writes `sum` to an integer accumulator's two words.
+    /// Writes `sum` into an integer accumulator's two words.
     fn set_sum(state: &mut [i64], sum: i128) {
         #[expect(clippy::cast_possible_truncation, reason = "split in two")]
         at_mut!(state, ..2).copy_from_slice(&[sum as i64, (sum >> 64) as i64]);
     }
 
-    /// Adds `input`'s doubles to `SUM` or `AVG` accumulators of doubles: a
-    /// `SUM` of doubles keeps `AVG`'s accumulator.
+    /// Adds `input`'s doubles to their groups' accumulators. Shared by `AVG`
+    /// and `SUM` of doubles, which keep the same accumulator.
     fn update_doubles(input: &GroupedValues, accumulators: Accumulators) {
         let Some(groups) = input.groups else {
             let mut words = accumulators.words;
-            let state = at_mut!(words.get_mut(0), ..DOUBLE_WORDS);
+            let state = at_mut!(words.get_mut(0), ..Avg::DOUBLE_WORDS);
             let total = double(*at!(state, 0), true) + input.double_sum();
             *at_mut!(state, 0) = total.to_bits().cast_signed();
             *at_mut!(state, 1) += input.count_valid();
             return;
         };
-        accumulators.scatter::<false>(input, groups, DOUBLE_WORDS, |state, value, valid| {
+        accumulators.scatter::<false>(input, groups, Avg::DOUBLE_WORDS, |state, value, valid| {
             let sum = double(*at!(state, 0), true) + double(value, valid);
             *at_mut!(state, 0) = sum.to_bits().cast_signed();
             *at_mut!(state, 1) += i64::from(valid);
         });
     }
 
-    /// Each of `groups`' total of doubles, or mean if `mean`.
+    /// Each group's sum of doubles, or their mean if `mean`.
     fn finalize_doubles(
         context: &mut Context,
         accumulators: &Accumulators,
@@ -235,25 +254,14 @@ impl Avg {
     }
 }
 
-/// How many words a `SUM` or `AVG` of doubles keeps: the total's bits, then
-/// how many values it's of, which is 0 for a null result.
-const DOUBLE_WORDS: usize = 2;
-
-/// Where the count is in an integer `Avg` accumulator.
-const AVG_COUNT: usize = 2;
-
 impl AggregateFunction for Avg {
-    /// An integer mean's accumulator is the sum, in two words, low then high,
-    /// so it can't overflow, then how many values there are: a mean fits where
-    /// the sum it's of may not, as with `AVG(UserID)` over ClickBench's 100M
-    /// rows. A double's is the total, then the count.
     fn info(&self) -> AggregateInfo {
         AggregateInfo {
             output: DataType::Float64,
             nullable: true,
             ignores_distinct: false,
             from_summary: None,
-            accumulator_words: if self.double { DOUBLE_WORDS } else { AVG_COUNT + 1 },
+            accumulator_words: if self.double { Avg::DOUBLE_WORDS } else { Avg::INT_WORDS },
             reads: ColumnRead::Values,
             tracks_non_null: false,
         }
@@ -271,14 +279,14 @@ impl AggregateFunction for Avg {
         }
         let Some(groups) = input.groups else {
             let mut words = accumulators.words;
-            let state = at_mut!(words.get_mut(0), ..=AVG_COUNT);
+            let state = at_mut!(words.get_mut(0), ..=Avg::INT_COUNT);
             Avg::set_sum(state, Avg::sum(state) + input.sum());
-            *at_mut!(state, AVG_COUNT) += input.count_valid();
+            *at_mut!(state, Avg::INT_COUNT) += input.count_valid();
             return Ok(());
         };
-        accumulators.scatter::<false>(input, groups, AVG_COUNT + 1, |state, value, valid| {
+        accumulators.scatter::<false>(input, groups, Avg::INT_WORDS, |state, value, valid| {
             Avg::set_sum(state, Avg::sum(state) + i128::from(value & mask(valid)));
-            *at_mut!(state, AVG_COUNT) += i64::from(valid);
+            *at_mut!(state, Avg::INT_COUNT) += i64::from(valid);
         });
         Ok(())
     }
@@ -297,7 +305,8 @@ impl AggregateFunction for Avg {
             DataType::Float64,
             groups,
             Some(&|words| {
-                let (low, high, count) = (*at!(words, 0), *at!(words, 1), *at!(words, AVG_COUNT));
+                let (low, high, count) =
+                    (*at!(words, 0), *at!(words, 1), *at!(words, Avg::INT_COUNT));
                 // i128 to f64 is a slow library call, and few sums need it.
                 #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
                 let sum = if high == low >> 63 { low as f64 } else { Avg::sum(words) as f64 };
@@ -313,23 +322,23 @@ impl AggregateFunction for Avg {
 // MIN and MAX
 // =============================================================================
 
-/// `MIN(x)`: a group's least value, null if it holds none.
+/// `MIN(x)`: a group's least value that isn't null, or null if it has none.
 #[derive(Clone, Copy)]
 pub struct Min(Extreme);
 
 impl Min {
-    /// `MIN(x)` of values of `input`, of any type.
+    /// `MIN(x)` of a column of type `input`.
     pub fn new(input: DataType) -> Min {
         Min(Extreme { input, max: false })
     }
 }
 
-/// `MAX(x)`: a group's greatest value, null if it holds none.
+/// `MAX(x)`: a group's greatest value that isn't null, or null if it has none.
 #[derive(Clone, Copy)]
 pub struct Max(Extreme);
 
 impl Max {
-    /// `MAX(x)` of values of `input`, of any type.
+    /// `MAX(x)` of a column of type `input`.
     pub fn new(input: DataType) -> Max {
         Max(Extreme { input, max: true })
     }
@@ -383,16 +392,19 @@ impl AggregateFunction for Max {
     }
 }
 
-/// `MIN` or `MAX`. Of numbers, the accumulator is the value, its bits flipped
-/// by a mask chosen so that, as unsigned words, the larger accumulator is the
-/// value wanted and zero is below every value: a zeroed accumulator holds
-/// nothing, and accumulators merge by unsigned maximum. A double's bits are
-/// first made to order as an integer's, with `key_if`.
+/// `MIN` or `MAX`, of any type.
 ///
-/// Of strings, the accumulator is the string's id in the run's pool, 0 for
-/// none, so it needs no `non_null` bytes. While a batch is read, it's instead
-/// `BATCH_ROW` and the row of the batch's best so far, and only each group's
-/// best of the batch is interned, so strings beaten within it never are.
+/// For numbers, the accumulator is the value with its bits flipped by
+/// `mask`, chosen so that, compared as unsigned words, the larger accumulator
+/// holds the wanted value, and 0 is below every value. So a zeroed
+/// accumulator holds nothing, and updating takes the larger of two. Doubles'
+/// bits are first made to order as integers' do, with `key_if`.
+///
+/// For strings, the accumulator is the string's id in the run's string pool,
+/// 0 for none, so `non_null` isn't needed. While a batch is read, it may hold
+/// `BATCH_ROW` plus the row of the batch's best string so far instead. Only
+/// each group's best of the batch is interned, at the end of the batch, so
+/// strings beaten within it never are.
 #[derive(Clone, Copy)]
 struct Extreme {
     /// The type of its values.
@@ -401,11 +413,11 @@ struct Extreme {
     max: bool,
 }
 
-/// Marks a string `Extreme`'s accumulator that holds a row of the batch being
-/// read.
-const BATCH_ROW: i64 = 1 << 32;
-
 impl Extreme {
+    /// Set in a string accumulator that holds a row of the batch being read,
+    /// rather than an id.
+    const BATCH_ROW: i64 = 1 << 32;
+
     fn info(self) -> AggregateInfo {
         let strings = self.input == DataType::String;
         AggregateInfo {
@@ -419,9 +431,9 @@ impl Extreme {
         }
     }
 
-    /// What a number's bits are flipped by. Min flips every bit but the
-    /// sign, so the least value is the greatest word; max flips the sign, so
-    /// words order as the values do.
+    /// What a number's bits are flipped by. `MIN` flips every bit but the
+    /// sign, so the least value is the greatest word. `MAX` flips only the
+    /// sign, so words order as the values do.
     fn mask(self) -> u64 {
         if self.max { 1 << 63 } else { !(1 << 63) }
     }
@@ -430,12 +442,12 @@ impl Extreme {
         self.input == DataType::Float64
     }
 
-    /// `value` as a accumulator, or zero if not `valid`.
+    /// `value` as an accumulator, or 0 if not `valid`.
     fn encode(self, value: i64, valid: bool) -> u64 {
         (key_if(value, self.double()).cast_unsigned() ^ self.mask()) & mask(valid).cast_unsigned()
     }
 
-    /// The value `state` holds.
+    /// The value accumulator `state` holds.
     fn decode(self, state: i64) -> i64 {
         ordered_if((state.cast_unsigned() ^ self.mask()).cast_signed(), self.double())
     }
@@ -465,6 +477,8 @@ impl Extreme {
         Ok(())
     }
 
+    /// `update` for strings: compares each row's string with its group's best
+    /// so far.
     fn update_strings(
         self,
         context: &mut Context,
@@ -519,31 +533,32 @@ impl Extreme {
                 clippy::cast_sign_loss,
                 reason = "a row or an id"
             )]
-            let best = if state & BATCH_ROW != 0 {
-                string((state & !BATCH_ROW) as usize)
+            let best = if state & Extreme::BATCH_ROW != 0 {
+                string((state & !Extreme::BATCH_ROW) as usize)
             } else {
                 pool.get(Id::raw(state as u32))
             };
             if best.is_none_or(|best| candidate.cmp(best) == wanted) {
-                if state & BATCH_ROW == 0 {
+                if state & Extreme::BATCH_ROW == 0 {
                     touched.push(group);
                 }
                 #[expect(clippy::cast_possible_wrap, reason = "a batch's row")]
                 let row = row as i64;
-                *accumulators.word_mut(group) = BATCH_ROW | row;
+                *accumulators.word_mut(group) = Extreme::BATCH_ROW | row;
             }
         }
         for &group in touched.written() {
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a row")]
-            let row = (accumulators.word(group) & !BATCH_ROW) as usize;
+            let row = (accumulators.word(group) & !Extreme::BATCH_ROW) as usize;
             *accumulators.word_mut(group) =
                 i64::from(pool.intern_string(env, string(row))?.raw_id());
         }
         Ok(())
     }
 
-    /// Writes to `firsts` the first of the `rows` rows `select` keeps, all
-    /// if it's empty, that holds each entry `indices` reads from `entries`.
+    /// Writes to `firsts` the first row holding each of a dictionary's
+    /// `entries`, among the `rows` rows `select` keeps (all of them if it's
+    /// empty). `indices` gives each row's entry.
     fn first_rows(
         context: &mut Context,
         indices: &[u32],
