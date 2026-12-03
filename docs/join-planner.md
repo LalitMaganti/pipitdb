@@ -46,16 +46,20 @@ on five principles.
    derived. An `OR` that derived filters keeps every row at its join,
    since they already count it, and so does a join's bound on the scan
    it probes.
-4. **Cost is rows touched and bytes built.** A plan costs the rows of all
-   its joins, plus, for each hash table, the bytes it stores: the build
-   side's rows times its row's width, the columns the region outputs or
-   its joins read. A word is 8 bytes; a string is its 8-byte view plus 32
-   bytes, Postgres's guess for text of no declared length. A byte costs
-   10/16 of a joined row, as `crates/pipitdb-bench/build_cost.py`
-   measures 10 for its rows of two words. Rows alone can't tell a table of
-   keys from one of wide strings. A cross join is taken only if no
-   conjunct can join a group, since the cost leaves out the scans a join's
-   bound lets skip.
+4. **Cost is rows probed and bytes built and copied.** Each join builds
+   a hash table of its side with fewer bytes: its rows times its row's
+   width, the columns the region outputs or its joins read. It probes it
+   with the other side's rows, and each joined row copies the build
+   row's width. A word is 8 bytes; a string is its 8-byte view plus 32
+   bytes, Postgres's guess for text of no declared length. Where probing
+   a row costs 1, a byte built costs 0.6 and a byte copied 0.11:
+   `crates/pipitdb-bench/build_cost.py` counts 18.6 instructions a row
+   probed, 11.2 a byte built and 2.1 a byte copied, fitted over builds of
+   100k to 1M rows of 1 to 28 words and of strings. Rows built or joined
+   cost nothing past their bytes. Rows alone can't tell a table of keys
+   from one of wide strings. A cross join is taken only if no conjunct
+   can join a group, since the cost leaves out the scans a join's bound
+   lets skip.
 5. **Search exhaustively while it's cheap.** The memo has a group for each
    subset of the relations and costs every split of each in two. Splits
    grow as 3^n, so past 5 million, about 50 ms of planning, the region is
