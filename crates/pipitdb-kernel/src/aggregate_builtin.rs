@@ -4,7 +4,7 @@
 use core::cmp::Ordering;
 
 use crate::aggregate::{
-    AggregateFunction, AggregateInfo, DynAggregate, Input, Reads, States, SummaryValue,
+    AggregateBatch, AggregateFunction, AggregateInfo, AggregateReads, AggregateStates, SummaryValue,
 };
 use crate::allocator::AllocError;
 use crate::buffer::Unwritten;
@@ -15,6 +15,10 @@ use crate::error::Error;
 use crate::group_table::write_strings;
 use crate::ordered::{double, key_if, mask, ordered_if};
 use crate::string_pool::Id;
+
+// =============================================================================
+// COUNT
+// =============================================================================
 
 /// `COUNT(x)`: how many of a group's rows hold a value, or `COUNT(*)`: how
 /// many rows it holds.
@@ -40,12 +44,17 @@ impl AggregateFunction for Count {
             ignores_distinct: false,
             from_summary: self.rows.then_some(SummaryValue::Rows),
             state_words: 1,
-            reads: if self.rows { Reads::Nothing } else { Reads::Nulls },
+            reads: if self.rows { AggregateReads::Nothing } else { AggregateReads::Nulls },
             tracks_seen: false,
         }
     }
 
-    fn update(&self, _: &mut Context, input: &Input, states: States) -> Result<(), Error> {
+    fn update(
+        &self,
+        _: &mut Context,
+        input: &AggregateBatch,
+        states: AggregateStates,
+    ) -> Result<(), Error> {
         let mut words = states.words;
         let Some(groups) = input.groups else {
             let count = if self.rows {
@@ -70,12 +79,16 @@ impl AggregateFunction for Count {
     fn finalize(
         &self,
         context: &mut Context,
-        states: States,
+        states: AggregateStates,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
         states.finish(context, DataType::Int64, groups, &|_| {})
     }
 }
+
+// =============================================================================
+// SUM
+// =============================================================================
 
 /// `SUM(x)`: the total of a group's values, null if it holds none.
 #[derive(Clone, Copy)]
@@ -105,12 +118,17 @@ impl AggregateFunction for Sum {
             ignores_distinct: false,
             from_summary: None,
             state_words: if self.double { DOUBLE_WORDS } else { 1 },
-            reads: Reads::Values,
+            reads: AggregateReads::Values,
             tracks_seen: !self.double,
         }
     }
 
-    fn update(&self, _: &mut Context, input: &Input, mut states: States) -> Result<(), Error> {
+    fn update(
+        &self,
+        _: &mut Context,
+        input: &AggregateBatch,
+        mut states: AggregateStates,
+    ) -> Result<(), Error> {
         if self.double {
             Avg::update_doubles(input, states);
             return Ok(());
@@ -136,7 +154,7 @@ impl AggregateFunction for Sum {
     fn finalize(
         &self,
         context: &mut Context,
-        states: States,
+        states: AggregateStates,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
         if self.double {
@@ -145,6 +163,10 @@ impl AggregateFunction for Sum {
         states.finish(context, DataType::Int64, groups, &|_| {})
     }
 }
+
+// =============================================================================
+// AVG
+// =============================================================================
 
 /// `AVG(x)`: the mean of a group's values, a double, null if it holds none.
 #[derive(Clone, Copy)]
@@ -176,7 +198,7 @@ impl Avg {
 
     /// Adds `input`'s doubles to `SUM` or `AVG` states of doubles: a `SUM`
     /// of doubles keeps `AVG`'s state.
-    fn update_doubles(input: &Input, states: States) {
+    fn update_doubles(input: &AggregateBatch, states: AggregateStates) {
         let Some(groups) = input.groups else {
             let mut words = states.words;
             let state = at_mut!(words.get_mut(0), ..DOUBLE_WORDS);
@@ -195,7 +217,7 @@ impl Avg {
     /// Each of `groups`' total of doubles, or mean if `mean`.
     fn finalize_doubles(
         context: &mut Context,
-        states: &States,
+        states: &AggregateStates,
         groups: &[u32],
         mean: bool,
     ) -> Result<ColumnView, Error> {
@@ -229,12 +251,17 @@ impl AggregateFunction for Avg {
             ignores_distinct: false,
             from_summary: None,
             state_words: if self.double { DOUBLE_WORDS } else { AVG_COUNT + 1 },
-            reads: Reads::Values,
+            reads: AggregateReads::Values,
             tracks_seen: false,
         }
     }
 
-    fn update(&self, _: &mut Context, input: &Input, states: States) -> Result<(), Error> {
+    fn update(
+        &self,
+        _: &mut Context,
+        input: &AggregateBatch,
+        states: AggregateStates,
+    ) -> Result<(), Error> {
         if self.double {
             Avg::update_doubles(input, states);
             return Ok(());
@@ -256,7 +283,7 @@ impl AggregateFunction for Avg {
     fn finalize(
         &self,
         context: &mut Context,
-        states: States,
+        states: AggregateStates,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
         if self.double {
@@ -275,6 +302,10 @@ impl AggregateFunction for Avg {
         })
     }
 }
+
+// =============================================================================
+// MIN and MAX
+// =============================================================================
 
 /// `MIN(x)`: a group's least value, null if it holds none.
 #[derive(Clone, Copy)]
@@ -303,14 +334,19 @@ impl AggregateFunction for Min {
         self.0.info()
     }
 
-    fn update(&self, context: &mut Context, input: &Input, states: States) -> Result<(), Error> {
+    fn update(
+        &self,
+        context: &mut Context,
+        input: &AggregateBatch,
+        states: AggregateStates,
+    ) -> Result<(), Error> {
         self.0.update(context, input, states)
     }
 
     fn finalize(
         &self,
         context: &mut Context,
-        states: States,
+        states: AggregateStates,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
         self.0.finalize(context, &states, groups)
@@ -322,14 +358,19 @@ impl AggregateFunction for Max {
         self.0.info()
     }
 
-    fn update(&self, context: &mut Context, input: &Input, states: States) -> Result<(), Error> {
+    fn update(
+        &self,
+        context: &mut Context,
+        input: &AggregateBatch,
+        states: AggregateStates,
+    ) -> Result<(), Error> {
         self.0.update(context, input, states)
     }
 
     fn finalize(
         &self,
         context: &mut Context,
-        states: States,
+        states: AggregateStates,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
         self.0.finalize(context, &states, groups)
@@ -366,7 +407,7 @@ impl Extreme {
             ignores_distinct: true,
             from_summary: Some(if self.max { SummaryValue::Max } else { SummaryValue::Min }),
             state_words: 1,
-            reads: if strings { Reads::Strings } else { Reads::Values },
+            reads: if strings { AggregateReads::Strings } else { AggregateReads::Values },
             tracks_seen: !strings,
         }
     }
@@ -392,7 +433,12 @@ impl Extreme {
         ordered_if((state.cast_unsigned() ^ self.mask()).cast_signed(), self.double())
     }
 
-    fn update(self, context: &mut Context, input: &Input, mut states: States) -> Result<(), Error> {
+    fn update(
+        self,
+        context: &mut Context,
+        input: &AggregateBatch,
+        mut states: AggregateStates,
+    ) -> Result<(), Error> {
         if self.input == DataType::String {
             return self.update_strings(context, input, states);
         }
@@ -415,8 +461,8 @@ impl Extreme {
     fn update_strings(
         self,
         context: &mut Context,
-        input: &Input,
-        mut states: States,
+        input: &AggregateBatch,
+        mut states: AggregateStates,
     ) -> Result<(), Error> {
         let Some((column, select)) = input.strings else { failed!() };
         check!(column.data_type() == DataType::String);
@@ -518,7 +564,7 @@ impl Extreme {
     fn finalize(
         self,
         context: &mut Context,
-        states: &States,
+        states: &AggregateStates,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
         if self.input == DataType::String {
@@ -529,35 +575,5 @@ impl Extreme {
         states.finish(context, self.input, groups, &|results| {
             results.map(|[state]: [i64; 1]| self.decode(state));
         })
-    }
-}
-
-impl From<Count> for DynAggregate {
-    fn from(function: Count) -> DynAggregate {
-        DynAggregate::new(function)
-    }
-}
-
-impl From<Sum> for DynAggregate {
-    fn from(function: Sum) -> DynAggregate {
-        DynAggregate::new(function)
-    }
-}
-
-impl From<Avg> for DynAggregate {
-    fn from(function: Avg) -> DynAggregate {
-        DynAggregate::new(function)
-    }
-}
-
-impl From<Min> for DynAggregate {
-    fn from(function: Min) -> DynAggregate {
-        DynAggregate::new(function)
-    }
-}
-
-impl From<Max> for DynAggregate {
-    fn from(function: Max) -> DynAggregate {
-        DynAggregate::new(function)
     }
 }
