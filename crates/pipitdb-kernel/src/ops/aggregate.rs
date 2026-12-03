@@ -1,6 +1,6 @@
 //! Grouping rows, and aggregating each group's.
 
-use crate::aggregate::{Aggregate as AggregateOf, AggregateOp};
+use crate::aggregate::{AggregateCall, AggregateOp};
 pub use crate::aggregate_function::DynAggregate;
 use crate::containers::SmallVec;
 use crate::error::Error;
@@ -12,7 +12,7 @@ pub struct Grouping {
     /// The keys, in turn.
     keys: SmallVec<ColumnId>,
     /// The aggregates, in turn.
-    aggregates: SmallVec<AggregateOf>,
+    aggregates: SmallVec<AggregateCall>,
 }
 
 /// Groups and aggregates rows.
@@ -79,13 +79,13 @@ impl Aggregate for Builder<'_> {
         let info = function.info();
         let binding = self.add_column(info.output, info.nullable)?.0;
         let distinct = distinct && !info.ignores_distinct;
-        grouping.aggregates.push(AggregateOf { function, input, distinct, binding })?;
+        grouping.aggregates.push(AggregateCall { function, input, distinct, binding })?;
         Ok(Column(binding))
     }
 
     fn grouped(&mut self, relation: Relation, grouping: Grouping) -> Result<Relation, Error> {
         let Grouping { keys, aggregates } = grouping;
-        let aggregate = AggregateOp { keys, aggregates, answer: None };
+        let aggregate = AggregateOp { keys, aggregates, from_summary: None };
         self.add(DynOp::new(self.env, aggregate)?, [relation])
     }
 }

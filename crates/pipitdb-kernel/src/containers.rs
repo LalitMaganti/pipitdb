@@ -1192,6 +1192,11 @@ impl<'a, T: Primitive> Records<'a, T> {
         *self.len
     }
 
+    /// How many values each record reached has.
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
     /// Adds a record, zeroed, in the room there is, and returns its values.
     pub(crate) fn push(&mut self) -> &mut [T] {
         let i = *self.len;

@@ -26,7 +26,6 @@ pub mod filter;
 pub(crate) mod flat_hash_map;
 pub mod function;
 mod group_table;
-mod hash_aggregate;
 pub(crate) mod join;
 pub(crate) mod join_planner;
 mod key_set;

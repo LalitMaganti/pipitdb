@@ -30,7 +30,7 @@ use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
-use crate::aggregate_function::{AggregateRows, Distinct, GroupStates, Reads as AggregateReads};
+use crate::aggregate_function::{AggregateInfo, Input as AggregateInput, States};
 use crate::allocator::AllocError;
 use crate::buffer::BUFFER_ALIGNMENT_BYTES;
 use crate::column::{ColumnView, DataType, Forms};
@@ -247,20 +247,17 @@ tables! {
 
     /// An `AggregateFunction` type's functions.
     pub(crate) struct AggregateTable {
-        state_words: fn(value: ValueRef<V>) -> usize,
-        reads: fn(value: ValueRef<V>) -> AggregateReads,
-        tracks_seen: fn(value: ValueRef<V>) -> bool,
+        info: fn(value: ValueRef<V>) -> AggregateInfo,
         update: fn(
             value: ValueRef<V>,
             context: &mut Context,
-            rows: AggregateRows<'_>,
-            distinct: Option<&mut Distinct>,
-            states: GroupStates<'_>,
+            input: &AggregateInput<'_>,
+            states: States<'_>,
         ) -> Result<(), Error>,
         finalize: fn(
             value: ValueRef<V>,
             context: &mut Context,
-            states: GroupStates<'_>,
+            states: States<'_>,
             groups: &[u32],
         ) -> Result<ColumnView, Error>,
     }
@@ -268,36 +265,25 @@ tables! {
 
 impl Copied<'_, AggregateTable<Opaque>> {
     #[inline]
-    pub(crate) fn state_words(&self) -> usize {
-        (self.table.state_words)(self.value())
-    }
-
-    #[inline]
-    pub(crate) fn reads(&self) -> AggregateReads {
-        (self.table.reads)(self.value())
-    }
-
-    #[inline]
-    pub(crate) fn tracks_seen(&self) -> bool {
-        (self.table.tracks_seen)(self.value())
+    pub(crate) fn info(&self) -> AggregateInfo {
+        (self.table.info)(self.value())
     }
 
     #[inline]
     pub(crate) fn update(
         &self,
         context: &mut Context,
-        rows: AggregateRows<'_>,
-        distinct: Option<&mut Distinct>,
-        states: GroupStates<'_>,
+        input: &AggregateInput<'_>,
+        states: States<'_>,
     ) -> Result<(), Error> {
-        (self.table.update)(self.value(), context, rows, distinct, states)
+        (self.table.update)(self.value(), context, input, states)
     }
 
     #[inline]
     pub(crate) fn finalize(
         &self,
         context: &mut Context,
-        states: GroupStates<'_>,
+        states: States<'_>,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
         (self.table.finalize)(self.value(), context, states, groups)

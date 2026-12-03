@@ -186,7 +186,7 @@ pub trait Op<'c> {
     /// Whether this now makes its rows from what `child`, its one child,
     /// says of its own in `summary`, without reading them. By default, it
     /// can't.
-    fn answer(&mut self, env: &Env, child: &DynOp<'c>) -> Result<bool, AllocError> {
+    fn use_summary(&mut self, env: &Env, child: &DynOp<'c>) -> Result<bool, AllocError> {
         let _ = (env, child);
         Ok(false)
     }
@@ -309,7 +309,7 @@ impl<'c, T: Op<'c> + 'c> Functions<'c, T> {
         },
         materialize: |op, env, columns| op.materialize(env, columns),
         summary: |op, column| op.summary(column),
-        answer: |mut op, env, child| op.answer(env, child),
+        use_summary: |mut op, env, child| op.use_summary(env, child),
         moves_condition: |op, column| op.moves_condition(column),
         split_below: |mut op, exprs, env, below| op.split_below(exprs, env, below),
         estimate: |op, exprs, inputs| op.estimate(exprs, inputs),

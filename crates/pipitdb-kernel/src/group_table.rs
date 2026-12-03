@@ -2,10 +2,9 @@
 //! operators that group rows. A string key is grouped by its id in the
 //! run's `StringPool`.
 
-use crate::aggregate_function::{gathered, is_valid};
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Unwritten};
-use crate::column::{ColumnView, DataType, Form, StringsBuilder};
+use crate::column::{ColumnView, DataType, Form, StringsBuilder, gathered};
 use crate::containers::{
     Array, BitSlice, HASHED_MAX, HashedRecords, Records, SmallVec, as_signed, compact_nonzero,
 };
@@ -429,7 +428,7 @@ pub(crate) fn load_string_words(
             let validity = column.validity();
             let string = |i: usize| {
                 let row = row_of(i);
-                validity.is_none_or(|validity| is_valid(validity, row)).then(|| strings.get(row))
+                validity.is_none_or(|validity| validity.is_valid(row)).then(|| strings.get(row))
             };
             // Each row's, in order.
             pool.intern_strings(env, count, string, |_, id, number| words.push(word(id, number)))?;
@@ -569,7 +568,7 @@ fn load_key_words(
     let mut out = context.values::<i64>(count)?;
     for (i, null) in nulls.as_mut_slice::<u64>().iter_mut().enumerate().take(count) {
         let row = if select.is_empty() { i } else { usize::from(*at!(select, i)) };
-        let valid = is_valid(validity, row);
+        let valid = validity.is_valid(row);
         out.push(if valid { *at!(values, row) } else { 0 });
         *null |= u64::from(!valid) << k;
     }

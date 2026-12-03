@@ -5,7 +5,6 @@
 use crate::containers::{BitSlice, SmallVec, SpillVec};
 use core::ops::BitOr;
 
-use crate::aggregate_function::is_valid;
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Primitive, Unwritten};
 use crate::column::{ColumnView, DataType, Forms, Validity};
@@ -589,8 +588,8 @@ fn compare_strings(op: ExprOp, a: &ColumnView, b: &ColumnView, o: &mut Unwritten
     let (left_valid, right_valid) = (a.validity(), b.validity());
     let equal = matches!(comparison, Comparison::Equal | Comparison::NotEqual);
     o.extend((0..o.capacity()).map(|row| {
-        let valid = left_valid.is_none_or(|valid| is_valid(valid, row))
-            && right_valid.is_none_or(|valid| is_valid(valid, row));
+        let valid = left_valid.is_none_or(|valid| valid.is_valid(row))
+            && right_valid.is_none_or(|valid| valid.is_valid(row));
         let (ours, theirs) = (left.get(row), right.get(row));
         let holds = if equal {
             (ours == theirs) == (comparison == Comparison::Equal)

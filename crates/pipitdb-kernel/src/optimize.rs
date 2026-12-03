@@ -188,7 +188,7 @@ pub fn answer_from_summaries(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<()
         let (below, rest) = plan.nodes.split_at_mut(id);
         let node = at_mut!(rest, 0);
         let &[child] = &node.children[..] else { continue };
-        if node.op.answer(env, &at!(below, child as usize).op)? {
+        if node.op.use_summary(env, &at!(below, child as usize).op)? {
             node.children = Children::new();
         }
     }
