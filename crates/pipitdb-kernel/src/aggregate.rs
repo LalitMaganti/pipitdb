@@ -2,6 +2,7 @@
 //! group of its child's rows with the same keys, or over all of them if it
 //! has none. `hash_aggregate` makes the breaker that runs it.
 
+use crate::aggregate_function::{Answer, DynAggregate};
 use crate::allocator::AllocError;
 use crate::column::{DataType, Forms};
 use crate::containers::SmallVec;
@@ -19,53 +20,12 @@ use crate::scannable::Key;
 use crate::step::DynSource;
 use crate::values::Values;
 
-/// An aggregate function, as Perfetto's `AggregateCall::Function`. Each reads
-/// `Int64` values, `Sum`, `Min`, `Max` and `Avg` doubles too, and `Min` and
-/// `Max` strings too.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Function {
-    /// How many rows there are.
-    CountStar,
-    /// How many values aren't null.
-    Count,
-    /// The total of the values that aren't null, null if there are none.
-    Sum,
-    /// The least value that isn't null, null if there are none.
-    Min,
-    /// The greatest value that isn't null, null if there are none.
-    Max,
-    /// The mean of the values that aren't null, a `Float64`, null if there
-    /// are none. Perfetto has no `AVG`: #170.
-    Avg,
-}
-
-impl Function {
-    /// The type of what it makes of values of `input`.
-    pub fn output_type(self, input: DataType) -> DataType {
-        match self {
-            Function::Avg => DataType::Float64,
-            Function::Min | Function::Max => input,
-            Function::Sum if input == DataType::Float64 => DataType::Float64,
-            Function::CountStar | Function::Count | Function::Sum => DataType::Int64,
-        }
-    }
-
-    /// Whether it reads values of `input`. Perfetto's read only integers:
-    /// #383.
-    pub fn reads(self, input: DataType) -> bool {
-        match self {
-            Function::Min | Function::Max | Function::CountStar | Function::Count => true,
-            Function::Sum | Function::Avg => input != DataType::String,
-        }
-    }
-}
-
-/// An aggregate in a plan: its function, the column it reads, `None` only for
-/// `COUNT(*)`, whether it reads only each group's distinct values, and the
-/// column it makes.
+/// An aggregate in a plan: its function, the column it reads, `None` only
+/// for `COUNT(*)`, whether it reads only each group's distinct values, and
+/// the column it makes.
 #[derive(Clone, Copy)]
 pub struct Aggregate {
-    pub function: Function,
+    pub function: DynAggregate,
     pub input: Option<ColumnId>,
     pub distinct: bool,
     pub binding: ColumnId,
@@ -156,11 +116,11 @@ impl<'c> Op<'c> for AggregateOp {
             // A summary's bounds are the least and greatest values. With no
             // rows, there are none, and MIN and MAX are null: scanned.
             let Some(summary) = child.summary(aggregate.input) else { return Ok(false) };
-            let value = match aggregate.function {
-                Function::CountStar => Some(summary.rows),
-                Function::Min => summary.bounds.map(|b| b.min),
-                Function::Max => summary.bounds.map(|b| b.max),
-                _ => None,
+            let value = match aggregate.function.info().answer {
+                Some(Answer::Rows) => Some(summary.rows),
+                Some(Answer::Least) => summary.bounds.map(|b| b.min),
+                Some(Answer::Greatest) => summary.bounds.map(|b| b.max),
+                None => None,
             };
             let Some(value) = value else { return Ok(false) };
             values.push(value)?;
@@ -190,20 +150,10 @@ impl<'c> Op<'c> for AggregateOp {
 
     /// A row per group: its keys, then its aggregates. Groups are output in
     /// the order first seen, so if the input is sorted by the keys, the
-    /// output is too. Its keys can be of any type, and its aggregates'
-    /// inputs must be of types their functions read.
+    /// output is too. Its keys can be of any type, and each aggregate's
+    /// function was bound to its input's type.
     fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
         check!(self.keys.len() <= KEYS_MAX);
-        // Answered, it has no input to check.
-        if self.answer.is_none() {
-            for aggregate in self.aggregates.iter() {
-                if let Some(input) = aggregate.input
-                    && !aggregate.function.reads(c.input(0).type_of(input))
-                {
-                    return Err(LowerError::WrongType(input));
-                }
-            }
-        }
         let mut out = OutputProperties::none(c.env());
         for &key in self.keys.iter() {
             out.push_column(c.column_of(key))?;
@@ -278,7 +228,7 @@ pub struct HashAggregateSpec {
 #[derive(Clone, Copy)]
 pub struct AggregateCall {
     /// What it computes.
-    pub function: Function,
+    pub function: DynAggregate,
     /// Where the column it reads is in batches: unused by `COUNT(*)`.
     pub column: u32,
     /// Whether it reads only the values of each group it hasn't before, as

@@ -23,6 +23,8 @@ pub unsafe trait Primitive: Copy {}
 // SAFETY: any bit pattern is a valid value of each of these.
 unsafe impl Primitive for u8 {}
 // SAFETY: as above.
+unsafe impl Primitive for u16 {}
+// SAFETY: as above.
 unsafe impl Primitive for u32 {}
 // SAFETY: as above.
 unsafe impl Primitive for u64 {}

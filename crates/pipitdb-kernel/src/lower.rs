@@ -595,7 +595,7 @@ mod tests {
         let mut input = plan.add_node(scan, &[]).unwrap();
         if let Some(groups) = groups {
             let binding = plan.add_column("n", DataType::Int64, true).unwrap();
-            let function = crate::aggregate::Function::CountStar;
+            let function = crate::aggregate_function::count(None).unwrap();
             let aggregate = crate::aggregate::Aggregate {
                 function,
                 input: None,
@@ -1368,7 +1368,8 @@ mod tests {
     /// `COUNT(*)`, `MIN(a)` and `MAX(a)` of `Summarized`, optimized: the
     /// pipeline's steps and its one row, or none.
     fn summarized(knows: bool) -> (alloc::string::String, StdVec<i64>) {
-        use crate::aggregate::{Aggregate, AggregateOp, Function};
+        use crate::aggregate::{Aggregate, AggregateOp};
+        use crate::aggregate_function::{count, max, min};
         let env = Env::current();
         let table = DynScannable::new(env, Summarized { knows }).unwrap();
         let mut plan = LogicalPlan::new(env).unwrap();
@@ -1378,11 +1379,11 @@ mod tests {
         let scan = DynOp::new(env, ScanOp::new(&table, columns)).unwrap();
         let scan = plan.add_node(scan, &[]).unwrap();
         let mut aggregates = StdVec::new();
-        for (function, input) in [
-            (Function::CountStar, None),
-            (Function::Min, Some(a.column.0)),
-            (Function::Max, Some(a.column.0)),
-        ] {
+        let int = Some(DataType::Int64);
+        for (bind, input) in
+            [(count as fn(_) -> _, None), (min, Some(a.column.0)), (max, Some(a.column.0))]
+        {
+            let function = bind(input.and(int)).unwrap();
             let binding = plan.add_column("x", DataType::Int64, true).unwrap();
             aggregates.push(Aggregate {
                 function,

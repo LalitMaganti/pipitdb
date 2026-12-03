@@ -1,10 +1,9 @@
 //! Grouping rows, and aggregating each group's.
 
-pub use crate::aggregate::Function;
 use crate::aggregate::{Aggregate as AggregateOf, AggregateOp};
-use crate::column::DataType;
+pub use crate::aggregate_function::DynAggregate;
 use crate::containers::SmallVec;
-use crate::error::{Error, TypeError};
+use crate::error::Error;
 use crate::plan::{ColumnId, DynOp};
 use crate::query::{Builder, Column, Relation};
 
@@ -36,18 +35,17 @@ pub trait Aggregate {
     /// [`Error::OutOfMemory`] if `env` has too little left.
     fn group(&mut self, keys: usize, aggregates: usize) -> Result<Grouping, Error>;
 
-    /// A column of `grouping`: `function` of each group's
-    /// values of `input`, of each distinct one if `distinct`, or of its rows
-    /// if there's no input.
+    /// A column of `grouping`: `function`, bound to `input`'s type, of each
+    /// group's values of `input`, of each distinct one if `distinct`, or of
+    /// its rows if there's no input.
     ///
     /// # Errors
     ///
-    /// [`Error::WrongType`] if `function` doesn't read `input`'s type, and
     /// [`Error::OutOfMemory`] if `env` has too little left.
     fn aggregate(
         &mut self,
         grouping: &mut Grouping,
-        function: Function,
+        function: DynAggregate,
         input: Option<Column>,
         distinct: bool,
     ) -> Result<Column, Error>;
@@ -73,22 +71,14 @@ impl Aggregate for Builder<'_> {
     fn aggregate(
         &mut self,
         grouping: &mut Grouping,
-        function: Function,
+        function: DynAggregate,
         input: Option<Column>,
         distinct: bool,
     ) -> Result<Column, Error> {
         let input = input.map(|column| column.0);
-        let input_type =
-            input.map_or(DataType::Int64, |id| at!(self.plan.columns, id as usize).data_type);
-        if input.is_some() && !function.reads(input_type) {
-            return Err(Error::WrongType(TypeError::Aggregated));
-        }
-        // A count is 0 for a group of nulls, where the others are null.
-        let nullable = !matches!(function, Function::CountStar | Function::Count);
-        let output_type = function.output_type(input_type);
-        let binding = self.add_column(output_type, nullable)?.0;
-        // The least or greatest of the distinct values is that of them all.
-        let distinct = distinct && !matches!(function, Function::Min | Function::Max);
+        let info = function.info();
+        let binding = self.add_column(info.output, info.nullable)?.0;
+        let distinct = distinct && !info.ignores_distinct;
         grouping.aggregates.push(AggregateOf { function, input, distinct, binding })?;
         Ok(Column(binding))
     }

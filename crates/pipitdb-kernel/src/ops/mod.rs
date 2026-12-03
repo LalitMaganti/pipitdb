@@ -8,6 +8,10 @@
 //! don't have fails with [`Error::NotInScope`].
 
 mod aggregate;
+/// The built-in aggregate functions, each bound to the type it reads.
+pub mod aggregates {
+    pub use crate::aggregate_function::{avg, count, max, min, sum};
+}
 mod compute;
 mod filter;
 mod join;
@@ -15,7 +19,7 @@ mod limit;
 mod scan;
 mod sort;
 
-pub use aggregate::{Aggregate, Function, Grouping};
+pub use aggregate::{Aggregate, DynAggregate, Grouping};
 pub use compute::{Compute, Extension};
 pub use filter::Filter;
 pub use join::{Join, JoinKind, Joining};

@@ -26,9 +26,11 @@ pub use sinks::{SinkId, Sinks};
 
 use core::alloc::Layout;
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
+use crate::aggregate_function::{AggregateRows, Distinct, GroupStates, Reads as AggregateReads};
 use crate::allocator::AllocError;
 use crate::buffer::BUFFER_ALIGNMENT_BYTES;
 use crate::column::{ColumnView, DataType, Forms};
@@ -158,6 +160,44 @@ impl<'a, Raw: 'a> Erased<'a, Raw> {
     }
 }
 
+/// The most bytes a `Copied` value can be.
+const COPIED_BYTES: usize = 24;
+
+/// A value of a type only its table knows, as `Erased` holds, but small and
+/// `Copy`, so held in place, and copied with it.
+pub struct Copied<'a, Raw: 'a> {
+    value: MaybeUninit<[u64; COPIED_BYTES / 8]>,
+    table: &'a Raw,
+}
+
+impl<Raw> Clone for Copied<'_, Raw> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Raw> Copy for Copied<'_, Raw> {}
+
+impl<'a, Raw: 'a> Copied<'a, Raw> {
+    pub fn with_table<T: Copy + 'a, Of: TableOf<T, Raw = Raw>>(
+        value: T,
+        table: &'a Of,
+    ) -> Copied<'a, Raw> {
+        const { assert!(size_of::<T>() <= COPIED_BYTES && align_of::<T>() <= 8) };
+        let mut bytes = MaybeUninit::<[u64; COPIED_BYTES / 8]>::uninit();
+        // SAFETY: the bytes have room for a `T`, and are aligned for one.
+        unsafe { bytes.as_mut_ptr().cast::<T>().write(value) };
+        // SAFETY: as `TableOf` promises, the same table for `Opaque`.
+        let table = unsafe { NonNull::from(table).cast::<Raw>().as_ref() };
+        Copied { value: bytes, table }
+    }
+
+    /// The value, to pass to its table's functions.
+    fn value(&self) -> ValueRef<'_, Opaque> {
+        ValueRef(NonNull::from(&self.value).cast(), PhantomData)
+    }
+}
+
 /// Declares tables of functions over a value of any type `V`, each a
 /// `#[repr(C)]` struct generic over it: code that knows `V` fills one with
 /// safe functions, and an `Erased` holding a `V` calls them through the same
@@ -203,6 +243,64 @@ tables! {
             context: &mut Context,
             arguments: &[&ColumnView],
         ) -> Result<ColumnView, Error>,
+    }
+
+    /// An `AggregateFunction` type's functions.
+    pub(crate) struct AggregateTable {
+        state_words: fn(value: ValueRef<V>) -> usize,
+        reads: fn(value: ValueRef<V>) -> AggregateReads,
+        tracks_seen: fn(value: ValueRef<V>) -> bool,
+        update: fn(
+            value: ValueRef<V>,
+            context: &mut Context,
+            rows: AggregateRows<'_>,
+            distinct: Option<&mut Distinct>,
+            states: GroupStates<'_>,
+        ) -> Result<(), Error>,
+        finalize: fn(
+            value: ValueRef<V>,
+            context: &mut Context,
+            states: GroupStates<'_>,
+            groups: &[u32],
+        ) -> Result<ColumnView, Error>,
+    }
+}
+
+impl Copied<'_, AggregateTable<Opaque>> {
+    #[inline]
+    pub(crate) fn state_words(&self) -> usize {
+        (self.table.state_words)(self.value())
+    }
+
+    #[inline]
+    pub(crate) fn reads(&self) -> AggregateReads {
+        (self.table.reads)(self.value())
+    }
+
+    #[inline]
+    pub(crate) fn tracks_seen(&self) -> bool {
+        (self.table.tracks_seen)(self.value())
+    }
+
+    #[inline]
+    pub(crate) fn update(
+        &self,
+        context: &mut Context,
+        rows: AggregateRows<'_>,
+        distinct: Option<&mut Distinct>,
+        states: GroupStates<'_>,
+    ) -> Result<(), Error> {
+        (self.table.update)(self.value(), context, rows, distinct, states)
+    }
+
+    #[inline]
+    pub(crate) fn finalize(
+        &self,
+        context: &mut Context,
+        states: GroupStates<'_>,
+        groups: &[u32],
+    ) -> Result<ColumnView, Error> {
+        (self.table.finalize)(self.value(), context, states, groups)
     }
 }
 
