@@ -30,7 +30,7 @@ use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
-use crate::aggregate_function::{AggregateInfo, Input as AggregateInput, States};
+use crate::aggregate::{AggregateInfo, Input as AggregateInput, States};
 use crate::allocator::AllocError;
 use crate::buffer::BUFFER_ALIGNMENT_BYTES;
 use crate::column::{ColumnView, DataType, Forms};

@@ -10,7 +10,7 @@
 mod aggregate;
 /// The built-in aggregate functions, each bound to the type it reads.
 pub mod aggregates {
-    pub use crate::aggregate_function::{avg, count, max, min, sum};
+    pub use crate::aggregate_builtin::{Avg, Count, Max, Min, Sum};
 }
 mod compute;
 mod filter;

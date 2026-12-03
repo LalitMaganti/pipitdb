@@ -539,7 +539,8 @@ mod tests {
     use crate::buffer::Buffer;
     use crate::column::ColumnView;
     use crate::context::Context;
-    use crate::ops::{Aggregate, Compute, Order, Scan, Sort, aggregates};
+    use crate::ops::aggregates::{Count, Sum};
+    use crate::ops::{Aggregate, Compute, Order, Scan, Sort};
     use crate::scannable::DynScannable;
     use crate::table::Table;
 
@@ -574,9 +575,8 @@ mod tests {
         // A count is never null, but a sum of no values is.
         let mut grouping = builder.group(1, 2).unwrap();
         builder.group_by(&mut grouping, x).unwrap();
-        let star = aggregates::count(None).unwrap();
-        let count = builder.aggregate(&mut grouping, star, None, false).unwrap();
-        let sum = aggregates::sum(Some(DataType::Int64)).unwrap();
+        let count = builder.aggregate(&mut grouping, Count::new(None), None, false).unwrap();
+        let sum = Sum::new(DataType::Int64).unwrap();
         let total = builder.aggregate(&mut grouping, sum, Some(b), false).unwrap();
         builder.grouped(rows, grouping).unwrap();
         let nullable = |column: Column| builder.plan.columns[column.0 as usize].nullable;

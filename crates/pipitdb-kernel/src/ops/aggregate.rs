@@ -1,7 +1,7 @@
 //! Grouping rows, and aggregating each group's.
 
+pub use crate::aggregate::DynAggregate;
 use crate::aggregate::{AggregateCall, AggregateOp};
-pub use crate::aggregate_function::DynAggregate;
 use crate::containers::SmallVec;
 use crate::error::Error;
 use crate::plan::{ColumnId, DynOp};
@@ -45,7 +45,7 @@ pub trait Aggregate {
     fn aggregate(
         &mut self,
         grouping: &mut Grouping,
-        function: DynAggregate,
+        function: impl Into<DynAggregate>,
         input: Option<Column>,
         distinct: bool,
     ) -> Result<Column, Error>;
@@ -71,10 +71,11 @@ impl Aggregate for Builder<'_> {
     fn aggregate(
         &mut self,
         grouping: &mut Grouping,
-        function: DynAggregate,
+        function: impl Into<DynAggregate>,
         input: Option<Column>,
         distinct: bool,
     ) -> Result<Column, Error> {
+        let function = function.into();
         let input = input.map(|column| column.0);
         let info = function.info();
         let binding = self.add_column(info.output, info.nullable)?.0;

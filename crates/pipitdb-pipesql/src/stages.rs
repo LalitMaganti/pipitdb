@@ -5,9 +5,9 @@ use pipit_kernel::column::DataType;
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::error::{Error as KernelError, TypeError};
 use pipit_kernel::names::Name;
+use pipit_kernel::ops::aggregates::{Avg, Count, Max, Min, Sum};
 use pipit_kernel::ops::{
     Aggregate, Compute, DynAggregate, Extension, Filter, Join, JoinKind, Limit, Order, Sort,
-    aggregates,
 };
 use pipit_kernel::query::{Binary, Expr, SMALL_VEC_MAX};
 
@@ -158,11 +158,11 @@ type BindAggregate = fn(Option<DataType>) -> Option<DynAggregate>;
 
 /// The aggregate functions, by name.
 const FUNCTIONS: [(&str, BindAggregate); 5] = [
-    ("count", aggregates::count),
-    ("sum", aggregates::sum),
-    ("min", aggregates::min),
-    ("max", aggregates::max),
-    ("avg", aggregates::avg),
+    ("count", |input| Some(Count::new(input).into())),
+    ("sum", |input| Some(Sum::new(input?)?.into())),
+    ("min", |input| Some(Min::new(input?).into())),
+    ("max", |input| Some(Max::new(input?).into())),
+    ("avg", |input| Some(Avg::new(input?)?.into())),
 ];
 
 /// The aggregate function called `name`, ignoring case, and its name.
