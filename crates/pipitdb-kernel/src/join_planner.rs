@@ -16,9 +16,9 @@ use crate::plan::{Children, ColumnId, DynOp, FilterOp, LogicalPlan, PLAN_NODES_M
 use crate::plan::{PlanNode, PlanNodeId};
 use crate::scannable::Key;
 
-/// What building a hash table's byte costs, where each joined row costs 1:
-/// `crates/pipitdb-bench/build_cost.py` measures 10 for a row of two words.
-const BYTE_COST: f64 = 10.0 / 16.0;
+/// What building a hash table's byte costs, where a joined row's copy of
+/// it costs 1: `crates/pipitdb-bench/build_cost.py` measures 1.8 on g13.
+const BYTE_COST: f64 = 2.0;
 
 /// The bytes a string is guessed to hold past its view: Postgres's guess
 /// for text of no declared length, in `get_typavgwidth`.
@@ -694,7 +694,8 @@ impl Memo {
                 rest + at!(self.widths, low.trailing_zeros() as usize);
         }
         let rows = |group: u32| *at!(all_rows, group as usize);
-        let bytes = |group: u32| rows(group) * *at!(widths, group as usize);
+        let width = |group: u32| *at!(widths, group as usize);
+        let bytes = |group: u32| rows(group) * width(group);
         // The relations conjuncts join to each group's, and `CONNECTED`.
         let mut joined = Array::<u32>::zeroed(env, groups as usize)?;
         for group in 1..groups {
@@ -719,7 +720,8 @@ impl Memo {
                 if left & low != 0 {
                     let right = group & !left;
                     let sides = at!(cost, left as usize) + at!(cost, right as usize);
-                    let total = sides + rows(group) + BYTE_COST * bytes(left).min(bytes(right));
+                    let build = if bytes(left) <= bytes(right) { left } else { right };
+                    let total = sides + rows(group) * width(build) + BYTE_COST * bytes(build);
                     let [l, r] = [left, right].map(|side| *at!(joined, side as usize));
                     let joins = l & right != 0 && l & r & CONNECTED != 0;
                     let best = at_mut!(cheapest, usize::from(!joins));

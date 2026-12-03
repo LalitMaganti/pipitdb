@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Measures what a hash join's build costs per row against its probe, on this
-machine: the ratio the join planner's `BYTE_COST` is scaled from.
+"""Measures what a hash join costs per byte it builds and per byte a joined
+row copies from its build side, on this machine: the ratio the join
+planner's `BYTE_COST` is.
 
-It makes a table of 1M rows to build and one of 8M to probe, joined on a
-unique key and on a key each row shares with about 3 others, with DuckDB.
-Filters keep 10%, 40% or all of each side. Each join's time, less its two
-scans', is fitted to its rows built, probed and made.
+It makes tables of 1M rows to build, of 1 to 28 words or of 1 or 4 strings
+past their key, and one of 8M rows to probe, joined on a unique key with
+DuckDB. Filters keep 10% to 20% of the build side, past where a key filter
+helps the probe, and 70% to all of the probe side. Each join's time, less
+its two scans', is fitted to its rows built, probed and made, then each
+width's costs to its row's bytes as the planner counts them.
 
 Usage: crates/pipitdb-bench/build_cost.py [DIR]
 DIR keeps the tables between runs; a temporary one by default. Needs the
@@ -19,19 +22,35 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).parent.parent.parent
-SHARES = (10, 40, 100)
+BUILDS = (10, 15, 20)
+PROBES = (70, 85, 100)
 RUNS = 5
+# Each build table's columns past its key, and its row's bytes to the planner.
+WIDTHS = {"w1": 8, "w2": 16, "w4": 32, "w8": 64, "w16": 128, "w28": 224, "s1": 48, "s4": 168}
 
 TABLES = {
-    "build_unique": "SELECT (i * 2654435761) % 16777216 AS bk, i % 100 AS bf, i AS bv"
-    " FROM range(1048576) t(i) ORDER BY hash(i)",
-    "build_dups": "SELECT (hash(i) % 262144)::BIGINT * 64 AS bk, i % 100 AS bf, i AS bv"
-    " FROM range(1048576) t(i) ORDER BY hash(i + 1)",
-    "probe_unique": "SELECT (((hash(j) % 1048576)::BIGINT * 2654435761) % 16777216)::BIGINT"
+    "probe": "SELECT (((hash(j) % 1048576)::BIGINT * 2654435761) % 16777216)::BIGINT"
     " AS pk, (hash(j + 7) % 100)::BIGINT AS pf, j AS pv FROM range(8388608) t(j)",
-    "probe_dups": "SELECT (hash(j) % 262144)::BIGINT * 64 AS pk,"
-    " (hash(j + 7) % 100)::BIGINT AS pf, j AS pv FROM range(8388608) t(j)",
 }
+
+
+def columns(kind):
+    """How many columns a build table of `kind` has past its key."""
+    return int(kind[1:]) - (kind[0] == "w")
+
+
+for kind in WIDTHS:
+    value = "i + {}" if kind[0] == "w" else "md5((i + {})::VARCHAR)"
+    kept = "".join(f", {value.format(c)} AS c{c}" for c in range(columns(kind)))
+    TABLES[f"build_{kind}"] = (
+        f"SELECT (i * 2654435761) % 16777216 AS bk, i % 100 AS bf{kept}"
+        " FROM range(1048576) t(i) ORDER BY hash(i)"
+    )
+
+
+def reads(kind):
+    """Aggregates that read every column a build table of `kind` keeps."""
+    return "".join(f"max(c{c}), " for c in range(columns(kind))) + "count(*)"
 
 
 def duckdb(sql):
@@ -44,24 +63,21 @@ def duckdb(sql):
 
 def queries():
     """Each query's name and PipeSQL: each side's scan, and each join."""
-    for kind in ("unique", "dups"):
-        for share in SHARES:
-            for side, column in (("build", "b"), ("probe", "p")):
-                yield f"{column.upper()}{share}_{kind}", (
-                    f"FROM {side}_{kind} |> WHERE {column}f < {share}"
-                    f" |> AGGREGATE count(*), sum({column}v)"
-                )
-        for b in SHARES:
-            for p in SHARES:
+    for p in PROBES:
+        yield f"P{p}", f"FROM probe |> WHERE pf < {p} |> AGGREGATE count(*), sum(pv)"
+    for kind in WIDTHS:
+        for b in BUILDS:
+            yield f"B{b}_{kind}", f"FROM build_{kind} |> WHERE bf < {b} |> AGGREGATE {reads(kind)}"
+            for p in PROBES:
                 yield f"J{b}_{p}_{kind}", (
-                    f"FROM probe_{kind} |> WHERE pf < {p} |> JOIN build_{kind} ON pk = bk"
-                    f" |> WHERE bf < {b} |> AGGREGATE count(*), sum(bv)"
+                    f"FROM probe |> WHERE pf < {p} |> JOIN build_{kind} ON pk = bk"
+                    f" |> WHERE bf < {b} |> AGGREGATE {reads(kind)}"
                 )
 
 
 def rows(data, kind, b, p):
     """The rows a join builds, probes and makes."""
-    build, probe = data / f"build_{kind}.parquet", data / f"probe_{kind}.parquet"
+    build, probe = data / f"build_{kind}.parquet", data / "probe.parquet"
     out = duckdb(
         f"SELECT (SELECT count(*) FROM '{build}' WHERE bf < {b}),"
         f" (SELECT count(*) FROM '{probe}' WHERE pf < {p}),"
@@ -103,19 +119,25 @@ def main():
         for name, value, unit in re.findall(r"^Q(\S+): ([\d.]+)(ms|s|µs) ", run.stderr, re.M):
             ms = float(value) * {"ms": 1, "s": 1000, "µs": 0.001}[unit]
             times[name] = min(times.get(name, ms), ms)
-    for kind in ("unique", "dups"):
-        a, y = [], []
-        for b in SHARES:
-            for p in SHARES:
-                a.append(rows(data, kind, b, p))
-                beyond = times[f"J{b}_{p}_{kind}"] - times[f"B{b}_{kind}"] - times[f"P{p}_{kind}"]
+    print("width  bytes  ns a row built  probed   made")
+    a, y = [], []
+    for kind, width in WIDTHS.items():
+        fit_a, fit_y = [], []
+        for b in BUILDS:
+            for p in PROBES:
+                built, probed, made = rows(data, kind, b, p)
+                beyond = times[f"J{b}_{p}_{kind}"] - times[f"B{b}_{kind}"] - times[f"P{p}"]
+                fit_a.append([built, probed, made])
+                fit_y.append(beyond * 1e6)
+                a.append([built * width, made * width])
                 y.append(beyond * 1e6)
-        built, probed, made = solve(a, y)
-        print(
-            f"{kind:6}: {built:6.1f} ns a row built, {probed:5.1f} probed, {made:5.1f} made:"
-            f" building costs {built / probed:.1f} times probing"
-        )
-
+        built, probed, made = solve(fit_a, fit_y)
+        print(f"{kind:5} {width:6} {built:15.1f} {probed:7.1f} {made:6.1f}")
+    built, made = solve(a, y)
+    print(
+        f"{built:.2f} ns a byte built, {made:.2f} a byte a joined row copies:"
+        f" building a byte costs {built / made:.1f} times copying it"
+    )
 
 if __name__ == "__main__":
     main()
