@@ -21,8 +21,8 @@ on five principles.
    added as a filter on it, as DuckDB derives them.
 3. **One answer to "how many distinct values?"** `Estimate::distinct`
    gives a column's distinct values: all its relation's most rows if it's
-   a key, else as many as its bounds hold, else twice the log of the most
-   rows, Perfetto's guess. Filters scale rows, not values, so it is never
+   a key, else as many as its bounds hold or a source counted, whichever
+   is fewer, else twice the log of the most rows, Perfetto's guess. Filters scale rows, not values, so it is never
    more than the rows expected after them. Every estimate reads it, so
    filters and joins can't disagree:
    - `c = constant` keeps 1/distinct(c) of the rows, and `c IN` k values

@@ -557,6 +557,7 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
     fn summary(&self, column: Option<u32>) -> Option<Summary> {
         let (mut rows, mut bounds, mut bounded) = (0_i64, None::<Bounds>, true);
         let (mut groups, mut least, mut most) = (0_u64, Some(u64::MAX), Some(0_u64));
+        let mut spans = 0_u64;
         for file in self.files.iter() {
             for group in 0..file.footer.row_groups() {
                 // A damaged footer's counts can overflow: then they're unknown.
@@ -572,6 +573,7 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
                     bounded = false;
                     continue;
                 };
+                spans = spans.saturating_add(next.count());
                 bounds = Some(bounds.map_or(next, |b| Bounds {
                     min: b.min.min(next.min),
                     max: b.max.max(next.max),
@@ -579,7 +581,8 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
             }
         }
         let bounds = bounds.filter(|_| bounded);
-        let distinct = distinct(groups, least, most, bounds.is_some());
+        let sliced = bounds.is_some_and(|b| spans <= b.count());
+        let distinct = distinct(groups, least, most, sliced);
         if column.is_some() && bounds.is_none() && distinct.is_none() {
             return None;
         }
@@ -641,14 +644,14 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> ParquetTable<'a, S> {
 /// A column's distinct values, from the `least` and `most` its `groups` row
 /// groups recorded. A clustered column's groups each hold a slice of its
 /// values, so their counts are trusted only if they agree within `AGREE`,
-/// as when each holds the same few values. With several groups, an integer
-/// column's bounds count its values better.
-fn distinct(groups: u64, least: Option<u64>, most: Option<u64>, bounded: bool) -> Option<u64> {
+/// as when each holds the same few values, and their ranges aren't
+/// `sliced`, so that they overlap.
+fn distinct(groups: u64, least: Option<u64>, most: Option<u64>, sliced: bool) -> Option<u64> {
     let (least, most) = (least?, most?);
     match groups {
         0 => None,
         1 => Some(most),
-        _ if bounded || most > least.saturating_mul(AGREE) => None,
+        _ if sliced || most > least.saturating_mul(AGREE) => None,
         _ => Some(most),
     }
 }
@@ -1052,9 +1055,8 @@ mod tests {
         let env = pipit_testing::env();
         let table = ParquetTable::open(env, &Uncompressed, &[&DICT]).unwrap();
         let recorded = |column| table.summary(Some(column)).and_then(|s| s.distinct);
-        // Each row group records 10 ids, 6 quarters and 13 names, but the
-        // ids' bounds count them better.
-        assert_eq!([recorded(0), recorded(1), recorded(2)], [None, Some(6), Some(13)]);
+        // Each row group records the same 10 ids, 6 quarters and 13 names.
+        assert_eq!([recorded(0), recorded(1), recorded(2)], [Some(10), Some(6), Some(13)]);
         assert_eq!(table.distinct(2), None);
         // Arrow records no counts, but its dictionary pages hold them.
         let table = ParquetTable::open(env, &Uncompressed, &[&ARROW]).unwrap();
