@@ -874,11 +874,21 @@ impl<'c> Op<'c> for FilterOp {
     }
 }
 
+/// Applies the negation of the filter `keep` applies to its estimate: the
+/// rows it doesn't keep.
+fn keep_others(out: &mut Estimate, keep: impl FnOnce(&mut Estimate)) {
+    let mut kept = *out;
+    keep(&mut kept);
+    #[cfg(feature = "explain")]
+    out.rests_on(kept.source);
+    out.rows.estimated = out.rows.estimated.saturating_sub(kept.rows.estimated).max(1);
+}
+
 /// Applies conjunct `node` of `nodes` to `out`: for a column of known
 /// bounds compared with an integer, the share of its bounds the comparison
 /// keeps; for an equality or `IN` on a column, its values' share; for an
-/// `OR`, its branches' rows added; for an `AND`, both; for a join's bound,
-/// none; else `KEPT`.
+/// `OR`, its branches' rows added; for an `AND`, both; for a `NOT` or `<>`,
+/// the rows the other keeps; for a join's bound, none; else `KEPT`.
 pub(crate) fn keep(out: &mut Estimate, nodes: &[ExprStep], node: u32) {
     let step = *at!(nodes, node as usize);
     if step.op == ExprOp::And {
@@ -893,6 +903,9 @@ pub(crate) fn keep(out: &mut Estimate, nodes: &[ExprStep], node: u32) {
         });
         out.rows.estimated = out.rows.estimated.min(rows);
         return;
+    }
+    if step.op == ExprOp::Not {
+        return keep_others(out, |kept| keep(kept, nodes, step.a));
     }
     let node = step;
     let column = |i: u32| nodes.get(i as usize).filter(|n| n.op == ExprOp::Column);
@@ -914,18 +927,21 @@ pub(crate) fn keep(out: &mut Estimate, nodes: &[ExprStep], node: u32) {
     {
         return out.keep_within(c, min, max);
     }
-    match node.op {
-        ExprOp::Eq => match (column(node.a), column(node.b)) {
-            (Some(c), None) if constant(node.b) => out.keep_values(c.a, 1),
-            (None, Some(c)) if constant(node.a) => out.keep_values(c.a, 1),
-            _ => out.keep_some(),
-        },
-        ExprOp::In => match column(node.a) {
+    // A column compared with a constant for equality.
+    let equal = match (column(node.a), column(node.b)) {
+        (Some(c), None) if constant(node.b) => Some(c.a),
+        (None, Some(c)) if constant(node.a) => Some(c.a),
+        _ => None,
+    };
+    match (node.op, equal) {
+        (ExprOp::Eq, Some(c)) => out.keep_values(c, 1),
+        (ExprOp::Ne, Some(c)) => keep_others(out, |kept| kept.keep_values(c, 1)),
+        (ExprOp::In, _) => match column(node.a) {
             Some(c) => out.keep_values(c.a, u64::from(node.c)),
             None => out.keep_some(),
         },
         // Its join counts the rows it drops.
-        ExprOp::Bounded => {}
+        (ExprOp::Bounded, _) => {}
         _ => out.keep_some(),
     }
 }

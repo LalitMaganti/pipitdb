@@ -27,7 +27,9 @@ on five principles.
    filters and joins can't disagree:
    - `c = constant` keeps 1/distinct(c) of the rows, and `c IN` k values
      k/distinct(c); a range on a column with bounds keeps the share of
-     them it covers; any other conjunct keeps half, the conventional guess.
+     them it covers; `NOT x` and `c <> constant` keep the rows `x` and
+     `c = constant` don't, as Postgres's `neqsel` does; any other conjunct
+     keeps half, the conventional guess.
    - A join keeps 1/max(distinct(a), distinct(b)) of the product of its
      sides' rows for each equivalence set it joins on `a = b`.
    - An aggregate makes as many rows as the product of its keys' distinct
