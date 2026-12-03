@@ -89,7 +89,7 @@ pub(crate) struct RowStore {
     copies: SmallVec<ColumnView>,
     /// By column, its words from the last gather, reused once nothing else
     /// holds them, so they needn't be written again.
-    spares: Option<SmallVec<Option<Buffer>>>,
+    spares: SmallVec<Option<Buffer>>,
     /// By row of a batch gathered, its place: made zeroed on the first
     /// gather, and only read where a gather wrote it, so not zeroed again.
     found: Option<Array<u32>>,
@@ -110,7 +110,7 @@ impl RowStore {
             placeholders: SmallVec::new(env, SMALL_VEC_MAX)?,
             scattered: 0,
             copies: SmallVec::new(env, 1 << 24)?,
-            spares: None,
+            spares: SmallVec::new(env, SMALL_VEC_MAX)?,
             found: None,
         })
     }
@@ -276,9 +276,10 @@ impl RowStore {
         out.reset(count);
         let Some(&first) = rows.first() else { return Ok(0) };
         self.flush(context)?;
-        // Taken while gathering, as `held` borrows the store.
         let width = self.width as usize;
-        let mut spares = self.spares.take().filter(|spares| spares.len() == width);
+        while self.spares.len() < width {
+            self.spares.push(None)?;
+        }
         // The rows kept, by their place in `rows`, each below `count`.
         let mut every = RowIndices::new(count);
         let kept = selection.kept_rows(&mut every);
@@ -294,42 +295,29 @@ impl RowStore {
         // A run's first, or any held, as rows not kept may be of none.
         let first_place = kept.cells(places).next().map_or(0, |(_, place)| place);
         let (batch, start) = (first_place >> ROW_BITS, first_place & ROW_MASK);
-        let scattered = |c: usize| self.copied(c, at, count);
         // Every row, from `start` on in one batch, not running past its last.
         let run = kept.as_slice().len() == count as usize
             && start + count <= 1 << ROW_BITS
             && (0..count)
                 .zip(rows.iter().zip(places))
                 .all(|(r, (&row, &place))| row == first + r && place == first_place + r);
-        if run {
-            for c in 0..self.width {
-                let column = match scattered(c as usize) {
-                    Some(column) => column,
-                    None if self.dropped(c as usize).is_some() => given(context, c)?,
-                    None => self.held.source(batch as usize, c as usize).view().slice(start, count),
-                };
-                out.push_column(context.env(), column)?;
-            }
-            self.spares = spares;
-            return Ok(count);
-        }
         for c in 0..width {
-            let column = match scattered(c) {
+            let column = match self.copied(c, at, count) {
                 Some(column) => column,
                 #[expect(clippy::cast_possible_truncation, reason = "a column")]
                 None if self.dropped(c).is_some() => given(context, c as u32)?,
+                None if run => self.held.source(batch as usize, c).view().slice(start, count),
                 None => {
                     let nullable = self.nullable >> c.min(63) & 1 != 0;
                     let data_type = self.held.source(0, c).view().data_type();
                     let source = (&self.held, c);
                     let one = self.batches == 1;
-                    let spare = at_mut!(made(&mut spares, context.env(), width)?, c);
+                    let spare = at_mut!(self.spares, c);
                     gather(context, data_type, source, (places, kept), (nullable, one), spare)?
                 }
             };
             out.push_column(context.env(), column)?;
         }
-        self.spares = spares;
         Ok(count)
     }
 
@@ -470,18 +458,6 @@ impl RowStore {
     }
 }
 
-/// The spares in `spares`, `width` of them, made the first time.
-fn made<'s>(
-    spares: &'s mut Option<SmallVec<Option<Buffer>>>,
-    env: &Env,
-    width: usize,
-) -> Result<&'s mut SmallVec<Option<Buffer>>, AllocError> {
-    Ok(match spares {
-        Some(spares) => spares,
-        None => spares.insert(SmallVec::fixed_from(env, (0..width).map(|_| None))?),
-    })
-}
-
 /// The sources of the batches held, by column: a column's in batch order,
 /// then copies of its first up to a power of two, so a batch's is found by
 /// masking its number, which can't fall outside them.
@@ -519,11 +495,10 @@ impl Held {
     fn grow(&mut self, width: usize) -> Result<(), Error> {
         let stride = self.stride * 2;
         let mut sources = SmallVec::fixed(self.sources.env(), width * stride)?;
-        for column in self.sources.chunks(self.stride) {
-            let first = at!(column, 0).view();
-            for at in 0..stride {
-                let view = column.get(at).map_or(first, GatherSource::view);
-                sources.push(GatherSource::of(view))?;
+        for column in 0..width {
+            for batch in 0..stride {
+                let batch = if batch < self.batches { batch } else { 0 };
+                sources.push(GatherSource::of(self.source(batch, column).view()))?;
             }
         }
         (self.sources, self.stride) = (sources, stride);
@@ -825,16 +800,10 @@ fn gather_words<W: Iterator<Item = i64>>(
     let reused = spare
         .take()
         .filter(|spare| spare.is_unique() && spare.size_bytes() == rows * size_of::<i64>());
-    let dense = kept.as_slice().len() == rows;
     let mut values = if let Some(values) = reused {
         values
     } else {
         let mut values = context.values::<i64>(rows)?;
-        if dense {
-            // The kept rows increase, below `rows`, so they're every row.
-            values.extend(words());
-            return Ok(values.finish());
-        }
         values.fill_zeroed();
         values.finish()
     };

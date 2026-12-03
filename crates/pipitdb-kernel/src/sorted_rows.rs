@@ -64,6 +64,7 @@ pub struct SortedRows {
 }
 
 impl SortedRows {
+    #[inline(never)]
     pub(crate) fn new(env: &Env) -> Result<SortedRows, AllocError> {
         Ok(SortedRows {
             layout: None,

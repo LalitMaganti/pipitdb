@@ -986,18 +986,11 @@ pub(crate) fn shared_strings<I: Iterator<Item = u32>>(
 ) -> Result<ColumnView, AllocError> {
     let Some(bytes) = source.bytes() else { failed!() };
     let word = |row| source.word(row);
+    let Some(first) = rows_in().next() else { failed!() };
     let mut words = context.values::<i64>(rows)?;
-    let dense = kept.as_slice().len() == rows;
-    if dense {
-        words.extend(rows_in().map(word));
-    } else {
-        let Some(first) = rows_in().next() else { failed!() };
-        words.fill(word(first));
-    }
+    words.fill(word(first));
     let mut words = words.finish();
-    if !dense {
-        kept.scatter(at_mut!(words.as_mut_slice::<i64>(), ..rows), rows_in().map(word));
-    }
+    kept.scatter(at_mut!(words.as_mut_slice::<i64>(), ..rows), rows_in().map(word));
     // SAFETY: every word is one of `source`'s, valid when its column was
     // made.
     unsafe { ColumnView::strings_unchecked(context, words, bytes.clone(), validity) }
