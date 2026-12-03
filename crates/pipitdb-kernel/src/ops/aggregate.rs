@@ -27,8 +27,9 @@ pub trait Aggregate {
     /// made for.
     fn group_by(&mut self, grouping: &mut Grouping, column: Column) -> Result<(), Error>;
 
-    /// A grouping by up to `keys` keys, which [`Aggregate::group_by`] adds, into up
-    /// to `aggregates` aggregates, which [`Aggregate::aggregate`] adds.
+    /// A grouping by up to `keys` keys, which [`Aggregate::group_by`] adds,
+    /// into up to `aggregates` aggregates, which [`Aggregate::aggregate`]
+    /// adds.
     ///
     /// # Errors
     ///

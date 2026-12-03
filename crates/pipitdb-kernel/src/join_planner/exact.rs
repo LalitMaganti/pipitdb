@@ -33,16 +33,13 @@ pub(super) struct Link {
     pub(super) edge: u32,
 }
 
-/// The cheapest tree found for a set of units, in a hash table.
+/// The cheapest tree found for the units `set`, 0 for an empty slot, in a
+/// hash table, with `split` the units on its left side.
 #[derive(Clone, Copy)]
 struct Plan {
-    /// The units, or 0 for an empty slot.
     set: u64,
-    /// Its cost.
     cost: f64,
-    /// Its rows.
     rows: f64,
-    /// The units on its left side.
     split: u64,
 }
 
@@ -123,10 +120,10 @@ pub(super) fn plan<'g>(
 
 /// The cheapest valid tree of a few units, of `rows` rows, joined by
 /// `links`, whose leaves are the units by index. It tries every split of
-/// every set: for a few units that's as cheap as `DPhyp`, and it chooses
-/// between trees of the same estimated cost the way that measured best.
-/// The units in `single` are one relation of at most one row. `can_run` says
-/// which joins of units can run.
+/// every set: for a few units that's as cheap as `DPhyp`. Of trees of the
+/// same estimated cost, it keeps the split it tries first, whose left side
+/// is greatest as bits. The units in `single` are one relation of at most
+/// one row. `can_run` says which joins of units can run.
 pub(super) fn solve<'g>(
     env: &Env,
     graph: &'g QueryGraph,

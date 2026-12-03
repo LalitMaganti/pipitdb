@@ -643,8 +643,9 @@ impl<'c> Op<'c> for ScanOp<'c> {
 
     /// The table's row count, which of the columns read are keys, and the
     /// bounds of those it knows the bounds of. If the scan took pushed-down
-    /// conditions, it may skip rows, so no key is known to be a sequence. It doesn't reduce its row count for those
-    /// conditions: the filters they were copied from already do.
+    /// conditions, it may skip rows, so no key is known to be a sequence. It
+    /// doesn't reduce its row count for those conditions: the filters they
+    /// were copied from already do.
     fn estimate(&self, _: &Exprs, _: &[Estimate]) -> Option<Estimate> {
         let summary = self.scannable.summary(None);
         let rows = summary.and_then(|summary| u64::try_from(summary.rows).ok());

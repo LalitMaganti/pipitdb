@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(limited(3, 1), ([1, 2, 3].to_vec(), 2));
         assert_eq!(limited(100, 8), ([8, 9].to_vec(), 5));
         assert_eq!(limited(0, 0), (Vec::new(), 1));
-        // Kept rows are a prefix of the batch, or a range of it after an offset.
+        // Kept rows are a prefix of the batch, or a range after an offset.
         assert_eq!(limited(1, 0), ([0].to_vec(), 1));
         assert_eq!(limited(3, 3), ([3, 4, 5].to_vec(), 3));
     }

@@ -1046,8 +1046,7 @@ impl Sink for HashBuild {
         built.rows.append(context, &columns)
     }
 
-    /// Takes what the one run built: merging runs' comes with the executor
-    /// that runs more than one.
+    /// Takes what the one run built.
     fn combine(
         &self,
         _: &mut Context,
@@ -1567,10 +1566,10 @@ mod tests {
         assert!(reads.is_needed(99) && !reads.is_needed(0) && !reads.is_needed(100));
     }
 
-    /// Found by fuzzing: a column of neither side, which a side's maker
-    /// made but nothing kept, isn't passed through, or a load of it goes
-    /// above the join, which doesn't output it. A probe column pruned is,
-    /// as its batches still hold it, so what holds them all must load it.
+    /// A column of neither side, which a side's maker made but nothing kept,
+    /// isn't passed through, or a load of it goes above the join, which
+    /// doesn't output it. A probe column pruned is, as its batches still hold
+    /// it, so what holds them all must load it.
     #[test]
     fn passes_through_its_probe_columns_only() {
         let env = Env::current();

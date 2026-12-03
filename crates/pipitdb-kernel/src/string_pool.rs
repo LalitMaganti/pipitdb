@@ -183,9 +183,10 @@ impl StringPool {
     }
 
     /// Interns `count` strings, `string(i)` for each, giving each one's id
-    /// and number to `out(i, id, number)`, the number `NO_NUMBER` for null: as `intern_string` for each, but a batch at a time, so
-    /// the memory each needs is loaded for all of them at once rather than
-    /// waited for one by one.
+    /// and number to `out(i, id, number)`, the number `NO_NUMBER` for null:
+    /// as `intern_string` for each, but a batch at a time, so the memory each
+    /// needs is loaded for all of them at once rather than waited for one by
+    /// one.
     pub fn intern_strings<'s>(
         &mut self,
         env: &Env,

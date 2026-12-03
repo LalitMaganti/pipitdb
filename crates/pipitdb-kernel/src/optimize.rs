@@ -461,17 +461,10 @@ const OUTPUT_FORMS: Forms = Forms::FLAT.union(Forms::CONSTANT).union(Forms::DICT
 /// Every form, which what reads a column narrows.
 const ANY_FORM: Forms = OUTPUT_FORMS.union(Forms::LAZY).union(Forms::SEQUENCE);
 
-/// Chooses the forms each column is made in. A column may be made in any
-/// form every op that reads it accepts, as each passes it on as it is; its
-/// maker is told which, and says which it
-/// will make. Lazy is allowed too where a column is read later than it's
-/// made, so its values are read only for the rows left then, or never read:
-/// a lazy column is loaded just below the op that first reads it, unless
-/// that op accepts it lazy, or above the root for the plan's output. A
-/// column read by the op just above its maker isn't made lazy, as nothing
-/// between could drop rows, and one nothing reads is never loaded. Each op
-/// takes part through `Op`: what it reads and accepts, what it will make,
-/// and what loads it.
+/// Chooses the forms each column is made in: any form every op that reads it
+/// accepts. A column read later than it's made may be lazy, loaded just below
+/// the first op that reads it unless that op accepts it lazy, so its values
+/// are read only for the rows left then. Each op takes part through `Op`.
 pub fn choose_forms(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
     let (nodes, columns) = (plan.nodes.len(), plan.columns.len());
     let parents = parents(env, plan)?;

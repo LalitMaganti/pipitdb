@@ -20,11 +20,9 @@ use core::ptr::NonNull;
 use crate::allocator::{AllocError, Allocator, layout};
 use crate::buffer::{BUFFER_ALIGNMENT_BYTES, Primitive};
 use crate::env::Env;
-// `Array`: a fixed number of values in one allocation of exactly their
-// size, for data that must be contiguous, such as what a sort splits into
-// slices. It never grows: data that grows goes in blocks that never move.
-
-/// `len` values, zeroed when made.
+/// `len` values, zeroed when made, in one allocation of exactly their size,
+/// for data that must be contiguous, such as what a sort splits into slices.
+/// It never grows: data that grows goes in `Blocks`.
 pub struct Array<T: Primitive> {
     /// Where the values start.
     values: NonNull<T>,
@@ -162,9 +160,6 @@ pub(crate) unsafe fn free_bytes(env: &Env, values: NonNull<u8>, bytes: usize) {
     unsafe { env.deallocate(values, layout) };
 }
 
-// `Box`: one value, in memory from the `Env` it was made with.
-// `ErasedBox`: a `Box` whose type has been forgotten.
-
 /// The value lives in memory taken as an `Array`'s is, and remembers its
 /// `Env`, so a `Box` isn't generic over it. It holds no length, as an
 /// `Array` would: a `Box<T>`'s is a `T`'s.
@@ -260,9 +255,6 @@ impl Drop for ErasedBox {
 /// The most values a `SmallVec` can hold: for lists only the budget bounds.
 pub const SMALL_VEC_MAX: usize = 1 << 31;
 
-// `SmallVec`: a growable list of values whose count is bounded by the
-// query, not by its data, in memory from the `Env` it was made with.
-
 /// A list of things a query has as many of as its text or its constants
 /// say, such as plan nodes, a footer's columns or a pipeline's steps: never
 /// as many as its rows. Data that grows with the rows goes in an `Array`,
@@ -270,9 +262,9 @@ pub const SMALL_VEC_MAX: usize = 1 << 31;
 /// what doesn't depend on its values' type is shared by every `SmallVec`,
 /// not copied for each type.
 ///
-/// Every `SmallVec` has a most values it can hold, `max`, a power of two. One made
-/// by `new` grows towards it as needed, doubling; one made by `fixed` has room
-/// for `max` from the start, and never grows.
+/// Every `SmallVec` has a most values it can hold, `max`, a power of two. One
+/// made by `new` grows towards it as needed, doubling; one made by `fixed`
+/// has room for `max` from the start, and never grows.
 pub struct SmallVec<T> {
     raw: RawVec,
     values: PhantomData<T>,
@@ -445,7 +437,6 @@ impl<T> SmallVec<T> {
         self.raw.set_len(len);
     }
 
-    /// Removes the last value, if any.
     pub fn pop(&mut self) -> Option<T> {
         self.raw.len = self.raw.len.checked_sub(1)?;
         // SAFETY: the value at the old last place was written, and is no
@@ -635,8 +626,6 @@ impl<T> Drop for SmallVec<T> {
     }
 }
 
-// `BlockList`: values added one at a time, in blocks of `N` that never move.
-
 /// A list that only grows, a value at a time, such as a tree's nodes, in
 /// blocks of `N` values, a power of two, that never move: adding a value is
 /// a write, and nothing is copied as it grows. A block is added only once
@@ -689,7 +678,6 @@ impl<T: Copy, const N: usize> BlockList<T, N> {
         self.len == 0
     }
 
-    /// How many blocks it has.
     pub fn blocks(&self) -> usize {
         1 + self.rest.len()
     }
@@ -743,8 +731,6 @@ impl<T: Copy, const N: usize> BlockList<T, N> {
     }
 }
 
-// `InlineVec`: up to `N` values, held in place rather than allocated.
-
 /// A short list with a known most, such as a node's children or a sort's
 /// keys: held in place, so there's no memory to allocate or free.
 #[derive(Clone, Copy)]
@@ -791,14 +777,8 @@ impl<T: Copy + Default, const N: usize> DerefMut for InlineVec<T, N> {
     }
 }
 
-// `SpillVec`: up to `N` values in place, then all of them in memory from an
-// `Env`.
-
-/// A list most queries keep short but none bound, such as a list's items or
-/// a parser's frames. Its first `N` values are held in place, so a short one
-/// allocates nothing; once it has more, they all move to memory from its
-/// `Env`, so it's still one slice. Places not yet written are left so, so
-/// making one costs nothing.
+/// A list most queries keep short but none bound: its first `N` values are
+/// held in place, then all of them move to memory from its `Env`.
 pub struct SpillVec<'e, T: Copy, const N: usize> {
     /// The values, until it has more than `N`: the first `len` are written.
     inline: [MaybeUninit<T>; N],
@@ -980,10 +960,6 @@ impl<T: Copy, const N: usize> DerefMut for SpillVec<'_, T, N> {
     }
 }
 
-// `Blocks`: data that grows, as records of `width` values each, in blocks
-// that never move. Growing adds a block rather than copying everything
-// into one twice the size, so it never holds the old and the new at once.
-
 /// How many records a block holds, as a power of two, so a record's block
 /// is its number shifted. A block of 8-byte values is `width` times 2 MB, so
 /// huge pages back it whole.
@@ -1011,6 +987,8 @@ unsafe fn address<T>(starts: &[*mut T], width: usize, i: usize) -> *mut T {
     unsafe { starts.get_unchecked(i >> BLOCK_SHIFT).add((i & (BLOCK_RECORDS - 1)) * width) }
 }
 
+/// Data that grows, as records of `width` values each, in blocks that never
+/// move, so growing never holds the old and the new at once.
 pub(crate) struct Blocks<T: Primitive> {
     /// The blocks, as bytes.
     raw: RawBlocks,
@@ -1136,7 +1114,6 @@ impl<T: Primitive> Blocks<T> {
         unsafe { address(self.starts(), self.width, i) }
     }
 
-    /// Record `i`.
     pub(crate) fn record(&self, i: usize) -> &[T] {
         check!(i < self.raw.len);
         // SAFETY: the record exists, checked above.
@@ -1306,7 +1283,6 @@ pub trait Word: Copy {
     /// With bit `bit` cleared.
     fn without(self, bit: usize) -> Self;
 
-    /// How many bits are set.
     fn count_ones(self) -> u32;
 }
 
@@ -1390,17 +1366,14 @@ impl HashedRecords {
         Ok(HashedRecords { slots: Array::zeroed(env, 0)?, records: Blocks::new(env, width)? })
     }
 
-    /// How many records there are.
     pub(crate) fn len(&self) -> usize {
         self.records.len()
     }
 
-    /// How many slots there are.
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.len()
     }
 
-    /// Record `i`.
     pub(crate) fn record(&self, i: usize) -> &[i64] {
         self.records.record(i)
     }
@@ -1623,7 +1596,6 @@ impl<W: Word> BitSlice<W> {
         unsafe { self.0.get_unchecked(at / W::BITS) }.bit(at % W::BITS)
     }
 
-    /// Sets bit `at`.
     #[inline]
     pub fn set(&mut self, at: usize) {
         self.set_if(at, true);
@@ -1636,20 +1608,17 @@ impl<W: Word> BitSlice<W> {
         *word = word.or(at % W::BITS, value);
     }
 
-    /// Clears bit `at`.
     #[inline]
     pub fn clear(&mut self, at: usize) {
         let word = at_mut!(self.0, at / W::BITS);
         *word = word.without(at % W::BITS);
     }
 
-    /// The words the bits are in.
     #[inline]
     pub fn words(&self) -> &[W] {
         &self.0
     }
 
-    /// How many bits are set.
     pub fn count_ones(&self) -> u32 {
         self.0.iter().map(|&word| word.count_ones()).sum()
     }

@@ -432,7 +432,8 @@ fn join_cost(rows: [f64; 2], joined: f64) -> f64 {
 /// The cost of `tree` for `graph`, and whether it's valid. A valid tree has
 /// every relation once, applies every edge where its relations meet, has no
 /// cross product unless the graph isn't connected or a side is one relation
-/// of at most one row, and has only joins the operator can run. A tree whose shape isn't valid has no cost.
+/// of at most one row, and has only joins the operator can run. A tree whose
+/// shape isn't valid has no cost.
 pub fn cost(graph: &QueryGraph, tree: &JoinTree) -> Result<Costed, String> {
     let invalid = |why| Ok(Costed { cost: ROWS_MAX, valid: Err(why) });
     let Some(order) = post_order(tree) else { return invalid(Invalid::Shape) };

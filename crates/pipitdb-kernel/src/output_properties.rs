@@ -302,8 +302,8 @@ impl InputNeeds<'_> {
 pub enum InputStep {
     /// Sorts the rows by `keys`. Only the first `keep` rows in order are
     /// read, if given; if then `publish`, a `Bound` on the first key is
-    /// published in that slot, for a filter below. `unsorted` and `scan` are what was known
-    /// of the rows before it, to undo it.
+    /// published in that slot, for a filter below. `unsorted` and `scan` are
+    /// what was known of the rows before it, to undo it.
     Sort {
         keys: SmallVec<SortKey>,
         keep: Option<u32>,
@@ -432,7 +432,7 @@ impl InputPlanner<'_> {
         {
             return Ok(());
         }
-        // Grouping isn't ported: no op needs its input grouped yet.
+        // No op needs its input grouped.
         check!(keys.is_empty());
         self.sort(sorted_by, publish)
     }

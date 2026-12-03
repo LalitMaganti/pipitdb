@@ -346,17 +346,11 @@ impl RowStore {
         Some(at!(self.copies, batch).slice(0, count))
     }
 
-    /// Copies each column it can, of words with no nulls, into the order the
-    /// rows will be gathered in, letting go of each held batch's values once
-    /// they're copied. `words` are the rows in that order, each word's row
-    /// `row_of` it, in bits below `POSITION_SHIFT`; it uses the bits above.
-    /// Rows are appended to the region of output rows they go to, a held
-    /// batch at a time, which reads and writes in order rather than at
-    /// random; then each region, which fits in cache, is put in order.
-    /// It only pays for many rows and a few columns. If `decode` is given,
-    /// dropped columns are copied too, column `c`'s value of a row
-    /// `decode(c, word)` of its word, before the words' bits are used; if
-    /// any has nulls, nothing is copied.
+    /// Copies each column of words with no nulls into the order of `words`,
+    /// letting go of the held values. Each word's row is `row_of` it, in bits
+    /// below `POSITION_SHIFT`; it uses the bits above. If `decode` is given,
+    /// dropped columns are copied too, as `decode(c, word)`, and if any has
+    /// nulls nothing is copied.
     pub(crate) fn scatter(
         &mut self,
         context: &mut Context,
@@ -1036,8 +1030,8 @@ mod tests {
         assert_eq!([row(1), row(3)], [int(8), int(4)]);
     }
 
-    /// Found by fuzzing: columns dropped out of their order keep their
-    /// types when scattered, as a sort's keys can be.
+    /// Columns dropped out of their order keep their types when scattered, as
+    /// a sort's keys can be.
     #[test]
     fn scatters_dropped_columns_of_their_types() {
         let env = Env::current();

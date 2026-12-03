@@ -962,8 +962,8 @@ const EXPR_NODES_INLINE: usize = 1 << 5;
 /// a `ColumnId` rather than a batch position, and only a `Constant`'s
 /// `data_type` means anything, and an `Argument`'s or a `Call`'s, which are
 /// the types its function was bound with: the rest are typed when the plan
-/// is lowered. A
-/// string `Constant`'s `a` is its id in the statement's literals.
+/// is lowered. A string `Constant`'s `a` is its id in the statement's
+/// literals.
 ///
 /// Only expressions whose meaning is the same as SQLite's are accepted.
 /// Arithmetic on strings is an error, and an integer overflow fails the query
@@ -1012,7 +1012,6 @@ impl ExprBuilder {
         Ok(self.last())
     }
 
-    /// Where the last node added is.
     pub fn last(&self) -> u32 {
         #[expect(clippy::cast_possible_truncation, reason = "at most `EXPR_NODES_MAX`")]
         let last = (self.nodes.len() - self.start) as u32 - 1;

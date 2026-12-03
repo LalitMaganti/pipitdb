@@ -29,14 +29,12 @@ const TREE_MAX: usize = 2 * RELATIONS_MAX;
 const NODES_INLINE: usize = 64;
 
 /// An equality between two columns, of different relations, that a join in
-/// a region requires.
+/// a region requires: the `conjunct` that requires it, and the relation each
+/// of `columns` is of.
 #[derive(Clone, Copy)]
 struct Equality {
-    /// The conjunct that requires it.
     conjunct: Expr,
-    /// Its columns.
     columns: [ColumnId; 2],
-    /// The relation each of `columns` is of.
     relations: [u32; 2],
 }
 

@@ -30,21 +30,8 @@
 //! }
 //! ```
 //!
-//! # Memory
-//!
 //! Everything a session, its queries and their runs allocate comes from
-//! the [`Env`] they're made with, and counts against its limit. They borrow
-//! it, so it outlives them all.
-//!
-//! # One run at a time
-//!
-//! A session prepares any number of queries, but runs one at a time: a run
-//! borrows the session mutably until its [`Rows`] are dropped.
-//!
-//! # Sessions
-//!
-//! A prepared query runs only in the session that prepared it. Running it
-//! in another fails with [`Error::WrongSession`].
+//! the [`Env`] they're made with, and counts against its limit.
 
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -87,8 +74,7 @@ impl<'e> Session<'e> {
     ///
     /// [`Error::WrongType`] or [`Error::TooDeep`] if the query can't be
     /// computed as built, and [`Error::OutOfMemory`] if preparing it takes
-    /// more memory than the session's `Env` has left. Its builder checked
-    /// each operation reads only columns it has.
+    /// more memory than the session's `Env` has left.
     pub fn prepare(&self, mut query: Query<'e>) -> Result<Prepared<'e>, Error> {
         let plan = PhysicalPlan::from_logical(self.env, &mut query.plan)?;
         Ok(Prepared { plan, session: self.id })
@@ -127,7 +113,6 @@ impl Prepared<'_> {
         self.plan.columns()
     }
 
-    /// The name of `column`.
     pub fn name(&self, column: OutputColumn) -> &str {
         self.plan.name(column)
     }

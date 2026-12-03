@@ -324,7 +324,7 @@ mod tests {
             ("_______________________________________________________googlx__", "%googl_%", true),
             ("_______________________________________________________xoogle__", "%_oogle%", true),
             ("________________________________________________________________", "%_x%", false),
-            // Found by fuzzing: `_` is one character, of however many bytes.
+            // `_` is one character, of however many bytes.
             ("é", "_", true),
             ("é", "__", false),
             ("日本", "__", true),
@@ -419,7 +419,8 @@ mod tests {
 
     #[test]
     fn matches_as_naive_does() {
-        // Bytes that are common, `%`, `_`, `\`, and UTF-8's lead and continuation bytes.
+        // Bytes that are common, `%`, `_`, `\`, and UTF-8's lead and
+        // continuation bytes.
         const BYTES: &[u8] = b"ggoole._%\\\x00\x80\xc3\xa9\xff";
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = |n: usize| {

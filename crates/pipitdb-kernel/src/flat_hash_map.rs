@@ -351,7 +351,6 @@ impl<K: Key, V: Copy> FlatHashMap<K, V> {
         FlatHashMap::new(env, (len * 100 / LOAD_LIMIT_PERCENT + 1).next_power_of_two())
     }
 
-    /// How many keys it has.
     pub fn len(&self) -> usize {
         self.base.len
     }

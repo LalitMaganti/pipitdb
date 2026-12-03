@@ -213,9 +213,8 @@ mod tests {
         }
     }
 
-    /// Found by fuzzing: doubles sort as filters compare them, every NaN
-    /// above every number, its sign aside, and -0 tied with 0, but stay as
-    /// they are.
+    /// Doubles sort as filters compare them, every NaN above every number, its
+    /// sign aside, and -0 tied with 0, but stay as they are.
     #[test]
     fn sorts_doubles_as_filters_compare_them() {
         let env = Env::current();

@@ -29,8 +29,8 @@ const WORK_MAX: usize = 1 << 27;
 /// What a join's hash table costs for each row of its smaller side, where
 /// each row the join makes costs 1. Building a row costs 8 to 15 times what
 /// probing one does on x86-64 and Apple CPUs alike, as
-/// `crates/pipitdb-bench/build_cost.py` measures; plans of TPC-H and TPC-DS are the
-/// same for any value from 1 to 64.
+/// `crates/pipitdb-bench/build_cost.py` measures; plans of TPC-H and TPC-DS
+/// are the same for any value from 1 to 64.
 pub const BUILD_COST: f64 = 10.0;
 
 /// Plans the joins of `graph`: exactly if exact search can afford it, or

@@ -147,19 +147,15 @@ struct Header {
 /// as Perfetto's `GatherSource`: row `row` is the word at `row` and the bit
 /// at `row`.
 ///
+/// Each word is an integer, a float's bits, or a string's word into `bytes`.
 /// It keeps the view, so the buffers its pointers are into stay alive, and
 /// they aren't written once shared. Their bytes don't move with it. Each
 /// is a cache line, so finding one is a shift and reading one a line.
 #[repr(align(64))]
 pub(crate) struct GatherSource {
-    /// The view.
     view: ColumnView,
-    /// Its values, a word each: an integer, a float's bits, or a string's
-    /// word.
     words: NonNull<[i64; BATCH_ROWS_MAX as usize]>,
-    /// Which values aren't null, if any are.
     validity: Option<NonNull<[u8; BATCH_ROWS_MAX as usize / 8]>>,
-    /// What a string column's words are into, or none.
     bytes: NonNull<[u8]>,
 }
 
