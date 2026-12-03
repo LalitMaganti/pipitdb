@@ -29,7 +29,7 @@ pub struct OpTable<'c, V> {
     pub take_condition: TakeCondition<V>,
     pub materialize: Materialize<'c, V>,
     pub summary: for<'v> fn(ValueRef<'v, V>, Option<ColumnId>) -> Option<Summary>,
-    pub answer: for<'v> fn(ValueMut<'v, V>, &Env, &DynOp<'c>) -> Result<bool, AllocError>,
+    pub use_summary: for<'v> fn(ValueMut<'v, V>, &Env, &DynOp<'c>) -> Result<bool, AllocError>,
     pub moves_condition: for<'v> fn(ValueRef<'v, V>, ColumnId) -> Option<u32>,
     pub split_below: SplitBelow<'c, V>,
     pub estimate: for<'v> fn(ValueRef<'v, V>, &Exprs, &[Estimate]) -> Option<Estimate>,
@@ -150,8 +150,8 @@ impl<'c> Erased<'c, OpTable<'c, Opaque>> {
     }
 
     #[inline]
-    pub(crate) fn answer(&mut self, env: &Env, child: &DynOp<'c>) -> Result<bool, AllocError> {
-        (self.table.answer)(self.value_mut(), env, child)
+    pub(crate) fn use_summary(&mut self, env: &Env, child: &DynOp<'c>) -> Result<bool, AllocError> {
+        (self.table.use_summary)(self.value_mut(), env, child)
     }
 
     #[inline]

@@ -596,7 +596,7 @@ mod tests {
         if let Some(groups) = groups {
             let binding = plan.add_column("n", DataType::Int64, true).unwrap();
             let function = crate::aggregate_function::count(None).unwrap();
-            let aggregate = crate::aggregate::Aggregate {
+            let aggregate = crate::aggregate::AggregateCall {
                 function,
                 input: None,
                 distinct: false,
@@ -606,7 +606,7 @@ mod tests {
                 keys: SmallVec::fixed_from(env, groups.iter().map(|&g| bindings[g].column.0))
                     .unwrap(),
                 aggregates: SmallVec::fixed_from(env, [aggregate].into_iter()).unwrap(),
-                answer: None,
+                from_summary: None,
             };
             let aggregate = DynOp::new(env, aggregate).unwrap();
             let children = [input];
@@ -1368,7 +1368,7 @@ mod tests {
     /// `COUNT(*)`, `MIN(a)` and `MAX(a)` of `Summarized`, optimized: the
     /// pipeline's steps and its one row, or none.
     fn summarized(knows: bool) -> (alloc::string::String, StdVec<i64>) {
-        use crate::aggregate::{Aggregate, AggregateOp};
+        use crate::aggregate::{AggregateCall, AggregateOp};
         use crate::aggregate_function::{count, max, min};
         let env = Env::current();
         let table = DynScannable::new(env, Summarized { knows }).unwrap();
@@ -1385,7 +1385,7 @@ mod tests {
         {
             let function = bind(input.and(int)).unwrap();
             let binding = plan.add_column("x", DataType::Int64, true).unwrap();
-            aggregates.push(Aggregate {
+            aggregates.push(AggregateCall {
                 function,
                 input,
                 distinct: false,
@@ -1396,7 +1396,7 @@ mod tests {
         let aggregate = AggregateOp {
             keys: SmallVec::fixed(env, 0).unwrap(),
             aggregates: SmallVec::fixed_from(env, aggregates.into_iter()).unwrap(),
-            answer: None,
+            from_summary: None,
         };
         let aggregate = DynOp::new(env, aggregate).unwrap();
         plan.add_node(aggregate, &[scan]).unwrap();

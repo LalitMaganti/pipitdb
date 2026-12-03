@@ -760,6 +760,40 @@ impl ColumnView {
         self.values().validity()
     }
 
+    /// Which of the first `rows` rows `select` keeps, all if it's empty,
+    /// hold a value, bit `i` for row `i`, of any form: `None` if every row
+    /// does.
+    pub(crate) fn valid_rows(
+        &self,
+        context: &mut Context,
+        select: &[u16],
+        rows: usize,
+    ) -> Result<Option<Buffer>, AllocError> {
+        if self.values().validity().is_none() {
+            return Ok(None);
+        }
+        let mut words = context.small::<u64>(BitSlice::<u64>::words_for(rows))?;
+        words.fill(0);
+        let out = BitSlice::of_mut(words.written_mut());
+        let row_of = |i: usize| if select.is_empty() { i } else { usize::from(*at!(select, i)) };
+        match self.form() {
+            // A flat column's bits are read as they are, as most are.
+            Form::Flat => {
+                let Some(validity) = self.validity() else { failed!() };
+                for i in 0..rows {
+                    out.set_if(i, validity.is_valid(row_of(i)));
+                }
+            }
+            _ => {
+                for i in 0..rows {
+                    #[expect(clippy::cast_possible_truncation, reason = "a batch's row")]
+                    out.set_if(i, !self.is_null(row_of(i) as u32));
+                }
+            }
+        }
+        Ok(Some(words.finish()))
+    }
+
     pub fn is_null(&self, row: u32) -> bool {
         check!(row < self.row_count);
         let value = match self.form() {
@@ -1043,6 +1077,22 @@ pub(crate) fn copied_strings<'s, I: Iterator<Item = &'s [u8]>>(
     unsafe { ColumnView::strings_unchecked(context, words, bytes.finish(), validity) }
 }
 
+/// The words of `column` at the rows `select` keeps: all of them if it's
+/// empty, or else a copy, in `copy`.
+pub(crate) fn gathered<'a>(
+    context: &mut Context,
+    select: &[u16],
+    column: &'a [i64],
+    copy: &'a mut Option<Buffer>,
+) -> Result<&'a [i64], AllocError> {
+    if select.is_empty() {
+        return Ok(column);
+    }
+    let mut words = context.values::<i64>(select.len())?;
+    words.extend(select.iter().map(|&row| *at!(column, usize::from(row))));
+    Ok(copy.insert(words.finish()).as_slice())
+}
+
 /// `len` words, zeroed.
 #[inline(never)]
 pub(crate) fn zeroed(context: &mut Context, len: usize) -> Result<Buffer, AllocError> {
@@ -1244,10 +1294,13 @@ impl<'a> Validity<'a> {
 
     /// Whether row `row` isn't null.
     #[inline]
-    pub fn is_valid(self, row: u32) -> bool {
-        check!(row < self.row_count);
+    pub fn is_valid(self, row: usize) -> bool {
+        check!(row < self.row_count as usize);
+        #[expect(clippy::cast_possible_truncation, reason = "checked just above")]
         // SAFETY: checked just above.
-        unsafe { self.is_valid_unchecked(row) }
+        unsafe {
+            self.is_valid_unchecked(row as u32)
+        }
     }
 
     /// The bitmap from the byte holding the first row's bit, and which bit
@@ -1276,6 +1329,25 @@ mod tests {
 
     use crate::context::Context;
     use crate::env::Env;
+
+    /// A dictionary with a null entry, as Parquet's are, has its rows'
+    /// validity.
+    #[test]
+    fn finds_the_valid_rows_of_a_dictionary_with_nulls() {
+        let env = Env::current();
+        let mut context = Context::new(env, None);
+        let mut entries = Buffer::allocate(env, 16).unwrap();
+        entries.as_mut_slice::<i64>().copy_from_slice(&[7, 8]);
+        let mut validity = Buffer::allocate(env, 1).unwrap();
+        validity.as_mut_slice::<u8>()[0] = 0b01;
+        let entries =
+            ColumnView::new(&mut context, DataType::Int64, entries, Some(validity)).unwrap();
+        let mut indices = Buffer::allocate(env, 12).unwrap();
+        indices.as_mut_slice::<u32>().copy_from_slice(&[1, 0, 0]);
+        let column = ColumnView::dictionary(&mut context, &entries, indices).unwrap();
+        let valid = column.valid_rows(&mut context, &[], 3).unwrap().unwrap();
+        assert_eq!(valid.as_slice::<u64>()[0], 0b110);
+    }
 
     #[test]
     fn reads_values_and_nulls() {
