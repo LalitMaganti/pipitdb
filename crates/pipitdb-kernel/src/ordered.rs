@@ -48,6 +48,18 @@ pub(crate) const fn key_value(key: u64, invert: u64) -> i64 {
     (key ^ invert).cast_signed() ^ i64::MIN
 }
 
+/// A word that's 0 if not `valid`, and all ones if so, to mask a value by.
+#[inline]
+pub(crate) fn mask(valid: bool) -> i64 {
+    -i64::from(valid)
+}
+
+/// The double whose bits are `bits`, or 0.0 if not `valid`.
+#[inline]
+pub(crate) fn double(bits: i64, valid: bool) -> f64 {
+    f64::from_bits((bits & mask(valid)).cast_unsigned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

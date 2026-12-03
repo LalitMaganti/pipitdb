@@ -1,17 +1,19 @@
-//! Aggregation: `AggregateOp`, the plan's aggregates, such as `COUNT(*)` and
-//! `SUM(x)`, over each group of its child's rows with the same keys, or over
-//! all of them if it has none; and `HashAggregate`, the breaker that runs
-//! it, through a `GroupTable` and the aggregate functions, as Perfetto's
-//! does.
+//! Aggregation. First, the interface an aggregate function, such as `SUM`,
+//! implements: `AggregateFunction`, with what it reads and keeps. Then
+//! `AggregateOp`, the plan's aggregates over each group of its child's rows
+//! with the same keys, or over all of them if it has none, and
+//! `HashAggregate`, the breaker that runs it, through a `GroupTable`, as
+//! Perfetto's does. The built-in functions are in `aggregate_builtin`.
 
-use crate::aggregate_function::{DynAggregate, Input, Reads, States, SummaryValue};
+use core::marker::PhantomData;
+
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Unwritten};
 use crate::column::{ColumnView, DataType, Forms, gathered};
-use crate::containers::BitSlice;
-use crate::containers::{Blocks, Records, SMALL_VEC_MAX, SmallVec};
+use crate::containers::{BitSlice, Blocks, Prefix, Records, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
+use crate::erase::{AggregateTable, Copied, Opaque};
 use crate::error::Error;
 use crate::estimate::{Estimate, RowEstimate};
 use crate::expression::Exprs;
@@ -20,7 +22,7 @@ use crate::group_table::{GroupTable, Interned, KEYS_MAX, load_string_words};
 use crate::lower::{LowerError, Lowering};
 use crate::murmur_hash;
 use crate::optimize::{Needed, Pruned};
-use crate::ordered::canonical;
+use crate::ordered::{canonical, double, mask};
 use crate::output_properties::{DeriveContext, OutputProperties};
 use crate::plan::{ColumnId, DynOp, Op, PlanNode, Scope};
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
@@ -29,6 +31,338 @@ use crate::selection::Kept;
 use crate::step::{Breaker, DynSource};
 use crate::string_pool::CACHED_SLOTS;
 use crate::values::Values;
+
+// The interface of an aggregate function.
+
+/// An aggregate function, such as `SUM`. The breaker that runs it keeps a
+/// state for each group, starting zeroed, of as many words as `info` says,
+/// and adds each batch's rows to it with `update`, then outputs every
+/// group's result with `finalize`. Each call takes a whole batch, so it costs
+/// once a batch rather than once a row.
+pub(crate) trait AggregateFunction {
+    fn info(&self) -> AggregateInfo;
+
+    /// Adds `input`'s rows to their groups' `states`.
+    fn update(&self, context: &mut Context, input: &Input, states: States) -> Result<(), Error>;
+
+    /// Each of `groups`' results, from its state.
+    fn finalize(
+        &self,
+        context: &mut Context,
+        states: States,
+        groups: &[u32],
+    ) -> Result<ColumnView, Error>;
+}
+
+/// What's known of an aggregate function without running it, which planning
+/// and the breaker read.
+#[derive(Clone, Copy)]
+pub struct AggregateInfo {
+    /// The type of what it makes.
+    pub output: DataType,
+    /// Whether what it makes can be null: a count's never is.
+    pub nullable: bool,
+    /// Whether it's the same of each group's distinct values as of all its
+    /// values, as `MIN` and `MAX` are.
+    pub ignores_distinct: bool,
+    /// Which value of an input's summary it is, for a whole input, if any.
+    pub from_summary: Option<SummaryValue>,
+    /// How many words of state each group keeps.
+    pub(crate) state_words: usize,
+    /// What `update` reads of the function's column.
+    pub(crate) reads: Reads,
+    /// Whether `update` and `finalize` need `States::seen`.
+    pub(crate) tracks_seen: bool,
+}
+
+/// A value of an input's summary, which an aggregate of the whole input is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SummaryValue {
+    Rows,
+    Min,
+    Max,
+}
+
+/// What an aggregate function reads of its column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reads {
+    /// Nothing, as `COUNT(*)`.
+    Nothing,
+    /// Only which rows are null, as `COUNT(x)`.
+    Nulls,
+    /// Its values, each a word: an integer, or a double's bits.
+    Values,
+    /// The column itself, as `MIN` and `MAX` of strings.
+    Strings,
+}
+
+/// A batch's rows, as an aggregate function reads them: each row's group,
+/// and what it `Reads` of its column.
+#[derive(Clone, Copy)]
+pub(crate) struct Input<'a> {
+    /// How many rows there are.
+    pub(crate) rows: usize,
+    /// Each row's group, or `None` if every row is in group 0, as without
+    /// keys.
+    pub(crate) groups: Option<&'a [u32]>,
+    /// A value a row, if it reads `Values`.
+    pub(crate) values: &'a [i64],
+    /// Bit `r` set if row `r` holds a value, or `None` if every row does.
+    pub(crate) valid: Option<&'a [u64]>,
+    /// If it reads `Strings`, the column, and the rows of it read, in turn:
+    /// the first `rows` if empty.
+    pub(crate) strings: Option<(&'a ColumnView, &'a [u16])>,
+}
+
+impl Input<'_> {
+    /// The values, as far as there are rows.
+    pub(crate) fn values(&self) -> &[i64] {
+        at!(self.values, ..self.rows)
+    }
+
+    /// Whether row `row` holds a value.
+    pub(crate) fn is_valid(&self, row: usize) -> bool {
+        self.valid.is_none_or(|valid| BitSlice::of(valid).get(row))
+    }
+
+    /// How many rows hold a value.
+    pub(crate) fn count_valid(&self) -> i64 {
+        let Some(valid) = self.valid else { return i64::try_from(self.rows).unwrap_or(0) };
+        let words = at!(valid, ..BitSlice::<u64>::words_for(self.rows)).iter().enumerate();
+        let counts = words.map(|(w, &word)| {
+            let n = (self.rows - w * 64).min(64);
+            let mask = if n == 64 { u64::MAX } else { (1 << n) - 1 };
+            (word & mask).count_ones()
+        });
+        i64::from(counts.sum::<u32>())
+    }
+
+    /// The sum of the values that aren't null, exactly. The high and low 32
+    /// bits of the values are summed apart, which can't overflow for a batch
+    /// and vectorizes, unlike checking each addition.
+    pub(crate) fn sum(&self) -> i128 {
+        check!(self.rows <= BATCH_ROWS_MAX as usize);
+        let values = self.values();
+        let (mut high, mut low) = (0_i64, 0_u64);
+        match self.valid {
+            None => {
+                for &value in values {
+                    high += value >> 32;
+                    low += value.cast_unsigned() & 0xffff_ffff;
+                }
+            }
+            // A word of validity at a time, rather than a bit for each row.
+            Some(valid) => {
+                for (values, &valid) in values.chunks(64).zip(valid) {
+                    for (i, &value) in values.iter().enumerate() {
+                        let value = value & mask(valid >> i & 1 != 0);
+                        high += value >> 32;
+                        low += value.cast_unsigned() & 0xffff_ffff;
+                    }
+                }
+            }
+        }
+        (i128::from(high) << 32) + i128::from(low)
+    }
+
+    /// The sum of the values that aren't null, as doubles, added in order.
+    pub(crate) fn double_sum(&self) -> f64 {
+        let values = self.values().iter().enumerate();
+        values.fold(0.0, |sum, (row, &value)| sum + double(value, self.is_valid(row)))
+    }
+}
+
+/// One aggregate function's states, each its words of its group's record,
+/// and, if it tracks it, whether each group has had a value: its byte of
+/// `seen` is 1 once it has, or `seen` is `None` if every group has.
+pub(crate) struct States<'a> {
+    pub(crate) words: Records<'a, i64>,
+    pub(crate) seen: Option<Records<'a, u8>>,
+}
+
+impl States<'_> {
+    /// The first word of `group`'s state.
+    pub(crate) fn word(&self, group: u32) -> i64 {
+        *at!(self.words.get(group as usize), 0)
+    }
+
+    pub(crate) fn word_mut(&mut self, group: u32) -> &mut i64 {
+        at_mut!(self.words.get_mut(group as usize), 0)
+    }
+
+    /// Marks `group` seen if `valid`.
+    pub(crate) fn mark(&mut self, group: u32, valid: bool) {
+        if let Some(seen) = &mut self.seen {
+            *at_mut!(seen.get_mut(group as usize), 0) |= u8::from(valid);
+        }
+    }
+
+    /// Calls `add` with the first `words` words of the state of each row of
+    /// `input`'s group, of `groups`, its value, and whether it holds one, and
+    /// marks the group seen if it does and `SEEN`. Its bounds are checked
+    /// once, so the loop reads without checks.
+    #[inline]
+    pub(crate) fn scatter<const SEEN: bool>(
+        self,
+        input: &Input,
+        groups: &[u32],
+        words: usize,
+        mut add: impl FnMut(&mut [i64], i64, bool),
+    ) {
+        let rows = input.rows;
+        let groups = at!(groups, ..rows);
+        let valid = input.valid.map(|valid| BitSlice::of(valid).prefix(rows));
+        let values = input.values().iter().enumerate();
+        let rows =
+            values.map(move |(row, &value)| (value, valid.is_none_or(|valid| valid.get(row))));
+        let States { words: mut states, seen } = self;
+        states.each_mut(groups, words, rows, |state, (value, valid)| add(state, value, valid));
+        // Seen bytes are marked after, as they're kept only once a null has
+        // arrived.
+        if SEEN && let Some(seen) = seen {
+            States::mark_seen(seen, groups, valid);
+        }
+    }
+
+    /// Marks each row's group in `seen` if the row holds a value, as `valid`
+    /// says, all if it's `None`. Out of line, as it's shared, and runs only
+    /// once a null has arrived.
+    #[inline(never)]
+    fn mark_seen(mut seen: Records<u8>, groups: &[u32], valid: Option<Prefix<u64>>) {
+        let rows = (0..groups.len()).map(move |row| valid.is_none_or(|valid| valid.get(row)));
+        seen.each_mut(groups, 1, rows, |seen, valid| *at_mut!(seen, 0) |= u8::from(valid));
+    }
+
+    /// Each of `groups`' results, of type `output`: its state's first word,
+    /// once `result` has turned the states into results.
+    #[inline(never)]
+    pub(crate) fn finish(
+        &self,
+        context: &mut Context,
+        output: DataType,
+        groups: &[u32],
+        result: &dyn Fn(&mut Results),
+    ) -> Result<ColumnView, Error> {
+        let rows = groups.len();
+        let mut values = context.values::<i64>(rows)?;
+        let mut valid = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
+        valid.fill(u8::MAX);
+        if let Some(seen) = &self.seen {
+            let valid = BitSlice::of_mut(valid.written_mut());
+            for (i, byte) in seen.each(groups, 1).enumerate() {
+                if *at!(byte, 0) == 0 {
+                    valid.clear(i);
+                }
+            }
+        }
+        // A state of a word is its result's place, so it needs no copy.
+        let width = self.words.width();
+        if width == 1 {
+            self.gather(groups, 1, &mut values);
+            result(&mut Results { words: values.written_mut(), valid: valid.written_mut() });
+        } else {
+            let mut words = context.values::<i64>(rows * width)?;
+            self.gather(groups, width, &mut words);
+            result(&mut Results { words: words.written_mut(), valid: valid.written_mut() });
+            values.extend_from_slice(at!(words.written(), ..rows));
+        }
+        let bits = valid.written();
+        let (whole, last) = (rows / 8, rows % 8);
+        let all = at!(bits, ..whole).iter().all(|&byte| byte == u8::MAX)
+            && (last == 0 || !*at!(bits, whole) & ((1 << last) - 1) == 0);
+        let validity = (!all).then(|| valid.finish());
+        Ok(ColumnView::new(context, output, values.finish(), validity)?)
+    }
+
+    /// Writes the first `width` words of the state of each of `groups` to
+    /// `words`, in turn.
+    #[inline(never)]
+    pub(crate) fn gather(&self, groups: &[u32], width: usize, words: &mut Unwritten<i64>) {
+        // Most states are a word, which is copied without a loop of its own.
+        if width == 1 {
+            words.extend(self.words.each(groups, 1).map(|state| *at!(state, 0)));
+            return;
+        }
+        for state in self.words.each(groups, width) {
+            words.extend(state.iter().copied());
+        }
+    }
+}
+
+/// Groups' states, in turn, as `States::finish` turns them into results:
+/// state `i`'s result goes to word `i`, and its bit of `valid` says whether
+/// it holds one.
+pub(crate) struct Results<'a> {
+    words: &'a mut [i64],
+    valid: &'a mut [u8],
+}
+
+impl Results<'_> {
+    /// Clears the bit of each state, `width` words each, whose last word, a
+    /// count of values, is 0.
+    pub(crate) fn clear_empty(&mut self, width: usize) {
+        let valid = BitSlice::of_mut(self.valid);
+        for (i, state) in self.words.chunks_exact(width).enumerate() {
+            if *at!(state, width - 1) == 0 {
+                valid.clear(i);
+            }
+        }
+    }
+
+    /// Replaces each state, `N` words each, by `result` of it, in turn, so
+    /// each is read before it's written over.
+    pub(crate) fn map<const N: usize>(&mut self, result: impl Fn([i64; N]) -> i64) {
+        for i in 0..self.words.len() / N {
+            let state = *at!(self.words.as_chunks::<N>().0, i);
+            *at_mut!(self.words, i) = result(state);
+        }
+    }
+}
+
+/// An `AggregateFunction` of any type, held in place.
+#[derive(Clone, Copy)]
+pub struct DynAggregate(Copied<'static, AggregateTable<Opaque>>);
+
+/// Holds `T`'s table.
+struct Aggregates<T>(PhantomData<T>);
+
+impl<T: AggregateFunction> Aggregates<T> {
+    const TABLE: AggregateTable<T> = AggregateTable {
+        info: |function| function.info(),
+        update: |function, context, input, states| function.update(context, input, states),
+        finalize: |function, context, states, groups| function.finalize(context, states, groups),
+    };
+}
+
+impl DynAggregate {
+    pub(crate) fn new<T: AggregateFunction + Copy + 'static>(function: T) -> DynAggregate {
+        DynAggregate(Copied::with_table(function, &Aggregates::<T>::TABLE))
+    }
+
+    pub fn info(&self) -> AggregateInfo {
+        self.0.info()
+    }
+
+    pub(crate) fn update(
+        &self,
+        context: &mut Context,
+        input: &Input,
+        states: States,
+    ) -> Result<(), Error> {
+        self.0.update(context, input, states)
+    }
+
+    pub(crate) fn finalize(
+        &self,
+        context: &mut Context,
+        states: States,
+        groups: &[u32],
+    ) -> Result<ColumnView, Error> {
+        self.0.finalize(context, states, groups)
+    }
+}
+
+// Aggregation.
 
 /// One aggregate: a function, the column it reads, `None` only for
 /// `COUNT(*)`, whether it reads only each group's distinct values, and the
@@ -40,6 +374,57 @@ pub struct AggregateCall {
     pub input: Option<u32>,
     pub distinct: bool,
     pub binding: ColumnId,
+}
+
+impl AggregateCall {
+    /// Adds `batch`'s rows, each in its group of `groups`, all in group 0 if
+    /// `None`, to its `states`. It reads what the function `Reads` of its
+    /// column, and if `distinct`, only the values each group hasn't had before.
+    fn update(
+        &self,
+        context: &mut Context,
+        batch: &Flat,
+        groups: Option<&[u32]>,
+        distinct: Option<&mut Distinct>,
+        states: States,
+    ) -> Result<(), Error> {
+        let function = self.function;
+        let (select, rows) = (batch.select(), batch.rows());
+        let mut input = Input { rows, groups, values: &[], valid: None, strings: None };
+        let Some(column) = self.input.map(|position| batch.column(position)) else {
+            return function.update(context, &input, states);
+        };
+        let reads = function.info().reads;
+        if reads == Reads::Strings {
+            input.strings = Some((column, select));
+            return function.update(context, &input, states);
+        }
+        let valid = column.valid_rows(context, select, rows)?;
+        input.valid = valid.as_ref().map(Buffer::as_slice);
+        let mut copy = None;
+        let Some(distinct) = distinct else {
+            if reads == Reads::Values {
+                input.values = gathered(context, select, column.values().words(), &mut copy)?;
+            }
+            return function.update(context, &input, states);
+        };
+        // A string is read as its word in the run's string pool, which is the
+        // same for the same string in every batch.
+        input.values = if column.data_type() == DataType::String {
+            let words = load_string_words(context, &mut distinct.interned, column, select, rows)?;
+            at!(copy.insert(words).as_slice::<i64>(), ..rows)
+        } else {
+            gathered(context, select, column.values().words(), &mut copy)?
+        };
+        // Only the rows with values their group hasn't had, as if the batch
+        // were only those.
+        let float = column.data_type() == DataType::Float64;
+        let (values, firsts) = distinct.first_values(context, &input, float)?;
+        let (values, firsts) = (values.written(), firsts.written());
+        let groups = groups.map(|_| firsts);
+        let input = Input { rows: values.len(), groups, values, valid: None, strings: None };
+        function.update(context, &input, states)
+    }
 }
 
 /// Outputs a row for each group: its keys, then its aggregates, in the order
@@ -292,55 +677,6 @@ impl HashAggregate {
     }
 }
 
-/// Adds `batch`'s rows, each in its group of `groups`, all in group 0 if
-/// `None`, to `call`'s `states`. It reads what the function `Reads` of its
-/// column, and if `distinct`, only the values each group hasn't had before.
-fn update(
-    context: &mut Context,
-    call: &AggregateCall,
-    batch: &Flat,
-    groups: Option<&[u32]>,
-    distinct: Option<&mut Distinct>,
-    states: States,
-) -> Result<(), Error> {
-    let function = call.function;
-    let (select, rows) = (batch.select(), batch.rows());
-    let mut input = Input { rows, groups, values: &[], valid: None, strings: None };
-    let Some(column) = call.input.map(|position| batch.column(position)) else {
-        return function.update(context, &input, states);
-    };
-    let reads = function.info().reads;
-    if reads == Reads::Strings {
-        input.strings = Some((column, select));
-        return function.update(context, &input, states);
-    }
-    let valid = column.valid_rows(context, select, rows)?;
-    input.valid = valid.as_ref().map(Buffer::as_slice);
-    let mut copy = None;
-    let Some(distinct) = distinct else {
-        if reads == Reads::Values {
-            input.values = gathered(context, select, column.values().words(), &mut copy)?;
-        }
-        return function.update(context, &input, states);
-    };
-    // A string is read as its word in the run's string pool, which is the
-    // same for the same string in every batch.
-    input.values = if column.data_type() == DataType::String {
-        let words = load_string_words(context, &mut distinct.interned, column, select, rows)?;
-        at!(copy.insert(words).as_slice::<i64>(), ..rows)
-    } else {
-        gathered(context, select, column.values().words(), &mut copy)?
-    };
-    // Only the rows with values their group hasn't had, as if the batch
-    // were only those.
-    let float = column.data_type() == DataType::Float64;
-    let (values, firsts) = distinct.first_values(context, &input, float)?;
-    let (values, firsts) = (values.written(), firsts.written());
-    let groups = groups.map(|_| firsts);
-    let input = Input { rows: values.len(), groups, values, valid: None, strings: None };
-    function.update(context, &input, states)
-}
-
 /// A batch whose columns this reads are flat, but for string keys'
 /// dictionaries: they're in whatever form the first op to read them takes,
 /// so those that aren't are made flat.
@@ -472,7 +808,7 @@ impl Breaker for HashAggregate {
             let words = base.reborrow().fields(offset, info.state_words);
             offset += info.state_words;
             let distinct = at_mut!(distinct, a).as_mut();
-            update(context, call, &input, numbers, distinct, States { words, seen })?;
+            call.update(context, &input, numbers, distinct, States { words, seen })?;
         }
         Ok(())
     }
@@ -655,10 +991,31 @@ mod tests {
     use crate::pipeline::Pipeline;
     use crate::step::{DynSource, Source};
 
-    use crate::aggregate_function::{DynAggregate, avg, count, max, min, sum};
+    use crate::aggregate_builtin::{Avg, Count, Max, Min, Sum};
 
     /// Binds a built-in aggregate to what it reads.
     type Bind = fn(Option<DataType>) -> Option<DynAggregate>;
+
+    #[expect(clippy::unnecessary_wraps, reason = "a `Bind`")]
+    fn count(input: Option<DataType>) -> Option<DynAggregate> {
+        Some(Count::new(input).into())
+    }
+
+    fn sum(input: Option<DataType>) -> Option<DynAggregate> {
+        Some(Sum::new(input?)?.into())
+    }
+
+    fn avg(input: Option<DataType>) -> Option<DynAggregate> {
+        Some(Avg::new(input?)?.into())
+    }
+
+    fn min(input: Option<DataType>) -> Option<DynAggregate> {
+        Some(Min::new(input?).into())
+    }
+
+    fn max(input: Option<DataType>) -> Option<DynAggregate> {
+        Some(Max::new(input?).into())
+    }
 
     /// A call of `bind` of what `input` names, at `column`.
     fn call(bind: Bind, input: Option<DataType>, column: u32, distinct: bool) -> AggregateCall {

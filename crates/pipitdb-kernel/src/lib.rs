@@ -8,7 +8,7 @@ extern crate std;
 pub mod check;
 
 pub(crate) mod aggregate;
-mod aggregate_function;
+mod aggregate_builtin;
 pub mod allocator;
 pub mod buffer;
 pub mod bytes;
