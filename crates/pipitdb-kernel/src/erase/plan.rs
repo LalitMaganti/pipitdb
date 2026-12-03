@@ -29,6 +29,7 @@ pub struct OpTable<'c, V> {
     pub take_condition: TakeCondition<V>,
     pub materialize: Materialize<'c, V>,
     pub summary: for<'v> fn(ValueRef<'v, V>, Option<ColumnId>) -> Option<Summary>,
+    pub may_hold: for<'v> fn(ValueRef<'v, V>, ColumnId, &[u8]) -> bool,
     pub answer: for<'v> fn(ValueMut<'v, V>, &Env, &DynOp<'c>) -> Result<bool, AllocError>,
     pub moves_condition: for<'v> fn(ValueRef<'v, V>, ColumnId) -> Option<u32>,
     pub estimate: for<'v> fn(ValueRef<'v, V>, &Exprs, &[Estimate]) -> Option<Estimate>,
@@ -143,6 +144,11 @@ impl<'c> Erased<'c, OpTable<'c, Opaque>> {
     #[inline]
     pub fn summary(&self, column: Option<ColumnId>) -> Option<Summary> {
         (self.table.summary)(self.value(), column)
+    }
+
+    #[inline]
+    pub(crate) fn may_hold(&self, column: ColumnId, value: &[u8]) -> bool {
+        (self.table.may_hold)(self.value(), column, value)
     }
 
     #[inline]

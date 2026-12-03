@@ -8,7 +8,7 @@ use crate::column::Forms;
 use crate::containers::{Bitmap, SMALL_VEC_MAX, SmallVec, SpillVec};
 use crate::context::BOUNDS_MAX;
 use crate::env::Env;
-use crate::estimate::Estimate;
+use crate::estimate::{Estimate, RowEstimate};
 use crate::expression::Exprs;
 use crate::expression::{Expr, ExprOp, ExprStep, columns_of};
 use crate::join::JoinOp;
@@ -388,9 +388,15 @@ pub fn choose_by_estimates(
 ) -> Result<SmallVec<Estimate>, AllocError> {
     let mut estimates = SmallVec::fixed(env, plan.nodes.len())?;
     let mut inputs = SmallVec::new(env, PLAN_NODES_MAX)?;
+    // Whether each node is a filter a conjunct of which is true of no row.
+    let never = plan.nodes.iter().map(|node| {
+        let filter = node.op.as_filter().map_or(&[][..], |filter| &filter.conjuncts[..]);
+        filter.iter().any(|&conjunct| never(plan, conjunct))
+    });
+    let never = SmallVec::fixed_from(env, never)?;
     let exprs = &plan.exprs;
     let wanted = wanted_distinct(env, plan.columns.len(), exprs, &plan.nodes)?;
-    for node in plan.nodes.iter_mut() {
+    for (node, &never) in plan.nodes.iter_mut().zip(never.iter()) {
         node.op.want_distinct(&wanted);
         inputs.retain(|_| false);
         for &child in node.children.iter() {
@@ -398,9 +404,43 @@ pub fn choose_by_estimates(
             inputs.push(*at!(estimates, child as usize))?;
         }
         node.op.choose(exprs, &inputs);
-        estimates.push(node.op.estimate(exprs, &inputs))?;
+        let mut estimate = node.op.estimate(exprs, &inputs);
+        if never {
+            estimate.rows = RowEstimate::exactly(0);
+        }
+        estimates.push(estimate)?;
     }
     Ok(estimates)
+}
+
+/// Whether `conjunct` is true of no row, as `x = 'a'` or `x IN ('a', 'b')`
+/// is if the scan of string column `x` can't hold those values.
+fn never(plan: &LogicalPlan<'_>, conjunct: Expr) -> bool {
+    let nodes = plan.exprs.nodes(conjunct);
+    let step = at!(nodes, conjunct.root as usize);
+    let step_of = |i: u32, op| nodes.get(i as usize).filter(|n| n.op == op);
+    let string =
+        |c: &u32| plan.columns.get(*c as usize).map(|c| c.data_type) == Some(DataType::String);
+    let column = |i: u32| step_of(i, ExprOp::Column).map(|n| n.a).filter(string);
+    let constant =
+        |i: u32| step_of(i, ExprOp::Constant).filter(|n| n.data_type == DataType::String);
+    let constant = |i: u32| constant(i).map(|n| n.a);
+    // Whether string column `c` can't hold the literal whose raw id is `raw`.
+    let absent = |c: ColumnId, raw: i64| {
+        let value = u32::try_from(raw).ok().and_then(|raw| plan.literal(raw));
+        value.is_some_and(|value| plan.nodes.iter().any(|node| !node.op.may_hold(c, value)))
+    };
+    match step.op {
+        ExprOp::Eq => match (column(step.a), constant(step.b), column(step.b), constant(step.a)) {
+            (Some(c), Some(v), ..) | (.., Some(c), Some(v)) => absent(c, i64::from(v)),
+            _ => false,
+        },
+        ExprOp::In => column(step.a).is_some_and(|c| {
+            let values = at!(plan.exprs.values(), step.b as usize..(step.b + step.c) as usize);
+            values.iter().all(|&v| absent(c, v))
+        }),
+        _ => false,
+    }
 }
 
 /// The columns that filters' and joins' equalities and `IN` lists test,

@@ -587,6 +587,15 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
         Some(Summary { rows, bounds, distinct })
     }
 
+    /// False only if every file's string bounds of `column` leave `value`
+    /// out.
+    fn may_hold(&self, column: u32, value: &[u8]) -> bool {
+        self.files.iter().any(|file| {
+            let bounds = file.footer.text_bounds(column as usize);
+            bounds.is_none_or(|[min, max]| min <= value && value <= max)
+        })
+    }
+
     /// From the header of the dictionary page that starts the column's first
     /// row group, read once, if footers record no counts of their own, and
     /// it records that every data page indexes the dictionary: writers fall

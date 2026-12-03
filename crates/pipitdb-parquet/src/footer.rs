@@ -1,6 +1,7 @@
 //! `ParquetFile`: a file's footer, read once: its columns, and each row
 //! group's size and column chunks.
 
+use pipit_kernel::allocator::AllocError;
 use pipit_kernel::buffer::Buffer;
 use pipit_kernel::bytes::{ByteRange, ByteSource, Plan};
 use pipit_kernel::column::DataType;
@@ -105,6 +106,18 @@ pub struct ParquetFile {
     chunks: SmallVec<Chunk>,
     /// Whether its doubles' statistics are ordered as their keys are.
     ordered: bool,
+    /// Its string columns' bounds.
+    texts: Texts,
+}
+
+/// The least and greatest of each string column's values, for those whose
+/// every chunk records them exactly, ordered as bytes.
+struct Texts {
+    /// For each column, if known: where in `bytes` the least starts, the
+    /// greatest starts, and it ends.
+    bounds: SmallVec<Option<[u32; 3]>>,
+    /// The bounds' bytes.
+    bytes: SmallVec<u8>,
 }
 
 /// Parquet's codecs' names, by number.
@@ -174,6 +187,13 @@ impl ParquetFile {
     pub fn chunk(&self, group: usize, column: usize) -> &Chunk {
         at!(self.chunks, group * self.columns.len() + column)
     }
+
+    /// The least and greatest of string column `column`'s values, if known.
+    pub fn text_bounds(&self, column: usize) -> Option<[&[u8]; 2]> {
+        let texts = &self.texts;
+        let [min, max, end] = (*at!(texts.bounds, column))?.map(|at| at as usize);
+        Some([at!(texts.bytes, min..max), at!(texts.bytes, max..end)])
+    }
 }
 
 /// The footer's `FileMetaData`: `None` if it's damaged, and an error if it
@@ -213,6 +233,10 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
         return Some(Err(Error::Unsupported));
     }
     let (_, len) = c.list()?;
+    // Each column's string bounds so far: `None` before its first chunk.
+    let Ok(mut spans) = SmallVec::fixed_from(env, columns.iter().map(|_| None::<Text<'_>>)) else {
+        return Some(Err(Error::OutOfMemory));
+    };
     // `RowGroup`s: their column chunks, and rows.
     for _ in 0..len {
         let (mut last, mut rows) = (0, None);
@@ -222,13 +246,16 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
                     if c.list()?.1 != kept.len() {
                         return None;
                     }
-                    let mut next = columns.iter();
+                    let mut next = columns.iter().zip(spans.iter_mut());
                     for &kept in kept.iter() {
                         if !kept {
                             c.skip(STRUCT)?;
                             continue;
                         }
-                        if chunks.push(column_chunk(&mut c, *next.next()?)?).is_err() {
+                        let (&column, span) = next.next()?;
+                        let (chunk, text) = column_chunk(&mut c, column)?;
+                        *span = Some(span.map_or(text, |span| union(span, text)));
+                        if chunks.push(chunk).is_err() {
                             return Some(Err(Error::OutOfMemory));
                         }
                     }
@@ -247,7 +274,35 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
         }
     }
     let ordered = ordered(c, last, kept.len()) == Some(true);
-    Some(Ok(ParquetFile { names, columns, group_rows, chunks, ordered }))
+    let Ok(texts) = Texts::new(env, &spans, ordered) else { return Some(Err(Error::OutOfMemory)) };
+    Some(Ok(ParquetFile { names, columns, group_rows, chunks, ordered, texts }))
+}
+
+/// The least and greatest strings of `a` and `b`, if both know them.
+fn union<'a>(a: Text<'a>, b: Text<'a>) -> Text<'a> {
+    let ([min, max], [lo, hi]) = (a?, b?);
+    Some([min.min(lo), max.max(hi)])
+}
+
+impl Texts {
+    /// Copies of each column's bounds of `spans`, if the file `ordered` them
+    /// as bytes: older writers ordered them as signed bytes.
+    fn new(env: &Env, spans: &[Option<Text<'_>>], ordered: bool) -> Result<Texts, AllocError> {
+        let mut texts = Texts {
+            bounds: SmallVec::fixed_from(env, spans.iter().map(|_| None))?,
+            bytes: SmallVec::new(env, SMALL_VEC_MAX)?,
+        };
+        for (bounds, span) in texts.bounds.iter_mut().zip(spans) {
+            let Some(Some([min, max])) = span.filter(|_| ordered) else { continue };
+            let start = texts.bytes.len();
+            texts.bytes.extend_from_slice(min)?;
+            texts.bytes.extend_from_slice(max)?;
+            #[expect(clippy::cast_possible_truncation, reason = "slices of a footer's u32 bytes")]
+            let at = [start, start + min.len(), texts.bytes.len()].map(|at| at as u32);
+            *bounds = Some(at);
+        }
+        Ok(texts)
+    }
 }
 
 /// Whether the rest of the `FileMetaData` at `c`, after field `last`, says
@@ -366,8 +421,11 @@ fn logical(c: &Cursor<'_>, converted: Value<'_>, logical: Value<'_>) -> Option<L
     Some(Logical::Plain)
 }
 
-/// A `ColumnChunk`, at `c`, of `column`.
-fn column_chunk(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
+/// The least and greatest of a chunk's strings, as `ParquetFile::text_bounds`.
+type Text<'a> = Option<[&'a [u8]; 2]>;
+
+/// A `ColumnChunk`, at `c`, of `column`, and its `Text`.
+fn column_chunk<'a>(c: &mut Cursor<'a>, column: Column) -> Option<(Chunk, Text<'a>)> {
     // Its `ColumnMetaData`, read where it is.
     let (mut last, mut chunk) = (0, None);
     while let Some((id, kind)) = c.field(&mut last)? {
@@ -380,12 +438,13 @@ fn column_chunk(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
     chunk
 }
 
-/// A `ColumnMetaData`, at `c`, of `column`.
-fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
+/// A `ColumnMetaData`, at `c`, of `column`, and its `Text`.
+fn column_meta<'a>(c: &mut Cursor<'a>, column: Column) -> Option<(Chunk, Text<'a>)> {
     // Its codec, values, size, the offsets of its data and dictionary pages,
     // and its statistics, read where they are.
     let (mut last, mut meta) = (0, [None; 5]);
     let (mut min, mut max, mut nulls, mut distinct, mut exact) = (None, None, None, None, false);
+    let mut text = None;
     let unsigned = |value: Option<i64>| u64::try_from(value?).ok();
     let (mut indexed, mut plain) = (false, false);
     while let Some((id, kind)) = c.field(&mut last)? {
@@ -428,6 +487,11 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
                 max = max.or_else(|| integer(stats[2]).filter(|_| signed));
                 min = integer(stats[1]).or_else(|| double(stats[1]));
                 min = min.or_else(|| integer(stats[3]).filter(|_| signed));
+                // Strings' only if both are flagged exact: a writer that
+                // truncates may not round the greatest up.
+                let flagged = stats[5].int() == Some(1) && stats[6].int() == Some(1);
+                let string = column.data_type() == Some(DataType::String);
+                text = stats[1].bytes().zip(stats[0].bytes()).filter(|_| string && flagged);
                 continue;
             }
             _ => {
@@ -439,7 +503,7 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
     }
     let data = unsigned(meta[3])?;
     let start = unsigned(meta[4]).map_or(data, |dictionary| dictionary.min(data));
-    Some(Chunk {
+    let chunk = Chunk {
         start,
         len: unsigned(meta[2])?,
         codec: u8::try_from(meta[0].unwrap_or(0)).ok()?,
@@ -450,7 +514,8 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
         distinct,
         dictionary: meta[4].is_some() && indexed && !plain,
         exact,
-    })
+    };
+    Some((chunk, text.map(|(min, max)| [min, max])))
 }
 
 /// A statistic of `column`, a double column, as its `float_key`, unless it's
@@ -526,10 +591,11 @@ mod tests {
             [(Some(0), Some(2047)), (Some(2048), Some(4095)), (Some(4096), Some(4999))]
         );
         // A double's are its keys, with no upper bound as it doesn't count
-        // NaNs, and strings' aren't kept.
+        // NaNs, and strings' are kept apart.
         let half = (file.chunk(0, 1).min, file.chunk(0, 1).max);
         assert_eq!(half, (Some(float_key(0.0)), Some(i64::MAX)));
         assert_eq!(file.chunk(0, 2).max, None);
+        assert_eq!(file.text_bounds(2), Some([&b"row0"[..], b"row999"]));
         assert_eq!((file.chunk(0, 0).start, file.chunk(1, 0).start), (4, 54277));
     }
 

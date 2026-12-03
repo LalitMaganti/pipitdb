@@ -171,6 +171,13 @@ pub trait Op<'c> {
         None
     }
 
+    /// Whether `column`, if this makes it, may hold string `value`, as
+    /// `Scannable::may_hold`. By default, it may.
+    fn may_hold(&self, column: ColumnId, value: &[u8]) -> bool {
+        let _ = (column, value);
+        true
+    }
+
     /// Whether this now makes its rows from what `child`, its one child,
     /// says of its own in `summary`, without reading them. By default, it
     /// can't.
@@ -290,6 +297,7 @@ impl<'c, T: Op<'c> + 'c> Functions<'c, T> {
         },
         materialize: |op, env, columns| op.materialize(env, columns),
         summary: |op, column| op.summary(column),
+        may_hold: |op, column, value| op.may_hold(column, value),
         answer: |mut op, env, child| op.answer(env, child),
         moves_condition: |op, column| op.moves_condition(column),
         estimate: |op, exprs, inputs| op.estimate(exprs, inputs),
@@ -440,6 +448,11 @@ impl<'c> LogicalPlan<'c> {
         function: DynFunction,
     ) -> Result<Option<u32>, AllocError> {
         self.statement.add_function(env, function)
+    }
+
+    /// The literal whose raw id is `raw`.
+    pub(crate) fn literal(&self, raw: u32) -> Option<&[u8]> {
+        self.statement.literals()?.get(Id::raw(raw))
     }
 
     /// What its runs read, which lowering gives the physical plan.
@@ -633,6 +646,12 @@ impl<'c> Op<'c> for ScanOp<'c> {
             None => None,
         };
         self.scannable.summary(scanned)
+    }
+
+    /// Its scannable's.
+    fn may_hold(&self, column: ColumnId, value: &[u8]) -> bool {
+        let Some(at) = self.find(column) else { return true };
+        self.scannable.may_hold(at!(self.columns, at).column, value)
     }
 
     /// The table's row count, which of the columns read are keys, and the

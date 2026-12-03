@@ -30,6 +30,33 @@ fn queries_local_and_remote_files() {
     assert!(db.add("unknown", "gs://bucket/key.parquet").is_err());
 }
 
+#[test]
+fn plans_a_string_filtered_outside_its_bounds_as_empty() {
+    let mut db = Database::builder().build();
+    db.add("a", SMALL).unwrap();
+    db.add("b", SMALL).unwrap();
+    let none = "FROM b |> WHERE name IN ('a', 'zz') |> SELECT id AS k";
+    let count = |query: String| db.query(&query).unwrap().rows;
+    let n = |n| vec![vec![Value::Int64(n)]];
+    assert_eq!(
+        count(format!("FROM a |> JOIN ({none}) AS x ON a.id = x.k |> AGGREGATE count(*)")),
+        n(0)
+    );
+    assert_eq!(
+        count(format!("FROM a |> LEFT JOIN ({none}) AS x ON a.id = x.k |> AGGREGATE count(*)")),
+        n(5000)
+    );
+    assert_eq!(count(format!("FROM a |> WHERE id NOT IN ({none}) |> AGGREGATE count(*)")), n(5000));
+    let joined = "FROM a |> JOIN b ON a.id = b.id |> WHERE b.name = 'zz' |> AGGREGATE count(*)";
+    assert_eq!(count(joined.into()), n(0));
+    // Within the bounds: `row5` is one of the names.
+    let some = "FROM b |> WHERE name = 'row5' |> SELECT id AS k";
+    assert_eq!(
+        count(format!("FROM a |> JOIN ({some}) AS x ON a.id = x.k |> AGGREGATE count(*)")),
+        n(1)
+    );
+}
+
 /// Serves `bytes` over HTTP/1.1, whole or by range, on connections kept
 /// open, and returns where.
 fn serve(bytes: Vec<u8>) -> io::Result<String> {

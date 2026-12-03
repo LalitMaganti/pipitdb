@@ -106,6 +106,13 @@ pub trait Scannable {
         None
     }
 
+    /// Whether string `column` may hold `value`: false only if its
+    /// statistics rule it out. By default, it may.
+    fn may_hold(&self, column: u32, value: &[u8]) -> bool {
+        let _ = (column, value);
+        true
+    }
+
     /// How many distinct values that aren't null `column` has, when
     /// `summary` doesn't know but counting costs only a small read, as a
     /// dictionary page's header does. Only for cost: it may be wrong. By
@@ -204,6 +211,7 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
         forms: |scannable, column| scannable.forms(column),
         summary: |scannable, column| scannable.summary(column),
         distinct: |scannable, column| scannable.distinct(column),
+        may_hold: |scannable, column, value| scannable.may_hold(column, value),
         sorted_by: |scannable| ValueRef::get(scannable).sorted_by(),
         scan_within: |scannable, env, columns, conditions| {
             ValueRef::get(scannable).scan_within(env, columns, conditions)
@@ -280,6 +288,10 @@ impl<'a> DynScannable<'a> {
 
     pub fn distinct(&self, column: u32) -> Option<u64> {
         self.0.distinct(column)
+    }
+
+    pub fn may_hold(&self, column: u32, value: &[u8]) -> bool {
+        self.0.may_hold(column, value)
     }
 
     pub fn forms(&self, column: u32) -> Forms {

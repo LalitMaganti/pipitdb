@@ -583,6 +583,7 @@ pub struct ScannableTable<'a, V> {
     pub forms: for<'v> fn(ValueRef<'v, V>, u32) -> Forms,
     pub summary: for<'v> fn(ValueRef<'v, V>, Option<u32>) -> Option<Summary>,
     pub distinct: for<'v> fn(ValueRef<'v, V>, u32) -> Option<u64>,
+    pub may_hold: for<'v> fn(ValueRef<'v, V>, u32, &[u8]) -> bool,
     pub sorted_by: SortedBy<V>,
     pub scan_within: ScanWithin<V>,
     pub scan: &'a SourceTable<'a, Reads<'a, V, Columns>, Opaque>,
@@ -654,6 +655,10 @@ impl Erased<'_, ScannableTable<'static, Opaque>> {
 
     pub(crate) fn distinct(&self, column: u32) -> Option<u64> {
         (self.table.distinct)(self.value(), column)
+    }
+
+    pub(crate) fn may_hold(&self, column: u32, value: &[u8]) -> bool {
+        (self.table.may_hold)(self.value(), column, value)
     }
 
     pub(crate) fn sorted_by(&self) -> &[&[(u32, bool)]] {
