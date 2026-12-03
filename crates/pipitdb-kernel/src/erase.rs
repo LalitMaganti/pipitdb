@@ -99,14 +99,6 @@ impl<V> Deref for ValueMut<'_, V> {
     }
 }
 
-impl<'v, V> ValueMut<'v, V> {
-    /// The value, mutably, for all of `'v`.
-    pub fn get(mut this: ValueMut<'v, V>) -> &'v mut V {
-        // SAFETY: made from a live `V`, which `'v` borrows alone.
-        unsafe { this.0.as_mut() }
-    }
-}
-
 impl<V> DerefMut for ValueMut<'_, V> {
     fn deref_mut(&mut self) -> &mut V {
         // SAFETY: as in `deref`.

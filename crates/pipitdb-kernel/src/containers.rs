@@ -769,29 +769,6 @@ impl<T: Copy + Default, const N: usize> InlineVec<T, N> {
         list.len = len;
         Ok(list)
     }
-
-    /// Adds `value` at the end, failing if it holds `N`.
-    pub fn push(&mut self, value: T) -> Result<(), AllocError> {
-        let Some(slot) = self.values.get_mut(self.len as usize) else { return Err(AllocError) };
-        *slot = value;
-        self.len += 1;
-        Ok(())
-    }
-
-    /// Keeps the values `keep` says to, in order.
-    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        let mut kept = 0;
-        for i in 0..self.len as usize {
-            let value = *at!(self.values, i);
-            if keep(&value) {
-                *at_mut!(self.values, kept) = value;
-                kept += 1;
-            }
-        }
-        #[expect(clippy::cast_possible_truncation, reason = "at most `N`")]
-        let kept = kept as u32;
-        self.len = kept;
-    }
 }
 
 impl<T: Copy + Default, const N: usize> Default for InlineVec<T, N> {
@@ -1717,16 +1694,6 @@ impl Bitmap {
     pub fn new(env: &Env, len: usize) -> Result<Bitmap, AllocError> {
         Ok(Bitmap { words: Array::zeroed(env, BitSlice::<u64>::words_for(len))? })
     }
-
-    /// Clears every bit.
-    pub fn clear_all(&mut self) {
-        self.words.fill(0);
-    }
-
-    /// The words the bits are in, to change them.
-    pub fn words_mut(&mut self) -> &mut [u64] {
-        &mut self.words
-    }
 }
 
 impl Deref for Bitmap {
@@ -2096,11 +2063,8 @@ mod tests {
 
         #[test]
         fn holds_up_to_its_most() {
-            let mut list = InlineVec::<u32, 3>::from_slice(&[1, 2]).unwrap();
-            assert!(list.push(3).is_ok());
-            assert!(list.push(4).is_err());
-            list.retain(|&value| value != 2);
-            assert_eq!(*list, [1, 3]);
+            let list = InlineVec::<u32, 3>::from_slice(&[1, 2]).unwrap();
+            assert_eq!(*list, [1, 2]);
             assert!(InlineVec::<u32, 1>::from_slice(&[1, 2]).is_err());
         }
     }
@@ -2203,8 +2167,6 @@ mod tests {
             bitmap.set(129);
             assert!(bitmap.get(129) && !bitmap.get(128));
             assert_eq!(bitmap.words().len(), 3);
-            bitmap.clear_all();
-            assert!(!bitmap.get(129));
         }
     }
 

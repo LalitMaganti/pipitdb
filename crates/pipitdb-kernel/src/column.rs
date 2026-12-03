@@ -873,18 +873,6 @@ impl<'a> Strings<'a> {
         unsafe { length_at(self.bytes, *at!(self.words, row)) }
     }
 
-    /// As `len_of`, without checking `row` is one of the strings.
-    ///
-    /// # Safety
-    ///
-    /// `row` must be below `len()`.
-    #[inline]
-    pub unsafe fn len_of_unchecked(self, row: usize) -> usize {
-        // SAFETY: guaranteed by the caller, and the column's words were
-        // valid when it was made.
-        unsafe { length_at(self.bytes, *self.words.get_unchecked(row)) }
-    }
-
     /// Narrows `selection` to the rows whose string `keep` is true for:
     /// checked once that the words cover every row it can keep, so each
     /// row's string is read without checking.
