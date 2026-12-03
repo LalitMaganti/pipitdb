@@ -581,7 +581,8 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
             }
         }
         let bounds = bounds.filter(|_| bounded);
-        let sliced = bounds.is_some_and(|b| spans <= b.count());
+        // Sorted slices share at most a value with each neighbour.
+        let sliced = bounds.is_some_and(|b| spans <= b.count().saturating_add(groups - 1));
         let distinct = distinct(groups, least, most, sliced);
         if column.is_some() && bounds.is_none() && distinct.is_none() {
             return None;
