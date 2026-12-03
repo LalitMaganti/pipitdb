@@ -30,7 +30,7 @@ use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
-use crate::aggregate::{AggregateBatch, AggregateInfo, AggregateStates};
+use crate::aggregate::{Accumulators, AggregateInfo, GroupedValues};
 use crate::allocator::AllocError;
 use crate::buffer::BUFFER_ALIGNMENT_BYTES;
 use crate::column::{ColumnView, DataType, Forms};
@@ -251,13 +251,13 @@ tables! {
         update: fn(
             value: ValueRef<V>,
             context: &mut Context,
-            input: &AggregateBatch<'_>,
-            states: AggregateStates<'_>,
+            input: &GroupedValues<'_>,
+            accumulators: Accumulators<'_>,
         ) -> Result<(), Error>,
         finalize: fn(
             value: ValueRef<V>,
             context: &mut Context,
-            states: AggregateStates<'_>,
+            accumulators: Accumulators<'_>,
             groups: &[u32],
         ) -> Result<ColumnView, Error>,
     }
@@ -273,20 +273,20 @@ impl Copied<'_, AggregateTable<Opaque>> {
     pub(crate) fn update(
         &self,
         context: &mut Context,
-        input: &AggregateBatch<'_>,
-        states: AggregateStates<'_>,
+        input: &GroupedValues<'_>,
+        accumulators: Accumulators<'_>,
     ) -> Result<(), Error> {
-        (self.table.update)(self.value(), context, input, states)
+        (self.table.update)(self.value(), context, input, accumulators)
     }
 
     #[inline]
     pub(crate) fn finalize(
         &self,
         context: &mut Context,
-        states: AggregateStates<'_>,
+        accumulators: Accumulators<'_>,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
-        (self.table.finalize)(self.value(), context, states, groups)
+        (self.table.finalize)(self.value(), context, accumulators, groups)
     }
 }
 
