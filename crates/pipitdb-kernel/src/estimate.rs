@@ -43,9 +43,6 @@ pub struct Estimate {
     /// counts: the first `counted` entries. Any more are dropped.
     distinct: [(ColumnId, u64); BOUNDS_MAX],
     counted: u8,
-    /// The share of rows kept by the most selective filter whose
-    /// selectivity was guessed rather than known.
-    guessed: f64,
     /// The least trustworthy fact the estimate rests on.
     #[cfg(feature = "explain")]
     pub(crate) source: Source,
@@ -86,7 +83,6 @@ impl Estimate {
         bounded_count: 0,
         distinct: [(0, 0); BOUNDS_MAX],
         counted: 0,
-        guessed: 1.0,
         #[cfg(feature = "explain")]
         source: Source::Guess,
     };
@@ -203,20 +199,15 @@ impl Estimate {
         self.keep_guessed(KEPT);
     }
 
-    /// Applies a filter guessed to keep `share` of the rows. A guess says
-    /// nothing of how a relation's columns correlate, so guesses don't
-    /// compound: only the most selective one applies.
+    /// Applies a filter guessed to keep `share` of the rows.
     fn keep_guessed(&mut self, share: f64) {
         #[cfg(feature = "explain")]
         self.rests_on(Source::Guess);
-        if share < self.guessed {
-            #[expect(clippy::cast_possible_truncation, reason = "at most the rows")]
-            #[expect(clippy::cast_precision_loss, reason = "an estimate")]
-            #[expect(clippy::cast_sign_loss, reason = "a share of the rows")]
-            let rows = (self.rows.estimated as f64 * (share / self.guessed)) as u64;
-            self.rows.estimated = rows.max(1).min(self.rows.estimated);
-            self.guessed = share;
-        }
+        #[expect(clippy::cast_possible_truncation, reason = "at most the rows")]
+        #[expect(clippy::cast_precision_loss, reason = "an estimate")]
+        #[expect(clippy::cast_sign_loss, reason = "a share of the rows")]
+        let rows = (self.rows.estimated as f64 * share) as u64;
+        self.rows.estimated = rows.max(1).min(self.rows.estimated);
     }
 
     /// Applies a filter keeping the rows where `column` is from `min` to
@@ -311,23 +302,22 @@ mod tests {
         three.keep_values(0, 3);
         assert_eq!(three.rows, RowEstimate::exactly(3));
 
-        // On another column, 1M rows / (2 * 20) per value, a guess. Further
-        // guesses don't compound with it, but a known selectivity does.
+        // On another column, 1M rows / (2 * 20) per value, a guess. Guessed
+        // and known shares compound alike.
         let mut equal = ids;
         equal.keep_values(1, 1);
         assert_eq!(equal.rows.estimated, 26_214);
-        equal.keep_values(2, 1);
         equal.keep_some();
-        assert_eq!(equal.rows.estimated, 26_214);
+        assert_eq!(equal.rows.estimated, 13_107);
         assert_eq!(equal.rows.max, 1 << 20);
         equal.add_bounds(3, Bounds { min: 0, max: 1 });
         equal.keep_values(3, 1);
-        assert_eq!(equal.rows.estimated, 13_107);
+        assert_eq!(equal.rows.estimated, 6553);
 
-        // A counted column's values share its rows, and compound.
+        // A counted column's values share its rows.
         equal.add_distinct(4, 3);
         equal.keep_values(4, 1);
-        assert_eq!(equal.rows.estimated, 4369);
+        assert_eq!(equal.rows.estimated, 2184);
 
         let mut limited = ids;
         limited.keep_at_most(10, 100);

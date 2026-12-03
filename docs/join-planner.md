@@ -34,14 +34,16 @@ on five principles.
      values, but no more than its input's.
    - An `OR` keeps the sum of its branches' rows, up to all of them.
 
-   Known shares, from keys and bounds, are independent, as System R
-   assumes: they multiply. Guessed ones don't compound: on one relation
-   only the most selective guess applies. A guess says nothing of how a
-   table's columns correlate, and multiplying guesses underestimates,
-   which is what hurts plans most (Leis et al., 2015). Each conjunct
-   counts once, where it's placed: a conjunct of one relation in that
-   relation's rows, written or derived. An `OR` that derived filters
-   keeps every row at its join, since they already count it.
+   Conjuncts are independent, as System R and Postgres's
+   `clauselist_selectivity` assume: every share multiplies, known or
+   guessed. Keeping only a relation's most selective guess threw away
+   what the others say, so a correct known share stacked with guesses
+   overestimated: TPC-H 12 expected 4x its rows. SQL Server's exponential
+   backoff would expect 11x. Each conjunct counts once, where it's
+   placed: a conjunct of one relation in that relation's rows, written or
+   derived. An `OR` that derived filters keeps every row at its join,
+   since they already count it, and so does a join's bound on the scan
+   it probes.
 4. **Cost is rows touched and bytes built.** A plan costs the rows of all
    its joins, plus, for each hash table, the bytes it stores: the build
    side's rows times its row's width, the columns the region outputs or

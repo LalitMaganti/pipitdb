@@ -877,7 +877,8 @@ impl<'c> Op<'c> for FilterOp {
 /// Applies conjunct `node` of `nodes` to `out`: for a column of known
 /// bounds compared with an integer, the share of its bounds the comparison
 /// keeps; for an equality or `IN` on a column, its values' share; for an
-/// `OR`, its branches' rows added; for an `AND`, both; else `KEPT`.
+/// `OR`, its branches' rows added; for an `AND`, both; for a join's bound,
+/// none; else `KEPT`.
 pub(crate) fn keep(out: &mut Estimate, nodes: &[ExprStep], node: u32) {
     let step = *at!(nodes, node as usize);
     if step.op == ExprOp::And {
@@ -923,6 +924,8 @@ pub(crate) fn keep(out: &mut Estimate, nodes: &[ExprStep], node: u32) {
             Some(c) => out.keep_values(c.a, u64::from(node.c)),
             None => out.keep_some(),
         },
+        // Its join counts the rows it drops.
+        ExprOp::Bounded => {}
         _ => out.keep_some(),
     }
 }
