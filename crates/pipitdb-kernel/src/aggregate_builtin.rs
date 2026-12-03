@@ -4,7 +4,7 @@
 use core::cmp::Ordering;
 
 use crate::aggregate::{
-    AggregateBatch, AggregateFunction, AggregateInfo, AggregateReads, AggregateStates, SummaryValue,
+    Accumulators, AggregateFunction, AggregateInfo, ColumnRead, GroupedValues, SummaryValue,
 };
 use crate::allocator::AllocError;
 use crate::buffer::Unwritten;
@@ -43,19 +43,19 @@ impl AggregateFunction for Count {
             nullable: false,
             ignores_distinct: false,
             from_summary: self.rows.then_some(SummaryValue::Rows),
-            state_words: 1,
-            reads: if self.rows { AggregateReads::Nothing } else { AggregateReads::Nulls },
-            tracks_seen: false,
+            accumulator_words: 1,
+            reads: if self.rows { ColumnRead::Nothing } else { ColumnRead::Nulls },
+            tracks_non_null: false,
         }
     }
 
     fn update(
         &self,
         _: &mut Context,
-        input: &AggregateBatch,
-        states: AggregateStates,
+        input: &GroupedValues,
+        accumulators: Accumulators,
     ) -> Result<(), Error> {
-        let mut words = states.words;
+        let mut words = accumulators.words;
         let Some(groups) = input.groups else {
             let count = if self.rows {
                 i64::try_from(input.rows).unwrap_or(0)
@@ -79,10 +79,10 @@ impl AggregateFunction for Count {
     fn finalize(
         &self,
         context: &mut Context,
-        states: AggregateStates,
+        accumulators: Accumulators,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
-        states.finish(context, DataType::Int64, groups, &|_| {})
+        accumulators.finish(context, DataType::Int64, groups, None)
     }
 }
 
@@ -109,7 +109,7 @@ impl Sum {
 }
 
 impl AggregateFunction for Sum {
-    /// An integer total's state is the total, whether its group has seen a
+    /// An integer total's accumulator is the total, whether its group has had a
     /// value kept apart. A double's is as `AVG`'s.
     fn info(&self) -> AggregateInfo {
         AggregateInfo {
@@ -117,25 +117,25 @@ impl AggregateFunction for Sum {
             nullable: true,
             ignores_distinct: false,
             from_summary: None,
-            state_words: if self.double { DOUBLE_WORDS } else { 1 },
-            reads: AggregateReads::Values,
-            tracks_seen: !self.double,
+            accumulator_words: if self.double { DOUBLE_WORDS } else { 1 },
+            reads: ColumnRead::Values,
+            tracks_non_null: !self.double,
         }
     }
 
     fn update(
         &self,
         _: &mut Context,
-        input: &AggregateBatch,
-        mut states: AggregateStates,
+        input: &GroupedValues,
+        mut accumulators: Accumulators,
     ) -> Result<(), Error> {
         if self.double {
-            Avg::update_doubles(input, states);
+            Avg::update_doubles(input, accumulators);
             return Ok(());
         }
         let mut overflow = false;
         if let Some(groups) = input.groups {
-            states.scatter::<true>(input, groups, 1, |total, value, valid| {
+            accumulators.scatter::<true>(input, groups, 1, |total, value, valid| {
                 // A null row's value is added too, masked out, to avoid a
                 // branch.
                 let (sum, o) = at!(total, 0).overflowing_add(value & mask(valid));
@@ -143,10 +143,10 @@ impl AggregateFunction for Sum {
             });
         } else {
             let sum = i64::try_from(input.sum());
-            let (total, o) = states.word(0).overflowing_add(sum.unwrap_or(0));
-            *states.word_mut(0) = total;
+            let (total, o) = accumulators.word(0).overflowing_add(sum.unwrap_or(0));
+            *accumulators.word_mut(0) = total;
             overflow = sum.is_err() || o;
-            states.mark(0, input.count_valid() != 0);
+            accumulators.mark(0, input.count_valid() != 0);
         }
         if overflow { Err(Error::Overflow) } else { Ok(()) }
     }
@@ -154,13 +154,13 @@ impl AggregateFunction for Sum {
     fn finalize(
         &self,
         context: &mut Context,
-        states: AggregateStates,
+        accumulators: Accumulators,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
         if self.double {
-            return Avg::finalize_doubles(context, &states, groups, false);
+            return Avg::finalize_doubles(context, &accumulators, groups, false);
         }
-        states.finish(context, DataType::Int64, groups, &|_| {})
+        accumulators.finish(context, DataType::Int64, groups, None)
     }
 }
 
@@ -185,29 +185,29 @@ impl Avg {
         }
     }
 
-    /// The two words of an integer state's sum, low then high, as one.
+    /// The two words of an integer accumulator's sum, low then high, as one.
     fn sum(state: &[i64]) -> i128 {
         i128::from(*at!(state, 1)) << 64 | i128::from(at!(state, 0).cast_unsigned())
     }
 
-    /// Writes `sum` to an integer state's two words.
+    /// Writes `sum` to an integer accumulator's two words.
     fn set_sum(state: &mut [i64], sum: i128) {
         #[expect(clippy::cast_possible_truncation, reason = "split in two")]
         at_mut!(state, ..2).copy_from_slice(&[sum as i64, (sum >> 64) as i64]);
     }
 
-    /// Adds `input`'s doubles to `SUM` or `AVG` states of doubles: a `SUM`
-    /// of doubles keeps `AVG`'s state.
-    fn update_doubles(input: &AggregateBatch, states: AggregateStates) {
+    /// Adds `input`'s doubles to `SUM` or `AVG` accumulators of doubles: a
+    /// `SUM` of doubles keeps `AVG`'s accumulator.
+    fn update_doubles(input: &GroupedValues, accumulators: Accumulators) {
         let Some(groups) = input.groups else {
-            let mut words = states.words;
+            let mut words = accumulators.words;
             let state = at_mut!(words.get_mut(0), ..DOUBLE_WORDS);
             let total = double(*at!(state, 0), true) + input.double_sum();
             *at_mut!(state, 0) = total.to_bits().cast_signed();
             *at_mut!(state, 1) += input.count_valid();
             return;
         };
-        states.scatter::<false>(input, groups, DOUBLE_WORDS, |state, value, valid| {
+        accumulators.scatter::<false>(input, groups, DOUBLE_WORDS, |state, value, valid| {
             let sum = double(*at!(state, 0), true) + double(value, valid);
             *at_mut!(state, 0) = sum.to_bits().cast_signed();
             *at_mut!(state, 1) += i64::from(valid);
@@ -217,18 +217,21 @@ impl Avg {
     /// Each of `groups`' total of doubles, or mean if `mean`.
     fn finalize_doubles(
         context: &mut Context,
-        states: &AggregateStates,
+        accumulators: &Accumulators,
         groups: &[u32],
         mean: bool,
     ) -> Result<ColumnView, Error> {
-        states.finish(context, DataType::Float64, groups, &|results| {
-            results.clear_empty(DOUBLE_WORDS);
-            results.map(|[sum, count]: [i64; DOUBLE_WORDS]| {
+        accumulators.finish(
+            context,
+            DataType::Float64,
+            groups,
+            Some(&|words| {
+                let (sum, count) = (*at!(words, 0), *at!(words, 1));
                 #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
-                let count = if mean { count as f64 } else { 1.0 };
-                (double(sum, true) / count).to_bits().cast_signed()
-            });
-        })
+                let divisor = if mean { count as f64 } else { 1.0 };
+                (count != 0).then(|| (double(sum, true) / divisor).to_bits().cast_signed())
+            }),
+        )
     }
 }
 
@@ -236,12 +239,12 @@ impl Avg {
 /// how many values it's of, which is 0 for a null result.
 const DOUBLE_WORDS: usize = 2;
 
-/// Where the count is in an integer `Avg` state.
+/// Where the count is in an integer `Avg` accumulator.
 const AVG_COUNT: usize = 2;
 
 impl AggregateFunction for Avg {
-    /// An integer mean's state is the sum, in two words, low then high, so
-    /// it can't overflow, then how many values there are: a mean fits where
+    /// An integer mean's accumulator is the sum, in two words, low then high,
+    /// so it can't overflow, then how many values there are: a mean fits where
     /// the sum it's of may not, as with `AVG(UserID)` over ClickBench's 100M
     /// rows. A double's is the total, then the count.
     fn info(&self) -> AggregateInfo {
@@ -250,30 +253,30 @@ impl AggregateFunction for Avg {
             nullable: true,
             ignores_distinct: false,
             from_summary: None,
-            state_words: if self.double { DOUBLE_WORDS } else { AVG_COUNT + 1 },
-            reads: AggregateReads::Values,
-            tracks_seen: false,
+            accumulator_words: if self.double { DOUBLE_WORDS } else { AVG_COUNT + 1 },
+            reads: ColumnRead::Values,
+            tracks_non_null: false,
         }
     }
 
     fn update(
         &self,
         _: &mut Context,
-        input: &AggregateBatch,
-        states: AggregateStates,
+        input: &GroupedValues,
+        accumulators: Accumulators,
     ) -> Result<(), Error> {
         if self.double {
-            Avg::update_doubles(input, states);
+            Avg::update_doubles(input, accumulators);
             return Ok(());
         }
         let Some(groups) = input.groups else {
-            let mut words = states.words;
+            let mut words = accumulators.words;
             let state = at_mut!(words.get_mut(0), ..=AVG_COUNT);
             Avg::set_sum(state, Avg::sum(state) + input.sum());
             *at_mut!(state, AVG_COUNT) += input.count_valid();
             return Ok(());
         };
-        states.scatter::<false>(input, groups, AVG_COUNT + 1, |state, value, valid| {
+        accumulators.scatter::<false>(input, groups, AVG_COUNT + 1, |state, value, valid| {
             Avg::set_sum(state, Avg::sum(state) + i128::from(value & mask(valid)));
             *at_mut!(state, AVG_COUNT) += i64::from(valid);
         });
@@ -283,23 +286,26 @@ impl AggregateFunction for Avg {
     fn finalize(
         &self,
         context: &mut Context,
-        states: AggregateStates,
+        accumulators: Accumulators,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
         if self.double {
-            return Avg::finalize_doubles(context, &states, groups, true);
+            return Avg::finalize_doubles(context, &accumulators, groups, true);
         }
-        states.finish(context, DataType::Float64, groups, &|results| {
-            results.clear_empty(AVG_COUNT + 1);
-            results.map(|state @ [low, high, count]: [i64; AVG_COUNT + 1]| {
+        accumulators.finish(
+            context,
+            DataType::Float64,
+            groups,
+            Some(&|words| {
+                let (low, high, count) = (*at!(words, 0), *at!(words, 1), *at!(words, AVG_COUNT));
                 // i128 to f64 is a slow library call, and few sums need it.
                 #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
-                let sum = if high == low >> 63 { low as f64 } else { Avg::sum(&state) as f64 };
+                let sum = if high == low >> 63 { low as f64 } else { Avg::sum(words) as f64 };
                 #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
                 let mean = sum / count as f64;
-                mean.to_bits().cast_signed()
-            });
-        })
+                (count != 0).then(|| mean.to_bits().cast_signed())
+            }),
+        )
     }
 }
 
@@ -337,19 +343,19 @@ impl AggregateFunction for Min {
     fn update(
         &self,
         context: &mut Context,
-        input: &AggregateBatch,
-        states: AggregateStates,
+        input: &GroupedValues,
+        accumulators: Accumulators,
     ) -> Result<(), Error> {
-        self.0.update(context, input, states)
+        self.0.update(context, input, accumulators)
     }
 
     fn finalize(
         &self,
         context: &mut Context,
-        states: AggregateStates,
+        accumulators: Accumulators,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
-        self.0.finalize(context, &states, groups)
+        self.0.finalize(context, &accumulators, groups)
     }
 }
 
@@ -361,30 +367,30 @@ impl AggregateFunction for Max {
     fn update(
         &self,
         context: &mut Context,
-        input: &AggregateBatch,
-        states: AggregateStates,
+        input: &GroupedValues,
+        accumulators: Accumulators,
     ) -> Result<(), Error> {
-        self.0.update(context, input, states)
+        self.0.update(context, input, accumulators)
     }
 
     fn finalize(
         &self,
         context: &mut Context,
-        states: AggregateStates,
+        accumulators: Accumulators,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
-        self.0.finalize(context, &states, groups)
+        self.0.finalize(context, &accumulators, groups)
     }
 }
 
-/// `MIN` or `MAX`. Of numbers, the state is the value, its bits flipped by
-/// a mask chosen so that, as unsigned words, the larger state is the value
-/// wanted and zero is below every value: a zeroed state holds nothing, and
-/// states merge by unsigned maximum. A double's bits are first made to
-/// order as an integer's, with `key_if`.
+/// `MIN` or `MAX`. Of numbers, the accumulator is the value, its bits flipped
+/// by a mask chosen so that, as unsigned words, the larger accumulator is the
+/// value wanted and zero is below every value: a zeroed accumulator holds
+/// nothing, and accumulators merge by unsigned maximum. A double's bits are
+/// first made to order as an integer's, with `key_if`.
 ///
-/// Of strings, the state is the string's id in the run's pool, 0 for none,
-/// so it needs no seen bytes. While a batch is read, it's instead
+/// Of strings, the accumulator is the string's id in the run's pool, 0 for
+/// none, so it needs no `non_null` bytes. While a batch is read, it's instead
 /// `BATCH_ROW` and the row of the batch's best so far, and only each group's
 /// best of the batch is interned, so strings beaten within it never are.
 #[derive(Clone, Copy)]
@@ -395,7 +401,8 @@ struct Extreme {
     max: bool,
 }
 
-/// Marks a string `Extreme`'s state that holds a row of the batch being read.
+/// Marks a string `Extreme`'s accumulator that holds a row of the batch being
+/// read.
 const BATCH_ROW: i64 = 1 << 32;
 
 impl Extreme {
@@ -406,9 +413,9 @@ impl Extreme {
             nullable: true,
             ignores_distinct: true,
             from_summary: Some(if self.max { SummaryValue::Max } else { SummaryValue::Min }),
-            state_words: 1,
-            reads: if strings { AggregateReads::Strings } else { AggregateReads::Values },
-            tracks_seen: !strings,
+            accumulator_words: 1,
+            reads: if strings { ColumnRead::Strings } else { ColumnRead::Values },
+            tracks_non_null: !strings,
         }
     }
 
@@ -423,7 +430,7 @@ impl Extreme {
         self.input == DataType::Float64
     }
 
-    /// `value` as a state, or zero if not `valid`.
+    /// `value` as a accumulator, or zero if not `valid`.
     fn encode(self, value: i64, valid: bool) -> u64 {
         (key_if(value, self.double()).cast_unsigned() ^ self.mask()) & mask(valid).cast_unsigned()
     }
@@ -436,22 +443,22 @@ impl Extreme {
     fn update(
         self,
         context: &mut Context,
-        input: &AggregateBatch,
-        mut states: AggregateStates,
+        input: &GroupedValues,
+        mut accumulators: Accumulators,
     ) -> Result<(), Error> {
         if self.input == DataType::String {
-            return self.update_strings(context, input, states);
+            return self.update_strings(context, input, accumulators);
         }
         let Some(groups) = input.groups else {
-            let mut best = states.word(0).cast_unsigned();
+            let mut best = accumulators.word(0).cast_unsigned();
             for (row, &value) in input.values().iter().enumerate() {
                 best = best.max(self.encode(value, input.is_valid(row)));
             }
-            *states.word_mut(0) = best.cast_signed();
-            states.mark(0, input.count_valid() != 0);
+            *accumulators.word_mut(0) = best.cast_signed();
+            accumulators.mark(0, input.count_valid() != 0);
             return Ok(());
         };
-        states.scatter::<true>(input, groups, 1, |state, value, valid| {
+        accumulators.scatter::<true>(input, groups, 1, |state, value, valid| {
             let state = at_mut!(state, 0);
             *state = state.cast_unsigned().max(self.encode(value, valid)).cast_signed();
         });
@@ -461,8 +468,8 @@ impl Extreme {
     fn update_strings(
         self,
         context: &mut Context,
-        input: &AggregateBatch,
-        mut states: AggregateStates,
+        input: &GroupedValues,
+        mut accumulators: Accumulators,
     ) -> Result<(), Error> {
         let Some((column, select)) = input.strings else { failed!() };
         check!(column.data_type() == DataType::String);
@@ -506,7 +513,7 @@ impl Extreme {
             };
             let Some(candidate) = string(row) else { continue };
             let group = groups.map_or(0, |groups| *at!(groups, i));
-            let state = *states.word_mut(group);
+            let state = *accumulators.word_mut(group);
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
@@ -523,13 +530,14 @@ impl Extreme {
                 }
                 #[expect(clippy::cast_possible_wrap, reason = "a batch's row")]
                 let row = row as i64;
-                *states.word_mut(group) = BATCH_ROW | row;
+                *accumulators.word_mut(group) = BATCH_ROW | row;
             }
         }
         for &group in touched.written() {
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a row")]
-            let row = (states.word(group) & !BATCH_ROW) as usize;
-            *states.word_mut(group) = i64::from(pool.intern_string(env, string(row))?.raw_id());
+            let row = (accumulators.word(group) & !BATCH_ROW) as usize;
+            *accumulators.word_mut(group) =
+                i64::from(pool.intern_string(env, string(row))?.raw_id());
         }
         Ok(())
     }
@@ -564,16 +572,19 @@ impl Extreme {
     fn finalize(
         self,
         context: &mut Context,
-        states: &AggregateStates,
+        accumulators: &Accumulators,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
         if self.input == DataType::String {
             let mut ids = context.values::<i64>(groups.len())?;
-            states.gather(groups, 1, &mut ids);
+            accumulators.gather(groups, 1, &mut ids);
             return write_strings(context, ids.written());
         }
-        states.finish(context, self.input, groups, &|results| {
-            results.map(|[state]: [i64; 1]| self.decode(state));
-        })
+        accumulators.finish(
+            context,
+            self.input,
+            groups,
+            Some(&|words| Some(self.decode(*at!(words, 0)))),
+        )
     }
 }
