@@ -30,7 +30,7 @@ use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
-use crate::aggregate::{AggregateInfo, Input as AggregateInput, States};
+use crate::aggregate::{AggregateBatch, AggregateInfo, AggregateStates};
 use crate::allocator::AllocError;
 use crate::buffer::BUFFER_ALIGNMENT_BYTES;
 use crate::column::{ColumnView, DataType, Forms};
@@ -246,18 +246,18 @@ tables! {
     }
 
     /// An `AggregateFunction` type's functions.
-    pub(crate) struct AggregateTable {
+    pub struct AggregateTable {
         info: fn(value: ValueRef<V>) -> AggregateInfo,
         update: fn(
             value: ValueRef<V>,
             context: &mut Context,
-            input: &AggregateInput<'_>,
-            states: States<'_>,
+            input: &AggregateBatch<'_>,
+            states: AggregateStates<'_>,
         ) -> Result<(), Error>,
         finalize: fn(
             value: ValueRef<V>,
             context: &mut Context,
-            states: States<'_>,
+            states: AggregateStates<'_>,
             groups: &[u32],
         ) -> Result<ColumnView, Error>,
     }
@@ -265,7 +265,7 @@ tables! {
 
 impl Copied<'_, AggregateTable<Opaque>> {
     #[inline]
-    pub(crate) fn info(&self) -> AggregateInfo {
+    pub fn info(&self) -> AggregateInfo {
         (self.table.info)(self.value())
     }
 
@@ -273,8 +273,8 @@ impl Copied<'_, AggregateTable<Opaque>> {
     pub(crate) fn update(
         &self,
         context: &mut Context,
-        input: &AggregateInput<'_>,
-        states: States<'_>,
+        input: &AggregateBatch<'_>,
+        states: AggregateStates<'_>,
     ) -> Result<(), Error> {
         (self.table.update)(self.value(), context, input, states)
     }
@@ -283,7 +283,7 @@ impl Copied<'_, AggregateTable<Opaque>> {
     pub(crate) fn finalize(
         &self,
         context: &mut Context,
-        states: States<'_>,
+        states: AggregateStates<'_>,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
         (self.table.finalize)(self.value(), context, states, groups)

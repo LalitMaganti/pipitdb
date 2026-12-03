@@ -1,9 +1,13 @@
-//! Aggregation. First, the interface an aggregate function, such as `SUM`,
-//! implements: `AggregateFunction`, with what it reads and keeps. Then
-//! `AggregateOp`, the plan's aggregates over each group of its child's rows
-//! with the same keys, or over all of them if it has none, and
-//! `HashAggregate`, the breaker that runs it, through a `GroupTable`, as
-//! Perfetto's does. The built-in functions are in `aggregate_builtin`.
+//! Aggregation: grouping rows by their keys and computing aggregates, such as
+//! `COUNT(*)` and `SUM(x)`, over each group, as Perfetto's `HashAggregate`
+//! does. In order:
+//!
+//! - The interface an aggregate function implements, `AggregateFunction`, and
+//!   `DynAggregate`, one of any type. The built-ins are in
+//!   `aggregate_builtin`.
+//! - The plan's aggregation, `AggregateOp`.
+//! - The breaker that runs it, `HashAggregate`.
+//! - What the breaker keeps for each aggregate besides its states.
 
 use core::marker::PhantomData;
 
@@ -32,24 +36,38 @@ use crate::step::{Breaker, DynSource};
 use crate::string_pool::CACHED_SLOTS;
 use crate::values::Values;
 
-// The interface of an aggregate function.
+// =============================================================================
+// The interface of an aggregate function
+//
+// A function says what it is (`AggregateInfo`), adds a batch's rows to its
+// groups' states (`update`, given an `AggregateBatch` and `AggregateStates`),
+// and turns its states into a column of results (`finalize`, usually through
+// `AggregateStates::finish` and `AggregateResults`). A batch with no groups is
+// one group, which a function can fold before touching its state once, rather
+// than load and store the same state a row.
+// =============================================================================
 
 /// An aggregate function, such as `SUM`. The breaker that runs it keeps a
 /// state for each group, starting zeroed, of as many words as `info` says,
 /// and adds each batch's rows to it with `update`, then outputs every
 /// group's result with `finalize`. Each call takes a whole batch, so it costs
 /// once a batch rather than once a row.
-pub(crate) trait AggregateFunction {
+pub trait AggregateFunction {
     fn info(&self) -> AggregateInfo;
 
     /// Adds `input`'s rows to their groups' `states`.
-    fn update(&self, context: &mut Context, input: &Input, states: States) -> Result<(), Error>;
+    fn update(
+        &self,
+        context: &mut Context,
+        input: &AggregateBatch,
+        states: AggregateStates,
+    ) -> Result<(), Error>;
 
     /// Each of `groups`' results, from its state.
     fn finalize(
         &self,
         context: &mut Context,
-        states: States,
+        states: AggregateStates,
         groups: &[u32],
     ) -> Result<ColumnView, Error>;
 }
@@ -70,8 +88,8 @@ pub struct AggregateInfo {
     /// How many words of state each group keeps.
     pub(crate) state_words: usize,
     /// What `update` reads of the function's column.
-    pub(crate) reads: Reads,
-    /// Whether `update` and `finalize` need `States::seen`.
+    pub(crate) reads: AggregateReads,
+    /// Whether `update` and `finalize` need `AggregateStates::seen`.
     pub(crate) tracks_seen: bool,
 }
 
@@ -85,7 +103,7 @@ pub enum SummaryValue {
 
 /// What an aggregate function reads of its column.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reads {
+pub(crate) enum AggregateReads {
     /// Nothing, as `COUNT(*)`.
     Nothing,
     /// Only which rows are null, as `COUNT(x)`.
@@ -97,9 +115,9 @@ pub(crate) enum Reads {
 }
 
 /// A batch's rows, as an aggregate function reads them: each row's group,
-/// and what it `Reads` of its column.
+/// and what it `AggregateReads` of its column.
 #[derive(Clone, Copy)]
-pub(crate) struct Input<'a> {
+pub struct AggregateBatch<'a> {
     /// How many rows there are.
     pub(crate) rows: usize,
     /// Each row's group, or `None` if every row is in group 0, as without
@@ -114,7 +132,13 @@ pub(crate) struct Input<'a> {
     pub(crate) strings: Option<(&'a ColumnView, &'a [u16])>,
 }
 
-impl Input<'_> {
+impl<'a> AggregateBatch<'a> {
+    /// `rows` rows, each in its group of `groups`, reading nothing of a
+    /// column.
+    pub(crate) fn rows(rows: usize, groups: Option<&'a [u32]>) -> AggregateBatch<'a> {
+        AggregateBatch { rows, groups, values: &[], valid: None, strings: None }
+    }
+
     /// The values, as far as there are rows.
     pub(crate) fn values(&self) -> &[i64] {
         at!(self.values, ..self.rows)
@@ -175,12 +199,12 @@ impl Input<'_> {
 /// One aggregate function's states, each its words of its group's record,
 /// and, if it tracks it, whether each group has had a value: its byte of
 /// `seen` is 1 once it has, or `seen` is `None` if every group has.
-pub(crate) struct States<'a> {
+pub struct AggregateStates<'a> {
     pub(crate) words: Records<'a, i64>,
     pub(crate) seen: Option<Records<'a, u8>>,
 }
 
-impl States<'_> {
+impl AggregateStates<'_> {
     /// The first word of `group`'s state.
     pub(crate) fn word(&self, group: u32) -> i64 {
         *at!(self.words.get(group as usize), 0)
@@ -204,7 +228,7 @@ impl States<'_> {
     #[inline]
     pub(crate) fn scatter<const SEEN: bool>(
         self,
-        input: &Input,
+        input: &AggregateBatch,
         groups: &[u32],
         words: usize,
         mut add: impl FnMut(&mut [i64], i64, bool),
@@ -215,12 +239,12 @@ impl States<'_> {
         let values = input.values().iter().enumerate();
         let rows =
             values.map(move |(row, &value)| (value, valid.is_none_or(|valid| valid.get(row))));
-        let States { words: mut states, seen } = self;
+        let AggregateStates { words: mut states, seen } = self;
         states.each_mut(groups, words, rows, |state, (value, valid)| add(state, value, valid));
         // Seen bytes are marked after, as they're kept only once a null has
         // arrived.
         if SEEN && let Some(seen) = seen {
-            States::mark_seen(seen, groups, valid);
+            AggregateStates::mark_seen(seen, groups, valid);
         }
     }
 
@@ -241,7 +265,7 @@ impl States<'_> {
         context: &mut Context,
         output: DataType,
         groups: &[u32],
-        result: &dyn Fn(&mut Results),
+        result: &dyn Fn(&mut AggregateResults),
     ) -> Result<ColumnView, Error> {
         let rows = groups.len();
         let mut values = context.values::<i64>(rows)?;
@@ -259,11 +283,17 @@ impl States<'_> {
         let width = self.words.width();
         if width == 1 {
             self.gather(groups, 1, &mut values);
-            result(&mut Results { words: values.written_mut(), valid: valid.written_mut() });
+            result(&mut AggregateResults {
+                words: values.written_mut(),
+                valid: valid.written_mut(),
+            });
         } else {
             let mut words = context.values::<i64>(rows * width)?;
             self.gather(groups, width, &mut words);
-            result(&mut Results { words: words.written_mut(), valid: valid.written_mut() });
+            result(&mut AggregateResults {
+                words: words.written_mut(),
+                valid: valid.written_mut(),
+            });
             values.extend_from_slice(at!(words.written(), ..rows));
         }
         let bits = valid.written();
@@ -289,15 +319,15 @@ impl States<'_> {
     }
 }
 
-/// Groups' states, in turn, as `States::finish` turns them into results:
+/// Groups' states, in turn, as `AggregateStates::finish` turns them into results:
 /// state `i`'s result goes to word `i`, and its bit of `valid` says whether
 /// it holds one.
-pub(crate) struct Results<'a> {
+pub(crate) struct AggregateResults<'a> {
     words: &'a mut [i64],
     valid: &'a mut [u8],
 }
 
-impl Results<'_> {
+impl AggregateResults<'_> {
     /// Clears the bit of each state, `width` words each, whose last word, a
     /// count of values, is 0.
     pub(crate) fn clear_empty(&mut self, width: usize) {
@@ -319,9 +349,13 @@ impl Results<'_> {
     }
 }
 
-/// An `AggregateFunction` of any type, held in place.
-#[derive(Clone, Copy)]
-pub struct DynAggregate(Copied<'static, AggregateTable<Opaque>>);
+// =============================================================================
+// A function of any type: DynAggregate
+// =============================================================================
+
+/// An `AggregateFunction` of any type, held in place, and the functions that
+/// know its type.
+pub type DynAggregate = Copied<'static, AggregateTable<Opaque>>;
 
 /// Holds `T`'s table.
 struct Aggregates<T>(PhantomData<T>);
@@ -329,40 +363,25 @@ struct Aggregates<T>(PhantomData<T>);
 impl<T: AggregateFunction> Aggregates<T> {
     const TABLE: AggregateTable<T> = AggregateTable {
         info: |function| function.info(),
-        update: |function, context, input, states| function.update(context, input, states),
+        update: |function, context, batch, states| function.update(context, batch, states),
         finalize: |function, context, states, groups| function.finalize(context, states, groups),
     };
 }
 
-impl DynAggregate {
-    pub(crate) fn new<T: AggregateFunction + Copy + 'static>(function: T) -> DynAggregate {
-        DynAggregate(Copied::with_table(function, &Aggregates::<T>::TABLE))
-    }
-
-    pub fn info(&self) -> AggregateInfo {
-        self.0.info()
-    }
-
-    pub(crate) fn update(
-        &self,
-        context: &mut Context,
-        input: &Input,
-        states: States,
-    ) -> Result<(), Error> {
-        self.0.update(context, input, states)
-    }
-
-    pub(crate) fn finalize(
-        &self,
-        context: &mut Context,
-        states: States,
-        groups: &[u32],
-    ) -> Result<ColumnView, Error> {
-        self.0.finalize(context, states, groups)
+impl<T: AggregateFunction + Copy + 'static> From<T> for DynAggregate {
+    fn from(function: T) -> DynAggregate {
+        Copied::with_table(function, &Aggregates::<T>::TABLE)
     }
 }
 
-// Aggregation.
+// =============================================================================
+// The plan: AggregateOp
+//
+// A plan's aggregation is one `AggregateOp`: the keys its child's rows are
+// grouped by, and an `AggregateCall` for each aggregate. Planning prunes and
+// estimates it, and answers it from its child's summary when it can, without
+// reading any rows. Lowering makes it a `HashAggregate`.
+// =============================================================================
 
 /// One aggregate: a function, the column it reads, `None` only for
 /// `COUNT(*)`, whether it reads only each group's distinct values, and the
@@ -374,57 +393,6 @@ pub struct AggregateCall {
     pub input: Option<u32>,
     pub distinct: bool,
     pub binding: ColumnId,
-}
-
-impl AggregateCall {
-    /// Adds `batch`'s rows, each in its group of `groups`, all in group 0 if
-    /// `None`, to its `states`. It reads what the function `Reads` of its
-    /// column, and if `distinct`, only the values each group hasn't had before.
-    fn update(
-        &self,
-        context: &mut Context,
-        batch: &Flat,
-        groups: Option<&[u32]>,
-        distinct: Option<&mut Distinct>,
-        states: States,
-    ) -> Result<(), Error> {
-        let function = self.function;
-        let (select, rows) = (batch.select(), batch.rows());
-        let mut input = Input { rows, groups, values: &[], valid: None, strings: None };
-        let Some(column) = self.input.map(|position| batch.column(position)) else {
-            return function.update(context, &input, states);
-        };
-        let reads = function.info().reads;
-        if reads == Reads::Strings {
-            input.strings = Some((column, select));
-            return function.update(context, &input, states);
-        }
-        let valid = column.valid_rows(context, select, rows)?;
-        input.valid = valid.as_ref().map(Buffer::as_slice);
-        let mut copy = None;
-        let Some(distinct) = distinct else {
-            if reads == Reads::Values {
-                input.values = gathered(context, select, column.values().words(), &mut copy)?;
-            }
-            return function.update(context, &input, states);
-        };
-        // A string is read as its word in the run's string pool, which is the
-        // same for the same string in every batch.
-        input.values = if column.data_type() == DataType::String {
-            let words = load_string_words(context, &mut distinct.interned, column, select, rows)?;
-            at!(copy.insert(words).as_slice::<i64>(), ..rows)
-        } else {
-            gathered(context, select, column.values().words(), &mut copy)?
-        };
-        // Only the rows with values their group hasn't had, as if the batch
-        // were only those.
-        let float = column.data_type() == DataType::Float64;
-        let (values, firsts) = distinct.first_values(context, &input, float)?;
-        let (values, firsts) = (values.written(), firsts.written());
-        let groups = groups.map(|_| firsts);
-        let input = Input { rows: values.len(), groups, values, valid: None, strings: None };
-        function.update(context, &input, states)
-    }
 }
 
 /// Outputs a row for each group: its keys, then its aggregates, in the order
@@ -596,6 +564,16 @@ impl<'c> Op<'c> for AggregateOp {
     }
 }
 
+// =============================================================================
+// The breaker: HashAggregate
+//
+// For each batch, it makes the columns it reads flat (`FlatBatch`), finds each
+// row's group in the `GroupTable`, then for each aggregate reads its column as
+// its function asks and adds the rows to the groups' states
+// (`AggregateCall::update`). Serving writes each group's keys, then each
+// aggregate's results.
+// =============================================================================
+
 /// What a breaker that aggregates is given, once lowered, as Perfetto's
 /// `HashAggregateSpec`.
 pub struct HashAggregateSpec {
@@ -627,7 +605,7 @@ pub struct HashAggregate {
     state_words: usize,
 }
 
-pub struct State {
+pub struct HashAggregateState {
     /// The groups, by their keys.
     groups: GroupTable,
     /// With no keys, the state of the single group.
@@ -635,9 +613,9 @@ pub struct State {
     /// Whether any input row was read.
     consumed: bool,
     /// For each aggregate, which groups have had a value.
-    seen: SmallVec<Seen>,
+    seen: SmallVec<SeenGroups>,
     /// For each `DISTINCT` aggregate, what it's read.
-    distinct: SmallVec<Option<Distinct>>,
+    distinct: SmallVec<Option<DistinctValues>>,
     /// How many groups have been output.
     emitted: usize,
     /// Each row's group, for the batch being read: kept between batches,
@@ -652,21 +630,12 @@ impl HashAggregate {
         HashAggregate { spec, state_words }
     }
 
-    /// Each group's states: its record's payload, or `total`'s one record,
-    /// without keys.
-    fn state_base<'s>(
-        &self,
-        groups: &'s mut GroupTable,
-        total: &'s mut Blocks<i64>,
-    ) -> Records<'s, i64> {
-        if self.spec.key_columns.is_empty() {
-            return total.records().fields(0, self.state_words);
-        }
-        groups.payloads()
+    fn keyed(&self) -> bool {
+        !self.spec.key_columns.is_empty()
     }
 
-    fn group_count(&self, state: &State) -> usize {
-        if self.spec.key_columns.is_empty() { 1 } else { state.groups.len() }
+    fn group_count(&self, state: &HashAggregateState) -> usize {
+        if self.keyed() { state.groups.len() } else { 1 }
     }
 
     /// Where the columns it reads are in batches: the keys, then the
@@ -675,12 +644,148 @@ impl HashAggregate {
         let inputs = self.spec.aggregates.iter().filter_map(|call| call.input);
         self.spec.key_columns.iter().copied().chain(inputs)
     }
+
+    /// Each aggregate, with its function's info and where its state starts
+    /// in a group's.
+    fn calls(&self) -> impl Iterator<Item = (&AggregateCall, AggregateInfo, usize)> + '_ {
+        self.spec.aggregates.iter().scan(0, |offset, call| {
+            let (info, start) = (call.function.info(), *offset);
+            *offset += info.state_words;
+            Some((call, info, start))
+        })
+    }
+
+    /// Each group's states: its record's payload, or `total`'s one record,
+    /// without keys.
+    fn state_base<'s>(
+        &self,
+        groups: &'s mut GroupTable,
+        total: &'s mut Blocks<i64>,
+    ) -> Records<'s, i64> {
+        if self.keyed() { groups.payloads() } else { total.records().fields(0, self.state_words) }
+    }
+
+    /// Writes each of `batch`'s `rows` rows' group to `state.numbers`,
+    /// adding the groups not seen before. Groups are numbered in the order
+    /// first seen.
+    fn number_rows(
+        &self,
+        context: &mut Context,
+        state: &mut HashAggregateState,
+        batch: &FlatBatch,
+        rows: usize,
+    ) -> Result<(), Error> {
+        let mut keys = [batch.column(0); KEYS_MAX];
+        for (key, &column) in keys.iter_mut().zip(self.spec.key_columns.iter()) {
+            *key = batch.column(column);
+        }
+        let keys = at!(keys, ..self.spec.key_columns.len());
+        if state.numbers.len() < rows {
+            state.numbers.extend_zeroed(rows - state.numbers.len())?;
+        }
+        let numbers = at_mut!(state.numbers, ..rows);
+        state.groups.find_or_create(context, keys, batch.select(), numbers)
+    }
 }
 
-/// A batch whose columns this reads are flat, but for string keys'
-/// dictionaries: they're in whatever form the first op to read them takes,
-/// so those that aren't are made flat.
-struct Flat<'b, 'r> {
+impl Breaker for HashAggregate {
+    const NAME: &'static str = "HashAggregate";
+    type State = HashAggregateState;
+
+    fn new_state(&self, context: &mut Context) -> Result<HashAggregateState, Error> {
+        let env = context.env();
+        let spec = &self.spec;
+        let (keys, strings, nullable) =
+            (spec.key_columns.len(), spec.string_keys, spec.nullable_keys);
+        let groups = GroupTable::new(env, keys, strings, nullable, self.state_words)?;
+        // One record, of every aggregate's state, as a group's payload is.
+        let total = Blocks::one(env, self.state_words.max(1))?;
+        let mut seen = SmallVec::fixed(env, spec.aggregates.len())?;
+        let mut distinct = SmallVec::fixed(env, spec.aggregates.len())?;
+        for call in spec.aggregates.iter() {
+            check!(!call.distinct || call.input.is_some());
+            seen.push(SeenGroups::new(env)?)?;
+            distinct.push(if call.distinct { Some(DistinctValues::new(env)?) } else { None })?;
+        }
+        let numbers = SmallVec::new(env, BATCH_ROWS_MAX as usize)?;
+        let (consumed, emitted) = (false, 0);
+        Ok(HashAggregateState { groups, total, consumed, seen, distinct, emitted, numbers })
+    }
+
+    fn consume(
+        &self,
+        context: &mut Context,
+        state: &mut HashAggregateState,
+        input: &RowBatch,
+    ) -> Result<(), Error> {
+        let rows = input.selection().len() as usize;
+        if rows == 0 {
+            return Ok(());
+        }
+        state.consumed = true;
+        let batch = FlatBatch::new(context, input, self.read(), self.spec.key_columns.len())?;
+        if self.keyed() {
+            self.number_rows(context, state, &batch, rows)?;
+        }
+        let group_count = self.group_count(state);
+        let HashAggregateState { groups, total, seen, distinct, numbers, .. } = state;
+        // Without keys, every row is in the one group.
+        let numbers = self.keyed().then(|| at!(numbers, ..rows));
+        let mut base = self.state_base(groups, total);
+        for (a, (call, info, offset)) in self.calls().enumerate() {
+            let column = call.input.map(|input| batch.column(input));
+            let nulls = info.tracks_seen && column.is_some_and(|c| c.values().validity().is_some());
+            let seen = at_mut!(seen, a).get(context.env(), info.tracks_seen, group_count, nulls)?;
+            let words = base.reborrow().fields(offset, info.state_words);
+            let distinct = at_mut!(distinct, a).as_mut();
+            call.update(context, &batch, numbers, distinct, AggregateStates { words, seen })?;
+        }
+        Ok(())
+    }
+
+    fn finalize(&self, _: &mut Context, _: &mut HashAggregateState) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Outputs up to a batch of groups: their keys, then their aggregates.
+    fn serve(
+        &self,
+        context: &mut Context,
+        state: &mut HashAggregateState,
+        output: &mut RowBatch,
+    ) -> Result<bool, Error> {
+        let groups = self.group_count(state);
+        let first = state.emitted;
+        let count = (groups - first).min(BATCH_ROWS_MAX as usize);
+        #[expect(clippy::cast_possible_truncation, reason = "at most a batch's")]
+        output.reset(count as u32);
+        for k in 0..self.spec.key_columns.len() {
+            let column = state.groups.write_keys(context, k, first..first + count)?;
+            output.push_column(context.env(), column)?;
+        }
+        let mut numbers = context.indices::<u32>(count)?;
+        #[expect(clippy::cast_possible_truncation, reason = "below `GROUPS_MAX`")]
+        numbers.extend((first..).map(|group| group as u32));
+        let numbers = numbers.written();
+        let HashAggregateState { groups: table, total, seen, consumed, .. } = state;
+        let mut base = self.state_base(table, total);
+        for (a, (call, info, offset)) in self.calls().enumerate() {
+            // Without keys there is a group even with no rows, which has no
+            // value.
+            let seen = at_mut!(seen, a).get(context.env(), info.tracks_seen, groups, !*consumed)?;
+            let words = base.reborrow().fields(offset, info.state_words);
+            let states = AggregateStates { words, seen };
+            output.push_column(context.env(), call.function.finalize(context, states, numbers)?)?;
+        }
+        state.emitted += count;
+        Ok(state.emitted < groups)
+    }
+}
+
+/// A batch whose columns this reads are flat, but for strings: they're in
+/// whatever form the first op to read them takes, so those that aren't are
+/// made flat.
+struct FlatBatch<'b, 'r> {
     /// The batch, whose columns that are flat are read as they are.
     batch: &'b RowBatch<'r>,
     /// A flat copy of each column that isn't, with its position: often
@@ -688,16 +793,17 @@ struct Flat<'b, 'r> {
     copies: SmallVec<(u32, ColumnView)>,
 }
 
-impl<'b, 'r> Flat<'b, 'r> {
+impl<'b, 'r> FlatBatch<'b, 'r> {
     /// The first `keys` of `read` are keys: a string one can be a constant,
-    /// as the group table interns it once a batch.
+    /// as the group table interns it once a batch. Other strings can be in a
+    /// dictionary.
     fn new(
         context: &mut Context,
         batch: &'b RowBatch<'r>,
         read: impl Iterator<Item = u32>,
         keys: usize,
-    ) -> Result<Flat<'b, 'r>, Error> {
-        let mut flat = Flat { batch, copies: SmallVec::new(context.env(), SMALL_VEC_MAX)? };
+    ) -> Result<FlatBatch<'b, 'r>, Error> {
+        let mut flat = FlatBatch { batch, copies: SmallVec::new(context.env(), SMALL_VEC_MAX)? };
         for (i, position) in read.enumerate() {
             let column = batch.column(position);
             let forms = match column.data_type() {
@@ -737,134 +843,78 @@ impl<'b, 'r> Flat<'b, 'r> {
     }
 }
 
-impl Breaker for HashAggregate {
-    const NAME: &'static str = "HashAggregate";
-    type State = State;
-
-    fn new_state(&self, context: &mut Context) -> Result<State, Error> {
-        let env = context.env();
-        let groups = GroupTable::new(
-            env,
-            self.spec.key_columns.len(),
-            self.spec.string_keys,
-            self.spec.nullable_keys,
-            self.state_words,
-        )?;
-        // One record, of every aggregate's state, as a group's payload is.
-        let total = Blocks::one(env, self.state_words.max(1))?;
-        let mut seen = SmallVec::fixed(env, self.spec.aggregates.len())?;
-        let mut distinct = SmallVec::fixed(env, self.spec.aggregates.len())?;
-        for call in self.spec.aggregates.iter() {
-            check!(!call.distinct || call.input.is_some());
-            seen.push(Seen::new(env)?)?;
-            distinct.push(if call.distinct { Some(Distinct::new(env)?) } else { None })?;
-        }
-        let numbers = SmallVec::new(env, BATCH_ROWS_MAX as usize)?;
-        Ok(State { groups, total, consumed: false, seen, distinct, emitted: 0, numbers })
-    }
-
-    fn consume(
+impl AggregateCall {
+    /// Adds `batch`'s rows, each in its group of `groups`, all in group 0 if
+    /// `None`, to `states`: every row, or if `distinct`, only those whose
+    /// value their group hasn't had before. Reads what the function asks of
+    /// its column: nothing, which rows are null, their values, or the column
+    /// itself.
+    #[inline(never)]
+    fn update(
         &self,
         context: &mut Context,
-        state: &mut State,
-        input: &RowBatch,
+        batch: &FlatBatch,
+        groups: Option<&[u32]>,
+        distinct: Option<&mut DistinctValues>,
+        states: AggregateStates,
     ) -> Result<(), Error> {
-        let rows = input.selection().len() as usize;
-        if rows == 0 {
-            return Ok(());
+        let (select, rows) = (batch.select(), AggregateBatch::rows(batch.rows(), groups));
+        let reads = self.function.info().reads;
+        let column = self.input.map(|position| batch.column(position));
+        let Some(column) = column.filter(|_| reads != AggregateReads::Nothing) else {
+            return self.function.update(context, &rows, states);
+        };
+        if reads == AggregateReads::Strings {
+            let rows = AggregateBatch { strings: Some((column, select)), ..rows };
+            return self.function.update(context, &rows, states);
         }
-        let input = Flat::new(context, input, self.read(), self.spec.key_columns.len())?;
-        // Find each row's group. Groups are numbered in the order first seen,
-        // so a row starts a new group when its number equals the group count.
-        // With no keys, every row is in the one group.
-        state.consumed = true;
-        let keyed = !self.spec.key_columns.is_empty();
-        if keyed {
-            let mut keys = [input.column(0); KEYS_MAX];
-            for (key, &column) in keys.iter_mut().zip(self.spec.key_columns.iter()) {
-                *key = input.column(column);
-            }
-            let keys = at!(keys, ..self.spec.key_columns.len());
-            if state.numbers.len() < rows {
-                state.numbers.extend_zeroed(rows - state.numbers.len())?;
-            }
-            let groups = at_mut!(state.numbers, ..rows);
-            state.groups.find_or_create(context, keys, input.select(), groups)?;
-        }
-        let group_count = self.group_count(state);
-        let State { groups, total, seen, distinct, numbers, .. } = state;
-        let numbers = keyed.then(|| at!(numbers, ..rows));
-        let mut base = self.state_base(groups, total);
-        let mut offset = 0;
-        for (a, call) in self.spec.aggregates.iter().enumerate() {
-            let info = call.function.info();
-            let seen = if info.tracks_seen {
-                let column = call.input.map(|position| input.column(position));
-                let nulls = column.is_some_and(|column| column.values().validity().is_some());
-                at_mut!(seen, a).get(context.env(), group_count, nulls)?
+        let valid = column.valid_rows(context, select, rows.rows)?;
+        let rows = AggregateBatch { valid: valid.as_ref().map(Buffer::as_slice), ..rows };
+        let mut copy = None;
+        let Some(distinct) = distinct else {
+            let values = if reads == AggregateReads::Values {
+                gathered(context, select, column.values().words(), &mut copy)?
             } else {
-                None
+                &[]
             };
-            let words = base.reborrow().fields(offset, info.state_words);
-            offset += info.state_words;
-            let distinct = at_mut!(distinct, a).as_mut();
-            call.update(context, &input, numbers, distinct, States { words, seen })?;
-        }
-        Ok(())
+            return self.function.update(context, &AggregateBatch { values, ..rows }, states);
+        };
+        let values = distinct.words(context, column, select, rows.rows, &mut copy)?;
+        let rows = AggregateBatch { values, ..rows };
+        self.update_distinct(context, column, rows, distinct, states)
     }
 
-    fn finalize(&self, _: &mut Context, _: &mut State) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn serve(
+    /// Adds only the rows of `rows` whose value their group hasn't had
+    /// before, as if the batch were only those.
+    fn update_distinct(
         &self,
         context: &mut Context,
-        state: &mut State,
-        output: &mut RowBatch,
-    ) -> Result<bool, Error> {
-        let groups = self.group_count(state);
-        // Output up to a full batch of groups.
-        let first = state.emitted;
-        let count = (groups - first).min(BATCH_ROWS_MAX as usize);
-        #[expect(clippy::cast_possible_truncation, reason = "at most a batch's")]
-        output.reset(count as u32);
-        for k in 0..self.spec.key_columns.len() {
-            let column = state.groups.write_keys(context, k, first..first + count)?;
-            output.push_column(context.env(), column)?;
-        }
-        let mut numbers = context.indices::<u32>(count)?;
-        #[expect(clippy::cast_possible_truncation, reason = "below `GROUPS_MAX`")]
-        numbers.extend((first..).map(|group| group as u32));
-        let numbers = numbers.written();
-        let State { groups: table, total, seen, consumed, .. } = state;
-        let mut base = self.state_base(table, total);
-        let mut offset = 0;
-        for (a, call) in self.spec.aggregates.iter().enumerate() {
-            let info = call.function.info();
-            // Without keys there is always one group, even with no rows. In
-            // that case it has no value.
-            let seen = if info.tracks_seen {
-                at_mut!(seen, a).get(context.env(), groups, !*consumed)?
-            } else {
-                None
-            };
-            let words = base.reborrow().fields(offset, info.state_words);
-            offset += info.state_words;
-            let column = call.function.finalize(context, States { words, seen }, numbers)?;
-            output.push_column(context.env(), column)?;
-        }
-        state.emitted += count;
-        Ok(state.emitted < groups)
+        column: &ColumnView,
+        rows: AggregateBatch,
+        distinct: &mut DistinctValues,
+        states: AggregateStates,
+    ) -> Result<(), Error> {
+        let float = column.data_type() == DataType::Float64;
+        let (values, firsts) = distinct.first_values(context, &rows, float)?;
+        let (values, firsts) = (values.written(), firsts.written());
+        let firsts = rows.groups.map(|_| firsts);
+        let rows = AggregateBatch { values, ..AggregateBatch::rows(values.len(), firsts) };
+        self.function.update(context, &rows, states)
     }
 }
 
-/// Keeps `States::seen` for one aggregate. A group exists only because a row
+// =============================================================================
+// What the breaker keeps for an aggregate, besides its states: which groups
+// have had a value (`SeenGroups`), and the values each group has had, for
+// `DISTINCT` (`DistinctValues`).
+// =============================================================================
+
+/// Keeps `AggregateStates::seen` for one aggregate. A group exists only because a row
 /// of it arrived, so while no input row has been null every group has had a
 /// value and nothing is kept. From the first null, a byte a group: a byte
 /// rather than a bit, so neighbouring groups' updates don't wait on each
 /// other.
-struct Seen {
+struct SeenGroups {
     /// A byte a group, once tracking.
     bytes: Blocks<u8>,
     /// Whether an input row has been null.
@@ -873,19 +923,24 @@ struct Seen {
     groups: usize,
 }
 
-impl Seen {
-    fn new(env: &Env) -> Result<Seen, AllocError> {
-        Ok(Seen { bytes: Blocks::new(env, 1)?, tracking: false, groups: 0 })
+impl SeenGroups {
+    fn new(env: &Env) -> Result<SeenGroups, AllocError> {
+        Ok(SeenGroups { bytes: Blocks::new(env, 1)?, tracking: false, groups: 0 })
     }
 
-    /// What to pass as `States::seen` for a batch with `groups` groups in
-    /// all, whose input holds nulls if `nulls`.
+    /// What to pass as `AggregateStates::seen`, if the function `tracks`
+    /// it, for a batch with `groups` groups in all, whose input holds nulls
+    /// if `nulls`.
     fn get(
         &mut self,
         env: &Env,
+        tracks: bool,
         groups: usize,
         nulls: bool,
     ) -> Result<Option<Records<'_, u8>>, AllocError> {
+        if !tracks {
+            return Ok(None);
+        }
         if !self.tracking && !nulls {
             self.groups = groups;
             return Ok(None);
@@ -906,14 +961,14 @@ impl Seen {
 }
 
 /// What a `DISTINCT` aggregate has read.
-struct Distinct {
+struct DistinctValues {
     /// The values of each group.
     set: FlatHashMap<DistinctKey, ()>,
     /// If it reads strings, the words of their last dictionary's entries.
     interned: Option<Interned>,
 }
 
-/// A value of a group, as `Distinct` keeps the ones it's read.
+/// A value of a group, as `DistinctValues` keeps the ones it's read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DistinctKey {
     group: u32,
@@ -926,12 +981,30 @@ impl Key for DistinctKey {
     }
 }
 
-/// How many rows ahead `Distinct::first_values` fetches a row's slot.
+/// How many rows ahead `DistinctValues::first_values` fetches a row's slot.
 const SLOT_AHEAD: usize = 16;
 
-impl Distinct {
-    fn new(env: &Env) -> Result<Distinct, AllocError> {
-        Ok(Distinct { set: FlatHashMap::for_len(env, 0)?, interned: None })
+impl DistinctValues {
+    fn new(env: &Env) -> Result<DistinctValues, AllocError> {
+        Ok(DistinctValues { set: FlatHashMap::for_len(env, 0)?, interned: None })
+    }
+
+    /// The words of `column` at the `rows` rows `select` keeps: its values,
+    /// or a string's word in the run's string pool, which is the same for
+    /// the same string in every batch.
+    fn words<'a>(
+        &mut self,
+        context: &mut Context,
+        column: &'a ColumnView,
+        select: &[u16],
+        rows: usize,
+        copy: &'a mut Option<Buffer>,
+    ) -> Result<&'a [i64], Error> {
+        if column.data_type() != DataType::String {
+            return Ok(gathered(context, select, column.values().words(), copy)?);
+        }
+        let words = load_string_words(context, &mut self.interned, column, select, rows)?;
+        Ok(at!(copy.insert(words).as_slice::<i64>(), ..rows))
     }
 
     /// The values of `input`'s rows that aren't null and that their group
@@ -942,7 +1015,7 @@ impl Distinct {
     fn first_values(
         &mut self,
         context: &mut Context,
-        input: &Input,
+        input: &AggregateBatch,
         float: bool,
     ) -> Result<(Unwritten<i64>, Unwritten<u32>), Error> {
         let set = &mut self.set;
