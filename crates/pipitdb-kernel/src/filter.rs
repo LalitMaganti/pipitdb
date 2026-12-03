@@ -239,8 +239,8 @@ fn sequence_in(
 ) {
     let rows = column.row_count();
     check!(selection.rows() <= rows);
-    let mut marked = [0_u64; BATCH_ROWS_MAX as usize / 64];
-    let mut mark = |row: u32| *at_mut!(marked, row as usize / 64) |= 1 << (row % 64);
+    let mut marked = [0_u8; BATCH_ROWS_MAX as usize / 8];
+    let mut mark = |row: u32| *at_mut!(marked, row as usize / 8) |= 1 << (row % 8);
     match set {
         Some(set) if values.len() > rows as usize => {
             for row in 0..rows {
@@ -260,16 +260,15 @@ fn sequence_in(
             }
         }
     }
-    // Kept rows are marked, `want` or not.
-    let flip = if want { 0 } else { u64::MAX };
-    for word in &mut marked {
-        *word ^= flip;
+    if !selection.is_prefix() {
+        return keep_bits(selection, &marked, 0, want);
     }
-    let kept = |row: usize| *at!(marked, row / 64) >> (row % 64) & 1 != 0;
-    if selection.is_prefix() {
-        return selection.keep_marked(&marked);
+    if !want {
+        for byte in &mut marked {
+            *byte = !*byte;
+        }
     }
-    keep(selection, move |row| kept(usize::from(row)));
+    selection.keep_marked(&marked);
 }
 
 /// Narrows `selection` to the rows where `column <comparison> string`, a
@@ -292,12 +291,11 @@ pub fn compare_string(
     // Equality needn't order: most cells differ in length, so aren't read.
     // One test for both `=` and `<>`, so the loop isn't copied.
     let equal = comparison == Comparison::Equal;
-    let len = string.len();
     keep_valid(column, false, selection);
-    if len == 0 {
+    if string.is_empty() {
         return retain_strings(selection, strings, |cell| cell.is_empty() == equal);
     }
-    retain_strings(selection, strings, |cell| (cell.len() == len && cell == string) == equal);
+    retain_strings(selection, strings, |cell| (cell == string) == equal);
 }
 
 /// Narrows `selection` to the rows of `column`, a string column that isn't a
@@ -320,7 +318,7 @@ pub fn keep_strings(column: &ColumnView, holds: &dyn Fn(&[u8]) -> bool, selectio
         Form::Dictionary(_) | Form::Sequence(_) => failed!(),
     }
     keep_valid(column, false, selection);
-    keep(selection, |row| holds(strings.get(usize::from(row))));
+    retain_strings(selection, strings, holds);
 }
 
 /// What `Entries::find` sets an entry's bit for.
@@ -555,9 +553,16 @@ fn keep_valid(column: &ColumnView, nulls: bool, selection: &mut Selection) {
         None => {}
         Some(validity) => {
             let (bits, start) = validity.bits();
-            selection.retain_bits(bits, start, |valid| valid != nulls);
+            keep_bits(selection, bits, start, !nulls);
         }
     }
+}
+
+/// Narrows `selection` to the rows whose bit of `bits`, from bit `start`,
+/// is `want`. One loop for null rows and marked ones.
+#[inline(never)]
+fn keep_bits(selection: &mut Selection, bits: &[u8], start: u32, want: bool) {
+    selection.retain_bits(bits, start, |bit| bit == want);
 }
 
 fn drop_all(selection: &mut Selection) {
