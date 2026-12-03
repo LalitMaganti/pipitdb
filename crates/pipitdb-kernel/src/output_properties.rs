@@ -297,28 +297,27 @@ impl InputNeeds<'_> {
     pub const NONE: InputNeeds<'static> = InputNeeds { arranged: None, types_then: &[] };
 }
 
-/// What it takes for an input to meet a node's needs, each step run in order
-/// before the node reads the input.
-pub enum InputStep {
-    /// Sorts the rows by `keys`. Only the first `keep` rows in order are
-    /// read, if given; if then `publish`, a `Bound` on the first key is
-    /// published in that slot, for a filter below. `unsorted` and `scan` are
-    /// what was known of the rows before it, to undo it.
-    Sort {
-        keys: SmallVec<SortKey>,
-        keep: Option<u32>,
-        publish: Option<u32>,
-        unsorted: Arrangements,
-        scan: Option<PlanNodeId>,
-    },
+/// A sort an input's rows go through before a node reads them, to meet its
+/// needs.
+pub struct InputSort {
+    /// What the rows are sorted by.
+    pub keys: SmallVec<SortKey>,
+    /// How many of the first rows in order are read, if not all.
+    pub keep: Option<u32>,
+    /// With `keep`, the slot a `Bound` on the first key is published in, for
+    /// a filter below.
+    pub publish: Option<u32>,
+    /// What was known of the rows' order before the sort, to undo it.
+    pub unsorted: Arrangements,
+    /// What was known of the rows' scan before the sort, to undo it.
+    pub scan: Option<PlanNodeId>,
 }
 
 /// One input of a node, once planned.
 pub struct PlannedInput {
-    /// What runs on the input before the node reads it: only a sort, so
-    /// far.
-    pub step: Option<InputStep>,
-    /// What is known of the rows after `step`.
+    /// What sorts the input before the node reads it, if anything does.
+    pub sort: Option<InputSort>,
+    /// What is known of the rows after `sort`.
     pub rows: OutputProperties,
 }
 
@@ -379,14 +378,14 @@ impl<'p> DeriveContext<'p, '_> {
     /// is lowered as a `TopK`, which publishes a bound in its slot if it has
     /// one.
     pub fn limit_sort(&mut self, sort: OpenSort, rows: u32) {
-        let Some(InputStep::Sort { keep, .. }) = self.sort_step(sort) else { failed!() };
+        let Some(InputSort { keep, .. }) = self.open_sort(sort) else { failed!() };
         *keep = Some(rows);
     }
 
-    /// The step of the open sort `sort`.
-    fn sort_step(&mut self, sort: OpenSort) -> &mut Option<InputStep> {
+    /// The open sort `sort`.
+    fn open_sort(&mut self, sort: OpenSort) -> &mut Option<InputSort> {
         let node = at_mut!(self.planned, sort.node as usize);
-        &mut at_mut!(node.inputs, sort.input as usize).step
+        &mut at_mut!(node.inputs, sort.input as usize).sort
     }
 }
 
@@ -443,21 +442,21 @@ impl InputPlanner<'_> {
         // What was planned between the sort and here still says it's open, as
         // in Perfetto: only a LIMIT reads that, and it drops the open sort.
         let node = at_mut!(planned, sort.node as usize);
-        let step = &mut at_mut!(node.inputs, sort.input as usize).step;
-        let Some(InputStep::Sort { unsorted, scan, .. }) = step.take() else { failed!() };
+        let input = &mut at_mut!(node.inputs, sort.input as usize).sort;
+        let Some(InputSort { unsorted, scan, .. }) = input.take() else { failed!() };
         (rows.arrangements, rows.scan) = (unsorted, scan);
         true
     }
 
     fn sort(&mut self, keys: &[SortKey], publish: Option<u32>) -> Result<(), AllocError> {
         let rows = &mut self.out.rows;
-        // Only one step fits, as a full list fails.
-        if self.out.step.is_some() {
+        // Only one sort fits, as a full list fails.
+        if self.out.sort.is_some() {
             return Err(AllocError);
         }
         let sort = OpenSort { node: self.node, input: self.input };
         let keys_copy = SmallVec::fixed_from(self.env, keys.iter().copied())?;
-        self.out.step = Some(InputStep::Sort {
+        self.out.sort = Some(InputSort {
             keys: keys_copy,
             keep: None,
             publish,
@@ -495,7 +494,7 @@ fn plan_node_inputs(
     for &child in node.children.iter() {
         check!(child < id);
         let rows = at!(planned, child as usize).output.try_clone(env)?;
-        inputs.push(PlannedInput { step: None, rows })?;
+        inputs.push(PlannedInput { sort: None, rows })?;
     }
     for (i, out) in (0..).zip(inputs.iter_mut()) {
         let mut input = InputPlanner { env, node: id, input: i, out };

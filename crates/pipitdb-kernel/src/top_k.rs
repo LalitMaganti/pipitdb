@@ -25,14 +25,16 @@ use crate::step::Breaker;
 /// appending them in order to rows held afresh. The last of those becomes
 /// the cutoff: from then on, rows which don't come before it are dropped as
 /// they arrive, so on most inputs pruning soon becomes rare.
-pub fn top_k(keys: SmallVec<SortKey>, count: u32, publish: Option<u32>) -> TopK {
-    TopK { keys, count, publish }
-}
-
 pub struct TopK {
     keys: SmallVec<SortKey>,
     count: u32,
     publish: Option<u32>,
+}
+
+impl TopK {
+    pub fn new(keys: SmallVec<SortKey>, count: u32, publish: Option<u32>) -> TopK {
+        TopK { keys, count, publish }
+    }
 }
 
 /// The rows held, the cutoff once there is one, the keys of a batch's rows

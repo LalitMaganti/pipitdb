@@ -21,11 +21,6 @@ use crate::selection::Kept;
 use crate::step::Breaker;
 use crate::string_pool::CACHED_SLOTS;
 
-/// The breaker that aggregates by `spec`.
-pub fn hash_aggregate(spec: HashAggregateSpec) -> HashAggregate {
-    HashAggregate::new(spec)
-}
-
 /// Groups rows by their keys and outputs a row for each group: its keys,
 /// then one column for each aggregate, in the order groups were first seen.
 ///
@@ -59,7 +54,7 @@ pub struct State {
 }
 
 impl HashAggregate {
-    fn new(spec: HashAggregateSpec) -> HashAggregate {
+    pub(crate) fn new(spec: HashAggregateSpec) -> HashAggregate {
         check!(spec.key_columns.len() <= KEYS_MAX);
         let state_words = spec.aggregates.iter().copied().map(state_words).sum();
         HashAggregate { spec, state_words }
@@ -561,7 +556,7 @@ mod tests {
         let env = Env::current();
         let input =
             Pipeline::new(DynSource::new(env, rows).unwrap(), SmallVec::new(env, 1).unwrap());
-        let (sinks, pipeline) = after_breaker(input, hash_aggregate(spec), []);
+        let (sinks, pipeline) = after_breaker(input, HashAggregate::new(spec), []);
         let mut execution = pipeline.start_with_sinks(env, None, &sinks, None)?;
         let mut batch = RowBatch::new();
         let mut out = Vec::new();
