@@ -21,7 +21,7 @@ use crate::registry::{Item, Point, Rule, Shared};
 pub const FROM: Rule = Rule {
     keyword: "from",
     point: Point::Source,
-    items: &[Item::One(Shared::Source), Item::Clause(&["as"], Shared::Name)],
+    items: &[Item::List(Shared::Source)],
     compile: compile_from,
 };
 
@@ -103,7 +103,6 @@ pub const JOIN: Rule = Rule {
     point: Point::Stage,
     items: &[
         Item::One(Shared::Source),
-        Item::Clause(&["as"], Shared::Name),
         Item::Clause(&["on"], Shared::Expr),
         Item::Parenthesized(&["using"], Shared::Name),
     ],
@@ -115,7 +114,6 @@ pub const INNER_JOIN: Rule = Rule {
     point: Point::Stage,
     items: &[
         Item::After(&["join"], Shared::Source),
-        Item::Clause(&["as"], Shared::Name),
         Item::Clause(&["on"], Shared::Expr),
         Item::Parenthesized(&["using"], Shared::Name),
     ],
@@ -128,7 +126,6 @@ pub const LEFT_JOIN: Rule = Rule {
     items: &[
         Item::Optional("outer"),
         Item::After(&["join"], Shared::Source),
-        Item::Clause(&["as"], Shared::Name),
         Item::Clause(&["on"], Shared::Expr),
         Item::Parenthesized(&["using"], Shared::Name),
     ],
@@ -138,7 +135,7 @@ pub const LEFT_JOIN: Rule = Rule {
 pub const CROSS_JOIN: Rule = Rule {
     keyword: "cross",
     point: Point::Stage,
-    items: &[Item::After(&["join"], Shared::Source), Item::Clause(&["as"], Shared::Name)],
+    items: &[Item::After(&["join"], Shared::Source)],
     compile: compile_cross_join,
 };
 
@@ -170,16 +167,21 @@ pub(crate) fn aggregate(name: &[u8]) -> Option<(&'static str, BindAggregate)> {
     FUNCTIONS.iter().find(|(f, _)| same_word(f.as_bytes(), name)).copied()
 }
 
-/// `FROM t [AS a]`: reads source `t`, a table or a query, whose columns are
-/// then in scope, and named by alias `a`, or else by `t` if it's a name.
+/// `FROM t [AS a], u [AS b], ...`: reads each source, a table or a query,
+/// cross-joining any after the first. Each source's columns are in scope and
+/// named by its alias, or by its table name if it has none.
 fn compile_from(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
-    let source = compiler.child(stage, 0);
+    let list = compiler.child(stage, 0);
+    let (source, alias) = source_of(compiler, compiler.child(list, 0));
     let relation = compiler.compile_relation(source)?;
-    if let Some(alias) = alias_of(compiler, compiler.child(stage, 1), source)? {
+    if let Some(alias) = alias {
         compiler.add_alias(alias, &relation.columns)?;
     }
     compiler.scope = relation.columns;
     compiler.set_rows(relation.rows);
+    for i in 1..list.child_count() {
+        join_source(compiler, compiler.child(list, i), JoinKind::Inner, None)?;
+    }
     Ok(())
 }
 
@@ -191,13 +193,15 @@ fn compile_as(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error>
     compiler.add_alias(compiler.child(stage, 0), &scope)
 }
 
-/// The alias in the list `alias`, `AS`'s, or if it's empty, `source` if it's
-/// a name; a query in parentheses has none.
-fn alias_of(compiler: &Compiler<'_, '_>, alias: Node, source: Node) -> Result<Option<Node>, Error> {
-    if alias.child_count() != 0 {
-        return only(compiler, alias).map(Some);
+/// Unpacks a `Shared::Source` node into the source and its alias: the `AS`
+/// name if `Named`, or the source itself if it's a table name; a subquery
+/// without `AS` has none.
+fn source_of(compiler: &Compiler<'_, '_>, node: Node) -> (Node, Option<Node>) {
+    if node.tag() == Tag::Named {
+        (compiler.child(node, 0), Some(compiler.child(node, 1)))
+    } else {
+        (node, (node.tag() == Tag::Name).then_some(node))
     }
-    Ok((source.tag() == Tag::Name).then_some(source))
 }
 
 /// `WHERE c`: keeps the rows condition `c` is true for.
@@ -229,12 +233,10 @@ fn compile_cross_join(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<()
 }
 
 /// Joins the rows so far to the source of the join `stage`, its child
-/// `first`: a table or a query, or a list of one, named by the alias in the
-/// list after it or else its own name, if it's a table's. It's of `kind`,
-/// on a condition, if `conditioned`, given as the lists of an `ON` and a
-/// `USING` after the alias, one of them empty. The scope is `USING`'s
-/// columns, then the rest of both sides', so another name in both is
-/// ambiguous.
+/// `first`: a `Shared::Source`, or a list of one. It's of `kind`, on a
+/// condition, if `conditioned`, given as the lists of an `ON` and a `USING`
+/// after the source, one of them empty. The scope is `USING`'s columns, then
+/// the rest of both sides', so another name in both is ambiguous.
 fn join(
     compiler: &mut Compiler<'_, '_>,
     stage: Node,
@@ -242,14 +244,26 @@ fn join(
     kind: JoinKind,
     conditioned: bool,
 ) -> Result<(), Error> {
-    let (mut table, alias) = (compiler.child(stage, first), compiler.child(stage, first + 1));
+    let mut source = compiler.child(stage, first);
     let condition =
-        conditioned.then(|| (compiler.child(stage, first + 2), compiler.child(stage, first + 3)));
-    if table.tag() == Tag::List {
-        table = only(compiler, table)?;
+        conditioned.then(|| (compiler.child(stage, first + 1), compiler.child(stage, first + 2)));
+    if source.tag() == Tag::List {
+        source = only(compiler, source)?;
     }
+    join_source(compiler, source, kind, condition)
+}
+
+/// Joins the rows so far to `source` (a `Shared::Source`), of `kind`, with
+/// optional `(on, using)` condition lists.
+fn join_source(
+    compiler: &mut Compiler<'_, '_>,
+    source: Node,
+    kind: JoinKind,
+    condition: Option<(Node, Node)>,
+) -> Result<(), Error> {
+    let (table, alias) = source_of(compiler, source);
     let build = compiler.compile_relation(table)?;
-    if let Some(alias) = alias_of(compiler, alias, table)? {
+    if let Some(alias) = alias {
         compiler.add_alias(alias, &build.columns)?;
     }
     let joining = compiler.join_rows(kind, build.rows, &build.columns)?;
@@ -707,51 +721,52 @@ mod tests {
 
     #[test]
     fn parses_queries() {
-        assert_eq!(parse("from t"), "(Query (FROM t (List )))");
+        assert_eq!(parse("from t"), "(Query (FROM (List t)))");
+        assert_eq!(parse("from t AS a, u AS b"), "(Query (FROM (List (Named t a) (Named u b))))");
         assert_eq!(
             parse("FROM slice |> WHERE dur > 1000 |> SELECT name, dur / 1000, count(*)"),
-            "(Query (FROM slice (List )) (WHERE (Greater dur 1000)) \
+            "(Query (FROM (List slice)) (WHERE (Greater dur 1000)) \
              (SELECT (List name (Divide dur 1000) (Call count *))))"
         );
         assert_eq!(
             parse("FROM t |> WHERE url LIKE '%x%' AND a = 1"),
-            "(Query (FROM t (List )) (WHERE (And (Like url '%x%') (Equal a 1))))"
+            "(Query (FROM (List t)) (WHERE (And (Like url '%x%') (Equal a 1))))"
         );
         assert_eq!(
             parse("FROM t |> WHERE a IS NULL OR NOT b is not null"),
-            "(Query (FROM t (List )) (WHERE (Or (IsNull a) (Not (IsNotNull b)))))"
+            "(Query (FROM (List t)) (WHERE (Or (IsNull a) (Not (IsNotNull b)))))"
         );
         assert_eq!(
             parse("FROM t |> LIMIT 10 offset 5"),
-            "(Query (FROM t (List )) (LIMIT 10 (List 5)))"
+            "(Query (FROM (List t)) (LIMIT 10 (List 5)))"
         );
         // A qualified name is one name, spaces and all.
         assert_eq!(
             parse("FROM t |> WHERE t.a > u . b"),
-            "(Query (FROM t (List )) (WHERE (Greater (Qualified t a) (Qualified u b))))"
+            "(Query (FROM (List t)) (WHERE (Greater (Qualified t a) (Qualified u b))))"
         );
-        assert_eq!(parse("FROM t |> LIMIT 1"), "(Query (FROM t (List )) (LIMIT 1 (List )))");
+        assert_eq!(parse("FROM t |> LIMIT 1"), "(Query (FROM (List t)) (LIMIT 1 (List )))");
         assert_eq!(
             parse("FROM t |> ORDER BY a, b + 1 DESC |> LIMIT 10"),
-            "(Query (FROM t (List )) (ORDER (List (ASC a) (DESC (Add b 1)))) (LIMIT 10 (List )))"
+            "(Query (FROM (List t)) (ORDER (List (ASC a) (DESC (Add b 1)))) (LIMIT 10 (List )))"
         );
         assert_eq!(
             parse("FROM t |> SELECT a AS b, c |> RENAME b as d |> SET a = b"),
-            "(Query (FROM t (List )) (SELECT (List (Named a b) c)) (RENAME (List (Named b d))) \
+            "(Query (FROM (List t)) (SELECT (List (Named a b) c)) (RENAME (List (Named b d))) \
              (SET (List (Named b a))))"
         );
         assert_eq!(
             parse("FROM t |> AGGREGATE count(*), sum(x) group by a, b"),
-            "(Query (FROM t (List )) (AGGREGATE (List (Named (Call count *) count(*)) \
+            "(Query (FROM (List t)) (AGGREGATE (List (Named (Call count *) count(*)) \
              (Named (Call sum x) sum(x))) (List a b)))"
         );
         assert_eq!(
             parse("FROM t |> AGGREGATE count(*)"),
-            "(Query (FROM t (List )) (AGGREGATE (List (Named (Call count *) count(*))) (List )))"
+            "(Query (FROM (List t)) (AGGREGATE (List (Named (Call count *) count(*))) (List )))"
         );
         assert_eq!(
             parse("FROM t |> AGGREGATE count(*) AS n GROUP BY a AS k"),
-            "(Query (FROM t (List )) (AGGREGATE (List (Named (Call count *) n)) (List (Named a k))))"
+            "(Query (FROM (List t)) (AGGREGATE (List (Named (Call count *) n)) (List (Named a k))))"
         );
     }
 
