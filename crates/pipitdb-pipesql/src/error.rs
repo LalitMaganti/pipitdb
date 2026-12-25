@@ -94,6 +94,8 @@ pub enum ErrorCode {
     /// A column the table skipped because its type can't be read yet.
     /// `detail` is the `Unreadable` kind.
     UnreadableColumn = 37,
+    /// A set operation's inputs have different numbers of columns.
+    ColumnCount = 38,
 }
 
 /// What an `Unsupported` error is about. Only ever added to, as codes are.

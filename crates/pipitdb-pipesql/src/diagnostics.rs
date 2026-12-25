@@ -78,7 +78,8 @@ fn describe(found: &str, error: &Error) -> Message {
         | ErrorCode::ChoicesOfOneType
         | ErrorCode::NumberCondition
         | ErrorCode::ArgumentType
-        | ErrorCode::InvalidArgument => expression(error.code),
+        | ErrorCode::InvalidArgument
+        | ErrorCode::ColumnCount => expression(error.code),
         ErrorCode::UnknownTable
         | ErrorCode::UnknownColumn
         | ErrorCode::AmbiguousColumn
@@ -159,6 +160,10 @@ fn expression(code: ErrorCode) -> (String, String) {
         ErrorCode::InvalidArgument => (
             "a function can't take this argument".into(),
             "such as a pattern that isn't a valid string literal".into(),
+        ),
+        ErrorCode::ColumnCount => (
+            "set operation inputs must have the same number of columns".into(),
+            "this query has a different number of columns".into(),
         ),
         _ => pipit_kernel::failed!(),
     }

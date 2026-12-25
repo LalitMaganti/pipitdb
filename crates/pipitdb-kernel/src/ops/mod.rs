@@ -18,6 +18,7 @@ mod join;
 mod limit;
 mod scan;
 mod sort;
+mod union;
 
 pub use aggregate::{Aggregate, DynAggregate, Grouping};
 pub use compute::{Compute, Extension};
@@ -26,6 +27,7 @@ pub use join::{Join, JoinKind, Joining};
 pub use limit::Limit;
 pub use scan::Scan;
 pub use sort::{Nulls, Order, Sort, Sorting};
+pub use union::Union;
 
 use crate::column::DataType;
 use crate::error::{Error, TypeError};

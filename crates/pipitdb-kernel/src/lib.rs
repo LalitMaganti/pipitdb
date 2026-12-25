@@ -66,4 +66,5 @@ pub mod step;
 pub mod string_pool;
 pub mod table;
 pub(crate) mod top_k;
+pub(crate) mod union;
 pub(crate) mod values;

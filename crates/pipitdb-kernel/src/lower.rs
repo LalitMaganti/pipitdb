@@ -8,6 +8,7 @@ use crate::column::DataType;
 use crate::containers::{Array, SmallVec};
 use crate::context::ParamValue;
 use crate::env::Env;
+use crate::erase::BreakerId;
 use crate::error::Error;
 use crate::expression::{ExprOp, ExprStep, Exprs};
 use crate::names::{Name, Names};
@@ -307,6 +308,17 @@ impl<'p, 'c> Lowering<'p, 'c> {
     /// so a step waiting on it builds it first.
     pub(crate) fn publishes<T>(&mut self, slot: u32, id: SinkId<T>) -> Result<(), AllocError> {
         self.sinks.publishes(slot, id)
+    }
+
+    /// Lowers input `input` of `node` as a streaming side pipeline (no terminal
+    /// sink) and registers it, returning its id and output properties.
+    pub(crate) fn lower_stream(
+        &mut self,
+        node: &PlanNode<'c>,
+        input: u32,
+    ) -> Result<(BreakerId, &'p OutputProperties), LowerError> {
+        let (pipeline, rows) = self.lower_side(node, input)?;
+        Ok((self.sinks.add_stream(pipeline)?, rows))
     }
 
     pub fn add_sink<T: Sink + 'c>(

@@ -96,7 +96,7 @@ impl Expr {
 
 /// A value of the expression being built: one of its nodes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Value(u32);
+pub struct Value(pub(crate) u32);
 
 /// An operation of two values.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -598,7 +598,7 @@ impl<'e> Builder<'e> {
 
     /// Adds `step` to the expression being built.
     #[inline(never)]
-    fn push(&mut self, step: ExprStep) -> Result<Value, Error> {
+    pub(crate) fn push(&mut self, step: ExprStep) -> Result<Value, Error> {
         if self.nodes.is_full() {
             return Err(Error::TooLarge);
         }

@@ -5,20 +5,23 @@
 
 #![allow(unsafe_code)]
 
+use core::alloc::Layout;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use super::{NewState, Opaque, Place, StateInfo, StateRef, StepTable, ValueRef};
+use super::{
+    NewState, Opaque, Place, StateInfo, StateRef, StepTable, ValueRef, Written, drop_state,
+};
 use crate::allocator::AllocError;
 use crate::buffer::BUFFER_ALIGNMENT_BYTES;
 use crate::containers::{SmallVec, allocate_bytes, free_bytes};
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
-use crate::pipeline::Pipeline;
 #[cfg(test)]
 use crate::pipeline::build;
+use crate::pipeline::{Pipeline, Run, RunPoll};
 use crate::plan::PLAN_NODES_MAX;
 use crate::row_batch::RowBatch;
 use crate::step::{DynSink, Sink};
@@ -35,11 +38,11 @@ pub struct Sinks<'a> {
     list: u32,
 }
 
-/// A pipeline that ends in a sink: what a step reads whole, such as a join's
-/// hash table of its build side.
+/// A side pipeline: either ending in a terminal `sink` (such as a join's hash
+/// table or a breaker) or streamed directly (`sink: None`, as for `Union`).
 pub(crate) struct SinkPipeline<'a> {
     pub(crate) pipeline: Pipeline<'a>,
-    pub(crate) sink: DynSink<'a>,
+    pub(crate) sink: Option<DynSink<'a>>,
 }
 
 /// The next list's number. 0 is no list's: a run without sinks has it.
@@ -78,7 +81,16 @@ impl<'a> Sinks<'a> {
     ) -> Result<BreakerId, AllocError> {
         #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
         let index = self.pipelines.len() as u32;
-        self.pipelines.push(SinkPipeline { pipeline, sink })?;
+        self.pipelines.push(SinkPipeline { pipeline, sink: Some(sink) })?;
+        Ok(BreakerId { index, list: self.list })
+    }
+
+    /// Registers a streaming side pipeline (with no terminal sink) and returns
+    /// its id, to be pulled batch-by-batch via `poll_stream`.
+    pub(crate) fn add_stream(&mut self, pipeline: Pipeline<'a>) -> Result<BreakerId, AllocError> {
+        #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
+        let index = self.pipelines.len() as u32;
+        self.pipelines.push(SinkPipeline { pipeline, sink: None })?;
         Ok(BreakerId { index, list: self.list })
     }
 
@@ -129,11 +141,11 @@ impl BreakerId {
     }
 }
 
-/// A run's plan's sinks, and their states, each at its sink's index once the
-/// run has built it.
+/// A run's plan's sinks, and their states (or live runs for streaming side
+/// pipelines), each at its index.
 pub(crate) struct RunSinks<'a> {
     sinks: &'a Sinks<'a>,
-    /// Made when first built: most runs build none.
+    /// Made when first built or streamed: most runs need none.
     built: Option<SmallVec<Option<OwnedState>>>,
 }
 
@@ -177,7 +189,7 @@ pub(crate) fn serve(
 
 pub(crate) fn is_built(context: &Context, index: u32) -> bool {
     let Some(run) = context.run_sinks_ref() else { return false };
-    run.built.as_deref().and_then(|built| built.get(index as usize)).is_some_and(Option::is_some)
+    matches!(run.built.as_deref().and_then(|built| built.get(index as usize)), Some(Some(_)))
 }
 
 pub(crate) fn unbuilt_publisher(context: &Context, slot: u32) -> Option<u32> {
@@ -192,7 +204,25 @@ pub(crate) fn sink_pipeline<'r>(
 ) -> (&'r Pipeline<'r>, &'r DynSink<'r>) {
     let Some(run) = context.run_sinks_ref() else { failed!() };
     let SinkPipeline { pipeline, sink } = at!(run.sinks.pipelines, index as usize);
+    let Some(sink) = sink else { failed!() };
     (pipeline, sink)
+}
+
+#[inline(never)]
+fn slot_mut<'a>(
+    context: &'a mut Context<'_>,
+    index: u32,
+) -> Result<&'a mut Option<OwnedState>, AllocError> {
+    let env = context.env();
+    let Some(run) = context.run_sinks() else { failed!() };
+    if run.built.is_none() {
+        run.built = Some(SmallVec::new(env, PLAN_NODES_MAX)?);
+    }
+    let Some(built) = &mut run.built else { failed!() };
+    while built.len() <= index as usize {
+        built.push(None)?;
+    }
+    Ok(at_mut!(built, index as usize))
 }
 
 pub(crate) fn store_built<'r>(
@@ -201,19 +231,79 @@ pub(crate) fn store_built<'r>(
     state: SharedState<'r>,
     sink: &'r DynSink<'r>,
 ) -> Result<(), Error> {
-    let env = context.env();
-    let Some(run) = context.run_sinks() else { failed!() };
-    let built = match &mut run.built {
-        Some(built) => built,
-        None => run.built.insert(SmallVec::new(env, PLAN_NODES_MAX)?),
-    };
-    while built.len() <= index as usize {
-        built.push(None)?;
-    }
-    let slot = at_mut!(built, index as usize);
+    let slot = slot_mut(context, index)?;
     check!(slot.is_none());
     *slot = Some(state.of(sink));
     Ok(())
+}
+
+/// Initializes a streaming side pipeline's `Run` into `OwnedState` storage.
+#[expect(clippy::needless_pass_by_value, reason = "matches NewState signature")]
+fn init_stream<'v>(
+    pipeline: ValueRef<'v, Opaque>,
+    context: &mut Context,
+    place: Place<'v, Opaque>,
+) -> Result<Written<'v>, Error> {
+    // SAFETY: `poll_stream` passes a `ValueRef` pointing to a `Pipeline` that
+    // outlives the run, and `place` has the layout of `Run`.
+    let pipeline = unsafe { pipeline.0.cast::<Pipeline>().as_ref() };
+    let run = Run::new_deferred(pipeline, context, None)?;
+    Ok(Place(place.0.cast::<Run>(), PhantomData).write(run))
+}
+
+/// Pulls the next batch from streaming side pipeline `id` directly into
+/// `output`. Returns `Ok(false)` once the stream ends.
+#[inline(never)]
+pub(crate) fn poll_stream(
+    context: &mut Context,
+    id: BreakerId,
+    output: &mut RowBatch,
+) -> Result<bool, Error> {
+    let pipeline = {
+        let Some(run) = context.run_sinks_ref() else { failed!() };
+        check!(run.sinks.list == id.list);
+        let entry = at!(run.sinks.pipelines, id.index as usize);
+        check!(entry.sink.is_none());
+        &entry.pipeline
+    };
+    let lent = if let Some(state) = slot_mut(context, id.index)? {
+        state.lend_out()
+    } else {
+        let info = StateInfo {
+            layout: Layout::new::<Run<'_>>(),
+            drop: drop_state::<Run<'_>>,
+            _state: PhantomData,
+        };
+        let state = OwnedState::new(
+            context,
+            ValueRef(NonNull::from(pipeline).cast(), PhantomData),
+            &info,
+            init_stream,
+        )?;
+        let slot = slot_mut(context, id.index)?;
+        *slot = Some(state);
+        let Some(state) = slot else { failed!() };
+        state.lend_out()
+    };
+    // SAFETY: `id` is a streaming side pipeline (`sink.is_none()`), so its
+    // slot holds a `Run` initialized by `init_stream`, exclusively lent here.
+    let stream = unsafe { lent.at().cast::<Run>().as_mut() };
+    let polled = stream.poll_next(context, output);
+    lent.give_back();
+    match polled {
+        Ok(RunPoll::Batch) => Ok(true),
+        Ok(RunPoll::Pending) => Err(Error::Pending),
+        Ok(RunPoll::NeedSink(sink)) => {
+            context.set_need_sink(sink);
+            Err(Error::Pending)
+        }
+        other => {
+            if let Ok(slot) = slot_mut(context, id.index) {
+                *slot = None;
+            }
+            other.map(|_| false)
+        }
+    }
 }
 
 #[cfg(not(test))]
@@ -225,7 +315,7 @@ fn take<'r>(
 ) -> Result<(&'r DynSink<'r>, Lent), Error> {
     let Some(run) = context.run_sinks() else { failed!() };
     check!(run.sinks.list == list);
-    let SinkPipeline { sink, .. } = at!(run.sinks.pipelines, index as usize);
+    let Some(sink) = &at!(run.sinks.pipelines, index as usize).sink else { failed!() };
     let Some(built) = &mut run.built else { failed!() };
     let Some(state) = at!(built, index as usize) else { failed!() };
     Ok((sink, state.lend_out()))
@@ -241,6 +331,7 @@ fn take<'r>(
     let Some(run) = context.run_sinks() else { failed!() };
     check!(run.sinks.list == list);
     let SinkPipeline { pipeline, sink } = at!(run.sinks.pipelines, index as usize);
+    let Some(sink) = sink else { failed!() };
     let built = match &mut run.built {
         Some(built) => built,
         None => run.built.insert(SmallVec::new(env, PLAN_NODES_MAX)?),
@@ -257,7 +348,9 @@ fn take<'r>(
     let Some(built) = &mut run.built else { failed!() };
     let slot = at_mut!(built, index as usize);
     check!(slot.is_none());
-    Ok((sink, slot.insert(state).lend_out()))
+    *slot = Some(state);
+    let Some(state) = slot else { failed!() };
+    Ok((sink, state.lend_out()))
 }
 
 impl<'s> DynSink<'s> {
@@ -417,6 +510,7 @@ impl Lent {
 }
 
 impl Drop for OwnedState {
+    #[inline(never)]
     fn drop(&mut self) {
         // SAFETY: `new` made the state, which is dropped once, then frees
         // its memory, from its `Env`, which outlives it.

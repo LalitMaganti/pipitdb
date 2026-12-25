@@ -8,6 +8,7 @@ use pipit_kernel::names::Name;
 use pipit_kernel::ops::aggregates::{Avg, Count, Max, Min, Sum};
 use pipit_kernel::ops::{
     Aggregate, Compute, DynAggregate, Extension, Filter, Join, JoinKind, Limit, Nulls, Order, Sort,
+    Union,
 };
 use pipit_kernel::query::{Binary, Expr, SMALL_VEC_MAX};
 
@@ -139,9 +140,16 @@ pub const CROSS_JOIN: Rule = Rule {
     compile: compile_cross_join,
 };
 
+pub const UNION: Rule = Rule {
+    keyword: "union",
+    point: Point::Stage,
+    items: &[Item::After(&["all"], Shared::Source)],
+    compile: compile_union,
+};
+
 /// Selecting and filtering rows.
 pub const RELATIONAL: &[Rule] =
-    &[FROM, WHERE, SELECT, EXTEND, DROP, RENAME, SET, ORDER_BY, LIMIT, AS];
+    &[FROM, WHERE, SELECT, EXTEND, DROP, RENAME, SET, ORDER_BY, LIMIT, AS, UNION];
 
 /// Aggregating rows, apart, so a registry without it doesn't pay for it.
 pub const AGGREGATION: &[Rule] = &[AGGREGATE];
@@ -181,6 +189,48 @@ fn compile_from(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Erro
     compiler.set_rows(relation.rows);
     for i in 1..list.child_count() {
         join_source(compiler, compiler.child(list, i), JoinKind::Inner, None)?;
+    }
+    Ok(())
+}
+
+/// `UNION ALL (q1), (q2), ...`: appends each subquery's rows after the rows so
+/// far, matching columns by position and keeping the left input's column names.
+fn compile_union(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
+    let list = compiler.child(stage, 0);
+    for i in 0..list.child_count() {
+        let item = compiler.child(list, i);
+        if item.tag() != Tag::Query {
+            return Err(Error {
+                code: ErrorCode::ExpectedToken,
+                detail: crate::lexer::TokenKind::LeftParen as u16,
+                span: compiler.span(item),
+            });
+        }
+        let right = compiler.compile_subquery(item)?;
+        let n = compiler.scope.len();
+        if n != right.columns.len() {
+            return Err(Error::new(ErrorCode::ColumnCount, compiler.span(item)));
+        }
+        let mut cols = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
+        for named in compiler.scope.iter() {
+            cols.push(named.column)?;
+        }
+        for named in right.columns.iter() {
+            cols.push(named.column)?;
+        }
+        let Some((left_cols, right_cols)) = cols.split_at_mut_checked(n) else {
+            pipit_kernel::failed!()
+        };
+        let left_rows = compiler.rows();
+        let rows = compiler
+            .builder
+            .union_all(left_rows, left_cols, right.rows, right_cols)
+            .map_err(|e| compiler.at(e, item))?;
+        compiler.set_rows(rows);
+        compiler.clear_aliases();
+        for (named, &column) in compiler.scope.iter_mut().zip(left_cols.iter()) {
+            named.column = column;
+        }
     }
     Ok(())
 }
