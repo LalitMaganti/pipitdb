@@ -19,18 +19,17 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Instant;
 
+use pipit_io::Source;
 use pipit_io::file::FileSource;
 use pipit_io::http::{HttpSource, Transport, Ureq};
 use pipit_kernel::allocator::Heap;
-use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::column::{ColumnView, DataType, Form};
 use pipit_kernel::env::{Env, Memory};
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::selection::Kept;
-use pipit_kernel::session::Session;
+use pipit_kernel::session::{Session, Step};
 use pipit_parquet::Codec;
 use pipit_parquet::codecs::Codecs;
-use pipit_parquet::table::ParquetTable;
 use pipit_pipesql::compile::compile;
 use pipit_pipesql::registry::Registry;
 
@@ -110,7 +109,7 @@ fn take_queries(args: &mut Vec<String>) -> Result<String, String> {
 }
 
 /// A table's files, opened.
-type Files = Vec<Box<dyn ByteSource>>;
+type Files = Vec<Box<dyn Source>>;
 
 /// The files at `paths`, opened, by the table each is part of.
 fn open_files(paths: &[String]) -> Result<Vec<(String, Files)>, String> {
@@ -118,7 +117,7 @@ fn open_files(paths: &[String]) -> Result<Vec<(String, Files)>, String> {
     let transport: Arc<dyn Transport> = Arc::new(Ureq::new());
     for path in paths {
         let remote = ["http://", "https://"].iter().any(|scheme| path.starts_with(scheme));
-        let file: Box<dyn ByteSource> = if remote {
+        let file: Box<dyn Source> = if remote {
             Box::new(HttpSource::open(transport.clone(), path).map_err(|e| format!("{path}: {e}"))?)
         } else {
             Box::new(FileSource::open(path).map_err(|e| format!("{path}: {e}"))?)
@@ -136,10 +135,16 @@ fn main() -> Result<(), String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let queries = take_queries(&mut args)?;
     let files = open_files(&args)?;
-    let sources: Vec<(&str, Vec<&dyn ByteSource>)> = files
-        .iter()
-        .map(|(name, table)| (name.as_str(), table.iter().map(|f| &**f).collect()))
-        .collect();
+    let mut all_sources: Vec<&dyn Source> = Vec::new();
+    let mut table_ids: Vec<(&str, Vec<u32>)> = Vec::new();
+    for (name, table) in &files {
+        let mut ids = Vec::with_capacity(table.len());
+        for file in table {
+            ids.push(u32::try_from(all_sources.len()).map_err(|e| e.to_string())?);
+            all_sources.push(&**file);
+        }
+        table_ids.push((name.as_str(), ids));
+    }
     let codecs = Counting::default();
     let mut first = true;
     for line in queries.lines() {
@@ -157,7 +162,13 @@ fn main() -> Result<(), String> {
         // A query that fails is reported as the timed run reports it, and the
         // rest still run.
         let warm = (1..repeat).try_for_each(|_| {
-            run(&open_tables(&codecs, &sources, false)?, query, pipitdb_bench::env()).map(drop)
+            run(
+                &open_tables(&codecs, &table_ids, &all_sources, false)?,
+                &all_sources,
+                query,
+                pipitdb_bench::env(),
+            )
+            .map(drop)
         });
         if let Err(error) = warm {
             eprintln!("Q{number}: {error}");
@@ -172,9 +183,9 @@ fn main() -> Result<(), String> {
         // Each query opens its tables, reading their footers, as other
         // engines' queries over Parquet files do.
         let start = Instant::now();
-        let tables = open_tables(&codecs, &sources, first)?;
+        let tables = open_tables(&codecs, &table_ids, &all_sources, first)?;
         first = false;
-        match run(&tables, query, &env) {
+        match run(&tables, &all_sources, query, &env) {
             Ok(columns) => {
                 // Timed up to the results, as other engines' times are; turning
                 // them into text isn't.
@@ -200,16 +211,19 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
-/// Each table of `sources`, opened. A table pipitdb can't read is left out,
+/// Each table of `table_ids`, opened. A table pipitdb can't read is left out,
 /// so only queries reading it fail, and said why if `report`.
 fn open_tables<'a>(
     codecs: &'a Counting,
-    sources: &'a [(&str, Vec<&dyn ByteSource>)],
+    table_ids: &[(&str, Vec<u32>)],
+    sources: &[&dyn Source],
     report: bool,
 ) -> Result<Tables<'a>, String> {
     let mut tables = Vec::new();
-    for (name, sources) in sources {
-        match ParquetTable::open(pipitdb_bench::env(), codecs, sources) {
+    for (name, ids) in table_ids {
+        let pairs: Vec<(u32, &dyn Source)> =
+            ids.iter().map(|&id| (id, sources[id as usize])).collect();
+        match pipitdb_bench::open_parquet(pipitdb_bench::env(), codecs, &pairs) {
             Ok(table) => {
                 let table =
                     DynScannable::new(pipitdb_bench::env(), table).map_err(|e| format!("{e:?}"))?;
@@ -299,13 +313,29 @@ impl Output {
 
 /// The result of `query`: a column of its kept rows for each it outputs,
 /// built as each batch comes, as other engines build theirs.
-fn run(tables: &Tables, query: &str, env: &Env) -> Result<Vec<Output>, String> {
+fn run(
+    tables: &Tables,
+    sources: &[&dyn Source],
+    query: &str,
+    env: &Env,
+) -> Result<Vec<Output>, String> {
     let mut session = Session::new(env);
     let query = compile(env, &REGISTRY, tables, query.as_bytes()).map_err(|e| format!("{e:?}"))?;
     let prepared = session.prepare(query).map_err(|e| format!("{e:?}"))?;
     let mut rows = prepared.run(&mut session).map_err(|e| format!("{e:?}"))?;
     let mut columns: Vec<Output> = prepared.columns().iter().map(|_| Output::new()).collect();
-    while let Some(batch) = rows.next().map_err(|e| format!("{e:?}"))? {
+    loop {
+        let batch = match rows.step().map_err(|e| format!("{e:?}"))? {
+            Step::NeedBytes(mut req) => {
+                sources[req.file() as usize]
+                    .fill(env, &mut req)
+                    .map_err(|_| "I/O error".to_string())?;
+                req.complete();
+                continue;
+            }
+            Step::Batch(batch) => batch,
+            Step::Done => break,
+        };
         let kept: Vec<u32> = match batch.selection().kept() {
             Kept::Prefix => (0..batch.selection().len()).collect(),
             Kept::None => Vec::new(),

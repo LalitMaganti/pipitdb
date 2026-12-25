@@ -4,10 +4,12 @@
 use core::cell::Cell;
 
 use pipit_kernel::buffer::Buffer;
-use pipit_kernel::bytes::{ByteRange, Plan, ReadError};
+use pipit_kernel::bytes::ByteRange;
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::env::Env;
 use pipit_kernel::{at, at_mut};
+
+use crate::{Plan, ReadError};
 
 /// `ReadAhead` reads at least this many bytes more than a reader waits on.
 const AHEAD_MIN_BYTES: u64 = 64 << 10;
@@ -292,8 +294,8 @@ mod tests {
         use std::cell::RefCell;
         use std::vec::Vec;
 
+        use crate::Source;
         use pipit_kernel::allocator::Heap;
-        use pipit_kernel::bytes::ByteSource;
         use pipit_kernel::env::Memory;
 
         let env = Env::new(Memory::new(Heap, 64 << 20)).unwrap();

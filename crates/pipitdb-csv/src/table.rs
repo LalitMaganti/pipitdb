@@ -5,10 +5,9 @@
 //! fields are found, but no other column's values are read.
 
 use core::cell::Cell;
-use core::ops::Deref;
 
 use pipit_kernel::buffer::Buffer;
-use pipit_kernel::bytes::ByteSource;
+use pipit_kernel::bytes::ReadRequest;
 use pipit_kernel::column::{ColumnView, DataType, Forms, StringsBuilder};
 use pipit_kernel::containers::{BitSlice, SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::context::Context;
@@ -18,17 +17,27 @@ use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use pipit_kernel::scannable::Scannable;
 
 use crate::dialect::{ESCAPED, Field};
-use crate::reader::{Rows, Step, count_lines};
-use crate::sniff::{self, Sniffed};
+use crate::reader::{Rows, Step};
+use crate::sniff::Sniffed;
 use crate::types::{self, Kind};
 use crate::{Error, Options};
+
+/// A CSV file whose bytes are supplied by the caller via
+/// [`NeedBytes`](pipit_kernel::bytes::NeedBytes).
+#[derive(Clone, Copy, Debug)]
+pub struct CsvFile {
+    /// Opaque file identifier reported in `NeedBytes::file`.
+    pub id: u32,
+    /// Total file size in bytes.
+    pub len: u64,
+}
 
 const BATCH_ROWS: usize = BATCH_ROWS_MAX as usize;
 /// How much of a value that failed a row is kept, to show.
 const VALUE_BYTES: usize = 40;
 
-pub struct CsvTable<'a, S = &'a dyn ByteSource> {
-    files: SmallVec<S>,
+pub struct CsvTable<'a> {
+    files: SmallVec<CsvFile>,
     sniffed: Sniffed,
     nullstr: &'a [&'a [u8]],
     decimal_separator: u8,
@@ -79,48 +88,35 @@ pub enum RowErrorKind {
 }
 
 impl<'a> CsvTable<'a> {
-    /// The files in `sources`, which must share a dialect and columns,
-    /// sniffed with `options`.
-    pub fn open(
+    /// Starts opening a sans-I/O CSV table from `(id, len)` files.
+    /// Drive the returned [`CsvOpen`] with [`CsvOpen::step`] until
+    /// [`OpenStep::Done`].
+    pub fn open<'e>(
+        env: &'e Env,
+        files: &[CsvFile],
+        options: Options<'a>,
+    ) -> Result<CsvOpen<'e, 'a>, Error> {
+        if files.is_empty() {
+            return Err(Error::Empty);
+        }
+        let specs = SmallVec::fixed_from(env, files.iter().copied())?;
+        let samples = SmallVec::fixed(env, files.len())?;
+        Ok(CsvOpen { env, specs, options, samples, index: 0, filled: false })
+    }
+
+    /// A sans-I/O CSV table from pre-sniffed metadata and `(id, len)` files.
+    pub fn from_sniffed(
         env: &Env,
-        sources: &[&'a dyn ByteSource],
+        files: impl IntoIterator<Item = CsvFile>,
+        sniffed: Sniffed,
         options: &Options<'a>,
     ) -> Result<CsvTable<'a>, Error> {
-        let sniffed = sniff::sniff(env, sources, options)?;
-        Ok(CsvTable {
-            files: SmallVec::fixed_from(env, sources.iter().copied())?,
-            sniffed,
-            nullstr: options.nullstr,
-            decimal_separator: options.decimal_separator,
-            null_padding: options.null_padding,
-            ignore_errors: options.ignore_errors,
-            buffer_size: options.buffer_size,
-            error: Cell::new(None),
-            skipped: Cell::new(0),
-        })
-    }
-}
-
-impl<'a, S: Deref<Target = dyn ByteSource + 'a>> CsvTable<'a, S> {
-    /// As `open`, with each source held as `S`, such as a `Box` to own it.
-    pub fn open_sources(
-        env: &Env,
-        sources: impl IntoIterator<Item = S>,
-        options: &Options<'a>,
-    ) -> Result<CsvTable<'a, S>, Error> {
-        let mut files = SmallVec::new(env, SMALL_VEC_MAX)?;
-        for source in sources {
-            files.push(source)?;
+        let mut list = SmallVec::new(env, SMALL_VEC_MAX)?;
+        for file in files {
+            list.push(file)?;
         }
-        let sniffed = {
-            let mut refs: SmallVec<&dyn ByteSource> = SmallVec::fixed(env, files.len())?;
-            for file in files.iter() {
-                refs.push(&**file)?;
-            }
-            sniff::sniff(env, &refs, options)?
-        };
         Ok(CsvTable {
-            files,
+            files: list,
             sniffed,
             nullstr: options.nullstr,
             decimal_separator: options.decimal_separator,
@@ -147,17 +143,14 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> CsvTable<'a, S> {
         self.skipped.get()
     }
 
-    /// Fails a scan for the row from `offset` of file `file`, row `row` of
-    /// it, saying where it is.
+    /// Fails a scan for the row at `(file, line, row)`, saying where it is.
     fn fail(
         &self,
-        env: &Env,
-        (file, offset, row): (usize, u64, u64),
+        (file, line, row): (usize, u64, u64),
         column: Option<u32>,
         kind: RowErrorKind,
         value: &[u8],
     ) -> KernelError {
-        let line = count_lines(env, &**at!(self.files, file), offset).unwrap_or(0) + 1;
         let mut error = RowError {
             file: u32::try_from(file).unwrap_or(u32::MAX),
             line,
@@ -175,6 +168,60 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> CsvTable<'a, S> {
     }
 }
 
+/// Maximum prefix bytes read per CSV file for sniffing.
+const SNIFF_BYTES: u64 = 1 << 20;
+
+/// Result of one [`CsvOpen::step`] call.
+#[expect(clippy::large_enum_variant, reason = "no_std open result returned once")]
+pub enum OpenStep<'r, 'o> {
+    /// Fill `dst()` with bytes from `(file(), offset())` and call `complete()`.
+    NeedBytes(ReadRequest<'r>),
+    /// Sniffing finished and the [`CsvTable`] is ready.
+    Done(CsvTable<'o>),
+}
+
+/// Sans-I/O state machine for sniffing CSV files and opening a [`CsvTable`].
+pub struct CsvOpen<'e, 'o> {
+    env: &'e Env,
+    specs: SmallVec<CsvFile>,
+    options: Options<'o>,
+    samples: SmallVec<Buffer>,
+    index: usize,
+    filled: bool,
+}
+
+impl<'o> CsvOpen<'_, 'o> {
+    /// Advances opening the table, returning the next byte range to fill or
+    /// [`OpenStep::Done`].
+    pub fn step(&mut self) -> Result<OpenStep<'_, 'o>, Error> {
+        if self.filled {
+            self.filled = false;
+            self.index += 1;
+        }
+        if self.index == self.specs.len() {
+            let mut pairs: SmallVec<(&[u8], bool)> = SmallVec::fixed(self.env, self.specs.len())?;
+            for (buf, file) in self.samples.iter().zip(self.specs.iter()) {
+                pairs.push((buf.as_slice::<u8>(), buf.size_bytes() as u64 == file.len))?;
+            }
+            let sniffed = crate::sniff::sniff(self.env, &pairs, &self.options)?;
+            drop(pairs);
+            self.samples.clear();
+            let files = core::mem::replace(&mut self.specs, SmallVec::fixed(self.env, 0)?);
+            let table =
+                CsvTable::from_sniffed(self.env, files.iter().copied(), sniffed, &self.options)?;
+            return Ok(OpenStep::Done(table));
+        }
+        let file = *at!(self.specs, self.index);
+        let len = file.len.min(SNIFF_BYTES);
+        let size = usize::try_from(len).unwrap_or(usize::MAX);
+        if self.samples.len() == self.index {
+            self.samples.push(Buffer::allocate(self.env, size)?)?;
+        }
+        let dst = at_mut!(self.samples, self.index).as_mut_slice::<u8>();
+        Ok(OpenStep::NeedBytes(ReadRequest::new(file.id, 0, dst, &mut self.filled)))
+    }
+}
+
 /// What a column is read as.
 fn data_type(kind: Kind) -> DataType {
     match kind {
@@ -185,14 +232,16 @@ fn data_type(kind: Kind) -> DataType {
 }
 
 /// Where a scan is: the file, its rows, and the batch's.
-pub struct ScanState<'s> {
+pub struct ScanState {
     /// How many columns are read.
     slots: usize,
     /// For each of the table's columns, one more than where it is in the
     /// columns read, or 0 if it isn't read.
     slot_of: SmallVec<u32>,
     file: usize,
-    rows: Option<Rows<'s>>,
+    rows: Option<Rows>,
+    /// Preamble and header rows still to skip for the current file.
+    skip_remaining: u32,
     /// The fields of the columns read, a batch's rows of `slots`.
     fields: SmallVec<Field>,
     /// For each row of the batch, how many fields it has, where it starts
@@ -200,18 +249,18 @@ pub struct ScanState<'s> {
     starts: SmallVec<(u32, u32, u64)>,
 }
 
-impl ScanState<'_> {
-    /// Where row `r` of the batch is: its file, offset and row number.
+impl ScanState {
+    /// Where row `r` of the batch is: its file, 1-based line and row number.
     fn place(&self, r: usize) -> (usize, u64, u64) {
         let (_, start, row) = *at!(self.starts, r);
-        let offset = self.rows.as_ref().map_or(0, |rows| rows.offset(start as usize));
-        (self.file, offset, row)
+        let line = self.rows.as_ref().map_or(row, |rows| rows.line_of(start as usize));
+        (self.file, line, row)
     }
 }
 
-impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for CsvTable<'a, S> {
+impl Scannable for CsvTable<'_> {
     type State<'s>
-        = ScanState<'s>
+        = ScanState
     where
         Self: 's;
     type Loader<'s>
@@ -231,11 +280,11 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for CsvTable<'a, S> {
         data_type(at!(self.sniffed.columns, column as usize).kind)
     }
 
-    fn open<'s>(
-        &'s self,
+    fn open(
+        &self,
         context: &mut Context,
         columns: &[(u32, Forms)],
-    ) -> Result<ScanState<'s>, KernelError> {
+    ) -> Result<ScanState, KernelError> {
         let env = context.env();
         let width = self.sniffed.columns.len();
         let mut slot_of = SmallVec::fixed(env, width)?;
@@ -247,14 +296,22 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for CsvTable<'a, S> {
         fields.extend_within(core::iter::repeat_n(Field::default(), fields.capacity()));
         let mut starts = SmallVec::fixed(env, BATCH_ROWS)?;
         starts.extend_within(core::iter::repeat_n((0, 0, 0), BATCH_ROWS));
-        Ok(ScanState { slots: columns.len(), slot_of, file: 0, rows: None, fields, starts })
+        Ok(ScanState {
+            slots: columns.len(),
+            slot_of,
+            file: 0,
+            rows: None,
+            skip_remaining: 0,
+            fields,
+            starts,
+        })
     }
 
     fn next<'s>(
         &'s self,
         context: &mut Context,
         columns: &[(u32, Forms)],
-        state: &mut ScanState<'s>,
+        state: &mut ScanState,
         batch: &mut RowBatch<'s>,
     ) -> Result<bool, KernelError> {
         let env = context.env();
@@ -263,16 +320,21 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for CsvTable<'a, S> {
         let mut count = 0;
         while count == 0 {
             if state.rows.is_none() {
-                let Some(source) = self.files.get(state.file) else { return Ok(false) };
-                state.rows = Some(self.start(env, state.file, &**source)?);
+                let Some(&file) = self.files.get(state.file) else { return Ok(false) };
+                state.rows = Some(
+                    Rows::new(env, file.id, file.len, self.sniffed.dialect, self.buffer_size)
+                        .map_err(kernel)?,
+                );
+                state.skip_remaining = self.sniffed.skip_rows + u32::from(self.sniffed.header);
             }
             let Some(rows) = &mut state.rows else { return Ok(false) };
-            rows.compact(env).map_err(kernel)?;
+            self.skip_preamble(context, state.file, rows, &mut state.skip_remaining)?;
+            rows.compact(context).map_err(kernel)?;
             let mut end = false;
             while count < BATCH_ROWS {
                 let (fields, slot_of) = (&mut state.fields, &state.slot_of);
                 let mut extra = false;
-                let step = rows.next(env, count > 0, |i, field| {
+                let step = rows.next(context, count > 0, |i, field| {
                     let i = i as usize;
                     match slot_of.get(i) {
                         Some(&slot) if slot > 0 => {
@@ -288,8 +350,8 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for CsvTable<'a, S> {
                         let start = start as u32;
                         *at_mut!(state.starts, count) = (fields, start, rows.row);
                         if let Some(kind) = self.misfit(width, fields, extra) {
-                            let place = (state.file, rows.offset(start as usize), rows.row);
-                            self.reject(env, place, count, (None, kind, &[]), &mut rejected)?;
+                            let place = (state.file, rows.line_of(start as usize), rows.row);
+                            self.reject(place, count, (None, kind, &[]), &mut rejected)?;
                         }
                         count += 1;
                     }
@@ -298,9 +360,9 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for CsvTable<'a, S> {
                         end = true;
                         break;
                     }
-                    Step::Unterminated { offset } => {
-                        let place = (state.file, offset, rows.row + 1);
-                        return Err(self.fail(env, place, None, RowErrorKind::Unterminated, &[]));
+                    Step::Unterminated { start } => {
+                        let place = (state.file, rows.line_of(start), rows.row + 1);
+                        return Err(self.fail(place, None, RowErrorKind::Unterminated, &[]));
                     }
                 }
             }
@@ -326,9 +388,9 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for CsvTable<'a, S> {
 
 /// A table scanned by reference, so its caller can still ask where a scan
 /// failed.
-impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for &CsvTable<'a, S> {
+impl Scannable for &CsvTable<'_> {
     type State<'s>
-        = ScanState<'s>
+        = ScanState
     where
         Self: 's;
     type Loader<'s>
@@ -348,11 +410,11 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for &CsvTable<'a, S> 
         (**self).column_type(column)
     }
 
-    fn open<'s>(
-        &'s self,
+    fn open(
+        &self,
         context: &mut Context,
         columns: &[(u32, Forms)],
-    ) -> Result<ScanState<'s>, KernelError> {
+    ) -> Result<ScanState, KernelError> {
         (**self).open(context, columns)
     }
 
@@ -360,7 +422,7 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for &CsvTable<'a, S> 
         &'s self,
         context: &mut Context,
         columns: &[(u32, Forms)],
-        state: &mut ScanState<'s>,
+        state: &mut ScanState,
         batch: &mut RowBatch<'s>,
     ) -> Result<bool, KernelError> {
         (**self).next(context, columns, state, batch)
@@ -371,33 +433,36 @@ fn kernel(error: Error) -> KernelError {
     match error {
         Error::OutOfMemory => KernelError::OutOfMemory,
         Error::Io => KernelError::Io,
+        Error::Pending => KernelError::Pending,
         _ => KernelError::Corrupt,
     }
 }
 
-impl<'a, S: Deref<Target = dyn ByteSource + 'a>> CsvTable<'a, S> {
-    /// The rows of `source`, file `file`, after its preamble and header.
-    fn start<'s>(
+impl CsvTable<'_> {
+    #[inline]
+    fn skip_preamble(
         &self,
-        env: &Env,
+        context: &mut Context,
         file: usize,
-        source: &'s dyn ByteSource,
-    ) -> Result<Rows<'s>, KernelError> {
-        let mut rows =
-            Rows::new(env, source, self.sniffed.dialect, self.buffer_size).map_err(kernel)?;
-        for _ in 0..self.sniffed.skip_rows as usize + usize::from(self.sniffed.header) {
-            match rows.next(env, false, |_, _| {}).map_err(kernel)? {
-                Step::Unterminated { offset } => {
-                    let place = (file, offset, rows.row + 1);
-                    return Err(self.fail(env, place, None, RowErrorKind::Unterminated, &[]));
+        rows: &mut Rows,
+        remaining: &mut u32,
+    ) -> Result<(), KernelError> {
+        while *remaining > 0 {
+            match rows.next(context, false, |_, _| {}).map_err(kernel)? {
+                Step::Unterminated { start } => {
+                    let place = (file, rows.line_of(start), rows.row + 1);
+                    return Err(self.fail(place, None, RowErrorKind::Unterminated, &[]));
                 }
-                Step::End => break,
-                _ => {}
+                Step::End => {
+                    *remaining = 0;
+                    break;
+                }
+                _ => *remaining -= 1,
             }
         }
         // Blank lines before the header are skipped, as DuckDB skips them.
         rows.blank_is_null_row = self.sniffed.columns.len() == 1;
-        Ok(rows)
+        Ok(())
     }
 
     /// Why a row of `fields` fields, `extra` of them past `width` and not
@@ -418,7 +483,6 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> CsvTable<'a, S> {
     /// `rejected` to be left out, as `ignore_errors` says.
     fn reject(
         &self,
-        env: &Env,
         place: (usize, u64, u64),
         r: usize,
         (column, kind, value): (Option<u32>, RowErrorKind, &[u8]),
@@ -428,7 +492,7 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> CsvTable<'a, S> {
             BitSlice::of_mut(rejected).set(r);
             return Ok(());
         }
-        Err(self.fail(env, place, column, kind, value))
+        Err(self.fail(place, column, kind, value))
     }
 
     /// The values of column `column`, the `slot`th read, for the `count`
@@ -437,7 +501,7 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> CsvTable<'a, S> {
     fn read_column(
         &self,
         context: &mut Context,
-        state: &ScanState<'_>,
+        state: &ScanState,
         (slot, column): (usize, u32),
         count: usize,
         rejected: &mut [u64; BATCH_ROWS / 64],
@@ -450,7 +514,6 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> CsvTable<'a, S> {
         if data_type == DataType::String {
             return self.read_strings(context, state, (slot, column), count, rejected, validity);
         }
-        let env = context.env();
         let bytes = state.rows.as_ref().map_or(&[][..], Rows::bytes);
         let mut nulls = false;
         let mut values = context.values::<u64>(count)?;
@@ -463,7 +526,7 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> CsvTable<'a, S> {
                 BitSlice::of_mut(validity.as_mut_slice::<u8>()).clear(r);
                 if !types::is_null(v, self.nullstr) {
                     let why = (Some(column), RowErrorKind::NotOfType, v);
-                    self.reject(env, state.place(r), r, why, rejected)?;
+                    self.reject(state.place(r), r, why, rejected)?;
                 }
             }
         }
@@ -477,7 +540,7 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> CsvTable<'a, S> {
     fn read_strings(
         &self,
         context: &mut Context,
-        state: &ScanState<'_>,
+        state: &ScanState,
         (slot, column): (usize, u32),
         count: usize,
         rejected: &mut [u64; BATCH_ROWS / 64],
@@ -490,7 +553,6 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> CsvTable<'a, S> {
         for r in 0..count {
             total += 4 + field(state, slot, column, r).map_or(0, |f| text(bytes, f).len().max(10));
         }
-        let env = context.env();
         let mut strings = StringsBuilder::new(context, count, total)?;
         let mut nulls = false;
         for r in 0..count {
@@ -506,7 +568,7 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> CsvTable<'a, S> {
                     None if types::is_null(v, self.nullstr) => false,
                     None => {
                         let why = (Some(column), RowErrorKind::NotOfType, v);
-                        self.reject(env, state.place(r), r, why, rejected)?;
+                        self.reject(state.place(r), r, why, rejected)?;
                         false
                     }
                 },
@@ -514,7 +576,7 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> CsvTable<'a, S> {
                 // was: the field is checked as read.
                 _ if core::str::from_utf8(v).is_err() => {
                     let why = (Some(column), RowErrorKind::NotUtf8, v);
-                    self.reject(env, state.place(r), r, why, rejected)?;
+                    self.reject(state.place(r), r, why, rejected)?;
                     false
                 }
                 _ => {
@@ -553,7 +615,7 @@ fn parse(kind: Kind, v: &[u8], mark: u8) -> Option<u64> {
 
 /// The field of row `r` of the batch read `slot`th, column `column`, if
 /// the row has it.
-fn field(state: &ScanState<'_>, slot: usize, column: u32, r: usize) -> Option<Field> {
+fn field(state: &ScanState, slot: usize, column: u32, r: usize) -> Option<Field> {
     let (fields, _, _) = *at!(state.starts, r);
     (column < fields).then(|| *at!(state.fields, r * state.slots + slot))
 }
@@ -569,8 +631,19 @@ mod tests {
 
     use super::*;
 
+    fn open_slices<'a>(slices: &[&[u8]], options: &Options<'a>) -> CsvTable<'a> {
+        let env = pipit_testing::env();
+        let samples: Vec<(&[u8], bool)> = slices.iter().map(|&s| (s, true)).collect();
+        let sniffed = crate::sniff::sniff(env, &samples, options).unwrap();
+        let files = slices
+            .iter()
+            .enumerate()
+            .map(|(i, s)| CsvFile { id: u32::try_from(i).unwrap(), len: s.len() as u64 });
+        CsvTable::from_sniffed(env, files, sniffed, options).unwrap()
+    }
+
     /// Every row of `table`'s columns, as text, or the error a scan fails with.
-    fn scan(table: &CsvTable) -> Result<Vec<Vec<Option<Vec<u8>>>>, KernelError> {
+    fn scan(table: &CsvTable, files: &[&[u8]]) -> Result<Vec<Vec<Option<Vec<u8>>>>, KernelError> {
         let env = pipit_testing::env();
         let mut context = Context::new(env, None);
         let columns: Vec<(u32, Forms)> =
@@ -578,7 +651,21 @@ mod tests {
         let mut state = table.open(&mut context, &columns)?;
         let mut batch = RowBatch::new();
         let mut rows = Vec::new();
-        while table.next(&mut context, &columns, &mut state, &mut batch)? {
+        loop {
+            match table.next(&mut context, &columns, &mut state, &mut batch) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(KernelError::Pending) => {
+                    let mut req = context.need_bytes().unwrap();
+                    let data = files[req.file() as usize];
+                    let start = usize::try_from(req.offset()).unwrap();
+                    let dst = req.dst();
+                    dst.copy_from_slice(&data[start..start + dst.len()]);
+                    req.complete();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
             let selection = batch.selection();
             for i in 0..selection.len() {
                 let row = selection.kept().row(i);
@@ -619,14 +706,14 @@ mod tests {
         let nullstr: &[&[u8]] = &[b"NA"];
         let options =
             Options { decimal_separator: b',', nullstr, null_padding: true, ..Options::default() };
-        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &options).unwrap();
+        let table = open_slices(&[bytes], &options);
         let s = table.describe();
         assert_eq!((s.dialect.delimiter, s.skip_rows, s.header), (b';', 2, true));
         let kinds: Vec<&str> = s.columns.iter().map(|c| c.kind.name()).collect();
         assert_eq!(kinds, ["string", "float", "date", "int"]);
         assert_eq!(table.column_name(1), "price");
         assert_eq!(
-            text(&scan(&table).unwrap()),
+            text(&scan(&table, &[bytes]).unwrap()),
             [
                 ["Smith; J", "1.25", "2024-01-31", "NULL"],
                 ["Doe", "2.5", "2024-02-01", "3"],
@@ -644,16 +731,16 @@ mod tests {
         }
         let bytes: &[u8] = bytes.as_bytes();
         let options = Options::default();
-        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &options).unwrap();
-        assert_eq!(scan(&table).err(), Some(KernelError::Corrupt));
+        let table = open_slices(&[bytes], &options);
+        assert_eq!(scan(&table, &[bytes]).err(), Some(KernelError::Corrupt));
         let error = table.error().unwrap();
         assert_eq!(
             (error.line, error.column, error.kind),
             (25_002, Some(1), RowErrorKind::NotOfType)
         );
         let options = Options { ignore_errors: true, ..options };
-        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &options).unwrap();
-        assert_eq!(scan(&table).unwrap().len(), 29_999);
+        let table = open_slices(&[bytes], &options);
+        assert_eq!(scan(&table, &[bytes]).unwrap().len(), 29_999);
         assert_eq!(table.skipped(), 1);
     }
 
@@ -665,8 +752,8 @@ mod tests {
         }
         bytes.extend_from_slice(b"caf\xE9 \x80\r\n");
         let bytes: &[u8] = &bytes;
-        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &Options::default()).unwrap();
-        assert_eq!(scan(&table).err(), Some(KernelError::Corrupt));
+        let table = open_slices(&[bytes], &Options::default());
+        assert_eq!(scan(&table, &[bytes]).err(), Some(KernelError::Corrupt));
         let error = table.error().unwrap();
         let place = (error.line, error.row, error.column, error.kind, error.value());
         assert_eq!(place, (40_002, 40_002, Some(0), RowErrorKind::NotUtf8, &b"caf\xE9 \x80"[..]));
@@ -675,18 +762,18 @@ mod tests {
     #[test]
     fn fails_on_a_short_row_unless_padding_or_skipping_as_duckdb_does() {
         let bytes: &[u8] = b"a,b,c\n1,2,3\n4,5\n6,7,8,\n9,10,11,12\n0,0,0\n0,0,0\n";
-        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &Options::default()).unwrap();
-        assert_eq!(scan(&table).err(), Some(KernelError::Corrupt));
+        let table = open_slices(&[bytes], &Options::default());
+        assert_eq!(scan(&table, &[bytes]).err(), Some(KernelError::Corrupt));
         let error = table.error().unwrap();
         let few = RowErrorKind::TooFewFields { expected: 3, found: 2 };
         assert_eq!((error.line, error.kind), (3, few));
         let padded = Options { null_padding: true, ..Options::default() };
-        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &padded).unwrap();
-        assert_eq!(scan(&table).err(), Some(KernelError::Corrupt));
+        let table = open_slices(&[bytes], &padded);
+        assert_eq!(scan(&table, &[bytes]).err(), Some(KernelError::Corrupt));
         let many = RowErrorKind::TooManyFields { expected: 3, found: 4 };
         assert_eq!(table.error().map(|e| (e.line, e.kind)), Some((5, many)));
         let both = Options { ignore_errors: true, ..padded };
-        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &both).unwrap();
+        let table = open_slices(&[bytes], &both);
         let rows = [
             ["1", "2", "3"],
             ["4", "5", "NULL"],
@@ -694,37 +781,97 @@ mod tests {
             ["0", "0", "0"],
             ["0", "0", "0"],
         ];
-        assert_eq!(text(&scan(&table).unwrap()), rows);
+        assert_eq!(text(&scan(&table, &[bytes]).unwrap()), rows);
         let skip = Options { ignore_errors: true, ..Options::default() };
-        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &skip).unwrap();
+        let table = open_slices(&[bytes], &skip);
         let rows = [["1", "2", "3"], ["6", "7", "8"], ["0", "0", "0"], ["0", "0", "0"]];
-        assert_eq!(text(&scan(&table).unwrap()), rows);
+        assert_eq!(text(&scan(&table, &[bytes]).unwrap()), rows);
     }
 
     #[test]
     fn reads_blank_lines_in_one_column_as_nulls_as_duckdb_does() {
         let (one, two): (&[u8], &[u8]) = (b"\na\n1\n\n2\n\n", b"a,b\n1,2\n\n3,4\n");
-        let table = CsvTable::open(pipit_testing::env(), &[&one], &Options::default()).unwrap();
-        assert_eq!(text(&scan(&table).unwrap()), [["1"], ["NULL"], ["2"], ["NULL"]]);
-        let table = CsvTable::open(pipit_testing::env(), &[&two], &Options::default()).unwrap();
-        assert_eq!(text(&scan(&table).unwrap()), [["1", "2"], ["3", "4"]]);
+        let table = open_slices(&[one], &Options::default());
+        assert_eq!(text(&scan(&table, &[one]).unwrap()), [["1"], ["NULL"], ["2"], ["NULL"]]);
+        let table = open_slices(&[two], &Options::default());
+        assert_eq!(text(&scan(&table, &[two]).unwrap()), [["1", "2"], ["3", "4"]]);
     }
 
     #[test]
     fn fails_on_a_file_that_ends_in_a_quoted_field() {
         let bytes: &[u8] = b"a,b\n1,x\n2,\"never closed\n3,y\n";
-        let table = CsvTable::open(pipit_testing::env(), &[&bytes], &Options::default()).unwrap();
-        assert_eq!(scan(&table).err(), Some(KernelError::Corrupt));
+        let table = open_slices(&[bytes], &Options::default());
+        assert_eq!(scan(&table, &[bytes]).err(), Some(KernelError::Corrupt));
         let error = table.error().unwrap();
         assert_eq!((error.line, error.row, error.kind), (3, 3, RowErrorKind::Unterminated));
     }
 
     #[test]
+    fn scans_csv_via_need_bytes() {
+        use pipit_kernel::ops::Scan;
+        use pipit_kernel::query::{Builder, Named};
+        use pipit_kernel::scannable::DynScannable;
+        use pipit_kernel::session::{Session, Step as RunStep};
+
+        let env = pipit_testing::env();
+        let data: &[u8] = b"id,name\n1,alice\n2,bob\n3,carol\n";
+        let options = Options { buffer_size: 12, ..Options::default() };
+        let sniffed = crate::sniff::sniff(env, &[(data, true)], &options).unwrap();
+        let table = CsvTable::from_sniffed(
+            env,
+            [CsvFile { id: 3, len: data.len() as u64 }],
+            sniffed,
+            &options,
+        )
+        .unwrap();
+        let dyn_table = DynScannable::new(env, table).unwrap();
+
+        let mut b = Builder::new(env).unwrap();
+        let (rel, cols) = b.scan(&dyn_table).unwrap();
+        let cols: Vec<_> = cols.iter().collect();
+        let mut out_cols = SmallVec::fixed(env, 2).unwrap();
+        let id_name = b.names_mut().add("id").unwrap();
+        let name_name = b.names_mut().add("name").unwrap();
+        out_cols.push(Named { name: id_name, column: cols[0] }).unwrap();
+        out_cols.push(Named { name: name_name, column: cols[1] }).unwrap();
+        let query = b.finish(rel, out_cols).unwrap();
+
+        let mut session = Session::new(env);
+        let prepared = session.prepare(query).unwrap();
+        let out_spec = prepared.columns();
+        let mut rows = prepared.run(&mut session).unwrap();
+
+        let (mut reads, mut out) = (0usize, Vec::new());
+        loop {
+            match rows.step().unwrap() {
+                RunStep::NeedBytes(mut req) => {
+                    assert_eq!(req.file(), 3);
+                    reads += 1;
+                    let start = usize::try_from(req.offset()).unwrap();
+                    let dst = req.dst();
+                    dst.copy_from_slice(&data[start..start + dst.len()]);
+                    req.complete();
+                }
+                RunStep::Batch(batch) => {
+                    let ids = batch.column(out_spec[0].position).int64s();
+                    let names = batch.column(out_spec[1].position).string_values();
+                    for i in 0..batch.selection().len() {
+                        let row = batch.selection().kept().row(i) as usize;
+                        out.push((ids[row], names.get(row).to_vec()));
+                    }
+                }
+                RunStep::Done => break,
+            }
+        }
+        assert!(reads >= 2);
+        assert_eq!(out, [(1, b"alice".to_vec()), (2, b"bob".to_vec()), (3, b"carol".to_vec())]);
+    }
+
+    #[test]
     fn reads_a_glob_whose_first_file_has_only_a_header() {
         let (first, second): (&[u8], &[u8]) = (b"a,b\n", b"a,b\n1,x\n2,y\n");
-        let table =
-            CsvTable::open(pipit_testing::env(), &[&first, &second], &Options::default()).unwrap();
+        let table = open_slices(&[first, second], &Options::default());
         assert!(table.column_type(0) == DataType::Int64);
-        assert_eq!(text(&scan(&table).unwrap()), [["1", "x"], ["2", "y"]]);
+        assert_eq!(text(&scan(&table, &[first, second]).unwrap()), [["1", "x"], ["2", "y"]]);
     }
 }

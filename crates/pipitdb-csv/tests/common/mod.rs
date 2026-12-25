@@ -3,11 +3,12 @@
 
 use std::fmt::Write as _;
 
-use pipit_csv::{CsvTable, Error, Options};
+use pipit_csv::{CsvFile, CsvTable, Error, Options, sniff};
 use pipit_kernel::allocator::Heap;
 use pipit_kernel::column::{DataType, Forms};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::{Env, Memory};
+use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::Scannable;
 
@@ -33,7 +34,13 @@ pub fn summary(table: &CsvTable) -> String {
 /// the error it fails with; and the summary and row count alone.
 pub fn read(bytes: &[u8], options: &Options, budget: usize) -> Result<(String, String), Error> {
     let env = Env::new(Memory::new(Heap, budget)).map_err(|_| Error::OutOfMemory)?;
-    let table = CsvTable::open(&env, &[&bytes], options)?;
+    let sniffed = sniff::sniff(&env, &[(bytes, true)], options)?;
+    let table = CsvTable::from_sniffed(
+        &env,
+        [CsvFile { id: 0, len: bytes.len() as u64 }],
+        sniffed,
+        options,
+    )?;
     let mut out = summary(&table);
     let names: Vec<&str> = (0..table.column_count()).map(|c| table.column_name(c)).collect();
     let _ = writeln!(out, "\nnames={}", names.join("|"));
@@ -43,7 +50,20 @@ pub fn read(bytes: &[u8], options: &Options, budget: usize) -> Result<(String, S
     let scanned = (|| {
         let mut state = table.open(&mut context, &columns)?;
         let mut batch = RowBatch::new();
-        while table.next(&mut context, &columns, &mut state, &mut batch)? {
+        loop {
+            match table.next(&mut context, &columns, &mut state, &mut batch) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(KernelError::Pending) => {
+                    let mut req = context.need_bytes().ok_or(KernelError::Io)?;
+                    let start = usize::try_from(req.offset()).map_err(|_| KernelError::Io)?;
+                    let dst = req.dst();
+                    dst.copy_from_slice(&bytes[start..start + dst.len()]);
+                    req.complete();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
             let selection = batch.selection();
             for i in 0..selection.len() {
                 let row = selection.kept().row(i);

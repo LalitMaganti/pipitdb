@@ -93,6 +93,20 @@ impl<'a> Context<'a> {
         pad: usize,
         plan: &[ByteRange],
     ) -> Result<Buffer, Error> {
+        self.read_bytes_into(file, offset, len, pad, plan, None)
+    }
+
+    /// As [`Context::read_bytes`], reusing `reuse` when it is unique and large
+    /// enough so repeated page reads avoid allocation and zeroing.
+    pub fn read_bytes_into(
+        &mut self,
+        file: u32,
+        offset: u64,
+        len: usize,
+        pad: usize,
+        plan: &[ByteRange],
+        reuse: Option<Buffer>,
+    ) -> Result<Buffer, Error> {
         if let Some(pending) = &self.pending_io {
             check!(pending.file == file && pending.offset == offset && pending.len == len);
             if pending.filled {
@@ -102,14 +116,22 @@ impl<'a> Context<'a> {
             return Err(Error::Pending);
         }
         let size = len.checked_add(pad).ok_or(Error::OutOfMemory)?;
-        let buffer = Buffer::allocate(self.env, size)?;
+        let buffer = match reuse {
+            Some(mut buf) if buf.is_unique() && buf.size_bytes() >= size => {
+                if pad > 0 {
+                    at_mut!(buf.as_mut_slice::<u8>(), len..size).fill(0);
+                }
+                buf
+            }
+            _ => Buffer::allocate(self.env, size)?,
+        };
         let plan = SmallVec::fixed_from(self.env, plan.iter().copied())?;
         self.pending_io = Some(PendingIo { file, offset, buffer, len, plan, filled: false });
         Err(Error::Pending)
     }
 
     /// The in-flight byte read waiting to be filled by the caller, if any.
-    pub(crate) fn need_bytes(&mut self) -> Option<NeedBytes<'_>> {
+    pub fn need_bytes(&mut self) -> Option<NeedBytes<'_>> {
         self.pending_io.as_mut().filter(|p| !p.filled).map(NeedBytes)
     }
 

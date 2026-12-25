@@ -85,6 +85,7 @@ pub fn count_tokens(source: &[u8]) -> u32 {
 pub struct Ready {
     session: Session<'static>,
     prepared: Prepared<'static>,
+    files: Vec<&'static dyn pipit_io::Source>,
 }
 
 impl Ready {
@@ -92,8 +93,20 @@ impl Ready {
     pub fn run(&mut self) -> u64 {
         let Ok(mut out) = self.prepared.run(&mut self.session) else { return 0 };
         let mut rows = 0;
-        while let Ok(Some(batch)) = out.next() {
-            rows += u64::from(batch.selection().len());
+        loop {
+            match out.step() {
+                Ok(pipit_kernel::session::Step::NeedBytes(mut req)) => {
+                    let Some(file) = self.files.get(req.file() as usize) else { return 0 };
+                    if file.fill(env(), &mut req).is_err() {
+                        return 0;
+                    }
+                    req.complete();
+                }
+                Ok(pipit_kernel::session::Step::Batch(batch)) => {
+                    rows += u64::from(batch.selection().len());
+                }
+                Ok(pipit_kernel::session::Step::Done) | Err(_) => break,
+            }
         }
         rows
     }
@@ -101,24 +114,83 @@ impl Ready {
 
 /// `query` over the tables in `catalog`, prepared in a session of its own.
 pub fn plan(catalog: &'static dyn Catalog, query: &str) -> Option<Ready> {
+    plan_with_files(catalog, Vec::new(), query)
+}
+
+/// As [`plan`], providing blocking `files` to satisfy sans-I/O `NeedBytes`
+/// requests by file id.
+pub fn plan_with_files(
+    catalog: &'static dyn Catalog,
+    files: Vec<&'static dyn pipit_io::Source>,
+    query: &str,
+) -> Option<Ready> {
     let session = Session::new(env());
     let query = compile(env(), &REGISTRY, catalog, query.as_bytes()).ok()?;
     let prepared = session.prepare(query).ok()?;
-    Some(Ready { session, prepared })
+    Some(Ready { session, prepared, files })
 }
 
 /// Plans and runs `query` over `catalog` in a session of its own, as an
 /// embedder would each query, returning the rows out.
 pub fn plan_and_run(catalog: &'static dyn Catalog, query: &str) -> u64 {
+    plan_and_run_with_files(catalog, &[], query)
+}
+
+/// As [`plan_and_run`], providing blocking `files` for sans-I/O reads.
+pub fn plan_and_run_with_files(
+    catalog: &'static dyn Catalog,
+    files: &[&dyn pipit_io::Source],
+    query: &str,
+) -> u64 {
     let mut session = Session::new(env());
     let Ok(query) = compile(env(), &REGISTRY, catalog, query.as_bytes()) else { return 0 };
     let Ok(prepared) = session.prepare(query) else { return 0 };
     let Ok(mut out) = prepared.run(&mut session) else { return 0 };
     let mut rows = 0;
-    while let Ok(Some(batch)) = out.next() {
-        rows += u64::from(batch.selection().len());
+    loop {
+        match out.step() {
+            Ok(pipit_kernel::session::Step::NeedBytes(mut req)) => {
+                let Some(file) = files.get(req.file() as usize) else { return 0 };
+                if file.fill(env(), &mut req).is_err() {
+                    return 0;
+                }
+                req.complete();
+            }
+            Ok(pipit_kernel::session::Step::Batch(batch)) => {
+                rows += u64::from(batch.selection().len());
+            }
+            Ok(pipit_kernel::session::Step::Done) | Err(_) => break,
+        }
     }
     rows
+}
+
+/// Opens a [`ParquetTable`] synchronously from `(id, source)` pairs via
+/// [`ParquetTable::open`].
+pub fn open_parquet<'a>(
+    env: &Env,
+    codecs: &'a dyn pipit_parquet::Codec,
+    files: &[(u32, &dyn pipit_io::Source)],
+) -> Result<pipit_parquet::table::ParquetTable<'a>, pipit_parquet::Error> {
+    let specs: Vec<(u32, u64)> = files.iter().map(|&(id, s)| (id, s.len())).collect();
+    let mut open = pipit_parquet::table::ParquetTable::open(env, codecs, &specs)?;
+    let table = loop {
+        match open.step()? {
+            pipit_parquet::table::OpenStep::NeedBytes(mut req) => {
+                let &(_, source) = files
+                    .iter()
+                    .find(|&&(id, _)| id == req.file())
+                    .ok_or(pipit_parquet::Error::Io)?;
+                source.read(req.offset(), req.dst()).map_err(|_| pipit_parquet::Error::Io)?;
+                req.complete();
+            }
+            pipit_parquet::table::OpenStep::Done(table) => break table,
+        }
+    };
+    for &(_, source) in files {
+        source.done();
+    }
+    Ok(table)
 }
 
 /// The table `t`.
@@ -397,8 +469,8 @@ impl Catalog for One {
 
 #[cfg(test)]
 mod tests {
-    use pipit_kernel::bytes::ByteSource;
     use pipit_parquet::Uncompressed;
+    use pipit_parquet::footer::ParquetFile;
     use pipit_parquet::table::ParquetTable;
 
     use super::*;
@@ -417,13 +489,13 @@ mod tests {
 
     #[test]
     fn sorts_by_columns_it_then_drops() {
-        let sources: &'static [&dyn ByteSource] = Box::leak(Box::new([&NULLS as &dyn ByteSource]));
-        let table = ParquetTable::open(env(), &Uncompressed, sources).unwrap();
+        let footer = ParquetFile::from_slice(env(), NULLS).unwrap();
+        let table = ParquetTable::from_footers(env(), &Uncompressed, [(0, footer)]).unwrap();
         let catalog = Box::leak(Box::new(Lazy(DynScannable::new(env(), table).unwrap())));
         // A sort's columns are loaded before it, even ones only above it
         // reads: a top-k can't carry lazy columns through.
         let query = "FROM t |> WHERE id > 10 |> ORDER BY quarter, id |> SELECT name |> LIMIT 3";
-        assert_eq!(plan_and_run(catalog, query), 3);
+        assert_eq!(plan_and_run_with_files(catalog, &[&NULLS], query), 3);
     }
 
     /// A double `x` holding NaN, -0 and 0, written by DuckDB and by Arrow.
@@ -436,11 +508,14 @@ mod tests {
     /// Arrow's group of 2 and NaN, whose max is 2.
     #[test]
     fn finds_doubles_in_row_groups_their_statistics_keep() {
-        let sources: &'static [&dyn ByteSource] =
-            Box::leak(Box::new([&DOUBLES as &dyn ByteSource, &DOUBLES_ARROW]));
-        let table = ParquetTable::open(env(), &Uncompressed, sources).unwrap();
+        let f0 = ParquetFile::from_slice(env(), DOUBLES).unwrap();
+        let f1 = ParquetFile::from_slice(env(), DOUBLES_ARROW).unwrap();
+        let table = ParquetTable::from_footers(env(), &Uncompressed, [(0, f0), (1, f1)]).unwrap();
         let catalog = Box::leak(Box::new(Lazy(DynScannable::new(env(), table).unwrap())));
-        let count = |condition| plan_and_run(catalog, &format!("FROM t |> WHERE {condition}"));
+        let files: [&dyn pipit_io::Source; 2] = [&DOUBLES, &DOUBLES_ARROW];
+        let count = |condition| {
+            plan_and_run_with_files(catalog, &files, &format!("FROM t |> WHERE {condition}"))
+        };
         assert_eq!(count("x > 2.5"), 3075);
         assert_eq!(count("x = -0.0"), 2050);
         assert_eq!(count("x < 0"), 1025);

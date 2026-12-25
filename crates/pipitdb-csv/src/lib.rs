@@ -1,6 +1,7 @@
-//! A CSV reader for pipitdb: it sniffs a file's dialect, preamble, header
-//! and column types from a fixed sample, then reads it a batch at a time
-//! through a `ByteSource`, in memory charged to the query's budget.
+//! A sans-I/O CSV reader for pipitdb: it sniffs a file's dialect, preamble,
+//! header and column types from a fixed sample, then reads it a batch at a
+//! time by yielding [`NeedBytes`](pipit_kernel::bytes::NeedBytes) requests, in
+//! memory charged to the query's budget.
 //!
 //! It fails rather than guess: a value that isn't of its column's type or
 //! isn't UTF-8, or a file that ends inside a quoted field, is an error that
@@ -19,11 +20,10 @@ pub mod table;
 pub mod types;
 
 use pipit_kernel::allocator::AllocError;
-use pipit_kernel::bytes::ReadError;
 
 pub use dialect::Dialect;
 pub use sniff::Sniffed;
-pub use table::{CsvTable, RowError, RowErrorKind};
+pub use table::{CsvFile, CsvOpen, CsvTable, OpenStep, RowError, RowErrorKind};
 pub use types::Kind;
 
 /// How to sniff and read files, as DuckDB's `read_csv` names its options.
@@ -94,16 +94,12 @@ pub enum Error {
     Unterminated,
     /// A read didn't account for every byte of a file: a bug, not bad data.
     Unaccounted,
+    /// A sans-I/O scan needs bytes filled before continuing.
+    Pending,
 }
 
 impl From<AllocError> for Error {
     fn from(_: AllocError) -> Error {
         Error::OutOfMemory
-    }
-}
-
-impl From<ReadError> for Error {
-    fn from(_: ReadError) -> Error {
-        Error::Io
     }
 }

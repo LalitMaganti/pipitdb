@@ -1,9 +1,9 @@
-//! `FileSource`: a `ByteSource` reading a file on local disk.
+//! `FileSource`: a [`Source`] reading a file on local disk.
 
 use std::fs::File;
 use std::path::Path;
 
-use pipit_kernel::bytes::{ByteSource, ReadError};
+use crate::{ReadError, Source};
 
 pub struct FileSource {
     file: File,
@@ -18,7 +18,7 @@ impl FileSource {
     }
 }
 
-impl ByteSource for FileSource {
+impl Source for FileSource {
     fn len(&self) -> u64 {
         self.len
     }

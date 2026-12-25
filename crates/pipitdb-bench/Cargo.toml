@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 pipitdb-dates = { path = "../pipitdb-dates", optional = true }
+pipitdb-io = { path = "../pipitdb-io" }
 pipitdb-kernel = { path = "../pipitdb-kernel" }
 pipitdb-math = { path = "../pipitdb-math", optional = true }
 pipitdb-parquet = { path = "../pipitdb-parquet" }

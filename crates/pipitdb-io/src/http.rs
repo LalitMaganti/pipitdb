@@ -16,10 +16,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::vec::Vec;
 
-use pipit_kernel::bytes::{ByteRange, ByteSource, Plan, ReadError};
+use pipit_kernel::bytes::ByteRange;
 use pipit_kernel::env::Env;
 
 use crate::read_ahead::ReadAhead;
+use crate::{Plan, ReadError, Source};
 
 /// Ranges read ahead are fetched in parts of at most this many bytes.
 pub const PART_BYTES: usize = 8 << 20;
@@ -118,7 +119,7 @@ impl HttpSource {
     }
 }
 
-impl ByteSource for HttpSource {
+impl Source for HttpSource {
     fn len(&self) -> u64 {
         self.len
     }

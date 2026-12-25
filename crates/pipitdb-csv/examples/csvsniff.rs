@@ -9,13 +9,13 @@ use std::fmt::Write as _;
 use std::process::ExitCode;
 
 use pipit_csv::Kind;
-use pipit_csv::sniff::{HeaderWhy, KindWhy};
-use pipit_csv::table::CsvTable;
+use pipit_csv::sniff::{self, HeaderWhy, KindWhy};
+use pipit_csv::table::{CsvFile, CsvTable};
 use pipit_kernel::allocator::Heap;
-use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::column::{DataType, Forms};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::{Env, Memory};
+use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::Scannable;
 
@@ -89,10 +89,21 @@ fn run(
     let files: Vec<Vec<u8>> =
         paths.iter().map(std::fs::read).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
     let slices: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
-    let sources: Vec<&dyn ByteSource> = slices.iter().map(|s| s as &dyn ByteSource).collect();
+    let samples: Vec<(&[u8], bool)> = slices.iter().map(|&s| (s, true)).collect();
     let nullstr = overrides.nullstr();
     let options = overrides.options(&nullstr);
-    let table = CsvTable::open(env, &sources, &options)
+    let sniffed = sniff::sniff(env, &samples, &options)
+        .map_err(|e| format!("can't sniff {path}: {}", overrides::explain_open(e)))?;
+    let csv_files: Result<Vec<_>, _> = slices
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            u32::try_from(i)
+                .map(|id| CsvFile { id, len: s.len() as u64 })
+                .map_err(|e| e.to_string())
+        })
+        .collect();
+    let table = CsvTable::from_sniffed(env, csv_files?, sniffed, &options)
         .map_err(|e| format!("can't sniff {path}: {}", overrides::explain_open(e)))?;
     let s = table.describe();
     let mut out = String::from("{");
@@ -111,7 +122,7 @@ fn run(
     let names: Vec<String> = (0..s.columns.len()).map(|i| quote(s.name(i).as_bytes())).collect();
     let kinds: Vec<String> = s.columns.iter().map(|c| format!("\"{}\"", c.kind.name())).collect();
     let _ = write!(out, "\"names\": [{}], \"types\": [{}]", names.join(", "), kinds.join(", "));
-    let (rows, count) = scan(env, &table, json);
+    let (rows, count) = scan(env, &table, &slices, json);
     match rows {
         Ok(rows) => {
             let _ = write!(out, ", \"nrows\": {count}");
@@ -172,7 +183,12 @@ fn why(table: &CsvTable) -> String {
 
 /// Reads every row of `table`, as JSON arrays of strings if `keep`, and
 /// how many there are.
-fn scan(env: &Env, table: &CsvTable, keep: bool) -> (Result<Vec<String>, String>, u64) {
+fn scan(
+    env: &Env,
+    table: &CsvTable,
+    files: &[&[u8]],
+    keep: bool,
+) -> (Result<Vec<String>, String>, u64) {
     let mut context = Context::new(env, None);
     let columns: Vec<(u32, Forms)> = (0..table.column_count()).map(|c| (c, Forms::FLAT)).collect();
     let columns: &[(u32, Forms)] = if keep { &columns } else { &[] };
@@ -181,10 +197,22 @@ fn scan(env: &Env, table: &CsvTable, keep: bool) -> (Result<Vec<String>, String>
     let result = (|| {
         let mut state = table.open(&mut context, columns).map_err(|e| format!("{e:?}"))?;
         let mut batch = RowBatch::new();
-        while table
-            .next(&mut context, columns, &mut state, &mut batch)
-            .map_err(|e| failure(table, e))?
-        {
+        loop {
+            match table.next(&mut context, columns, &mut state, &mut batch) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(KernelError::Pending) => {
+                    let mut req =
+                        context.need_bytes().ok_or_else(|| "missing pending read".to_string())?;
+                    let data = files[req.file() as usize];
+                    let start = usize::try_from(req.offset()).map_err(|e| e.to_string())?;
+                    let dst = req.dst();
+                    dst.copy_from_slice(&data[start..start + dst.len()]);
+                    req.complete();
+                    continue;
+                }
+                Err(e) => return Err(failure(table, e)),
+            }
             let selection = batch.selection();
             count += u64::from(selection.len());
             if !keep {

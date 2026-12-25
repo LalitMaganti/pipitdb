@@ -2,7 +2,7 @@
 //! columns a batch at a time.
 
 use pipit_kernel::buffer::{Buffer, Unwritten};
-use pipit_kernel::bytes::ByteSource;
+use pipit_kernel::bytes::ByteRange;
 use pipit_kernel::column::{Bounds, ColumnView, DataType, Forms, PlainStrings};
 use pipit_kernel::containers::BitSlice;
 use pipit_kernel::context::Context;
@@ -19,8 +19,8 @@ use crate::{bits, bounds, page, plain};
 const HEADER_BYTES: usize = 256;
 
 pub struct ChunkReader<'s> {
-    /// Where the file's bytes come from.
-    source: &'s dyn ByteSource,
+    /// Sans-I/O file identifier passed to `Context::read_bytes`.
+    file: u32,
     /// What decompresses pages.
     codecs: &'s dyn Codec,
     /// The chunk's codec, or 0 if it isn't compressed.
@@ -39,9 +39,10 @@ pub struct ChunkReader<'s> {
     /// The buffer it's in, which can be longer: reused for the next page,
     /// and the next chunk's, unless a column views it.
     body: Option<Buffer>,
-    /// The buffer a compressed page's bytes were last read into, reused
-    /// likewise.
+    /// Reusable buffer for compressed page bytes.
     stored: Option<Buffer>,
+    /// Reusable buffer for page header windows.
+    header_buf: Option<Buffer>,
     /// The chunk's dictionary page's body and how many values it has, once
     /// its header is read.
     dictionary_page: Option<(Body, usize)>,
@@ -112,11 +113,11 @@ struct Dictionary {
 }
 
 impl<'s> ChunkReader<'s> {
-    /// A reader of `chunk`, of `column`, which decompresses pages with
-    /// `codecs`.
+    /// A reader of `chunk`, of `column`, in sans-I/O file `file`, which
+    /// decompresses pages with `codecs`.
     #[inline(never)]
     pub fn new(
-        source: &'s dyn ByteSource,
+        file: u32,
         codecs: &'s dyn Codec,
         column: Column,
         chunk: &Chunk,
@@ -139,7 +140,7 @@ impl<'s> ChunkReader<'s> {
         let end = chunk.start.checked_add(chunk.len).ok_or(Error::Corrupt)?;
         let (page, dictionary_page, dictionary) = (None, None, None);
         Ok(ChunkReader {
-            source,
+            file,
             codecs,
             codec: chunk.codec,
             bounds: bounds::of_chunk(column, chunk),
@@ -152,19 +153,20 @@ impl<'s> ChunkReader<'s> {
             dictionary,
             body: None,
             stored: None,
+            header_buf: None,
         })
     }
 
     /// As `new`, keeping this reader's buffers for the new chunk's pages.
     pub fn restart(
         &mut self,
-        source: &'s dyn ByteSource,
+        file: u32,
         codecs: &'s dyn Codec,
         column: Column,
         chunk: &Chunk,
     ) -> Result<(), Error> {
-        let old = core::mem::replace(self, ChunkReader::new(source, codecs, column, chunk)?);
-        (self.body, self.stored) = (old.body, old.stored);
+        let old = core::mem::replace(self, ChunkReader::new(file, codecs, column, chunk)?);
+        (self.body, self.stored, self.header_buf) = (old.body, old.stored, old.header_buf);
         Ok(())
     }
 
@@ -174,6 +176,21 @@ impl<'s> ChunkReader<'s> {
     pub fn page_left(&mut self, context: &mut Context) -> Result<usize, Error> {
         while self.position.left == 0 && self.position.next < self.end {
             self.next_page(context)?;
+        }
+        Ok(self.position.left)
+    }
+
+    /// As `page_left`, attaching `plan` as a prefetch hint on the first
+    /// sans-I/O read.
+    pub fn page_left_with_plan(
+        &mut self,
+        context: &mut Context,
+        plan: &[ByteRange],
+    ) -> Result<usize, Error> {
+        let mut first = plan;
+        while self.position.left == 0 && self.position.next < self.end {
+            self.next_page_with_plan(context, first)?;
+            first = &[];
         }
         Ok(self.position.left)
     }
@@ -204,7 +221,7 @@ impl<'s> ChunkReader<'s> {
     /// not past it. Reads the page's header again otherwise.
     pub fn go_to(&mut self, context: &mut Context, header: u64, row: usize) -> Result<(), Error> {
         let (at, read) = self.place();
-        if at != header || read > row {
+        if self.position.left == 0 || at != header || read > row {
             if header >= self.end {
                 return Err(Error::Corrupt);
             }
@@ -429,8 +446,26 @@ impl<'s> ChunkReader<'s> {
 
     /// Moves to the next page, reading only its header.
     fn next_page(&mut self, context: &mut Context) -> Result<(), Error> {
+        self.next_page_with_plan(context, &[])
+    }
+
+    fn next_page_with_plan(
+        &mut self,
+        context: &mut Context,
+        plan: &[ByteRange],
+    ) -> Result<(), Error> {
         let header_at = self.position.next;
-        let (header, at) = self.header(context)?;
+        let (header, at) = self.header(context, plan)?;
+        self.apply_header(header_at, &header, at)
+    }
+
+    #[inline]
+    fn apply_header(
+        &mut self,
+        header_at: u64,
+        header: &page::Header,
+        at: u64,
+    ) -> Result<(), Error> {
         let (len, left) = (header.len, header.values);
         let body = Body { at, len, size: header.size };
         let next = at.checked_add(len).ok_or(Error::Corrupt)?;
@@ -573,47 +608,54 @@ impl<'s> ChunkReader<'s> {
     /// it can be reused, and its length.
     fn read_body(
         &mut self,
-        context: &Context,
+        context: &mut Context,
         body: Body,
         into: Option<Buffer>,
     ) -> Result<(Buffer, usize), Error> {
         let len = usize::try_from(body.len).map_err(|_| Error::Corrupt)?;
         let size = if self.codec == 0 { body.len } else { body.size };
         let size = usize::try_from(size).map_err(|_| Error::Corrupt)?;
-        let mut page = reusable(context, into, size + 4)?;
         if self.codec == 0 {
-            self.source.read_into(body.at, len, &mut page)?;
+            // Caller fills `0..len`; trailing 4 bytes are zeroed.
+            let buffer = context.read_bytes_into(self.file, body.at, len, 4, &[], into)?;
+            Ok((buffer, size))
         } else {
-            let mut stored = reusable(context, self.stored.take(), len)?;
-            self.source.read_into(body.at, len, &mut stored)?;
-            let stored = stored.finish();
+            let stored =
+                context.read_bytes_into(self.file, body.at, len, 0, &[], self.stored.take())?;
+            let mut page = reusable(context, into, size + 4)?;
             let from = at!(stored.as_slice(), ..len);
             self.codecs.decompress_into(self.codec, from, size, &mut page)?;
             self.stored = Some(stored);
+            page.extend_from_slice(&[0; 4]);
+            Ok((page.finish(), size))
         }
-        // An empty string's length after the body, for a null string's word.
-        page.extend_from_slice(&[0; 4]);
-        Ok((page.finish(), size))
-    }
-
-    /// `len` bytes of the chunk from `at`.
-    fn read_bytes(&self, context: &Context, at: u64, len: u64) -> Result<Buffer, Error> {
-        let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
-        let mut bytes = Unwritten::new(context.env(), MemoryKind::Base, len)?;
-        self.source.read_into(at, len, &mut bytes)?;
-        Ok(bytes.finish())
     }
 
     /// The header of the page at `next`, and where its body starts.
-    fn header(&self, context: &Context) -> Result<(page::Header, u64), Error> {
+    fn header(
+        &mut self,
+        context: &mut Context,
+        plan: &[ByteRange],
+    ) -> Result<(page::Header, u64), Error> {
         let next = self.position.next;
         let mut window = HEADER_BYTES as u64;
         loop {
             let len = (self.end - next).min(window);
-            let bytes = self.read_bytes(context, next, len)?;
-            let mut c = Cursor::new(bytes.as_slice::<u8>());
-            if let Some(header) = page::header(&mut c) {
-                return Ok((header, next + c.pos as u64));
+            let len_usize = usize::try_from(len).map_err(|_| Error::Corrupt)?;
+            let bytes = context.read_bytes_into(
+                self.file,
+                next,
+                len_usize,
+                0,
+                plan,
+                self.header_buf.take(),
+            )?;
+            let mut c = Cursor::new(at!(bytes.as_slice::<u8>(), ..len_usize));
+            let parsed = page::header(&mut c);
+            let pos = c.pos as u64;
+            self.header_buf = Some(bytes);
+            if let Some(header) = parsed {
+                return Ok((header, next + pos));
             }
             if len < window {
                 return Err(Error::Corrupt);
@@ -848,7 +890,6 @@ mod tests {
     use std::string::String;
     use std::vec::Vec;
 
-    use pipit_kernel::bytes::ReadError;
     use pipit_kernel::column::Form;
 
     use super::*;
@@ -931,23 +972,43 @@ mod tests {
             .collect()
     }
 
+    fn drive<T>(
+        context: &mut Context,
+        bytes: &[u8],
+        mut f: impl FnMut(&mut Context) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        loop {
+            match f(context) {
+                Err(Error::Pending) => {
+                    let mut req = context.need_bytes().unwrap();
+                    let start = usize::try_from(req.offset()).unwrap();
+                    let dst = req.dst();
+                    dst.copy_from_slice(&bytes[start..start + dst.len()]);
+                    req.complete();
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// Every row of column `c` of `bytes`, read in batches of at most 1000.
-    fn read_all(mut bytes: &[u8], c: usize) -> Vec<Cell> {
+    fn read_all(bytes: &[u8], c: usize) -> Vec<Cell> {
         let env = pipit_testing::env();
-        let source: &dyn ByteSource = &mut bytes;
-        let file = ParquetFile::open(env, source).unwrap();
+        let file = ParquetFile::from_slice(env, bytes).unwrap();
         let mut context = Context::new(env, None);
         let column = file.columns()[c];
         let mut all = Vec::new();
         for group in 0..file.row_groups() {
             let mut reader =
-                ChunkReader::new(source, &Uncompressed, column, file.chunk(group, c)).unwrap();
+                ChunkReader::new(0, &Uncompressed, column, file.chunk(group, c)).unwrap();
             loop {
-                let rows = reader.page_left(&mut context).unwrap().min(1000);
+                let rows =
+                    drive(&mut context, bytes, |ctx| reader.page_left(ctx)).unwrap().min(1000);
                 if rows == 0 {
                     break;
                 }
-                all.extend(cells(&reader.read(&mut context, rows, ANY).unwrap()));
+                let view = drive(&mut context, bytes, |ctx| reader.read(ctx, rows, ANY)).unwrap();
+                all.extend(cells(&view));
             }
         }
         all
@@ -976,16 +1037,13 @@ mod tests {
     #[test]
     fn reads_dictionaries_of_strings_as_dictionary_columns() {
         let env = pipit_testing::env();
-        let mut bytes = DICT;
-        let source: &dyn ByteSource = &mut bytes;
-        let file = ParquetFile::open(env, source).unwrap();
+        let file = ParquetFile::from_slice(env, DICT).unwrap();
         let mut context = Context::new(env, None);
         for c in 0..3 {
             let column = file.columns()[c];
-            let mut reader =
-                ChunkReader::new(source, &Uncompressed, column, file.chunk(0, c)).unwrap();
-            reader.page_left(&mut context).unwrap();
-            let view = reader.read(&mut context, 100, ANY).unwrap();
+            let mut reader = ChunkReader::new(0, &Uncompressed, column, file.chunk(0, c)).unwrap();
+            drive(&mut context, DICT, |ctx| reader.page_left(ctx)).unwrap();
+            let view = drive(&mut context, DICT, |ctx| reader.read(ctx, 100, ANY)).unwrap();
             if c == 2 {
                 // Strings: none copied out of the dictionary.
                 assert!(matches!(view.form(), Form::Dictionary(_)));
@@ -1016,32 +1074,33 @@ mod tests {
 
     /// Skips and reads by turns through each column's first chunk of
     /// `bytes`, whose row `i` of column `c` is `expected(c, i)`.
-    fn skips_and_seeks_in(mut bytes: &[u8], expected: fn(usize, i64) -> Cell) {
+    fn skips_and_seeks_in(bytes: &[u8], expected: fn(usize, i64) -> Cell) {
         let env = pipit_testing::env();
-        let source: &dyn ByteSource = &mut bytes;
-        let file = ParquetFile::open(env, source).unwrap();
+        let file = ParquetFile::from_slice(env, bytes).unwrap();
         let mut context = Context::new(env, None);
         for c in 0..3 {
             let mut reader =
-                ChunkReader::new(source, &Uncompressed, file.columns()[c], file.chunk(0, c))
-                    .unwrap();
+                ChunkReader::new(0, &Uncompressed, file.columns()[c], file.chunk(0, c)).unwrap();
             let mut row = 0;
             loop {
-                let left = reader.page_left(&mut context).unwrap();
+                let left = drive(&mut context, bytes, |ctx| reader.page_left(ctx)).unwrap();
                 if left == 0 {
                     break;
                 }
                 let skip = left.min(300);
-                reader.skip(&mut context, skip).unwrap();
+                drive(&mut context, bytes, |ctx| reader.skip(ctx, skip)).unwrap();
                 let rows = (left - skip).min(50);
                 let start = reader.position();
-                let read = cells(&reader.read(&mut context, rows, ANY).unwrap());
+                let read =
+                    cells(&drive(&mut context, bytes, |ctx| reader.read(ctx, rows, ANY)).unwrap());
                 let from = i64::try_from(row + skip).unwrap();
                 let expected: Vec<_> =
                     (from..from + 50).take(rows).map(|i| expected(c, i)).collect();
                 assert_eq!(read, expected);
                 reader.seek(start);
-                assert_eq!(cells(&reader.read(&mut context, rows, ANY).unwrap()), expected);
+                let again =
+                    cells(&drive(&mut context, bytes, |ctx| reader.read(ctx, rows, ANY)).unwrap());
+                assert_eq!(again, expected);
                 row += skip + rows;
             }
             assert_eq!(row, 2048);
@@ -1057,29 +1116,31 @@ mod tests {
 
     /// Reads batches of each column's first chunk of `bytes` keeping some
     /// rows, then the next batch whole, which must start where they ended.
-    fn reads_kept_rows_in(mut bytes: &[u8], expected: fn(usize, i64) -> Cell) {
+    fn reads_kept_rows_in(bytes: &[u8], expected: fn(usize, i64) -> Cell) {
         let env = pipit_testing::env();
-        let source: &dyn ByteSource = &mut bytes;
-        let file = ParquetFile::open(env, source).unwrap();
+        let file = ParquetFile::from_slice(env, bytes).unwrap();
         let mut context = Context::new(env, None);
         let patterns: [&[u16]; 4] = [&[], &[0], &[3, 4, 5, 90, 299], &[1, 7, 150, 151, 152]];
         for c in 0..3 {
             let mut reader =
-                ChunkReader::new(source, &Uncompressed, file.columns()[c], file.chunk(0, c))
-                    .unwrap();
+                ChunkReader::new(0, &Uncompressed, file.columns()[c], file.chunk(0, c)).unwrap();
             let mut row = 0;
             for kept in patterns {
-                let rows = reader.page_left(&mut context).unwrap().min(300);
-                let read = cells(&reader.read_kept(&mut context, rows, kept, ANY).unwrap());
+                let rows =
+                    drive(&mut context, bytes, |ctx| reader.page_left(ctx)).unwrap().min(300);
+                let view = drive(&mut context, bytes, |ctx| reader.read_kept(ctx, rows, kept, ANY))
+                    .unwrap();
+                let read = cells(&view);
                 let got: Vec<_> = kept.iter().map(|&r| read[usize::from(r)].clone()).collect();
                 let from = i64::try_from(row).unwrap();
                 let want: Vec<_> = kept.iter().map(|&r| expected(c, from + i64::from(r))).collect();
                 assert_eq!(got, want, "column {c} from {row}");
                 row += rows;
-                let rows = reader.page_left(&mut context).unwrap().min(10);
+                let rows = drive(&mut context, bytes, |ctx| reader.page_left(ctx)).unwrap().min(10);
                 let from = i64::try_from(row).unwrap();
                 let want: Vec<_> = (from..).take(rows).map(|i| expected(c, i)).collect();
-                assert_eq!(cells(&reader.read(&mut context, rows, ANY).unwrap()), want);
+                let view = drive(&mut context, bytes, |ctx| reader.read(ctx, rows, ANY)).unwrap();
+                assert_eq!(cells(&view), want);
                 row += rows;
             }
         }
@@ -1094,89 +1155,83 @@ mod tests {
     /// Passes over each column's first chunk of `bytes` noting places, as a
     /// scan of lazy columns does, then reads from them out of order, as
     /// loads do: on, back within a page, and again.
-    fn goes_to_places_passed_in(mut bytes: &[u8], expected: fn(usize, i64) -> Cell) {
+    fn goes_to_places_passed_in(bytes: &[u8], expected: fn(usize, i64) -> Cell) {
         let env = pipit_testing::env();
-        let source: &dyn ByteSource = &mut bytes;
-        let file = ParquetFile::open(env, source).unwrap();
+        let file = ParquetFile::from_slice(env, bytes).unwrap();
         let mut context = Context::new(env, None);
         for c in 0..3 {
-            let reader = || {
-                ChunkReader::new(source, &Uncompressed, file.columns()[c], file.chunk(0, c))
-                    .unwrap()
-            };
+            let reader =
+                || ChunkReader::new(0, &Uncompressed, file.columns()[c], file.chunk(0, c)).unwrap();
             let (mut passing, mut places, mut row) = (reader(), Vec::new(), 0);
-            while passing.page_left(&mut context).unwrap() > 0 {
-                let rows = passing.page_left(&mut context).unwrap().min(300);
+            while drive(&mut context, bytes, |ctx| passing.page_left(ctx)).unwrap() > 0 {
+                let rows =
+                    drive(&mut context, bytes, |ctx| passing.page_left(ctx)).unwrap().min(300);
                 places.push((passing.place(), row, rows.min(50)));
-                passing.skip(&mut context, rows).unwrap();
+                drive(&mut context, bytes, |ctx| passing.skip(ctx, rows)).unwrap();
                 row += rows;
             }
             assert_eq!(row, 2048);
             assert!(places.len() > 2);
             let mut loading = reader();
-            loading.page_left(&mut context).unwrap();
+            drive(&mut context, bytes, |ctx| loading.page_left(ctx)).unwrap();
             let order = [2, 0, 1, 1, places.len() - 1, 0];
             for &((header, at), row, rows) in order.iter().map(|&i| &places[i]) {
-                loading.go_to(&mut context, header, at).unwrap();
+                drive(&mut context, bytes, |ctx| loading.go_to(ctx, header, at)).unwrap();
                 let from = i64::try_from(row).unwrap();
                 let expected: Vec<_> = (from..).take(rows).map(|i| expected(c, i)).collect();
-                assert_eq!(cells(&loading.read(&mut context, rows, ANY).unwrap()), expected);
+                let view = drive(&mut context, bytes, |ctx| loading.read(ctx, rows, ANY)).unwrap();
+                assert_eq!(cells(&view), expected);
             }
-        }
-    }
-
-    /// Counts the bytes read from it.
-    struct Counting<'a>(&'a [u8], core::cell::Cell<u64>);
-
-    impl ByteSource for Counting<'_> {
-        fn len(&self) -> u64 {
-            self.0.len() as u64
-        }
-
-        fn read(&self, offset: u64, into: &mut [u8]) -> Result<(), ReadError> {
-            self.1.set(self.1.get() + into.len() as u64);
-            self.0.read(offset, into)
         }
     }
 
     #[test]
     fn skipping_pages_reads_only_headers() {
         let env = pipit_testing::env();
-        let source = Counting(SMALL, core::cell::Cell::new(0));
-        let file = ParquetFile::open(env, &source).unwrap();
+        let file = ParquetFile::from_slice(env, SMALL).unwrap();
         let mut context = Context::new(env, None);
         let chunk = file.chunk(0, 0);
-        let mut reader =
-            ChunkReader::new(&source, &Uncompressed, file.columns()[0], chunk).unwrap();
-        source.1.set(0);
+        let mut reader = ChunkReader::new(0, &Uncompressed, file.columns()[0], chunk).unwrap();
+        let mut read_bytes = 0_u64;
         loop {
-            let left = reader.page_left(&mut context).unwrap();
+            let left = loop {
+                match reader.page_left(&mut context) {
+                    Err(Error::Pending) => {
+                        let mut req = context.need_bytes().unwrap();
+                        let start = usize::try_from(req.offset()).unwrap();
+                        let dst = req.dst();
+                        read_bytes += dst.len() as u64;
+                        dst.copy_from_slice(&SMALL[start..start + dst.len()]);
+                        req.complete();
+                    }
+                    other => break other.unwrap(),
+                }
+            };
             if left == 0 {
                 break;
             }
             // In two parts, as a scan skips a page a batch at a time.
-            reader.skip(&mut context, left / 2).unwrap();
-            reader.skip(&mut context, left - left / 2).unwrap();
+            drive(&mut context, SMALL, |ctx| reader.skip(ctx, left / 2)).unwrap();
+            drive(&mut context, SMALL, |ctx| reader.skip(ctx, left - left / 2)).unwrap();
         }
-        assert!(source.1.get() * 10 < chunk.len);
+        assert!(read_bytes * 10 < chunk.len);
     }
 
     #[test]
     fn decodes_the_dictionary_only_when_values_are_read() {
         let env = pipit_testing::env();
-        let mut bytes = DICT;
-        let source: &dyn ByteSource = &mut bytes;
-        let file = ParquetFile::open(env, source).unwrap();
+        let file = ParquetFile::from_slice(env, DICT).unwrap();
         let mut context = Context::new(env, None);
         let mut reader =
-            ChunkReader::new(source, &Uncompressed, file.columns()[2], file.chunk(0, 2)).unwrap();
-        let left = reader.page_left(&mut context).unwrap();
-        reader.skip(&mut context, left).unwrap();
+            ChunkReader::new(0, &Uncompressed, file.columns()[2], file.chunk(0, 2)).unwrap();
+        let left = drive(&mut context, DICT, |ctx| reader.page_left(ctx)).unwrap();
+        drive(&mut context, DICT, |ctx| reader.skip(ctx, left)).unwrap();
         assert!(reader.dictionary.is_none());
         let mut reader =
-            ChunkReader::new(source, &Uncompressed, file.columns()[2], file.chunk(1, 2)).unwrap();
-        reader.page_left(&mut context).unwrap();
-        assert_eq!(cells(&reader.read(&mut context, 1, ANY).unwrap()), [dict(2, 2048)]);
+            ChunkReader::new(0, &Uncompressed, file.columns()[2], file.chunk(1, 2)).unwrap();
+        drive(&mut context, DICT, |ctx| reader.page_left(ctx)).unwrap();
+        let view = drive(&mut context, DICT, |ctx| reader.read(ctx, 1, ANY)).unwrap();
+        assert_eq!(cells(&view), [dict(2, 2048)]);
         assert!(reader.dictionary.is_some());
     }
 }

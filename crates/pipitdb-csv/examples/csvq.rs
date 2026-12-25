@@ -8,15 +8,15 @@
 use std::process::ExitCode;
 use std::time::Instant;
 
-use pipit_csv::CsvTable;
+use pipit_csv::{CsvFile, CsvTable, OpenStep};
+use pipit_io::Source;
 use pipit_io::file::FileSource;
 use pipit_kernel::allocator::Heap;
-use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::column::{ColumnView, DataType, Forms};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::{Env, Memory};
 use pipit_kernel::scannable::{Catalog, DynScannable};
-use pipit_kernel::session::Session;
+use pipit_kernel::session::{Session, Step};
 use pipit_pipesql::choices::CHOICES;
 use pipit_pipesql::compile::compile;
 use pipit_pipesql::registry::Registry;
@@ -71,6 +71,30 @@ fn parse_bytes(text: &str) -> Option<usize> {
     digits.parse::<usize>().ok().map(|n| n * scale)
 }
 
+fn open_csv<'a>(
+    env: &Env,
+    id: usize,
+    name: &str,
+    file: &FileSource,
+    options: &pipit_csv::Options<'a>,
+) -> Result<CsvTable<'a>, String> {
+    let id = u32::try_from(id).map_err(|e| e.to_string())?;
+    let mut open = CsvTable::open(env, &[CsvFile { id, len: file.len() }], *options)
+        .map_err(|e| format!("can't read {name}: {}", overrides::explain_open(e)))?;
+    loop {
+        match open
+            .step()
+            .map_err(|e| format!("can't read {name}: {}", overrides::explain_open(e)))?
+        {
+            OpenStep::NeedBytes(mut req) => {
+                file.read(req.offset(), req.dst()).map_err(|_| format!("{name}: I/O error"))?;
+                req.complete();
+            }
+            OpenStep::Done(table) => return Ok(table),
+        }
+    }
+}
+
 fn run(
     query: &str,
     specs: &[String],
@@ -86,15 +110,11 @@ fn run(
         let (name, path) = spec.split_once('=').ok_or("tables are NAME=FILE")?;
         files.push((name.to_string(), FileSource::open(path).map_err(|e| format!("{path}: {e}"))?));
     }
-    let sources: Vec<Vec<&dyn ByteSource>> =
-        files.iter().map(|(_, f)| vec![f as &dyn ByteSource]).collect();
     let nullstr = overrides.nullstr();
     let options = overrides.options(&nullstr);
     let mut csvs = Vec::new();
-    for ((name, _), sources) in files.iter().zip(&sources) {
-        let table = CsvTable::open(env, sources, &options)
-            .map_err(|e| format!("can't read {name}: {}", overrides::explain_open(e)))?;
-        csvs.push((name.clone(), table));
+    for (id, (name, file)) in files.iter().enumerate() {
+        csvs.push((name.clone(), open_csv(env, id, name, file, &options)?));
     }
     let mut tables = Vec::new();
     for (name, table) in &csvs {
@@ -111,9 +131,17 @@ fn run(
     let mut out = String::new();
     let mut count = 0;
     loop {
-        let batch = match rows.next() {
-            Ok(Some(batch)) => batch,
-            Ok(None) => break,
+        let batch = match rows.step() {
+            Ok(Step::NeedBytes(mut req)) => {
+                files[req.file() as usize]
+                    .1
+                    .fill(env, &mut req)
+                    .map_err(|_| "I/O error".to_string())?;
+                req.complete();
+                continue;
+            }
+            Ok(Step::Batch(batch)) => batch,
+            Ok(Step::Done) => break,
             Err(e) => return Err(explain(e, &csvs)),
         };
         let selection = batch.selection();

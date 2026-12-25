@@ -14,8 +14,9 @@ use pipit_kernel::containers::SmallVec;
 use pipit_kernel::context::Context;
 use pipit_kernel::env::{Env, Memory};
 use pipit_kernel::scannable::{Catalog, DynScannable};
-use pipit_kernel::session::Session;
+use pipit_kernel::session::{Session, Step};
 use pipit_parquet::Uncompressed;
+use pipit_parquet::footer::ParquetFile;
 use pipit_parquet::table::ParquetTable;
 use pipit_pipesql::choices::CHOICES;
 use pipit_pipesql::compile::compile;
@@ -80,6 +81,21 @@ pub unsafe extern "C" fn run_query(
     run(&env, files, query).unwrap_or(u64::MAX)
 }
 
+/// Opens one in-memory table (CSV or Parquet) as a sans-I/O `DynScannable`.
+fn open_table<'e>(env: &'e Env, id: u32, source: &[u8]) -> Option<DynScannable<'e>> {
+    #[cfg(feature = "csv")]
+    if !source.starts_with(b"PAR1") {
+        let options = pipit_csv::Options::default();
+        let sniffed = pipit_csv::sniff::sniff(env, &[(source, true)], &options).ok()?;
+        let file = pipit_csv::CsvFile { id, len: source.len() as u64 };
+        let table = pipit_csv::CsvTable::from_sniffed(env, [file], sniffed, &options).ok()?;
+        return DynScannable::new(env, table).ok();
+    }
+    let footer = ParquetFile::from_slice(env, source).ok()?;
+    let table = ParquetTable::from_footers(env, &Uncompressed, [(id, footer)]).ok()?;
+    DynScannable::new(env, table).ok()
+}
+
 /// As `run_query`, with every allocation from `env`.
 fn run(env: &Env, files: &[TableFile], query: &[u8]) -> Option<u64> {
     // The files, which their tables borrow for the query.
@@ -99,16 +115,9 @@ fn run(env: &Env, files: &[TableFile], query: &[u8]) -> Option<u64> {
         tables.names.push(core::str::from_utf8(name).ok()?).ok()?;
         sources.push(bytes).ok()?;
     }
-    for source in sources.iter() {
-        #[cfg(feature = "csv")]
-        if !source.starts_with(b"PAR1") {
-            let options = pipit_csv::Options::default();
-            let table = pipit_csv::CsvTable::open(env, &[source], &options).ok()?;
-            tables.tables.push(DynScannable::new(env, table).ok()?).ok()?;
-            continue;
-        }
-        let table = ParquetTable::open(env, &Uncompressed, &[source]).ok()?;
-        tables.tables.push(DynScannable::new(env, table).ok()?).ok()?;
+    for (id, &source) in sources.iter().enumerate() {
+        let id = u32::try_from(id).ok()?;
+        tables.tables.push(open_table(env, id, source)?).ok()?;
     }
     let mut session = Session::new(env);
     let prepared = session.prepare(compile(env, &REGISTRY, &tables, query).ok()?).ok()?;
@@ -116,7 +125,19 @@ fn run(env: &Env, files: &[TableFile], query: &[u8]) -> Option<u64> {
     let mut context = Context::new(env, None);
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mut mix = |word: u64| hash = (hash ^ word).wrapping_mul(0x0100_0000_01b3);
-    while let Some(batch) = rows.next().ok()? {
+    loop {
+        let batch = match rows.step().ok()? {
+            Step::NeedBytes(mut req) => {
+                let bytes = sources[req.file() as usize];
+                let start = usize::try_from(req.offset()).ok()?;
+                let dst = req.dst();
+                dst.copy_from_slice(bytes.get(start..start + dst.len())?);
+                req.complete();
+                continue;
+            }
+            Step::Batch(batch) => batch,
+            Step::Done => break,
+        };
         for column in prepared.columns() {
             let mut values = batch.column(column.position).clone();
             values.make_in(&mut context, Forms::FLAT).ok()?;

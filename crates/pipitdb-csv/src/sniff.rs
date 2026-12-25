@@ -5,17 +5,16 @@
 //! sample, such as a backslash escape, wins a tie. The sample is the same
 //! whatever the budget or the size of reads, so the answer is too.
 
-use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::env::Env;
 
 use crate::dialect::{Dialect, Field, Machine, Row};
-use crate::reader::{Rows, Step, count_lines};
+use crate::reader::count_lines_in;
 use crate::types::{self, ANY, Kind};
 use crate::{Error, Options};
 
 /// How much of a file its dialect is sniffed from.
-const DIALECT_BYTES: usize = 64 << 10;
+pub const DIALECT_BYTES: usize = 64 << 10;
 const DIALECT_ROWS: usize = 1000;
 /// How many rows of data types are sniffed from.
 pub const SAMPLE_ROWS: u64 = 20 << 10;
@@ -106,23 +105,22 @@ struct Stats {
 
 const FRESH: Stats = Stats { can: ANY, why: None, filled: false };
 
-/// Sniffs `sources`, which should share a dialect and columns, from the
-/// first with any rows, and types from as many as it takes to have
-/// `SAMPLE_ROWS` rows of data.
-pub fn sniff(env: &Env, sources: &[&dyn ByteSource], options: &Options) -> Result<Sniffed, Error> {
+/// Sniffs `samples`, where each `(bytes, whole)` is a prefix of a file and
+/// whether it is the entire file. Finds the dialect from the first sample with
+/// any rows, and types from as many as it takes to have `SAMPLE_ROWS` rows.
+pub fn sniff(env: &Env, samples: &[(&[u8], bool)], options: &Options) -> Result<Sniffed, Error> {
     let sniffed = (|| {
-        for (i, &source) in sources.iter().enumerate() {
-            let len = usize::try_from(source.len()).unwrap_or(usize::MAX).min(DIALECT_BYTES);
-            let mut head = SmallVec::fixed(env, DIALECT_BYTES)?;
-            head.extend_zeroed(len)?;
-            source.read(0, &mut head)?;
+        for (i, &(bytes, whole)) in samples.iter().enumerate() {
+            let head = at!(bytes, ..bytes.len().min(DIALECT_BYTES));
             if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
                 return Err(Error::Utf16);
             }
-            let whole = len as u64 == source.len();
-            let text = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&head);
-            if let Some((dialect, skip, consistent)) = choose_dialect(env, text, whole, options)? {
-                return sniff_columns(env, at!(sources, i..), dialect, (skip, consistent), options);
+            let head_whole = whole && head.len() == bytes.len();
+            let text = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
+            if let Some((dialect, skip, consistent)) =
+                choose_dialect(env, text, head_whole, options)?
+            {
+                return sniff_columns(env, at!(samples, i..), dialect, (skip, consistent), options);
             }
         }
         Err(Error::Empty)
@@ -238,14 +236,14 @@ impl Values {
         Ok(Values { bytes: SmallVec::new(env, 1 << 30)?, ends: SmallVec::new(env, 1 << 24)? })
     }
 
-    /// Replaces the values with those of `fields`, of the row in `rows`.
-    fn read(&mut self, rows: &Rows<'_>, fields: &[Field]) -> Result<(), Error> {
+    /// Replaces the values with those of `fields`, of the row in `bytes`.
+    fn read(&mut self, machine: &Machine, bytes: &[u8], fields: &[Field]) -> Result<(), Error> {
         self.bytes.clear();
         self.ends.clear();
         for &f in fields {
             let start = self.bytes.len();
             self.bytes.extend_zeroed((f.end - f.start) as usize)?;
-            let n = rows.machine().unescape(rows.bytes(), f, at_mut!(self.bytes, start..));
+            let n = machine.unescape(bytes, f, at_mut!(self.bytes, start..));
             self.bytes.truncate(start + n);
             self.ends.push(self.bytes.len())?;
         }
@@ -263,70 +261,93 @@ impl Values {
     }
 }
 
-/// The next row of `rows`, its fields put in `fields`, or `None` at the
-/// end, or the sample's end inside a quoted field.
-fn next_row(
-    env: &Env,
-    rows: &mut Rows<'_>,
-    fields: &mut SmallVec<Field>,
-) -> Result<Option<u64>, Error> {
-    fields.clear();
-    let mut full = false;
-    // A row cut off by the end of the buffer is found again after a read.
-    let step = rows.next(env, false, |i, f| {
-        if i == 0 {
-            fields.clear();
-        }
-        full |= fields.push(f).is_err();
-    })?;
-    if full {
-        return Err(Error::OutOfMemory);
-    }
-    Ok(match step {
-        Step::Row { start, .. } => Some(rows.offset(start)),
-        _ => None,
-    })
+/// Cursor scanning rows from a single sample slice.
+struct SliceRows<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    whole: bool,
+    row: u64,
 }
 
-/// Sniffs the header, names and types of `sources` in `dialect`, the first
+impl<'a> SliceRows<'a> {
+    fn new(bytes: &'a [u8], whole: bool) -> SliceRows<'a> {
+        let at = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
+        SliceRows { bytes, at, whole, row: 0 }
+    }
+
+    fn next(
+        &mut self,
+        machine: &Machine,
+        fields: &mut SmallVec<Field>,
+    ) -> Result<Option<usize>, Error> {
+        loop {
+            fields.clear();
+            let mut full = false;
+            let start = self.at;
+            match machine.row(self.bytes, start, self.whole, |_, f| {
+                full |= fields.push(f).is_err();
+            }) {
+                Row::Fields { end, .. } => {
+                    if full {
+                        return Err(Error::OutOfMemory);
+                    }
+                    self.at = end;
+                    self.row += 1;
+                    return Ok(Some(start));
+                }
+                Row::Empty { end } => {
+                    self.at = end;
+                    if end >= self.bytes.len() {
+                        return Ok(None);
+                    }
+                }
+                Row::More | Row::Unterminated => return Ok(None),
+            }
+        }
+    }
+}
+
+/// Sniffs the header, names and types of `samples` in `dialect`, the first
 /// of which has `skip` rows of preamble.
 fn sniff_columns(
     env: &Env,
-    sources: &[&dyn ByteSource],
+    samples: &[(&[u8], bool)],
     dialect: Dialect,
     (skip, (common, rows, of)): (usize, (u32, u32, u32)),
     options: &Options,
 ) -> Result<Sniffed, Error> {
     let consistent = (rows, of);
-    let source = *at!(sources, 0);
-    let mut rows = Rows::new(env, source, dialect, options.buffer_size)?;
+    let machine = Machine::new(&dialect);
+    let (first_bytes, first_whole) = *at!(samples, 0);
+    let mut rows = SliceRows::new(first_bytes, first_whole);
     let mut fields = SmallVec::new(env, 1 << 24)?;
     let mut offset = 0;
     for _ in 0..=skip {
-        offset = next_row(env, &mut rows, &mut fields)?.unwrap_or(offset);
+        offset = rows.next(&machine, &mut fields)?.unwrap_or(offset);
     }
-    let skip_lines = if skip == 0 { 0 } else { count_lines(env, source, offset)? };
+    let skip_lines =
+        if skip == 0 { 0 } else { count_lines_in(at!(first_bytes, ..offset), false).0 };
     let first_row = rows.row;
     let mut first = Values::new(env)?;
-    first.read(&rows, &fields)?;
+    first.read(&machine, rows.bytes, &fields)?;
     let mut text = SmallVec::new(env, 1 << 30)?;
     let mut stats = SmallVec::new(env, 1 << 24)?;
     let mut values = Values::new(env)?;
-    let mut sampled = 0;
-    let mut more = at!(sources, 1..).iter();
-    while sampled < SAMPLE_ROWS {
-        if next_row(env, &mut rows, &mut fields)?.is_none() {
-            let Some(&source) = more.next() else { break };
-            rows = Rows::new(env, source, dialect, options.buffer_size)?;
+    let mut seen = 0;
+    let mut more = at!(samples, 1..).iter();
+    while seen < SAMPLE_ROWS {
+        if rows.next(&machine, &mut fields)?.is_none() {
+            let Some(&(bytes, whole)) = more.next() else { break };
+            rows = SliceRows::new(bytes, whole);
             // Later files' preambles and headers are as the first's.
             for _ in 0..=skip {
-                next_row(env, &mut rows, &mut fields)?;
+                rows.next(&machine, &mut fields)?;
             }
             continue;
         }
-        values.read(&rows, &fields)?;
+        values.read(&machine, rows.bytes, &fields)?;
         note_row(options, &mut stats, &mut text, &values, rows.row)?;
-        sampled += 1;
+        seen += 1;
     }
     // As DuckDB, the table is as wide as most rows. Columns empty in every
     // row, as a trailing delimiter makes, are left out.
@@ -343,7 +364,7 @@ fn sniff_columns(
     let kinds = |s: &Stats| types::kind_of(s.can, s.why.is_some());
     let (header, header_why) = match options.header {
         Some(header) => (header, HeaderWhy::Override),
-        None => is_header(&first, at!(stats, ..width), (sampled, options), kinds),
+        None => is_header(&first, at!(stats, ..width), (seen, options), kinds),
     };
     if !header {
         note_row(options, &mut stats, &mut text, &first, first_row)?;
