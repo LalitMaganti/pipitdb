@@ -18,11 +18,11 @@ use pipit_kernel::context::Context;
 use pipit_kernel::error::Error;
 use pipit_kernel::function::validity_of;
 use pipit_kernel::function::{DynFunction, Function};
-use pipit_kernel::query::Value;
+use pipit_kernel::query::{SMALL_VEC_MAX, Value};
 use pipit_pipesql::ast::Node;
 use pipit_pipesql::compile::Compiler;
 use pipit_pipesql::error::Error as CompileError;
-use pipit_pipesql::expression::{Bind, call_bound};
+use pipit_pipesql::expression::{Bind, call_bound, compile_arguments};
 use pipit_pipesql::registry::FunctionRule;
 
 pub const STRING_FUNCTIONS: &[FunctionRule] = &[
@@ -77,6 +77,8 @@ pub const STRING_FUNCTIONS: &[FunctionRule] = &[
     },
     FunctionRule { name: "instr", compile: instr },
     FunctionRule { name: "strpos", compile: instr },
+    FunctionRule { name: "concat", compile: concat_call },
+    FunctionRule { name: "||", compile: concat_op },
 ];
 
 fn length(
@@ -122,6 +124,79 @@ fn trimmed(node: Node) -> &'static [DataType] {
 fn instr(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, CompileError> {
     let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Instr)?);
     call_bound(compiler, (node, depth), (&[DataType::String; 2], DataType::Int64), bind)
+}
+
+/// `concat(a, b, ...)`: skips `NULL` arguments, returning `''` if none remain.
+fn concat_call(
+    compiler: &mut Compiler<'_, '_>,
+    node: Node,
+    depth: usize,
+) -> Result<Value, CompileError> {
+    #[expect(clippy::cast_possible_truncation, reason = "`SMALL_VEC_MAX` fits in u32")]
+    let values = compile_arguments(compiler, (node, depth), 0, SMALL_VEC_MAX as u32)?;
+    if values.is_empty() {
+        return Ok(compiler.builder.string(b"")?);
+    }
+    let function = DynFunction::new(compiler.env(), Concat)?;
+    let mut typed = SmallVec::fixed(compiler.env(), values.len())?;
+    for &value in values.iter() {
+        typed.push((value, DataType::String))?;
+    }
+    Ok(compiler.builder.call(function, &typed, DataType::String)?)
+}
+
+/// `a || b`: returns `NULL` if either operand is `NULL`.
+fn concat_op(
+    compiler: &mut Compiler<'_, '_>,
+    node: Node,
+    depth: usize,
+) -> Result<Value, CompileError> {
+    let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Strings(concat_pair))?);
+    call_bound(compiler, (node, depth), (&[DataType::String; 2], DataType::String), bind)
+}
+
+struct Concat;
+
+impl Function for Concat {
+    fn run(&self, context: &mut Context, arguments: &[&ColumnView]) -> Result<ColumnView, Error> {
+        let Some(&first) = arguments.first() else { pipit_kernel::failed!() };
+        let rows = first.row_count() as usize;
+        let mut words = context.values::<u64>(rows)?;
+        let mut out = SmallVec::new(context.env(), 1 << 31)?;
+        out.extend_from_slice(&[0; 4])?;
+        for row in 0..rows {
+            let start = out.len();
+            out.extend_from_slice(&[0; 4])?;
+            for &argument in arguments {
+                #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
+                if !argument.is_null(row as u32) {
+                    out.extend_from_slice(argument.string_values().get(row))?;
+                }
+            }
+            let len = out.len() - start - 4;
+            if len == 0 {
+                out.truncate(start);
+                words.push(0);
+                continue;
+            }
+            #[expect(clippy::cast_possible_truncation, reason = "at most `1 << 31` bytes")]
+            pipit_kernel::at_mut!(out, start..start + 4)
+                .copy_from_slice(&(len as u32).to_le_bytes());
+            words.push(start as u64);
+        }
+        let mut bytes = context.bytes::<u8>(out.len())?;
+        bytes.extend_from_slice(&out);
+        Ok(ColumnView::strings(context, words.finish(), bytes.finish(), None)?)
+    }
+}
+
+fn concat_pair(
+    arguments: &[&ColumnView],
+    row: usize,
+    out: &mut SmallVec<u8>,
+) -> Result<(), AllocError> {
+    out.extend_from_slice(string(arguments, 0, row))?;
+    out.extend_from_slice(string(arguments, 1, row))
 }
 
 /// A string's arguments and an integer result.
@@ -481,6 +556,15 @@ mod tests {
             ("strpos('abc', '')", "1"),
             ("instr('abc', 'z')", "0"),
             ("lower(NULL)", "null"),
+            ("concat()", ""),
+            ("concat('a')", "a"),
+            ("concat(NULL)", ""),
+            ("concat('a', NULL, 'b')", "ab"),
+            ("concat(NULL, NULL)", ""),
+            ("'a' || 'b'", "ab"),
+            ("'a' || 'b' || 'c'", "abc"),
+            ("'a' || NULL", "null"),
+            ("NULL || 'b'", "null"),
         ] {
             assert_eq!(value(call), want, "{call}");
         }
