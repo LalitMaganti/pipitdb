@@ -15,8 +15,6 @@ name = "pipit_kernel"
 check-lines = []
 # `Prepared::explain`, and the names of steps it writes.
 explain = []
-# Sources may wait on I/O before filling a batch, driven by `poll_next`.
-wait = []
 
 [lints]
 workspace = true

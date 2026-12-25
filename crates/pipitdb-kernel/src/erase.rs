@@ -19,11 +19,14 @@ mod sinks;
 
 pub use plan::OpTable;
 pub(crate) use run::{RunCalls, RunStates};
+#[cfg(test)]
+pub(crate) use sinks::SharedState;
 #[cfg(any(test, feature = "explain"))]
 pub(crate) use sinks::SinkPipeline;
-pub(crate) use sinks::{BreakerId, RunSinks, SharedState, build_publisher, serve, with_built};
-#[cfg(feature = "wait")]
-pub(crate) use sinks::{LocalState, is_built, sink_pipeline, store_built, unbuilt_publisher};
+pub(crate) use sinks::{
+    BreakerId, LocalState, RunSinks, is_built, serve, sink_pipeline, store_built,
+    unbuilt_publisher, with_built,
+};
 pub use sinks::{SinkId, Sinks};
 
 use core::alloc::Layout;

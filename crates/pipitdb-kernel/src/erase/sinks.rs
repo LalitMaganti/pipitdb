@@ -16,7 +16,9 @@ use crate::containers::{SmallVec, allocate_bytes, free_bytes};
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
-use crate::pipeline::{Pipeline, build};
+use crate::pipeline::Pipeline;
+#[cfg(test)]
+use crate::pipeline::build;
 use crate::plan::PLAN_NODES_MAX;
 use crate::row_batch::RowBatch;
 use crate::step::{DynSink, Sink};
@@ -105,7 +107,6 @@ impl<T> Clone for SinkId<T> {
 
 impl<T> Copy for SinkId<T> {}
 
-#[cfg(feature = "wait")]
 impl<T> SinkId<T> {
     pub(crate) fn index(self) -> u32 {
         self.index
@@ -122,7 +123,6 @@ pub(crate) struct BreakerId {
     list: u32,
 }
 
-#[cfg(feature = "wait")]
 impl BreakerId {
     pub(crate) fn index(self) -> u32 {
         self.index
@@ -175,27 +175,11 @@ pub(crate) fn serve(
     more
 }
 
-/// Sink `index` of list `list`, which must be the run's, and its state,
-/// lent until `Lent::give_back`: built if it isn't yet.
-#[inline(never)]
-/// Builds the sink that publishes a `Bound` in `slot`, if one does.
-pub(crate) fn build_publisher(context: &mut Context, slot: u32) -> Result<(), Error> {
-    let Some(run) = context.run_sinks() else { return Ok(()) };
-    let (sinks, list) = (run.sinks, run.sinks.list);
-    let publisher = sinks.publishers.iter().find(|&&(s, _)| s == slot);
-    if let Some(&(_, index)) = publisher {
-        take(context, index, list)?.1.give_back();
-    }
-    Ok(())
-}
-
-#[cfg(feature = "wait")]
 pub(crate) fn is_built(context: &Context, index: u32) -> bool {
     let Some(run) = context.run_sinks_ref() else { return false };
     run.built.as_deref().and_then(|built| built.get(index as usize)).is_some_and(Option::is_some)
 }
 
-#[cfg(feature = "wait")]
 pub(crate) fn unbuilt_publisher(context: &Context, slot: u32) -> Option<u32> {
     if context.bound(slot).is_some() {
         return None;
@@ -205,7 +189,6 @@ pub(crate) fn unbuilt_publisher(context: &Context, slot: u32) -> Option<u32> {
     (!is_built(context, index)).then_some(index)
 }
 
-#[cfg(feature = "wait")]
 pub(crate) fn sink_pipeline<'r>(
     context: &Context<'r>,
     index: u32,
@@ -215,7 +198,6 @@ pub(crate) fn sink_pipeline<'r>(
     (pipeline, sink)
 }
 
-#[cfg(feature = "wait")]
 pub(crate) fn store_built<'r>(
     context: &mut Context<'r>,
     index: u32,
@@ -237,6 +219,22 @@ pub(crate) fn store_built<'r>(
     Ok(())
 }
 
+#[cfg(not(test))]
+#[expect(clippy::unnecessary_wraps, reason = "test fallback builds sinks on demand")]
+fn take<'r>(
+    context: &mut Context<'r>,
+    index: u32,
+    list: u32,
+) -> Result<(&'r DynSink<'r>, Lent), Error> {
+    let Some(run) = context.run_sinks() else { failed!() };
+    check!(run.sinks.list == list);
+    let SinkPipeline { sink, .. } = at!(run.sinks.pipelines, index as usize);
+    let Some(built) = &mut run.built else { failed!() };
+    let Some(state) = at!(built, index as usize) else { failed!() };
+    Ok((sink, state.lend_out()))
+}
+
+#[cfg(test)]
 fn take<'r>(
     context: &mut Context<'r>,
     index: u32,

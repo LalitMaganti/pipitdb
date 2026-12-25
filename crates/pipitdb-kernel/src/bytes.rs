@@ -6,10 +6,7 @@
 //! A reader tells its source what it will read, as a `Plan`, and each source
 //! fetches as suits it: a local file as it's read, a remote one ahead.
 
-#[cfg(feature = "wait")]
-use crate::buffer::Buffer;
-use crate::buffer::Unwritten;
-#[cfg(feature = "wait")]
+use crate::buffer::{Buffer, Unwritten};
 use crate::containers::SmallVec;
 use crate::env::Env;
 
@@ -62,7 +59,6 @@ pub trait ByteSource {
 }
 
 /// An in-flight byte range read requested by a step, held in [`Context`].
-#[cfg(feature = "wait")]
 pub(crate) struct PendingIo {
     /// Opaque file identifier chosen by the table or caller.
     pub(crate) file: u32,
@@ -79,10 +75,8 @@ pub(crate) struct PendingIo {
 }
 
 /// A byte range a step needs filled before a sans-I/O run can continue.
-#[cfg(feature = "wait")]
 pub struct NeedBytes<'a>(pub(crate) &'a mut PendingIo);
 
-#[cfg(feature = "wait")]
 impl NeedBytes<'_> {
     /// Opaque file identifier chosen by the table or caller.
     pub fn file(&self) -> u32 {

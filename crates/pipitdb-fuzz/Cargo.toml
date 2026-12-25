@@ -16,7 +16,7 @@ cargo-fuzz = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 libfuzzer-sys = { version = "0.4", optional = true }
 pipitdb-io = { path = "../pipitdb-io", features = ["file"] }
-pipitdb-kernel = { path = "../pipitdb-kernel", features = ["check-lines", "wait"] }
+pipitdb-kernel = { path = "../pipitdb-kernel", features = ["check-lines"] }
 pipitdb-math = { path = "../pipitdb-math" }
 pipitdb-parquet = { path = "../pipitdb-parquet", features = ["snappy"] }
 pipitdb-pipesql = { path = "../pipitdb-pipesql" }

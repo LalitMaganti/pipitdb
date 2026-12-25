@@ -3,7 +3,6 @@
 
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, HEADER_BYTES, Primitive, Unwritten};
-#[cfg(feature = "wait")]
 use crate::bytes::{ByteRange, NeedBytes, PendingIo};
 use crate::condition::Bound;
 use crate::containers::SmallVec;
@@ -45,7 +44,6 @@ pub struct Context<'a> {
     sinks: Option<RunSinks<'a>>,
     /// An in-flight sans-I/O byte read, held here so the caller fills the
     /// engine's `Env`-budgeted buffer directly without an extra copy.
-    #[cfg(feature = "wait")]
     pending_io: Option<PendingIo>,
 }
 
@@ -61,7 +59,6 @@ impl<'a> Context<'a> {
             functions: statement.map_or(&[], Statement::functions),
             bounds: None,
             sinks: None,
-            #[cfg(feature = "wait")]
             pending_io: None,
         }
     }
@@ -80,7 +77,6 @@ impl<'a> Context<'a> {
         self.sinks.as_mut()
     }
 
-    #[cfg(feature = "wait")]
     pub(crate) fn run_sinks_ref(&self) -> Option<&RunSinks<'a>> {
         self.sinks.as_ref()
     }
@@ -89,7 +85,6 @@ impl<'a> Context<'a> {
     /// bytes allocated from `self.env()`. Returns `Err(Error::Pending)` until
     /// the caller fills the buffer via [`NeedBytes::complete`], at which point
     /// the next call returns that `Buffer` directly without copying.
-    #[cfg(feature = "wait")]
     pub fn read_bytes(
         &mut self,
         file: u32,
@@ -114,7 +109,6 @@ impl<'a> Context<'a> {
     }
 
     /// The in-flight byte read waiting to be filled by the caller, if any.
-    #[cfg(feature = "wait")]
     pub(crate) fn need_bytes(&mut self) -> Option<NeedBytes<'_>> {
         self.pending_io.as_mut().filter(|p| !p.filled).map(NeedBytes)
     }
@@ -211,16 +205,6 @@ impl<'a> Context<'a> {
         };
         while bounds.len() <= slot as usize {
             bounds.push(None)?;
-        }
-        Ok(())
-    }
-
-    /// Builds the sink that publishes a `Bound` in `slot`, if one does and
-    /// it isn't published yet, so rows can be tested against it from the
-    /// first.
-    pub(crate) fn await_bound(&mut self, slot: u32) -> Result<(), Error> {
-        if self.bound(slot).is_none() {
-            crate::erase::build_publisher(self, slot)?;
         }
         Ok(())
     }
