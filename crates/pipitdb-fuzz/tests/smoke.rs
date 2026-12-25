@@ -37,6 +37,9 @@ fn waiting_runs_match_plain_runs() {
         "FROM t |> LIMIT 50 |> JOIN (FROM t |> WHERE id < 25) AS u ON t.id = u.id |> SELECT t.id",
         "FROM t |> WHERE id IN (FROM t |> LIMIT 10 |> SELECT id) |> AGGREGATE count(*) AS n",
         "FROM t |> ORDER BY id |> LIMIT (FROM t |> WHERE id < 5 |> AGGREGATE count(*)) OFFSET 1 + 1",
+        "FROM t |> WHERE id < 20 |> SELECT id |> UNION ALL (FROM t |> WHERE id > 180 |> SELECT id) |> ORDER BY id",
+        "FROM t |> WHERE id < 30 |> SELECT id |> INTERSECT DISTINCT (FROM t |> WHERE id >= 15 AND id < 45 |> SELECT id) |> ORDER BY id",
+        "FROM t |> WHERE id < 30 |> SELECT id |> EXCEPT DISTINCT (FROM t |> WHERE id >= 15 |> SELECT id) |> ORDER BY id",
     ];
     for (seed, pipesql) in queries.iter().enumerate() {
         let case = pipitdb_fuzz::generate::Case {

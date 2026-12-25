@@ -143,13 +143,28 @@ pub const CROSS_JOIN: Rule = Rule {
 pub const UNION: Rule = Rule {
     keyword: "union",
     point: Point::Stage,
-    items: &[Item::After(&["all"], Shared::Source)],
+    items: &[Item::Clause(&["all"], Shared::Source), Item::Clause(&["distinct"], Shared::Source)],
     compile: compile_union,
 };
 
+pub const INTERSECT: Rule = Rule {
+    keyword: "intersect",
+    point: Point::Stage,
+    items: &[Item::After(&["distinct"], Shared::Source)],
+    compile: compile_intersect,
+};
+
+pub const EXCEPT: Rule = Rule {
+    keyword: "except",
+    point: Point::Stage,
+    items: &[Item::After(&["distinct"], Shared::Source)],
+    compile: compile_except,
+};
+
 /// Selecting and filtering rows.
-pub const RELATIONAL: &[Rule] =
-    &[FROM, WHERE, SELECT, EXTEND, DROP, RENAME, SET, ORDER_BY, LIMIT, AS, UNION];
+pub const RELATIONAL: &[Rule] = &[
+    FROM, WHERE, SELECT, EXTEND, DROP, RENAME, SET, ORDER_BY, LIMIT, AS, UNION, INTERSECT, EXCEPT,
+];
 
 /// Aggregating rows, apart, so a registry without it doesn't pay for it.
 pub const AGGREGATION: &[Rule] = &[AGGREGATE];
@@ -193,10 +208,79 @@ fn compile_from(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Erro
     Ok(())
 }
 
-/// `UNION ALL (q1), (q2), ...`: appends each subquery's rows after the rows so
-/// far, matching columns by position and keeping the left input's column names.
-fn compile_union(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
-    let list = compiler.child(stage, 0);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetOp {
+    UnionAll,
+    UnionDistinct,
+    Intersect,
+    Except,
+}
+
+/// Appends a constant integer `tag` column to `relation`.
+#[inline(never)]
+fn tag_column(
+    compiler: &mut Compiler<'_, '_>,
+    relation: pipit_kernel::query::Relation,
+    tag: i64,
+) -> Result<(pipit_kernel::query::Relation, pipit_kernel::query::Column), Error> {
+    compiler.builder.int(tag)?;
+    let expr = compiler.builder.expr()?;
+    let mut ext = compiler.builder.extend(1)?;
+    let col = compiler.builder.compute(&mut ext, expr)?;
+    Ok((compiler.builder.extended(relation, ext)?, col))
+}
+
+/// Groups `rows` on `keys` with `Min`/`Max` of `tag` and filters to groups
+/// present in both inputs (`intersect`) or only the left input (`!intersect`).
+fn filter_tagged(
+    compiler: &mut Compiler<'_, '_>,
+    rows: pipit_kernel::query::Relation,
+    keys: &[pipit_kernel::query::Column],
+    tag: pipit_kernel::query::Column,
+    intersect: bool,
+) -> Result<pipit_kernel::query::Relation, Error> {
+    let mut grouping = compiler.builder.group(keys.len(), 1 + usize::from(intersect))?;
+    for &k in keys {
+        compiler.builder.group_by(&mut grouping, k)?;
+    }
+    let lo = compiler.builder.aggregate(
+        &mut grouping,
+        DynAggregate::from(Min::new(DataType::Int64)),
+        Some(tag),
+        false,
+    )?;
+    let hi = if intersect {
+        Some(compiler.builder.aggregate(
+            &mut grouping,
+            DynAggregate::from(Max::new(DataType::Int64)),
+            Some(tag),
+            false,
+        )?)
+    } else {
+        None
+    };
+    let rows = compiler.builder.grouped(rows, grouping)?;
+    let lo_val = compiler.builder.column_value(lo)?;
+    if let Some(hi) = hi {
+        let hi_val = compiler.builder.column_value(hi)?;
+        compiler.builder.binary(Binary::NotEqual, lo_val, hi_val)?;
+    } else {
+        let one = compiler.builder.int(1)?;
+        compiler.builder.binary(Binary::Equal, lo_val, one)?;
+    }
+    let cond = compiler.builder.expr()?;
+    Ok(compiler.builder.filter(rows, cond)?)
+}
+
+/// `UNION ALL`/`DISTINCT`, `INTERSECT DISTINCT`, and `EXCEPT DISTINCT`.
+///
+/// For `INTERSECT`/`EXCEPT`, tags left rows with `1` and right rows with `0`,
+/// unions them, groups on all output columns with null-safe equality, and keeps
+/// groups with `min != max` (`INTERSECT`, both sides) or `min == 1` (`EXCEPT`,
+/// left only).
+#[inline(never)]
+fn compile_set_op(compiler: &mut Compiler<'_, '_>, list: Node, kind: SetOp) -> Result<(), Error> {
+    let tagged = matches!(kind, SetOp::Intersect | SetOp::Except);
     for i in 0..list.child_count() {
         let item = compiler.child(list, i);
         if item.tag() != Tag::Query {
@@ -211,28 +295,78 @@ fn compile_union(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Err
         if n != right.columns.len() {
             return Err(Error::new(ErrorCode::ColumnCount, compiler.span(item)));
         }
+        let stride = n + usize::from(tagged);
         let mut cols = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
+        let (mut left_rows, mut right_rows) = (compiler.rows(), right.rows);
         for named in compiler.scope.iter() {
             cols.push(named.column)?;
+        }
+        if tagged {
+            let (rel, col) = tag_column(compiler, left_rows, 1)?;
+            left_rows = rel;
+            cols.push(col)?;
         }
         for named in right.columns.iter() {
             cols.push(named.column)?;
         }
-        let Some((left_cols, right_cols)) = cols.split_at_mut_checked(n) else {
+        if tagged {
+            let (rel, col) = tag_column(compiler, right_rows, 0)?;
+            right_rows = rel;
+            cols.push(col)?;
+        }
+        let Some((left_cols, right_cols)) = cols.split_at_mut_checked(stride) else {
             pipit_kernel::failed!()
         };
-        let left_rows = compiler.rows();
-        let rows = compiler
+        let mut rows = compiler
             .builder
-            .union_all(left_rows, left_cols, right.rows, right_cols)
+            .union_all(left_rows, left_cols, right_rows, right_cols)
             .map_err(|e| compiler.at(e, item))?;
+        if tagged {
+            rows = filter_tagged(
+                compiler,
+                rows,
+                at!(left_cols, ..n),
+                *at!(left_cols, n),
+                kind == SetOp::Intersect,
+            )?;
+        }
         compiler.set_rows(rows);
         compiler.clear_aliases();
-        for (named, &column) in compiler.scope.iter_mut().zip(left_cols.iter()) {
+        for (named, &column) in compiler.scope.iter_mut().zip(at!(left_cols, ..n)) {
             named.column = column;
         }
     }
+    if kind == SetOp::UnionDistinct {
+        let mut grouping = compiler.builder.group(compiler.scope.len(), 0)?;
+        for named in compiler.scope.iter() {
+            compiler.builder.group_by(&mut grouping, named.column)?;
+        }
+        let rows = compiler.rows();
+        let rows = compiler.builder.grouped(rows, grouping)?;
+        compiler.set_rows(rows);
+    }
     Ok(())
+}
+
+/// `UNION ALL (q1), ...` or `UNION DISTINCT (q1), ...`.
+fn compile_union(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
+    let (all, distinct) = (compiler.child(stage, 0), compiler.child(stage, 1));
+    let (list, kind) = if all.child_count() > 0 {
+        (all, SetOp::UnionAll)
+    } else if distinct.child_count() > 0 {
+        (distinct, SetOp::UnionDistinct)
+    } else {
+        return Err(Error::new(ErrorCode::ExpectedWord, compiler.span(stage)));
+    };
+    compile_set_op(compiler, list, kind)
+}
+
+fn compile_intersect(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
+    compile_set_op(compiler, compiler.child(stage, 0), SetOp::Intersect)
+}
+
+fn compile_except(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
+    compile_set_op(compiler, compiler.child(stage, 0), SetOp::Except)
 }
 
 /// `AS a`: the columns in scope, named by alias `a`, the only one.
