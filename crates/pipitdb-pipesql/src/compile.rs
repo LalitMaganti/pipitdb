@@ -1443,4 +1443,18 @@ mod tests {
         let computed = "FROM t |> EXTEND a + 1 AS c, b * 2 AS d |> SELECT d";
         assert_eq!(optimized(computed), (2, [20, 40].to_vec()));
     }
+
+    #[test]
+    fn select_star_keeps_every_column() {
+        let catalog = catalog();
+        let session = Session::new(pipit_testing::env());
+        let prepared = prepare(&session, &catalog, b"FROM t |> SELECT *");
+        let names: StdVec<&str> = prepared.columns().iter().map(|&c| prepared.name(c)).collect();
+        assert_eq!(names, ["a", "b", "f", "s"]);
+        let prepared = prepare(&session, &catalog, b"FROM t |> SELECT *, a + 1 AS c");
+        let names: StdVec<&str> = prepared.columns().iter().map(|&c| prepared.name(c)).collect();
+        assert_eq!(names, ["a", "b", "f", "s", "c"]);
+        assert_eq!(error("FROM t |> SELECT * AS x"), (ErrorCode::Unsupported, 17));
+        assert_eq!(error("FROM t |> EXTEND *"), (ErrorCode::ExpectedName, 17));
+    }
 }

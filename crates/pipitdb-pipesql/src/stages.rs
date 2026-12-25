@@ -358,7 +358,12 @@ fn project(compiler: &mut Compiler<'_, '_>, stage: Node, extend: bool) -> Result
     let list = compiler.child(stage, 0);
     let mut extension = compiler.builder.extend(list.child_count() as usize)?;
     for i in 0..list.child_count() {
-        let (value, alias) = unalias(compiler, compiler.child(list, i));
+        let item = compiler.child(list, i);
+        if !extend && item.tag() == Tag::Star {
+            scope.extend_from_slice(&compiler.scope)?;
+            continue;
+        }
+        let (value, alias) = unalias(compiler, item);
         let name = name_of(compiler, alias)?;
         scope.push(value_of(compiler, value, name, &mut extension)?)?;
     }
