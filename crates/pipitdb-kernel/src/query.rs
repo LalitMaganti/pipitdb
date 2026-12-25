@@ -8,6 +8,8 @@
 //! can read, and is every node built since an operation last took one:
 //! [`Builder::expr`] takes it, typed.
 
+#[cfg(feature = "cast")]
+pub use crate::cast::CastTarget;
 use crate::column::DataType;
 pub use crate::containers::SMALL_VEC_MAX;
 use crate::containers::{BitSlice, Bitmap, SmallVec};
@@ -493,6 +495,16 @@ impl<'e> Builder<'e> {
         call.data_type = result;
         call.c = id;
         self.push(call)
+    }
+
+    /// Converts `value` to `target`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    #[cfg(feature = "cast")]
+    pub fn cast(&mut self, value: Value, target: CastTarget) -> Result<Value, Error> {
+        self.push(ExprStep::new(ExprOp::Cast, value.0, target as u32, 0))
     }
 
     /// Adds `step` to the expression being built.

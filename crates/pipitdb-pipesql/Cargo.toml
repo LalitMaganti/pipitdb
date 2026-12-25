@@ -20,6 +20,8 @@ pipitdb-kernel = { path = "../pipitdb-kernel", features = ["explain"] }
 pipitdb-testing = { path = "../pipitdb-testing" }
 
 [features]
+# `CAST(x AS type)` conversions between integer, double, string, and boolean.
+cast = ["pipitdb-kernel/cast"]
 # Error messages, and `pipit-explain` to print them.
 diagnostics = ["dep:pipitdb-diagnostics"]
 
