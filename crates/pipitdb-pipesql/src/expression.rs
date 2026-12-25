@@ -114,14 +114,49 @@ fn compile(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<
     compile_node(compiler, node, depth).map_err(|error| error.at(compiler.span(node)))
 }
 
+/// Compiles a literal number or string, out of line so `SmallVec` doesn't
+/// sit on `compile_node`'s stack frame at every recursion level.
+#[inline(never)]
+fn compile_literal(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Option<Value>, Error> {
+    let Some(literal) = literal(compiler, node)? else {
+        return Ok(None);
+    };
+    Ok(Some(constant(compiler, literal)?))
+}
+
+/// Compiles `a LIKE pattern`, out of line so `unquoted`'s `SmallVec` doesn't
+/// sit on `compile_node`'s stack frame.
+#[inline(never)]
+fn compile_like(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
+    let pattern = compiler.child(node, 1);
+    if pattern.tag() != Tag::String {
+        let span = compiler.span(pattern);
+        return Err(Error::unsupported(Unsupported::SelectExpression, span));
+    }
+    let a = compile(compiler, compiler.child(node, 0), depth + 1)?;
+    let pattern = unquoted(compiler, pattern)?;
+    Ok(compiler.builder.like(a, &pattern)?)
+}
+
+/// Compiles a function call (or `CAST` when the `cast` feature is enabled),
+/// out of line so its locals don't grow `compile_node`'s stack frame.
+#[inline(never)]
+fn compile_call(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
+    #[cfg(feature = "cast")]
+    if crate::keywords::same_word(compiler.bytes(compiler.child(node, 0).span()), b"cast") {
+        return compile_cast(compiler, node, depth);
+    }
+    (compiler.registry().call)(compiler, node, depth)
+}
+
 fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
     // Each level recurses, so as deep as the parser lets a query nest: a
     // chain of operators is as deep as it is long, but nests no deeper.
     if depth == NESTING_MAX {
         return Err(Error::new(ErrorCode::NestingTooDeep, compiler.span(node)));
     }
-    if let Some(literal) = literal(compiler, node)? {
-        return constant(compiler, literal);
+    if let Some(value) = compile_literal(compiler, node)? {
+        return Ok(value);
     }
     let value = match node.tag() {
         // `TRUE` and `FALSE` are 1 and 0, as comparisons make them.
@@ -153,26 +188,10 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
         }
         // The pattern must be a string literal, as Perfetto's `GLOB`'s must.
         Tag::Binary if node.operator() == Operator::Like => {
-            let pattern = compiler.child(node, 1);
-            if pattern.tag() != Tag::String {
-                let span = compiler.span(pattern);
-                return Err(Error::unsupported(Unsupported::SelectExpression, span));
-            }
-            let a = compile(compiler, compiler.child(node, 0), depth + 1)?;
-            let pattern = unquoted(compiler, pattern)?;
-            compiler.builder.like(a, &pattern)?
+            return compile_like(compiler, node, depth);
         }
         Tag::Binary if node.operator() == Operator::In => return in_list(compiler, node, depth),
-        #[cfg(feature = "cast")]
-        Tag::Call
-            if crate::keywords::same_word(
-                compiler.bytes(compiler.child(node, 0).span()),
-                b"cast",
-            ) =>
-        {
-            return compile_cast(compiler, node, depth);
-        }
-        Tag::Call => return (compiler.registry().call)(compiler, node, depth),
+        Tag::Call => return compile_call(compiler, node, depth),
         Tag::Case => return case(compiler, node, depth),
         Tag::Binary if let Some(op) = binary(node.operator()) => {
             let a = compile(compiler, compiler.child(node, 0), depth + 1)?;
