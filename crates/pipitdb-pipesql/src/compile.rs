@@ -1682,4 +1682,54 @@ mod tests {
         );
         assert_eq!(error("FROM t |> UNION ALL t"), (ErrorCode::ExpectedToken, 20));
     }
+
+    #[test]
+    fn set_ops_distinct() {
+        let kept = |query: &str| {
+            let catalog = catalog();
+            let mut session = Session::new(pipit_testing::env());
+            let prepared = prepare(&session, &catalog, query.as_bytes());
+            let mut rows = prepared.run(&mut session).unwrap();
+            let mut out = StdVec::new();
+            while let Some(batch) = rows.next().unwrap() {
+                let col = batch.column(prepared.columns()[0].position);
+                for i in 0..batch.selection().len() {
+                    out.push(col.int64s()[batch.selection().kept().row(i) as usize]);
+                }
+            }
+            out
+        };
+        assert_eq!(
+            kept(
+                "FROM t |> SELECT a |> UNION DISTINCT (FROM t |> SELECT a), (FROM t |> SELECT b) |> ORDER BY a"
+            ),
+            [1, 2, 10, 20],
+        );
+        assert_eq!(
+            kept(
+                "FROM t |> SELECT a |> INTERSECT DISTINCT (FROM t |> WHERE a = 2 |> SELECT a) |> ORDER BY a"
+            ),
+            [2],
+        );
+        assert_eq!(
+            kept(
+                "FROM t |> SELECT a |> EXCEPT DISTINCT (FROM t |> WHERE a = 1 |> SELECT a) |> ORDER BY a"
+            ),
+            [2],
+        );
+        // NULL equals NULL in INTERSECT DISTINCT and EXCEPT DISTINCT.
+        assert_eq!(
+            kept(
+                "FROM t |> SELECT NULL AS a |> INTERSECT DISTINCT (FROM t |> SELECT NULL AS a) |> AGGREGATE count(*) AS n"
+            ),
+            [1],
+        );
+        assert_eq!(
+            kept(
+                "FROM t |> SELECT NULL AS a |> EXCEPT DISTINCT (FROM t |> SELECT NULL AS a) |> AGGREGATE count(*) AS n"
+            ),
+            [0],
+        );
+        assert_eq!(error("FROM t |> UNION (FROM t)"), (ErrorCode::UnexpectedToken, 16));
+    }
 }

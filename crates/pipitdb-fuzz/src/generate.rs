@@ -82,14 +82,15 @@ pub fn generate(bytes: &[u8], dir: &str) -> Case {
     let mut g = Generator { choices: &mut choices, scope, named: 0 };
     let (mut pipe, mut duck) = ("FROM t".to_string(), "t".to_string());
     for _ in 0..=g.choices.below(3) {
-        let (p, d) = match g.choices.below(3) {
+        let (p, d) = match g.choices.below(4) {
             0 => {
                 let condition = g.condition(2);
                 let sql = format!("SELECT * FROM {duck} WHERE {}", condition.duck);
                 (format!("WHERE {}", condition.pipe), sql)
             }
             1 => g.select(&duck),
-            _ => g.aggregate(&duck),
+            2 => g.aggregate(&duck),
+            _ => g.set_op(&duck),
         };
         pipe = format!("{pipe} |> {p}");
         duck = format!("({d})");
@@ -163,6 +164,32 @@ struct Generator<'a, 'b> {
 }
 
 impl Generator<'_, '_> {
+    /// A set operation (`UNION ALL`, `UNION DISTINCT`, `INTERSECT DISTINCT`,
+    /// `EXCEPT DISTINCT`) against a right-hand query over `t` matching `scope`.
+    fn set_op(&mut self, from: &str) -> (String, String) {
+        let &(pipe_op, duck_op) = self.choices.pick(&[
+            ("UNION ALL", "UNION ALL"),
+            ("UNION DISTINCT", "UNION"),
+            ("INTERSECT DISTINCT", "INTERSECT"),
+            ("EXCEPT DISTINCT", "EXCEPT"),
+        ]);
+        let base_scope: Vec<(String, Ty)> =
+            COLUMNS.iter().map(|&(name, ty)| (name.to_string(), ty)).collect();
+        let saved = std::mem::replace(&mut self.scope, base_scope);
+        let cond = self.condition(1);
+        let mut pipe_cols = Vec::new();
+        let mut duck_cols = Vec::new();
+        for (i, &(_, ty)) in saved.iter().enumerate() {
+            let v = self.value(ty, 1);
+            pipe_cols.push(format!("{} AS r{i}", v.pipe));
+            duck_cols.push(format!("{} AS r{i}", v.duck));
+        }
+        self.scope = saved;
+        let pipe_rhs = format!("FROM t |> WHERE {} |> SELECT {}", cond.pipe, pipe_cols.join(", "));
+        let duck_rhs = format!("SELECT {} FROM t WHERE {}", duck_cols.join(", "), cond.duck);
+        (format!("{pipe_op} ({pipe_rhs})"), format!("SELECT * FROM {from} {duck_op} ({duck_rhs})"))
+    }
+
     fn column(&mut self, ty: Ty) -> Option<E> {
         let of: Vec<String> =
             self.scope.iter().filter(|(_, t)| *t == ty).map(|(n, _)| n.clone()).collect();
