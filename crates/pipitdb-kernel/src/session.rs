@@ -37,7 +37,9 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::bytes::NeedBytes;
+use crate::column::DataType;
 use crate::containers::Array;
+pub use crate::context::ParamValue;
 use crate::env::Env;
 use crate::error::Error;
 pub use crate::lower::OutputColumn;
@@ -97,15 +99,39 @@ impl Prepared<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::WrongSession`] if it was prepared in another session, and
-    /// [`Error::OutOfMemory`] if starting the run takes more memory than
-    /// the session's `Env` has left.
+    /// [`Error::WrongSession`] if it was prepared in another session,
+    /// [`Error::ParameterCount`] if the query declares parameters (use
+    /// [`Prepared::run_with_params`]), and [`Error::OutOfMemory`] if starting
+    /// the run takes more memory than the session's `Env` has left.
     pub fn run<'r>(&'r self, session: &'r mut Session<'_>) -> Result<Rows<'r>, Error> {
+        self.run_with_params(session, &[])
+    }
+
+    /// As [`Prepared::run`], binding `params` to the query's declared
+    /// parameter slots in order.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WrongSession`] if it was prepared in another session,
+    /// [`Error::ParameterCount`] if `params` has the wrong count,
+    /// [`Error::WrongType`] if a value doesn't match its declared type, and
+    /// [`Error::OutOfMemory`] if starting the run takes more memory than the
+    /// session's `Env` has left.
+    pub fn run_with_params<'r>(
+        &'r self,
+        session: &'r mut Session<'_>,
+        params: &[ParamValue<'_>],
+    ) -> Result<Rows<'r>, Error> {
         if session.id != self.session {
             return Err(Error::WrongSession);
         }
-        let execution = self.plan.start(session.env, &mut session.memory)?;
+        let execution = self.plan.start(session.env, &mut session.memory, params)?;
         Ok(Rows { execution, lent: false, session: PhantomData })
+    }
+
+    /// The types of the parameters this query expects, in slot order.
+    pub fn params(&self) -> &[DataType] {
+        self.plan.params()
     }
 
     /// The columns its runs make, in order. Each says where it is in the

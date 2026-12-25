@@ -6,6 +6,7 @@ use crate::allocator::AllocError;
 use crate::buffer::Buffer;
 use crate::column::DataType;
 use crate::containers::{Array, SmallVec};
+use crate::context::ParamValue;
 use crate::env::Env;
 use crate::error::Error;
 use crate::expression::Exprs;
@@ -75,14 +76,26 @@ impl<'c> PhysicalPlan<'c> {
     }
 
     /// Starts a run of its statement, in `memory`, which the run grows if
-    /// it's too small.
+    /// it's too small, binding `params` to its declared parameter slots.
     #[inline]
     pub(crate) fn start<'r>(
         &'r self,
         env: &'r Env,
         memory: &'r mut Array<u8>,
+        params: &[ParamValue<'_>],
     ) -> Result<Execution<'r>, Error> {
-        self.pipeline.start_with_sinks(env, Some(&self.statement), &self.sinks, Some(memory))
+        self.pipeline.start_with_sinks(
+            env,
+            Some(&self.statement),
+            &self.sinks,
+            Some(memory),
+            params,
+        )
+    }
+
+    /// The declared parameters' types, by slot.
+    pub fn params(&self) -> &[DataType] {
+        self.statement.params()
     }
 
     /// Writes its pipelines' steps, as `Sinks::explain` does.
@@ -506,7 +519,7 @@ mod tests {
 
         let query = Env::current();
         let mut memory = Array::empty(query);
-        let mut execution = physical.start(query, &mut memory).unwrap();
+        let mut execution = physical.start(query, &mut memory, &[]).unwrap();
         let mut batch = RowBatch::new();
         assert!(execution.next(&mut batch).unwrap());
         let rows: StdVec<&[i64]> =
@@ -768,7 +781,7 @@ mod tests {
         let physical = lower_planned(&mut plan).unwrap();
         let query = Env::current();
         let mut memory = Array::empty(query);
-        let mut execution = physical.start(query, &mut memory).unwrap();
+        let mut execution = physical.start(query, &mut memory, &[]).unwrap();
         let mut batch = RowBatch::new();
         assert!(execution.next(&mut batch).unwrap());
         let first =
@@ -887,7 +900,7 @@ mod tests {
         let physical = lower_planned(&mut plan).unwrap();
         let query = Env::current();
         let mut memory = Array::empty(query);
-        let mut execution = physical.start(query, &mut memory).unwrap();
+        let mut execution = physical.start(query, &mut memory, &[]).unwrap();
         let mut batch = RowBatch::new();
         assert!(execution.next(&mut batch).unwrap());
         let b = batch.column(physical.columns()[0].position);
@@ -1120,7 +1133,7 @@ mod tests {
         let physical = lower_planned(&mut plan).unwrap();
         let query = Env::current();
         let mut memory = Array::empty(query);
-        let mut execution = physical.start(query, &mut memory).unwrap();
+        let mut execution = physical.start(query, &mut memory, &[]).unwrap();
         let mut batch = RowBatch::new();
         let (mut kept, mut rows) = (StdVec::new(), 0);
         while execution.next(&mut batch).unwrap() {
@@ -1354,7 +1367,7 @@ mod tests {
         crate::optimize::optimize(env, &mut plan).unwrap();
         let physical = lower_planned(&mut plan).unwrap();
         let mut memory = Array::empty(env);
-        let mut execution = physical.start(env, &mut memory).unwrap();
+        let mut execution = physical.start(env, &mut memory, &[]).unwrap();
         let (mut batch, mut rows) = (RowBatch::new(), StdVec::new());
         while execution.next(&mut batch).unwrap() {
             let (selection, column) = (batch.selection(), batch.column(0));
@@ -1456,7 +1469,7 @@ mod tests {
         let physical = lower_planned(&mut plan).unwrap();
         let query = Env::current();
         let mut memory = Array::empty(query);
-        let mut execution = physical.start(query, &mut memory).unwrap();
+        let mut execution = physical.start(query, &mut memory, &[]).unwrap();
         let mut batch = RowBatch::new();
         let mut row = StdVec::new();
         if execution.next(&mut batch).unwrap() {

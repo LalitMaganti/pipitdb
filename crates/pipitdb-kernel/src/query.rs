@@ -164,6 +164,10 @@ pub struct Suspended(usize);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Column(pub(crate) ColumnId);
 
+/// A bound parameter declared on a query.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Param(pub(crate) u32);
+
 /// A column, and what it's called: in a front end's scope, or in a query's
 /// output.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -293,6 +297,31 @@ impl<'e> Builder<'e> {
     /// [`Error::TooLarge`] if the expression has the most nodes it can.
     pub fn column_value(&mut self, column: Column) -> Result<Value, Error> {
         self.push(ExprStep::new(ExprOp::Column, column.0, 0, 0))
+    }
+
+    /// Declares a bound parameter of `data_type`, whose value is supplied on
+    /// each run of the prepared query.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLarge`] if the query has the most parameters it can, or
+    /// [`Error::OutOfMemory`] if `env` has too little left.
+    pub fn param(&mut self, data_type: DataType) -> Result<Param, Error> {
+        let Some(slot) = self.plan.add_param(self.env, data_type)? else {
+            return Err(Error::TooLarge);
+        };
+        Ok(Param(slot))
+    }
+
+    /// The value bound to `param` in each row.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    pub fn param_value(&mut self, param: Param) -> Result<Value, Error> {
+        let mut step = ExprStep::new(ExprOp::Bound, param.0, 0, 0);
+        step.data_type = *at!(self.plan.params(), param.0 as usize);
+        self.push(step)
     }
 
     /// The integer `value`.
@@ -623,5 +652,106 @@ mod tests {
         // Checked as it's built, the sort fails.
         let mut builder = Builder::new(env).unwrap();
         assert_eq!(sorted_out_of_scope(&mut builder, &table).err(), Some(Error::NotInScope));
+    }
+
+    fn param_query<'e>(env: &'e Env, table: &'e DynScannable<'e>) -> Query<'e> {
+        use crate::ops::Filter;
+
+        let mut builder = Builder::new(env).unwrap();
+        let (rows, cols) = builder.scan(table).unwrap();
+        let a = cols.iter().next().unwrap();
+        let p_min = builder.param(DataType::Int64).unwrap();
+        let p_scale = builder.param(DataType::Float64).unwrap();
+        let p_tag = builder.param(DataType::String).unwrap();
+
+        let (lhs, rhs) = (builder.column_value(a).unwrap(), builder.param_value(p_min).unwrap());
+        builder.binary(Binary::GreaterEqual, lhs, rhs).unwrap();
+        let pred = builder.expr().unwrap();
+        let rows = builder.filter(rows, pred).unwrap();
+
+        let mut ext = builder.extend(2).unwrap();
+        let (lhs, rhs) = (builder.column_value(a).unwrap(), builder.param_value(p_scale).unwrap());
+        builder.binary(Binary::Multiply, lhs, rhs).unwrap();
+        let expr = builder.expr().unwrap();
+        let scaled = builder.compute(&mut ext, expr).unwrap();
+        builder.param_value(p_tag).unwrap();
+        let expr = builder.expr().unwrap();
+        let tag = builder.compute(&mut ext, expr).unwrap();
+        let rows = builder.extended(rows, ext).unwrap();
+
+        let out = SmallVec::fixed_from(
+            env,
+            [
+                Named { name: builder.names_mut().add("s").unwrap(), column: scaled },
+                Named { name: builder.names_mut().add("t").unwrap(), column: tag },
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        builder.finish(rows, out).unwrap()
+    }
+
+    #[test]
+    fn bound_parameters_across_runs() {
+        use crate::session::{ParamValue, Session};
+
+        let env = Env::current();
+        let table = Table::new(env, &[("a", DataType::Int64)], &[&[int64s(&[1, 2, 3])]]).unwrap();
+        let table = DynScannable::new(env, table).unwrap();
+
+        let mut session = Session::new(env);
+        let prepared = session.prepare(param_query(env, &table)).unwrap();
+        assert!(prepared.params() == [DataType::Int64, DataType::Float64, DataType::String]);
+
+        // Missing or mistyped params fail.
+        assert_eq!(prepared.run(&mut session).err(), Some(Error::ParameterCount));
+        assert_eq!(
+            prepared.run_with_params(&mut session, &[ParamValue::Int64(1)]).err(),
+            Some(Error::ParameterCount),
+        );
+        assert_eq!(
+            prepared
+                .run_with_params(
+                    &mut session,
+                    &[ParamValue::String(b"x"), ParamValue::Float64(1.0), ParamValue::Null],
+                )
+                .err(),
+            Some(Error::WrongType(TypeError::Parameter)),
+        );
+
+        let run = |session: &mut Session<'_>, params: &[ParamValue<'_>]| {
+            let mut rows = prepared.run_with_params(session, params).unwrap();
+            let mut result = Vec::new();
+            while let Some(batch) = rows.next().unwrap() {
+                let (s_col, t_col) = (
+                    batch.column(prepared.columns()[0].position),
+                    batch.column(prepared.columns()[1].position),
+                );
+                for i in 0..batch.selection().len() {
+                    let row = batch.selection().kept().row(i);
+                    let s = (!s_col.is_null(row)).then(|| s_col.float64s()[row as usize]);
+                    let t = (!t_col.is_null(row))
+                        .then(|| t_col.string_values().get(row as usize).to_vec());
+                    result.push((s, t));
+                }
+            }
+            result
+        };
+
+        assert_eq!(
+            run(
+                &mut session,
+                &[ParamValue::Int64(2), ParamValue::Float64(1.5), ParamValue::String(b"hi")],
+            ),
+            std::vec![(Some(3.0), Some(b"hi".to_vec())), (Some(4.5), Some(b"hi".to_vec()))],
+        );
+        assert_eq!(
+            run(&mut session, &[ParamValue::Int64(3), ParamValue::Int64(10), ParamValue::Null]),
+            std::vec![(Some(30.0), None)],
+        );
+        assert_eq!(
+            run(&mut session, &[ParamValue::Null, ParamValue::Float64(1.0), ParamValue::Null]),
+            std::vec![],
+        );
     }
 }

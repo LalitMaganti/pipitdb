@@ -401,21 +401,16 @@ impl ColumnView {
     }
 
     /// `rows` rows of `text`, each a word of one copy of it.
-    pub(crate) fn repeated_string(
+    pub(crate) fn repeated_string_bytes(
         context: &mut Context,
         rows: usize,
-        text: &[u8],
+        bytes: Buffer,
         validity: Option<Buffer>,
     ) -> Result<ColumnView, AllocError> {
-        let Ok(len) = u32::try_from(text.len()) else { return Err(AllocError) };
-        let mut bytes = context.bytes::<u8>(4 + text.len())?;
-        bytes.extend_from_slice(&len.to_le_bytes());
-        bytes.extend_from_slice(text);
         let mut words = context.values::<u64>(rows)?;
         words.fill(0);
-        let (words, bytes) = (words.finish(), bytes.finish());
         // SAFETY: every word is 0, where the string just written is.
-        unsafe { ColumnView::strings_unchecked(context, words, bytes, validity) }
+        unsafe { ColumnView::strings_unchecked(context, words.finish(), bytes, validity) }
     }
 
     fn flat(
