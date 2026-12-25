@@ -24,7 +24,7 @@ pub(crate) use sinks::SharedState;
 #[cfg(any(test, feature = "explain"))]
 pub(crate) use sinks::SinkPipeline;
 pub(crate) use sinks::{
-    BreakerId, LocalState, RunSinks, is_built, serve, sink_pipeline, store_built,
+    BreakerId, LocalState, RunSinks, is_built, poll_stream, serve, sink_pipeline, store_built,
     unbuilt_publisher, with_built,
 };
 pub use sinks::{SinkId, Sinks};

@@ -206,8 +206,10 @@ impl Sinks<'_> {
     ) -> core::fmt::Result {
         for SinkPipeline { pipeline, sink } in self.pipelines() {
             pipeline.explain(out)?;
-            out.write_str(" | ")?;
-            out.write_str(sink.name().0)?;
+            if let Some(sink) = sink {
+                out.write_str(" | ")?;
+                out.write_str(sink.name().0)?;
+            }
             out.write_str(" / ")?;
         }
         then.explain(out)
@@ -296,7 +298,7 @@ struct ActiveBuild<'p> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RunPoll {
+pub(crate) enum RunPoll {
     Batch,
     End,
     Pending,
@@ -311,7 +313,7 @@ pub struct Execution<'p> {
 }
 
 /// A run's records and states, and how it went.
-struct Run<'p> {
+pub(crate) struct Run<'p> {
     /// What's run, with its segments, its steps' slots, and its source's
     /// and steps' states.
     states: RunStates<'p, Segment, Slot<'p>>,
@@ -376,7 +378,13 @@ impl<'p> Execution<'p> {
         let result = loop {
             if let Some(top) = self.builds.last_mut() {
                 match top.run.poll_next(&mut self.context, &mut top.batch)? {
-                    RunPoll::Pending => break RunPoll::Pending,
+                    RunPoll::Pending => {
+                        if let Some(sink) = self.context.take_need_sink() {
+                            self.push_build(sink)?;
+                            continue;
+                        }
+                        break RunPoll::Pending;
+                    }
                     RunPoll::NeedSink(index) => self.push_build(index)?,
                     RunPoll::Batch => top.local.consume(&mut self.context, &top.batch)?,
                     RunPoll::End => {
@@ -389,6 +397,13 @@ impl<'p> Execution<'p> {
                 }
             } else {
                 match self.run.poll_next(&mut self.context, &mut self.output)? {
+                    RunPoll::Pending => {
+                        if let Some(sink) = self.context.take_need_sink() {
+                            self.push_build(sink)?;
+                            continue;
+                        }
+                        break RunPoll::Pending;
+                    }
                     RunPoll::NeedSink(index) => self.push_build(index)?,
                     done => break done,
                 }
@@ -445,7 +460,7 @@ impl<'p> Run<'p> {
 
     /// As `new`, deferring `Operator::start` until `poll_next` so sinks an
     /// operator needs can be built in the top-level loop.
-    fn new_deferred(
+    pub(crate) fn new_deferred(
         pipeline: &'p Pipeline<'p>,
         context: &mut Context,
         lent: Option<&'p mut Array<u8>>,
@@ -479,7 +494,7 @@ impl<'p> Run<'p> {
         Ok(Run { states, started: 1, paused_transform: None, failed: Cell::new(None) })
     }
 
-    fn poll_next(
+    pub(crate) fn poll_next(
         &mut self,
         context: &mut Context,
         output: &mut RowBatch<'p>,
@@ -763,6 +778,7 @@ impl<'p> Run<'p> {
         };
         let progress = match progress {
             Ok(progress) => progress,
+            Err(Error::Pending) => return Made::Pending,
             Err(error) => return Self::fail(failed, error),
         };
         segment.status = *at!(at!(NEXT, progress as usize), segment.status as usize);

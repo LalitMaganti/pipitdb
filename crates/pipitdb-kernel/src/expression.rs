@@ -384,6 +384,31 @@ fn repeated_scalar(
     ColumnView::new(context, data_type, values.finish(), validity)
 }
 
+/// Widens an `Int64` column (in any form) to a flat `Float64` column, or
+/// converts a `Float64` column to its sortable `Int64` key when `key` is set.
+#[inline(never)]
+pub(crate) fn widen_int64(
+    context: &mut Context,
+    col: &ColumnView,
+    key: bool,
+) -> Result<ColumnView, Error> {
+    let mut flat = col.clone();
+    flat.make_in(context, Forms::FLAT)?;
+    let rows = flat.row_count();
+    let mut values = context.values::<i64>(rows as usize)?;
+    values.extend(flat.values().words().iter().map(|&x| {
+        if key {
+            return float_key(f64::from_bits(x.cast_unsigned()));
+        }
+        #[expect(clippy::cast_precision_loss, reason = "as SQLite converts")]
+        let x = x as f64;
+        x.to_bits().cast_signed()
+    }));
+    let validity = flat.valid_rows(context, &[], rows as usize)?;
+    let data_type = if key { DataType::Int64 } else { DataType::Float64 };
+    Ok(ColumnView::new(context, data_type, values.finish(), validity)?)
+}
+
 /// Computes `program`'s steps `steps` that `prepared` says it computes,
 /// into `registers`, for a batch of `columns`, of which `selection` keeps
 /// the rows that can fail. Out of line, as filters run it too.
@@ -419,19 +444,7 @@ pub(crate) fn run(
                 test(context, program, at_mut!(prepared, i), step, registers)?
             }
             ExprOp::ToDouble | ExprOp::Key => {
-                let a = register(registers, step.a);
-                let key = step.op == ExprOp::Key;
-                let mut values = context.values::<i64>(rows as usize)?;
-                values.extend(a.values().words().iter().map(|&x| {
-                    if key {
-                        return float_key(f64::from_bits(x.cast_unsigned()));
-                    }
-                    #[expect(clippy::cast_precision_loss, reason = "as SQLite converts")]
-                    let x = x as f64;
-                    x.to_bits().cast_signed()
-                }));
-                let validity = validity(context, a, None, None)?;
-                ColumnView::new(context, step.data_type, values.finish(), validity)?
+                widen_int64(context, register(registers, step.a), step.op == ExprOp::Key)?
             }
             ExprOp::Add | ExprOp::Sub | ExprOp::Mul | ExprOp::Div | ExprOp::Mod => {
                 arithmetic(context, step, registers, selection)?

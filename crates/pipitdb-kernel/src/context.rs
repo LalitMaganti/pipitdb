@@ -68,6 +68,9 @@ pub struct Context<'a> {
     /// An in-flight sans-I/O byte read, held here so the caller fills the
     /// engine's `Env`-budgeted buffer directly without an extra copy.
     pending_io: Option<PendingIo>,
+    /// A sink index needed by a streaming side pipeline (`poll_stream`),
+    /// picked up by `Execution::step` on `Error::Pending`.
+    need_sink: Option<u32>,
 }
 
 impl<'a> Context<'a> {
@@ -85,6 +88,7 @@ impl<'a> Context<'a> {
             declared_params: statement.map_or(0, |s| s.params().len() as u32),
             sinks: None,
             pending_io: None,
+            need_sink: None,
         }
     }
 
@@ -104,6 +108,14 @@ impl<'a> Context<'a> {
 
     pub(crate) fn run_sinks_ref(&self) -> Option<&RunSinks<'a>> {
         self.sinks.as_ref()
+    }
+
+    pub(crate) fn set_need_sink(&mut self, index: u32) {
+        self.need_sink = Some(index);
+    }
+
+    pub(crate) fn take_need_sink(&mut self) -> Option<u32> {
+        self.need_sink.take()
     }
 
     /// Requests `len` bytes from `(file, offset)` in a `Buffer` of `len + pad`

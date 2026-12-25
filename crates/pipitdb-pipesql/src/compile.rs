@@ -1611,4 +1611,75 @@ mod tests {
         assert_eq!(error("FROM t |> LIMIT a"), (ErrorCode::UnknownColumn, 16));
         assert_eq!(error("FROM t |> LIMIT 'x'"), (ErrorCode::ExpectedInteger, 16));
     }
+
+    #[test]
+    fn unions_rows() {
+        let kept = |query: &str| {
+            let catalog = catalog();
+            let mut session = Session::new(pipit_testing::env());
+            let prepared = prepare(&session, &catalog, query.as_bytes());
+            let mut rows = prepared.run(&mut session).unwrap();
+            let mut out = StdVec::new();
+            while let Some(batch) = rows.next().unwrap() {
+                let col = batch.column(prepared.columns()[0].position);
+                for i in 0..batch.selection().len() {
+                    out.push(col.int64s()[batch.selection().kept().row(i) as usize]);
+                }
+            }
+            out
+        };
+        assert_eq!(kept("FROM t |> SELECT a |> UNION ALL (FROM t |> SELECT b)"), [1, 2, 10, 20]);
+        assert_eq!(
+            kept(
+                "FROM t |> SELECT a |> UNION ALL (FROM t |> SELECT b), (FROM t |> SELECT a + 100 AS x)"
+            ),
+            [1, 2, 10, 20, 101, 102],
+        );
+        // Output keeps left column name; downstream WHERE/ORDER BY/LIMIT/AGGREGATE work.
+        assert_eq!(
+            kept(
+                "FROM t |> SELECT a |> UNION ALL (FROM t |> SELECT b) |> WHERE a >= 2 |> ORDER BY a DESC |> LIMIT 2"
+            ),
+            [20, 10],
+        );
+        // Empty branch + 0-column count(*) pruning + join inside a branch.
+        assert_eq!(
+            kept(
+                "FROM t |> SELECT a |> UNION ALL (FROM t |> WHERE a > 99 |> SELECT a) |> AGGREGATE count(*) AS n"
+            ),
+            [2],
+        );
+        assert_eq!(
+            kept(
+                "FROM t |> SELECT a |> UNION ALL (FROM t |> JOIN t AS u ON t.a = u.a |> SELECT t.b)"
+            ),
+            [1, 2, 10, 20],
+        );
+        // Mixed Int64 and Float64 promotes to Float64.
+        let catalog = catalog();
+        let mut session = Session::new(pipit_testing::env());
+        let prepared =
+            prepare(&session, &catalog, b"FROM t |> SELECT a |> UNION ALL (FROM t |> SELECT f)");
+        assert!(prepared.columns()[0].data_type == DataType::Float64);
+        assert_eq!(prepared.name(prepared.columns()[0]), "a");
+        let mut rows = prepared.run(&mut session).unwrap();
+        let mut floats = StdVec::new();
+        while let Some(batch) = rows.next().unwrap() {
+            let col = batch.column(prepared.columns()[0].position);
+            for i in 0..batch.selection().len() {
+                floats.push(col.float64s()[batch.selection().kept().row(i) as usize]);
+            }
+        }
+        assert_eq!(floats, [1.0, 2.0, 0.5, 2.5]);
+        // Errors: column count mismatch, incompatible types, unparenthesized source.
+        assert_eq!(
+            error("FROM t |> SELECT a |> UNION ALL (FROM t |> SELECT a, b)"),
+            (ErrorCode::ColumnCount, 38),
+        );
+        assert_eq!(
+            error("FROM t |> SELECT a |> UNION ALL (FROM t |> SELECT s)"),
+            (ErrorCode::ExpectedOneKind, 38),
+        );
+        assert_eq!(error("FROM t |> UNION ALL t"), (ErrorCode::ExpectedToken, 20));
+    }
 }

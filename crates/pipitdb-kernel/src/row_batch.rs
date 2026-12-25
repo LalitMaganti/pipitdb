@@ -87,6 +87,12 @@ impl<'a> RowBatch<'a> {
         Ok(())
     }
 
+    /// Replaces the batch's columns with `columns`, clearing borrowed bits.
+    pub(crate) fn replace_columns(&mut self, columns: SmallVec<ColumnView>) {
+        self.columns = Some(columns);
+        self.lent = 0;
+    }
+
     /// Adds `column`. Fails, dropping it, if the batch can't grow.
     pub fn push_column(&mut self, env: &Env, column: ColumnView) -> Result<(), AllocError> {
         check!(column.row_count() == self.row_count);
