@@ -179,6 +179,13 @@ impl Env {
     pub fn left(&self) -> usize {
         self.budget.limit.saturating_sub(self.budget.used.get())
     }
+
+    /// Returns idle slabs to the budget.
+    pub fn reclaim(&self) {
+        for fixed in [&self.values, &self.indices, &self.small] {
+            fixed.clear();
+        }
+    }
 }
 
 /// Owns an `Env` from `Env::new`, and frees it when dropped, checking first

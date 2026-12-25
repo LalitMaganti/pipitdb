@@ -139,9 +139,19 @@ unsafe impl Allocator for SlabAllocator<'_> {
     }
 }
 
-impl Drop for SlabAllocator<'_> {
-    fn drop(&mut self) {
-        check!(self.live.get() == 0);
+impl SlabAllocator<'_> {
+    /// Frees every slab if no slot is handed out.
+    pub(crate) fn clear(&self) {
+        if !self.is_idle() {
+            return;
+        }
+        self.free.set(None);
+        self.next.set(None);
+        self.slab_count.set(0);
+        self.free_slabs();
+    }
+
+    fn free_slabs(&self) {
         let mut slab = self.slabs.take();
         while let Some(at) = slab {
             // SAFETY: a slab's first bytes hold its link.
@@ -153,6 +163,13 @@ impl Drop for SlabAllocator<'_> {
             // SAFETY: taken with this layout, and no slot in it is used.
             unsafe { self.allocator.deallocate(at, layout) };
         }
+    }
+}
+
+impl Drop for SlabAllocator<'_> {
+    fn drop(&mut self) {
+        check!(self.is_idle());
+        self.free_slabs();
     }
 }
 

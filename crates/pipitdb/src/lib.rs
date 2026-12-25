@@ -48,12 +48,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
-#[cfg(feature = "std")]
-use pipit_kernel::allocator::Heap;
 use pipit_kernel::column::{ColumnView, DataType, Form};
-use pipit_kernel::env::Env;
-#[cfg(feature = "std")]
-use pipit_kernel::env::Memory;
 use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::{Catalog, DynScannable};
@@ -68,7 +63,10 @@ use pipit_pipesql::registry::Registry;
 
 #[cfg(feature = "http")]
 pub use pipit_io::http::Transport;
+#[cfg(feature = "std")]
+pub use pipit_kernel::allocator::Heap;
 pub use pipit_kernel::bytes::ByteSource;
+pub use pipit_kernel::env::{Env, Memory, OwnedEnv};
 pub use pipit_kernel::scannable::Scannable;
 
 /// Every stage and function PipeSQL has, and the string and math functions.
@@ -212,8 +210,12 @@ type Opener = dyn Fn(&str) -> Result<Vec<Box<dyn ByteSource>>, Error>;
 
 /// Tables by name, opened once, which queries read.
 pub struct Database<'e> {
-    /// What its tables and queries take memory from.
+    /// What its tables, and queries without a budget of their own, take
+    /// memory from.
     env: &'e Env,
+    /// What its queries take memory from, when a query budget was set.
+    #[cfg(feature = "std")]
+    query_env: Option<OwnedEnv>,
     /// Each table, by its name.
     tables: Vec<(String, DynScannable<'e>)>,
     /// How files are opened for schemes of the builder's.
@@ -225,8 +227,12 @@ pub struct Database<'e> {
 
 /// What `Database::new` and `Database::with_env` leave to defaults.
 pub struct Builder<'e> {
-    /// What the database's tables and queries take memory from.
+    /// What the database's tables, and queries without a budget of their own,
+    /// take memory from.
     env: &'e Env,
+    /// What its queries take memory from, when a query budget was set.
+    #[cfg(feature = "std")]
+    query_env: Option<OwnedEnv>,
     /// How files are opened for schemes of its own.
     openers: Vec<(String, Box<Opener>)>,
     /// How remote files are fetched, if there's a way.
@@ -239,12 +245,23 @@ impl<'e> Builder<'e> {
     pub fn with_env(env: &'e Env) -> Builder<'e> {
         Builder {
             env,
+            #[cfg(feature = "std")]
+            query_env: None,
             openers: Vec::new(),
             #[cfg(all(feature = "https", not(target_family = "wasm")))]
             transport: Some(Arc::new(pipit_io::http::Ureq::new())),
             #[cfg(all(feature = "http", any(not(feature = "https"), target_family = "wasm")))]
             transport: None,
         }
+    }
+
+    /// Limits queries run on the database to at most `bytes` of memory.
+    /// Queries that need more fail with [`RunError::OutOfMemory`], leaving
+    /// the database usable.
+    #[cfg(feature = "std")]
+    pub fn memory_budget(mut self, bytes: usize) -> Result<Builder<'e>, Error> {
+        self.query_env = Some(Env::new(Memory::new(Heap, bytes))?);
+        Ok(self)
     }
 
     /// Opens locations `scheme://...` with `opener`, before pipitdb's own.
@@ -269,6 +286,8 @@ impl<'e> Builder<'e> {
     pub fn build(self) -> Database<'e> {
         Database {
             env: self.env,
+            #[cfg(feature = "std")]
+            query_env: self.query_env,
             tables: Vec::new(),
             openers: self.openers,
             #[cfg(feature = "http")]
@@ -290,6 +309,13 @@ impl Database<'static> {
     /// heap, without a limit.
     pub fn new() -> Database<'static> {
         Database::builder().build()
+    }
+
+    /// A database whose queries are limited to at most `bytes` of memory.
+    /// Queries that need more fail with [`RunError::OutOfMemory`], leaving
+    /// the database usable.
+    pub fn with_memory_budget(bytes: usize) -> Result<Database<'static>, Error> {
+        Ok(Database::builder().memory_budget(bytes)?.build())
     }
 
     pub fn builder() -> Builder<'static> {
@@ -370,7 +396,11 @@ impl<'e> Database<'e> {
     /// Compiles `pipesql` and chooses how to run it, once, to run it any
     /// number of times.
     pub fn prepare(&self, pipesql: &str) -> Result<Statement<'_>, Error> {
+        #[cfg(feature = "std")]
+        let env = self.query_env.as_deref().unwrap_or(self.env);
+        #[cfg(not(feature = "std"))]
         let env = self.env;
+        env.reclaim();
         let query = compile(env, &REGISTRY, self, pipesql.as_bytes());
         let query = query.map_err(|error| match error.code {
             ErrorCode::OutOfMemory => Error::Run(RunError::OutOfMemory),
@@ -836,6 +866,23 @@ mod tests {
             .unwrap();
         let sorted = db.query("FROM ids |> ORDER BY id DESC");
         assert_eq!(sorted.unwrap_err(), Error::Run(RunError::OutOfMemory));
+    }
+
+    /// A query budget fails oversized queries with `OutOfMemory` and leaves
+    /// the database usable for queries that fit.
+    #[test]
+    #[cfg(feature = "std")]
+    fn enforces_a_query_memory_budget() {
+        assert_eq!(Database::with_memory_budget(1).err(), Some(Error::Run(RunError::OutOfMemory)));
+        let env = pipit_testing::env();
+        let mut db = Database::with_memory_budget(512 << 10).unwrap();
+        let id = [ColumnView::sequence(&mut Context::new(env, None), 0, 2048).unwrap()];
+        let groups = [&id[..]; 256];
+        db.add_table("ids", Table::new(env, &[("id", DataType::Int64)], &groups).unwrap()).unwrap();
+        let sorted = db.query("FROM ids |> ORDER BY id DESC");
+        assert_eq!(sorted.unwrap_err(), Error::Run(RunError::OutOfMemory));
+        let count = db.query("FROM ids |> AGGREGATE count(*) AS n").unwrap();
+        assert_eq!(count.rows, [[Value::Int64(2048 * 256)]]);
     }
 
     #[test]
