@@ -19,15 +19,15 @@
 //! ```
 //!
 //! A table's files are found by its location's scheme: a local path, which
-//! may have `*` and `?` in its file name, `file://`, `http://`, `https://`
-//! or `s3://`. Their format is found by their extension or their first
+//! may have `*` and `?` in its file name, `file://`, `http://` or
+//! `https://`. Their format is found by their extension or their first
 //! bytes. Remote files need the `https` feature's client, or a `Transport`
 //! given to `Database::builder`.
 //!
 //! Tables and queries take their memory from an `Env`. `Database::new`
 //! uses one per thread, from the heap, without a limit. `Database::with_env`
 //! takes the caller's, whose budget then bounds them. Without the `std`
-//! feature, which `file`, `http` and `s3` need, this crate is `no_std`, and
+//! feature, which `file` and `http` need, this crate is `no_std`, and
 //! `with_env` is the way in.
 
 #![no_std]
@@ -261,7 +261,7 @@ impl<'e> Builder<'e> {
         self
     }
 
-    /// Fetches `http://`, `https://` and `s3://` files with `transport`,
+    /// Fetches `http://` and `https://` files with `transport`,
     /// such as a host's own, where pipitdb's `https` feature is off or
     /// can't be built, as on Wasm.
     #[cfg(feature = "http")]
@@ -435,11 +435,6 @@ impl<'e> Database<'e> {
             Some(scheme @ ("http" | "https")) => {
                 let file =
                     pipit_io::http::HttpSource::open(self.transport(location, scheme)?, location);
-                Ok(alloc::vec![Box::new(file.map_err(|e| fail(&e))?)])
-            }
-            #[cfg(feature = "s3")]
-            Some("s3") => {
-                let file = pipit_s3::open(self.transport(location, "s3")?, location);
                 Ok(alloc::vec![Box::new(file.map_err(|e| fail(&e))?)])
             }
             _ => Err(fail(&"no source for this scheme")),
@@ -909,17 +904,15 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(feature = "s3", not(feature = "https")))]
+    #[cfg(all(feature = "http", not(feature = "https")))]
     fn says_which_feature_reads_a_remote_file() {
         let mut db = Database::with_env(pipit_testing::env());
-        for (location, scheme) in [("https://host/t.parquet", "https"), ("s3://b/t.parquet", "s3")]
-        {
-            let needs = format!(
-                "{location}: reading {scheme}:// needs pipitdb's `https` feature, or a Transport \
-                 given to Database::builder()"
-            );
-            assert_eq!(db.add("t", location), Err(Error::Open(needs)));
-        }
+        let location = "https://host/t.parquet";
+        let needs = format!(
+            "{location}: reading https:// needs pipitdb's `https` feature, or a Transport \
+             given to Database::builder()"
+        );
+        assert_eq!(db.add("t", location), Err(Error::Open(needs)));
     }
 
     /// Tables and queries take memory from the caller's `Env`, within its

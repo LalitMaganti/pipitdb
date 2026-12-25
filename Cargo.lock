@@ -473,7 +473,6 @@ dependencies = [
  "pipitdb-math",
  "pipitdb-parquet",
  "pipitdb-pipesql",
- "pipitdb-s3",
  "pipitdb-strings",
  "pipitdb-testing",
 ]
@@ -491,7 +490,6 @@ dependencies = [
  "pipitdb-math",
  "pipitdb-parquet",
  "pipitdb-pipesql",
- "pipitdb-s3",
  "pipitdb-strings",
  "pipitdb-testing",
 ]
@@ -570,13 +568,6 @@ dependencies = [
  "pipitdb-diagnostics",
  "pipitdb-kernel",
  "pipitdb-testing",
-]
-
-[[package]]
-name = "pipitdb-s3"
-version = "0.0.0"
-dependencies = [
- "pipitdb-io",
 ]
 
 [[package]]
