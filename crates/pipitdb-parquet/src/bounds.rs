@@ -20,6 +20,7 @@ pub(crate) fn of_chunk(column: Column, chunk: &Chunk) -> Option<Bounds> {
         return None;
     }
     let typed = match (column.physical, column.logical) {
+        (Physical::Boolean, _) => Some((0, 1)),
         (Physical::Int32, Logical::Unsigned) => Some((0, i64::from(u32::MAX))),
         (Physical::Int32, _) => Some((i64::from(i32::MIN), i64::from(i32::MAX))),
         _ => None,

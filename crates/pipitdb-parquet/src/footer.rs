@@ -54,8 +54,8 @@ impl Column {
         match (self.physical, self.logical) {
             (_, Logical::Other)
             | (Physical::Int64, Logical::Unsigned)
-            | (Physical::Boolean | Physical::Int96 | Physical::FixedLenByteArray, _) => None,
-            (Physical::Int32 | Physical::Int64, _) => Some(DataType::Int64),
+            | (Physical::Int96 | Physical::FixedLenByteArray, _) => None,
+            (Physical::Boolean | Physical::Int32 | Physical::Int64, _) => Some(DataType::Int64),
             (Physical::Float | Physical::Double, _) => Some(DataType::Float64),
             // Whether annotated as text or not, as strings are bytes,
             // which needn't be UTF-8.
@@ -441,6 +441,10 @@ fn double(bytes: &[u8], column: Column) -> Option<i64> {
 fn integer(bytes: &[u8], column: Column) -> Option<i64> {
     column.data_type().filter(|&data_type| data_type == DataType::Int64)?;
     Some(match (column.physical, column.logical) {
+        (Physical::Boolean, _) => {
+            let &[b] = bytes else { return None };
+            i64::from(b != 0)
+        }
         (Physical::Int32, Logical::Unsigned) => {
             i64::from(u32::from_le_bytes(bytes.try_into().ok()?))
         }

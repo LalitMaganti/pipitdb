@@ -9,7 +9,7 @@ use pipit_kernel::context::Context;
 use pipit_kernel::env::MemoryKind;
 use pipit_kernel::row_batch::BATCH_ROWS_MAX;
 
-use crate::footer::{Chunk, Column};
+use crate::footer::{Chunk, Column, Physical};
 use crate::hybrid::{Hybrid, Run};
 use crate::thrift::Cursor;
 use crate::{Codec, Error};
@@ -72,6 +72,8 @@ pub struct Position {
     left: usize,
     /// Whether the page's values are indices into the dictionary.
     indexed: bool,
+    /// End offset of RLE-encoded boolean bytes in the body, or `0` otherwise.
+    rle_end: usize,
     /// Whether the body has been read from, which sets the fields below.
     started: bool,
     /// How many rows were skipped before it was, to pass over once it is.
@@ -130,6 +132,7 @@ impl<'s> ChunkReader<'s> {
             body: Body { at: 0, len: 0, size: 0 },
             left: 0,
             indexed: false,
+            rle_end: 0,
             started: false,
             deferred: 0,
             levels: (0, 0),
@@ -327,13 +330,11 @@ impl<'s> ChunkReader<'s> {
                 Some(kept)
             }
         };
-        let mut passed = 0;
         if let Some(dictionary) = dictionary {
             let Some(words) = &dictionary.words else { return Err(Error::Corrupt) };
             let entries = at!(words.as_slice::<i64>(), ..dictionary.count);
-            let indices = page.get(position.value..).ok_or(Error::Corrupt)?;
-            let index = &mut position.index;
-            let mut one = [0];
+            let indices = position.hybrid_bytes(page)?;
+            let (index, mut passed, mut one) = (&mut position.index, 0, [0]);
             for &kept in kept {
                 let kept = usize::from(kept);
                 let Some(value) = value_of(kept) else { continue };
@@ -475,10 +476,11 @@ impl<'s> ChunkReader<'s> {
         if header.kind == 0 && self.column.optional && header.levels != page::RLE {
             return Err(Error::Unsupported);
         }
-        let indexed = match (header.kind, header.encoding) {
-            // Data pages, version 1, of plain values or dictionary indices.
-            (0, 0) => false,
-            (0, 2 | 8) => true,
+        let (indexed, rle_end) = match (header.kind, header.encoding) {
+            // Data pages, version 1, of plain values, RLE booleans, or dictionary indices.
+            (0, 0) => (false, 0),
+            (0, page::RLE) if self.column.physical == Physical::Boolean => (true, 1),
+            (0, 2 | 8) => (true, 0),
             // A dictionary page, of plain values, first in the chunk.
             (2, 0 | 2) if self.dictionary_page.is_none() => {
                 self.dictionary_page = Some((body, left));
@@ -488,7 +490,7 @@ impl<'s> ChunkReader<'s> {
             // Index pages are skipped.
             _ => return Ok(()),
         };
-        if indexed && self.dictionary_page.is_none() {
+        if indexed && rle_end == 0 && self.dictionary_page.is_none() {
             return Err(Error::Corrupt);
         }
         self.position = Position {
@@ -498,6 +500,7 @@ impl<'s> ChunkReader<'s> {
             body,
             left,
             indexed,
+            rle_end,
             started: false,
             deferred: 0,
             levels: (0, 0),
@@ -534,13 +537,23 @@ impl<'s> ChunkReader<'s> {
                 let len = plain::length(bytes, 0)?;
                 (position.levels, position.value) = ((4, 4 + len), 4 + len);
             }
-            // Indices come after their width in bits.
-            if position.indexed {
+            // Indices come after their width in bits; RLE booleans come after
+            // their 4-byte length; plain booleans are bit-indexed.
+            if position.rle_end != 0 {
+                let len = plain::length(bytes, position.value)?;
+                let start = position.value + 4;
+                let end =
+                    start.checked_add(len).filter(|&e| e <= bytes.len()).ok_or(Error::Corrupt)?;
+                (position.value, position.rle_end) = (start, end);
+                position.index = Hybrid::new(1);
+            } else if position.indexed {
                 let width = u32::from(*bytes.get(position.value).ok_or(Error::Corrupt)?);
                 if width > 32 {
                     return Err(Error::Corrupt);
                 }
                 (position.index, position.value) = (Hybrid::new(width), position.value + 1);
+            } else if self.column.physical == Physical::Boolean {
+                position.value *= 8;
             }
             (position.level, position.started) = (Hybrid::new(1), true);
             let deferred = core::mem::take(&mut position.deferred);
@@ -552,11 +565,15 @@ impl<'s> ChunkReader<'s> {
         Ok(())
     }
 
-    /// Decodes the chunk's dictionary.
+    /// Decodes the chunk's dictionary (or `[0, 1]` for RLE boolean pages).
     fn dictionary(&mut self, context: &mut Context) -> Result<(), Error> {
-        let (body, count) = self.dictionary_page.ok_or(Error::Corrupt)?;
-        let (body, len) = self.read_body(context, body, None)?;
-        let page = at!(body.as_slice::<u8>(), ..len);
+        let (owned, len, count) = if self.position.rle_end != 0 {
+            (None, 1, 2)
+        } else {
+            let (body, count) = self.dictionary_page.ok_or(Error::Corrupt)?;
+            let (body, len) = self.read_body(context, body, None)?;
+            (Some(body), len, count)
+        };
         let count32 = u32::try_from(count).map_err(|_| Error::Unsupported)?;
         // The values, then a null.
         let mut nulls = context.bytes::<u8>(BitSlice::<u8>::words_for(count + 1))?;
@@ -567,6 +584,7 @@ impl<'s> ChunkReader<'s> {
             DataType::String => {
                 // Words into the page, then the empty string after it, for
                 // nulls.
+                let Some(body) = owned else { pipit_kernel::failed!() };
                 let words = context.bytes::<u64>(count + 1)?;
                 let with_empty = at!(body.as_slice::<u8>(), ..len + 4);
                 let mut strings = PlainStrings::new(words, with_empty);
@@ -581,6 +599,8 @@ impl<'s> ChunkReader<'s> {
                 (values, nullable, None, None)
             }
             DataType::Int64 | DataType::Float64 => {
+                let page =
+                    owned.as_ref().map_or(&[0b10_u8][..], |b| at!(b.as_slice::<u8>(), ..len));
                 let mut words = context.bytes::<i64>(count + 1)?;
                 plain::words(self.column, page, 0, count, &mut words)?;
                 words.push(0);
@@ -690,6 +710,15 @@ impl Position {
         page.get(self.levels.0..self.levels.1).ok_or(Error::Corrupt)
     }
 
+    /// The page's hybrid-encoded bytes: RLE booleans or dictionary indices.
+    fn hybrid_bytes<'p>(&self, page: &'p [u8]) -> Result<&'p [u8], Error> {
+        if self.rle_end != 0 {
+            page.get(self.value..self.rle_end).ok_or(Error::Corrupt)
+        } else {
+            page.get(self.value..).ok_or(Error::Corrupt)
+        }
+    }
+
     /// Moves past the next `rows` rows of `page`, the body being read, of
     /// `column`, without decoding their values. Levels are decoded into the
     /// scratch memory in `slot`.
@@ -713,20 +742,17 @@ impl Position {
                 valid += chunk.iter().filter(|&&level| level == 1).count();
             }
         }
-        let at = self.value;
-        match (self.indexed, data_type) {
-            (true, _) => {
-                let indices = page.get(at..).ok_or(Error::Corrupt)?;
-                self.index.skip(indices, valid).ok_or(Error::Corrupt)?;
+        if self.indexed {
+            let bytes = self.hybrid_bytes(page)?;
+            self.index.skip(bytes, valid).ok_or(Error::Corrupt)?;
+        } else if data_type == DataType::String {
+            let mut at = self.value;
+            for _ in 0..valid {
+                at += 4 + plain::length(page, at)?;
             }
-            (false, DataType::String) => {
-                let mut at = at;
-                for _ in 0..valid {
-                    at += 4 + plain::length(page, at)?;
-                }
-                self.value = at;
-            }
-            (false, _) => self.value += valid * plain::width(column.physical),
+            self.value = at;
+        } else {
+            self.value += valid * plain::width(column.physical);
         }
         Ok(())
     }
@@ -749,7 +775,7 @@ impl Position {
         validity: Option<Buffer>,
         decoded: &mut [u32],
     ) -> Result<ColumnView, Error> {
-        let bytes = page.get(self.value..).ok_or(Error::Corrupt)?;
+        let bytes = self.hybrid_bytes(page)?;
         let rows32 = u32::try_from(rows).map_err(|_| Error::Corrupt)?;
         let count = dictionary.count;
         if valid == 0 {
@@ -1233,5 +1259,114 @@ mod tests {
         let view = drive(&mut context, DICT, |ctx| reader.read(ctx, 1, ANY)).unwrap();
         assert_eq!(cells(&view), [dict(2, 2048)]);
         assert!(reader.dictionary.is_some());
+    }
+
+    fn make_v1_page(num_values: i32, encoding: i32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let zig = |out: &mut Vec<u8>, v: i32| {
+            let mut z = u64::from(((v << 1) ^ (v >> 31)).cast_unsigned());
+            loop {
+                let mut b = (z & 0x7f) as u8;
+                z >>= 7;
+                if z != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if z == 0 {
+                    break;
+                }
+            }
+        };
+        let size = i32::try_from(body.len()).unwrap();
+        out.push(0x15);
+        zig(&mut out, 0);
+        out.push(0x15);
+        zig(&mut out, size);
+        out.push(0x15);
+        zig(&mut out, size);
+        out.push(0x2c);
+        out.push(0x15);
+        zig(&mut out, num_values);
+        out.push(0x15);
+        zig(&mut out, encoding);
+        out.push(0x15);
+        zig(&mut out, 3);
+        out.extend_from_slice(&[0x00, 0x00]);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn reads_boolean_plain_and_rle_pages() {
+        use crate::footer::Logical;
+        use pipit_kernel::names::Name;
+
+        let env = pipit_testing::env();
+        let mut context = Context::new(env, None);
+        let expected = [
+            Cell::Int(1),
+            Cell::Null,
+            Cell::Int(0),
+            Cell::Int(1),
+            Cell::Int(1),
+            Cell::Int(1),
+            Cell::Int(0),
+            Cell::Null,
+            Cell::Int(1),
+            Cell::Int(0),
+        ];
+        let def_rle = [0x05u8, 0b0111_1101, 0b0000_0011];
+        let def_len = u32::try_from(def_rle.len()).unwrap().to_le_bytes();
+
+        let mut plain_body = Vec::new();
+        plain_body.extend_from_slice(&def_len);
+        plain_body.extend_from_slice(&def_rle);
+        plain_body.push(0b0101_1101);
+        let plain_page = make_v1_page(10, 0, &plain_body);
+
+        let rle_vals = [0x03u8, 0b0101_1101];
+        let mut rle_body = Vec::new();
+        rle_body.extend_from_slice(&def_len);
+        rle_body.extend_from_slice(&def_rle);
+        rle_body.extend_from_slice(&u32::try_from(rle_vals.len()).unwrap().to_le_bytes());
+        rle_body.extend_from_slice(&rle_vals);
+        let rle_page = make_v1_page(10, 3, &rle_body);
+
+        let col = Column {
+            name: Name::default(),
+            physical: Physical::Boolean,
+            logical: Logical::Plain,
+            optional: true,
+        };
+        for page_bytes in [&plain_page, &rle_page] {
+            let bytes = page_bytes.as_slice();
+            let chunk = Chunk {
+                start: 0,
+                len: bytes.len() as u64,
+                codec: 0,
+                values: 10,
+                min: None,
+                max: None,
+                nulls: None,
+                exact: false,
+            };
+            let mut reader = ChunkReader::new(0, &Uncompressed, col, &chunk).unwrap();
+            assert_eq!(drive(&mut context, bytes, |ctx| reader.page_left(ctx)).unwrap(), 10);
+            let a = cells(&drive(&mut context, bytes, |ctx| reader.read(ctx, 4, ANY)).unwrap());
+            let b = cells(&drive(&mut context, bytes, |ctx| reader.read(ctx, 6, ANY)).unwrap());
+            assert_eq!([a, b].concat(), expected);
+
+            let mut reader = ChunkReader::new(0, &Uncompressed, col, &chunk).unwrap();
+            assert_eq!(drive(&mut context, bytes, |ctx| reader.page_left(ctx)).unwrap(), 10);
+            drive(&mut context, bytes, |ctx| reader.skip(ctx, 3)).unwrap();
+            let kept = cells(
+                &drive(&mut context, bytes, |ctx| reader.read_kept(ctx, 7, &[0, 4, 6], ANY))
+                    .unwrap(),
+            );
+            assert_eq!(
+                [kept[0].clone(), kept[4].clone(), kept[6].clone()],
+                [Cell::Int(1), Cell::Null, Cell::Int(0)]
+            );
+        }
     }
 }
