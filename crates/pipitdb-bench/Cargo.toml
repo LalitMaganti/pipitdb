@@ -9,8 +9,8 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+pipitdb = { path = "../pipitdb", default-features = false }
 pipitdb-dates = { path = "../pipitdb-dates", optional = true }
-pipitdb-io = { path = "../pipitdb-io" }
 pipitdb-kernel = { path = "../pipitdb-kernel" }
 pipitdb-math = { path = "../pipitdb-math", optional = true }
 pipitdb-parquet = { path = "../pipitdb-parquet" }
@@ -23,7 +23,7 @@ pipitdb-csv = { path = "../pipitdb-csv", optional = true }
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 gungraun = "0.20"
-pipitdb-io = { path = "../pipitdb-io", features = ["file", "https"] }
+pipitdb = { path = "../pipitdb", default-features = false, features = ["file", "https"] }
 
 [features]
 default = ["check-lines", "strings", "dates", "math", "regex-full", "snappy-cpp"]

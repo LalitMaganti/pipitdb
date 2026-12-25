@@ -19,8 +19,8 @@ use std::vec::Vec;
 use pipit_kernel::bytes::ByteRange;
 use pipit_kernel::env::Env;
 
-use crate::read_ahead::ReadAhead;
-use crate::{Plan, ReadError, Source};
+use super::read_ahead::ReadAhead;
+use super::{Plan, ReadError, Source};
 
 /// Ranges read ahead are fetched in parts of at most this many bytes.
 pub const PART_BYTES: usize = 8 << 20;

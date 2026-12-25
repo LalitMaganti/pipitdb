@@ -39,6 +39,8 @@ extern crate std;
 
 #[cfg(feature = "file")]
 mod glob;
+pub mod io;
+pub mod sansio;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -48,8 +50,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
-#[cfg(feature = "csv")]
-use pipit_csv::{CsvFile, CsvTable};
 #[cfg(feature = "std")]
 use pipit_kernel::allocator::Heap;
 use pipit_kernel::column::{ColumnView, DataType, Form};
@@ -58,19 +58,12 @@ use pipit_kernel::env::Env;
 use pipit_kernel::env::Memory;
 use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::row_batch::RowBatch;
-use pipit_kernel::scannable::{Catalog, DynScannable};
-use pipit_kernel::selection::Kept;
-use pipit_kernel::session::{self, OutputColumn, Prepared, Session, Step};
-#[cfg(feature = "parquet")]
-use pipit_parquet::table::ParquetTable;
-use pipit_pipesql::compile::compile;
-use pipit_pipesql::diagnostics::render;
-use pipit_pipesql::error::ErrorCode;
+use pipit_kernel::session::OutputColumn;
 use pipit_pipesql::registry::Registry;
 
-pub use pipit_io::Source;
+pub use io::Source;
 #[cfg(feature = "http")]
-pub use pipit_io::http::Transport;
+pub use io::http::Transport;
 pub use pipit_kernel::scannable::Scannable;
 
 /// Every stage and function PipeSQL has, and the string, date and math functions.
@@ -217,10 +210,8 @@ type Opener = dyn Fn(&str) -> Result<Vec<Box<dyn Source>>, Error>;
 
 /// Tables by name, opened once, which queries read.
 pub struct Database<'e> {
-    /// What its tables and queries take memory from.
-    env: &'e Env,
-    /// Each table, by its name.
-    tables: Vec<(String, DynScannable<'e>)>,
+    /// Sans-I/O database holding the registered tables and `Env`.
+    inner: sansio::Database<'e>,
     /// Opened backing files, indexed by sans-I/O file id.
     files: Vec<Box<dyn Source>>,
     /// How files are opened for schemes of the builder's.
@@ -248,7 +239,7 @@ impl<'e> Builder<'e> {
             env,
             openers: Vec::new(),
             #[cfg(all(feature = "https", not(target_family = "wasm")))]
-            transport: Some(Arc::new(pipit_io::http::Ureq::new())),
+            transport: Some(Arc::new(io::http::Ureq::new())),
             #[cfg(all(feature = "http", any(not(feature = "https"), target_family = "wasm")))]
             transport: None,
         }
@@ -275,8 +266,7 @@ impl<'e> Builder<'e> {
 
     pub fn build(self) -> Database<'e> {
         Database {
-            env: self.env,
-            tables: Vec::new(),
+            inner: sansio::Database::with_env(self.env),
             files: Vec::new(),
             openers: self.openers,
             #[cfg(feature = "http")]
@@ -334,132 +324,47 @@ impl<'e> Database<'e> {
         let Some(first) = files.first() else {
             return Err(Error::Open(format!("{location}: no files")));
         };
-        match format(location, &**first)? {
-            #[cfg(not(feature = "parquet"))]
-            Format::Parquet => {
-                let _ = name;
-                Err(Error::Open(format!("{location}: Parquet needs the `parquet` feature")))
-            }
-            #[cfg(feature = "parquet")]
-            Format::Parquet => self.add_parquet(name, location, files),
-            #[cfg(not(feature = "csv"))]
-            Format::Csv => {
-                let _ = name;
-                Err(Error::Open(format!("{location}: CSV needs the `csv` feature")))
-            }
-            #[cfg(feature = "csv")]
-            Format::Csv => self.add_csv(name, location, files),
-        }
-    }
-
-    #[cfg(feature = "parquet")]
-    fn add_parquet(
-        &mut self,
-        name: &str,
-        location: &str,
-        files: Vec<Box<dyn Source>>,
-    ) -> Result<(), Error> {
-        let fail = |error| match error {
-            KernelError::OutOfMemory => Error::Run(RunError::OutOfMemory),
-            error => Error::Open(format!("{location}: {}", describe(error))),
-        };
-        // Snappy needs `std`.
-        #[cfg(feature = "std")]
-        let codecs = &pipit_parquet::codecs::Codecs;
-        #[cfg(not(feature = "std"))]
-        let codecs = &pipit_parquet::Uncompressed;
-        let base = self.files.len();
-        let mut specs = Vec::with_capacity(files.len());
-        for (i, file) in files.iter().enumerate() {
-            let id = u32::try_from(base + i).map_err(|_| fail(KernelError::Unsupported))?;
-            specs.push((id, file.len()));
-        }
-        let mut open = ParquetTable::open(self.env, codecs, &specs).map_err(fail)?;
-        let table = loop {
-            match open.step().map_err(fail)? {
-                pipit_parquet::table::OpenStep::NeedBytes(mut req) => {
+        let format = format(location, &**first)?;
+        let sizes: Vec<u64> = files.iter().map(|f| f.len()).collect();
+        let mut open = self.inner.open_table(name, format, &sizes)?;
+        let base = open.first_file() as usize;
+        loop {
+            match open.step() {
+                Ok(sansio::OpenStep::NeedBytes(mut req)) => {
                     let local = req.file() as usize - base;
                     files[local]
                         .read(req.offset(), req.dst())
-                        .map_err(|_| fail(KernelError::Io))?;
+                        .map_err(|_| Error::Open(format!("{location}: data couldn't be read")))?;
                     req.complete();
                 }
-                pipit_parquet::table::OpenStep::Done(table) => break table,
+                Ok(sansio::OpenStep::Done) => break,
+                Err(Error::Open(msg)) => {
+                    let rest = msg.strip_prefix(name).and_then(|s| s.strip_prefix(": "));
+                    return Err(Error::Open(match rest {
+                        Some(rest) => format!("{location}: {rest}"),
+                        None => msg,
+                    }));
+                }
+                Err(error) => return Err(error),
             }
-        };
+        }
         for file in &files {
             file.done();
         }
-        if let Some((file, codec)) = table.missing_codec() {
-            let codec = pipit_parquet::footer::codec_name(codec);
-            return Err(Error::Open(format!(
-                "{location}: file {file} is compressed with {codec}, which this build \
-                 can't decompress"
-            )));
-        }
-        self.add_table(name, table)?;
-        self.files.extend(files);
-        Ok(())
-    }
-
-    #[cfg(feature = "csv")]
-    fn add_csv(
-        &mut self,
-        name: &str,
-        location: &str,
-        files: Vec<Box<dyn Source>>,
-    ) -> Result<(), Error> {
-        let fail = |error| match error {
-            pipit_csv::Error::OutOfMemory => Error::Run(RunError::OutOfMemory),
-            error => Error::Open(format!("{location}: {}", describe_csv(error))),
-        };
-        let options = pipit_csv::Options::default();
-        let base = self.files.len();
-        let mut specs = Vec::with_capacity(files.len());
-        for (i, file) in files.iter().enumerate() {
-            let id = u32::try_from(base + i).map_err(|_| fail(pipit_csv::Error::Io))?;
-            specs.push(CsvFile { id, len: file.len() });
-        }
-        let mut open = CsvTable::open(self.env, &specs, options).map_err(fail)?;
-        let table = loop {
-            match open.step().map_err(fail)? {
-                pipit_csv::OpenStep::NeedBytes(mut req) => {
-                    let local = req.file() as usize - base;
-                    files[local]
-                        .read(req.offset(), req.dst())
-                        .map_err(|_| fail(pipit_csv::Error::Io))?;
-                    req.complete();
-                }
-                pipit_csv::OpenStep::Done(table) => break table,
-            }
-        };
-        self.add_table(name, table)?;
         self.files.extend(files);
         Ok(())
     }
 
     /// Names `table`, of any `Scannable`, such as a table in memory.
     pub fn add_table(&mut self, name: &str, table: impl Scannable + 'e) -> Result<(), Error> {
-        if self.find(name).is_some() {
-            return Err(Error::Open(format!("{name}: a table has this name already")));
-        }
-        let table = DynScannable::new(self.env, table)?;
-        self.tables.push((name.into(), table));
-        Ok(())
+        self.inner.add_table(name, table)
     }
 
     /// Compiles `pipesql` and chooses how to run it, once, to run it any
     /// number of times.
     pub fn prepare(&self, pipesql: &str) -> Result<Statement<'_>, Error> {
-        let env = self.env;
-        let query = compile(env, &REGISTRY, self, pipesql.as_bytes());
-        let query = query.map_err(|error| match error.code {
-            ErrorCode::OutOfMemory => Error::Run(RunError::OutOfMemory),
-            _ => Error::Query(render(pipesql, "query", &error)),
-        })?;
-        let session = Session::new(env);
-        let prepared = session.prepare(query)?;
-        Ok(Statement { prepared, session, env, files: &self.files })
+        let inner = self.inner.prepare(pipesql)?;
+        Ok(Statement { inner, env: self.inner.env(), files: &self.files })
     }
 
     /// Runs `pipesql` and collects its whole result.
@@ -487,8 +392,7 @@ impl<'e> Database<'e> {
             None | Some("file") => {
                 let path = location.strip_prefix("file://").unwrap_or(location);
                 let paths = glob::paths(path).map_err(|e| fail(&e))?;
-                let open = |path: &std::path::PathBuf| match pipit_io::file::FileSource::open(path)
-                {
+                let open = |path: &std::path::PathBuf| match io::file::FileSource::open(path) {
                     Ok(file) => Ok(Box::new(file) as Box<dyn Source>),
                     Err(error) => Err(Error::Open(format!("{}: {error}", path.display()))),
                 };
@@ -496,8 +400,7 @@ impl<'e> Database<'e> {
             }
             #[cfg(feature = "http")]
             Some(scheme @ ("http" | "https")) => {
-                let file =
-                    pipit_io::http::HttpSource::open(self.transport(location, scheme)?, location);
+                let file = io::http::HttpSource::open(self.transport(location, scheme)?, location);
                 Ok(alloc::vec![Box::new(file.map_err(|e| fail(&e))?)])
             }
             _ => Err(fail(&"no source for this scheme")),
@@ -514,18 +417,6 @@ impl<'e> Database<'e> {
             ))
         })
     }
-}
-
-impl Catalog for Database<'_> {
-    fn find(&self, name: &str) -> Option<&DynScannable<'_>> {
-        self.tables.iter().find(|(table, _)| table == name).map(|(_, table)| table)
-    }
-}
-
-/// How a table's files are laid out.
-enum Format {
-    Parquet,
-    Csv,
 }
 
 /// What a CSV open error means, in words.
@@ -546,7 +437,7 @@ fn describe_csv(error: pipit_csv::Error) -> &'static str {
 
 /// The format of the files at `location`, by its extension or, failing that,
 /// by `first`'s first bytes.
-fn format(location: &str, first: &dyn Source) -> Result<Format, Error> {
+fn format(location: &str, first: &dyn Source) -> Result<sansio::Format, Error> {
     let path = location.split(['?', '#']).next().unwrap_or(location);
     let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
     let is = |extensions: &[&str], magic: &[u8; 4]| {
@@ -555,10 +446,10 @@ fn format(location: &str, first: &dyn Source) -> Result<Format, Error> {
             || (first.read(0, &mut first_bytes).is_ok() && &first_bytes == magic)
     };
     if is(&["parquet", "parq", "pq"], b"PAR1") {
-        return Ok(Format::Parquet);
+        return Ok(sansio::Format::Parquet);
     }
     if ["csv", "tsv"].iter().any(|e| extension.eq_ignore_ascii_case(e)) {
-        return Ok(Format::Csv);
+        return Ok(sansio::Format::Csv);
     }
     Err(Error::Open(format!("{location}: not a format pipitdb reads")))
 }
@@ -594,10 +485,8 @@ pub struct Column<'a> {
 
 /// A query, prepared to run any number of times over a database's tables.
 pub struct Statement<'db> {
-    /// The query, optimized and lowered.
-    prepared: Prepared<'db>,
-    /// What it runs in.
-    session: Session<'db>,
+    /// Sans-I/O statement.
+    inner: sansio::Statement<'db>,
     /// Allocator for prefetching in blocking sources.
     env: &'db Env,
     /// Backing files indexed by sans-I/O file id.
@@ -608,38 +497,24 @@ impl Statement<'_> {
     /// The result's columns, in order: each column's name, type and
     /// nullability, known before the statement runs.
     pub fn columns(&self) -> impl ExactSizeIterator<Item = Column<'_>> {
-        self.prepared.columns().iter().map(|&column| Column {
-            name: self.prepared.name(column),
-            data_type: column.data_type.into(),
-            nullable: column.nullable,
-        })
+        self.inner.columns()
     }
 
     /// Starts a run, whose rows are read one at a time.
     pub fn query(&mut self) -> Result<Rows<'_>, Error> {
-        let run = self.prepared.run(&mut self.session)?;
-        Ok(Rows {
-            run,
-            columns: self.prepared.columns(),
-            env: self.env,
-            files: self.files,
-            next: 0,
-        })
+        let run = self.inner.run()?;
+        Ok(Rows { run, env: self.env, files: self.files })
     }
 }
 
 /// A run's rows, read one at a time, from batches as the run makes them.
 pub struct Rows<'s> {
-    /// The run, which lends its batches.
-    run: session::Rows<'s>,
-    /// Where the result's columns are in batches.
-    columns: &'s [OutputColumn],
+    /// Sans-I/O run driven synchronously.
+    run: sansio::Run<'s>,
     /// Allocator for prefetching in blocking sources.
     env: &'s Env,
     /// Backing files indexed by sans-I/O file id.
     files: &'s [Box<dyn Source>],
-    /// Which of the batch's kept rows is next.
-    next: u32,
 }
 
 impl Rows<'_> {
@@ -647,29 +522,11 @@ impl Rows<'_> {
     /// more.
     #[expect(clippy::should_implement_trait, reason = "it lends a row, which `Iterator` can't")]
     pub fn next(&mut self) -> Result<Option<Row<'_>>, Error> {
-        loop {
-            let kept = self.run.batch().map_or(0, |batch| batch.selection().len());
-            if self.next < kept {
-                break;
-            }
-            match self.run.step()? {
-                Step::NeedBytes(mut req) => {
-                    let file =
-                        self.files.get(req.file() as usize).ok_or(Error::Run(RunError::Io))?;
-                    file.fill(self.env, &mut req).map_err(|_| Error::Run(RunError::Io))?;
-                    req.complete();
-                }
-                Step::Batch(_) => self.next = 0,
-                Step::Done => return Ok(None),
-            }
-        }
-        let Some(batch) = self.run.batch() else { return Ok(None) };
-        let at = match batch.selection().kept() {
-            Kept::Select(rows) => u32::from(rows[self.next as usize]),
-            Kept::Prefix | Kept::None => self.next,
-        };
-        self.next += 1;
-        Ok(Some(Row { batch, columns: self.columns, at }))
+        let (env, files) = (self.env, self.files);
+        self.run.next_with(|req| {
+            let file = files.get(req.file() as usize).ok_or(Error::Run(RunError::Io))?;
+            file.fill(env, req).map_err(|_| Error::Run(RunError::Io))
+        })
     }
 }
 

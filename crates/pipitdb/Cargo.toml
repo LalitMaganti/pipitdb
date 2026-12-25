@@ -10,12 +10,15 @@ rust-version.workspace = true
 [dependencies]
 pipitdb-csv = { path = "../pipitdb-csv", optional = true }
 pipitdb-dates = { path = "../pipitdb-dates", optional = true }
-pipitdb-io = { path = "../pipitdb-io", optional = true }
 pipitdb-kernel = { path = "../pipitdb-kernel" }
 pipitdb-math = { path = "../pipitdb-math", optional = true }
 pipitdb-parquet = { path = "../pipitdb-parquet", optional = true }
 pipitdb-pipesql = { path = "../pipitdb-pipesql", features = ["diagnostics"] }
 pipitdb-strings = { path = "../pipitdb-strings" }
+
+# Wasm has no sockets: a host there brings its own `Transport`.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+ureq = { version = "3.5", default-features = false, features = ["rustls"], optional = true }
 
 [features]
 default = ["std", "file", "http", "csv", "dates", "math", "parquet"]
@@ -23,13 +26,13 @@ default = ["std", "file", "http", "csv", "dates", "math", "parquet"]
 # `parquet`. Without it the crate is `no_std`, and takes the caller's `Env`.
 std = ["pipitdb-parquet?/snappy"]
 # Tables of local files.
-file = ["std", "dep:pipitdb-io", "pipitdb-io/file"]
+file = ["std"]
 # Tables of files over HTTP(S), fetched with the `https` feature's client or
 # a host's `Transport`.
-http = ["std", "dep:pipitdb-io", "pipitdb-io/http"]
+http = ["std"]
 # pipitdb's own client for `http`, over ureq and rustls, where there are
 # sockets. It adds 1.2 MB, so it's off by default.
-https = ["http", "pipitdb-io/https"]
+https = ["http", "dep:ureq"]
 # Tables of CSV files.
 csv = ["dep:pipitdb-csv"]
 # Date and time functions.
@@ -45,10 +48,9 @@ required-features = ["std"]
 
 [[test]]
 name = "easy"
-required-features = ["file", "http", "parquet"]
+required-features = ["file", "https", "parquet"]
 
 [dev-dependencies]
-pipitdb-io = { path = "../pipitdb-io", features = ["https"] }
 # Tests use each thread's `Env`.
 pipitdb-testing = { path = "../pipitdb-testing" }
 

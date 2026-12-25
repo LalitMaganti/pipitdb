@@ -5,12 +5,12 @@
 //! Prints the result as tab-separated rows, and to stderr, how long it
 //! took and the most memory it used.
 
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use pipit_csv::{CsvFile, CsvTable, OpenStep};
-use pipit_io::Source;
-use pipit_io::file::FileSource;
 use pipit_kernel::allocator::Heap;
 use pipit_kernel::column::{ColumnView, DataType, Forms};
 use pipit_kernel::context::Context;
@@ -71,15 +71,21 @@ fn parse_bytes(text: &str) -> Option<usize> {
     digits.parse::<usize>().ok().map(|n| n * scale)
 }
 
+fn read_at(file: &mut File, offset: u64, dst: &mut [u8]) -> Result<(), String> {
+    file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    file.read_exact(dst).map_err(|e| e.to_string())
+}
+
 fn open_csv<'a>(
     env: &Env,
     id: usize,
     name: &str,
-    file: &FileSource,
+    file: &mut File,
+    len: u64,
     options: &pipit_csv::Options<'a>,
 ) -> Result<CsvTable<'a>, String> {
     let id = u32::try_from(id).map_err(|e| e.to_string())?;
-    let mut open = CsvTable::open(env, &[CsvFile { id, len: file.len() }], *options)
+    let mut open = CsvTable::open(env, &[CsvFile { id, len }], *options)
         .map_err(|e| format!("can't read {name}: {}", overrides::explain_open(e)))?;
     loop {
         match open
@@ -87,7 +93,7 @@ fn open_csv<'a>(
             .map_err(|e| format!("can't read {name}: {}", overrides::explain_open(e)))?
         {
             OpenStep::NeedBytes(mut req) => {
-                file.read(req.offset(), req.dst()).map_err(|_| format!("{name}: I/O error"))?;
+                read_at(file, req.offset(), req.dst())?;
                 req.complete();
             }
             OpenStep::Done(table) => return Ok(table),
@@ -108,13 +114,15 @@ fn run(
     let mut files = Vec::new();
     for spec in specs {
         let (name, path) = spec.split_once('=').ok_or("tables are NAME=FILE")?;
-        files.push((name.to_string(), FileSource::open(path).map_err(|e| format!("{path}: {e}"))?));
+        let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+        let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+        files.push((name.to_string(), file, len));
     }
     let nullstr = overrides.nullstr();
     let options = overrides.options(&nullstr);
     let mut csvs = Vec::new();
-    for (id, (name, file)) in files.iter().enumerate() {
-        csvs.push((name.clone(), open_csv(env, id, name, file, &options)?));
+    for (id, (name, file, len)) in files.iter_mut().enumerate() {
+        csvs.push((name.clone(), open_csv(env, id, name, file, *len, &options)?));
     }
     let mut tables = Vec::new();
     for (name, table) in &csvs {
@@ -133,10 +141,7 @@ fn run(
     loop {
         let batch = match rows.step() {
             Ok(Step::NeedBytes(mut req)) => {
-                files[req.file() as usize]
-                    .1
-                    .fill(env, &mut req)
-                    .map_err(|_| "I/O error".to_string())?;
+                read_at(&mut files[req.file() as usize].1, req.offset(), req.dst())?;
                 req.complete();
                 continue;
             }

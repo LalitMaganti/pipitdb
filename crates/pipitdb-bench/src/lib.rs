@@ -85,7 +85,7 @@ pub fn count_tokens(source: &[u8]) -> u32 {
 pub struct Ready {
     session: Session<'static>,
     prepared: Prepared<'static>,
-    files: Vec<&'static dyn pipit_io::Source>,
+    files: Vec<&'static dyn pipitdb::io::Source>,
 }
 
 impl Ready {
@@ -121,7 +121,7 @@ pub fn plan(catalog: &'static dyn Catalog, query: &str) -> Option<Ready> {
 /// requests by file id.
 pub fn plan_with_files(
     catalog: &'static dyn Catalog,
-    files: Vec<&'static dyn pipit_io::Source>,
+    files: Vec<&'static dyn pipitdb::io::Source>,
     query: &str,
 ) -> Option<Ready> {
     let session = Session::new(env());
@@ -139,7 +139,7 @@ pub fn plan_and_run(catalog: &'static dyn Catalog, query: &str) -> u64 {
 /// As [`plan_and_run`], providing blocking `files` for sans-I/O reads.
 pub fn plan_and_run_with_files(
     catalog: &'static dyn Catalog,
-    files: &[&dyn pipit_io::Source],
+    files: &[&dyn pipitdb::io::Source],
     query: &str,
 ) -> u64 {
     let mut session = Session::new(env());
@@ -170,7 +170,7 @@ pub fn plan_and_run_with_files(
 pub fn open_parquet<'a>(
     env: &Env,
     codecs: &'a dyn pipit_parquet::Codec,
-    files: &[(u32, &dyn pipit_io::Source)],
+    files: &[(u32, &dyn pipitdb::io::Source)],
 ) -> Result<pipit_parquet::table::ParquetTable<'a>, pipit_parquet::Error> {
     let specs: Vec<(u32, u64)> = files.iter().map(|&(id, s)| (id, s.len())).collect();
     let mut open = pipit_parquet::table::ParquetTable::open(env, codecs, &specs)?;
@@ -512,7 +512,7 @@ mod tests {
         let f1 = ParquetFile::from_slice(env(), DOUBLES_ARROW).unwrap();
         let table = ParquetTable::from_footers(env(), &Uncompressed, [(0, f0), (1, f1)]).unwrap();
         let catalog = Box::leak(Box::new(Lazy(DynScannable::new(env(), table).unwrap())));
-        let files: [&dyn pipit_io::Source; 2] = [&DOUBLES, &DOUBLES_ARROW];
+        let files: [&dyn pipitdb::io::Source; 2] = [&DOUBLES, &DOUBLES_ARROW];
         let count = |condition| {
             plan_and_run_with_files(catalog, &files, &format!("FROM t |> WHERE {condition}"))
         };

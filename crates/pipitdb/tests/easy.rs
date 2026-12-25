@@ -11,7 +11,7 @@ const SMALL: &str =
 
 #[test]
 fn queries_local_and_remote_files() {
-    let mut db = Database::builder().transport(pipit_io::http::Ureq::new()).build();
+    let mut db = Database::builder().transport(pipitdb::io::http::Ureq::new()).build();
     db.add("local", SMALL).unwrap();
     db.add("pattern", &SMALL.replace("small", "sm?ll*")).unwrap();
     db.add("remote", &format!("{}/small.parquet", serve(std::fs::read(SMALL).unwrap()).unwrap()))

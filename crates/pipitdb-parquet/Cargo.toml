@@ -25,7 +25,6 @@ snappy = ["dep:snap"]
 snappy-cpp = ["snappy", "dep:snappy_src"]
 
 [dev-dependencies]
-pipitdb-io = { path = "../pipitdb-io", features = ["file"] }
 # Tests use each thread's `Env`.
 pipitdb-testing = { path = "../pipitdb-testing" }
 

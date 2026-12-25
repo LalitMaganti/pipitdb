@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::path::Path;
 
-use crate::{ReadError, Source};
+use super::{ReadError, Source};
 
 pub struct FileSource {
     file: File,
