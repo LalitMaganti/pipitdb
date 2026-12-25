@@ -62,7 +62,7 @@ def run(binary, suite, files, runs):
             out = subprocess.run([binary, str(QUERIES[suite]), *files], capture_output=True,
                                  text=True, env=env)
             if not attempt:
-                rows.update(rows_by_query(out.stdout.splitlines()))
+                rows.update(rows_by_query(out.stdout.split("\n")))
             reported = []
             for line in out.stderr.splitlines():
                 if line.startswith("Q") and ": " in line:
