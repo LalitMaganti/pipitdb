@@ -659,10 +659,11 @@ fn takes_the_value_of_a_subquery() {
     let kept = "FROM p |> WHERE pv = (FROM b |> WHERE bv = (FROM b |> AGGREGATE min(bv)) + 14 \
                 |> LIMIT 1 |> SELECT bv) |> ORDER BY pv * 2 |> LIMIT 1";
     assert_eq!(rows(kept), [[Some(14), Some(14)]]);
-    // More than one fails, but only if a row reads it.
+    // More than one fails, matching DuckDB even when the outer relation is empty.
     let many = "FROM p |> SELECT (FROM b |> SELECT bv) AS v";
     assert_eq!(run_error(&tables, many), pipit_kernel::error::Error::TooManyRows);
-    assert!(rows("FROM p |> WHERE pv < 0 |> SELECT (FROM b |> SELECT bv) AS v").is_empty());
+    let empty_outer = "FROM p |> WHERE pv < 0 |> SELECT (FROM b |> SELECT bv) AS v";
+    assert_eq!(run_error(&tables, empty_outer), pipit_kernel::error::Error::TooManyRows);
     // In other stages, in `CASE`, and within another subquery.
     let total: i64 = (0..2100).sum();
     let sum = "FROM p |> AGGREGATE sum(pv * (FROM b |> AGGREGATE count(*) AS n)) AS s";
