@@ -102,6 +102,9 @@ pub enum ExprOp {
     /// run's `Context`, in slot `b`, as 0 or 1: 1 until one is published.
     /// Only a filter tests it.
     Bounded,
+    /// Converts `a` to the `CastTarget` encoded in `b`.
+    #[cfg(feature = "cast")]
+    Cast,
 }
 
 impl ExprOp {
@@ -405,6 +408,13 @@ pub(crate) fn run(
             ExprOp::Add | ExprOp::Sub | ExprOp::Mul | ExprOp::Div | ExprOp::Mod => {
                 arithmetic(context, step, registers, selection)?
             }
+            #[cfg(feature = "cast")]
+            ExprOp::Cast => crate::cast::eval(
+                context,
+                register(registers, step.a),
+                crate::cast::CastTarget::from_u32(step.b),
+                selection,
+            )?,
             ExprOp::Eq | ExprOp::Ne | ExprOp::Lt | ExprOp::Le | ExprOp::Gt | ExprOp::Ge => {
                 compare(context, step, registers)?
             }
@@ -1206,6 +1216,25 @@ impl Typer<'_> {
             // Its `Case` types a `When`.
             ExprOp::Null | ExprOp::When => Ok((None, 0)),
             ExprOp::Argument | ExprOp::Call => self.type_call(node),
+            #[cfg(feature = "cast")]
+            ExprOp::Cast => {
+                let target = crate::cast::CastTarget::from_u32(node.b);
+                let (src_type, src_reg, _) = *at!(self.nodes, node.a as usize);
+                let Some(src_type) = src_type else {
+                    return Ok((
+                        Some(target.data_type()),
+                        self.add(step(ExprOp::Null, target.data_type(), 0, 0))?,
+                    ));
+                };
+                if src_type == target.data_type() && target != crate::cast::CastTarget::Bool {
+                    return Ok((Some(src_type), src_reg));
+                }
+                let input = self.materialize(node.a, src_type)?;
+                Ok((
+                    Some(target.data_type()),
+                    self.add(step(ExprOp::Cast, target.data_type(), input, node.b))?,
+                ))
+            }
             ExprOp::ToDouble | ExprOp::Key => failed!(),
             ExprOp::Eq | ExprOp::Ne | ExprOp::Lt | ExprOp::Le | ExprOp::Gt | ExprOp::Ge => {
                 self.type_comparison(nodes, node)
@@ -1532,6 +1561,8 @@ impl ExprStep {
             | ExprOp::In
             | ExprOp::Argument
             | ExprOp::Bounded => [one(self.a), none],
+            #[cfg(feature = "cast")]
+            ExprOp::Cast => [one(self.a), none],
             ExprOp::When if self.a == PRESENT => [one(self.b), none],
             ExprOp::Add
             | ExprOp::Sub

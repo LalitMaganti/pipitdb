@@ -70,6 +70,44 @@ fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<
     Ok(compiler.builder.case(&[(Some(tested), one)], null)?)
 }
 
+/// Builds `CAST(expr AS type)` via `Builder::cast`.
+#[cfg(feature = "cast")]
+fn compile_cast(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
+    use crate::keywords::same_word;
+    use pipit_kernel::query::CastTarget;
+
+    if node.child_count() != 3 {
+        return Err(Error::new(ErrorCode::ArgumentCount, compiler.span(node)));
+    }
+    let kind = compiler.child(node, 2);
+    let word = compiler.bytes(kind.span());
+    let target = if kind.tag() != Tag::Name {
+        None
+    } else if same_word(word, b"int64")
+        || same_word(word, b"bigint")
+        || same_word(word, b"int")
+        || same_word(word, b"integer")
+    {
+        Some(CastTarget::Int64)
+    } else if same_word(word, b"float64")
+        || same_word(word, b"double")
+        || same_word(word, b"float")
+        || same_word(word, b"real")
+    {
+        Some(CastTarget::Float64)
+    } else if same_word(word, b"string") || same_word(word, b"varchar") || same_word(word, b"text")
+    {
+        Some(CastTarget::String)
+    } else if same_word(word, b"bool") || same_word(word, b"boolean") {
+        Some(CastTarget::Bool)
+    } else {
+        None
+    }
+    .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, compiler.span(kind)))?;
+    let value = compile(compiler, compiler.child(node, 1), depth + 1)?;
+    Ok(compiler.builder.cast(value, target)?)
+}
+
 /// Builds the expression `node`, `depth` deep, and returns its value. A
 /// kernel error is about it, unless about a part of it.
 fn compile(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
@@ -125,6 +163,15 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
             compiler.builder.like(a, &pattern)?
         }
         Tag::Binary if node.operator() == Operator::In => return in_list(compiler, node, depth),
+        #[cfg(feature = "cast")]
+        Tag::Call
+            if crate::keywords::same_word(
+                compiler.bytes(compiler.child(node, 0).span()),
+                b"cast",
+            ) =>
+        {
+            return compile_cast(compiler, node, depth);
+        }
         Tag::Call => return (compiler.registry().call)(compiler, node, depth),
         Tag::Case => return case(compiler, node, depth),
         Tag::Binary if let Some(op) = binary(node.operator()) => {

@@ -11,6 +11,8 @@ rust-version.workspace = true
 name = "pipit_kernel"
 
 [features]
+# `CAST(x AS type)` expression operator between integer, double, string, and boolean.
+cast = []
 # Failed checks in release builds say their line: see `check`.
 check-lines = []
 # `Prepared::explain`, and the names of steps it writes.

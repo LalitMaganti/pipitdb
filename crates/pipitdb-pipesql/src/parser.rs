@@ -102,9 +102,13 @@ impl<'a> Parser<'a> {
         self.advance()
     }
 
+    pub(crate) fn bytes(&self, span: Span) -> &'a [u8] {
+        let start = span.start as usize;
+        at!(self.source, start..start + span.len as usize)
+    }
+
     pub(crate) fn text(&self, token: Token) -> &'a [u8] {
-        let start = token.span.start as usize;
-        at!(self.source, start..start + token.span.len as usize)
+        self.bytes(token.span)
     }
 
     /// Writes `children` to the tree, next to each other, and returns their
@@ -567,6 +571,21 @@ impl Parser<'_> {
                 }
                 let (case, power) = self.case(stack, operand, before);
                 Ok(Ended::Closed(case, power))
+            }
+            #[cfg(feature = "cast")]
+            Pending::Call(name)
+                if self.at_word("as") && same_word(self.bytes(name.span()), b"cast") =>
+            {
+                self.advance()?;
+                let kind = self.advance()?;
+                if kind.kind != TokenKind::Identifier {
+                    return Err(Error::new(ErrorCode::ExpectedWord, kind.span));
+                }
+                self.expect(TokenKind::RightParen)?;
+                let first_child = self.node_count();
+                self.write(&[name, operand, Node::leaf(Tag::Name, kind.span)]);
+                stack.truncate(stack.frames().len() - 1);
+                Ok(Ended::Closed(Node::list(Tag::Call, 3, first_child), frame.min_power))
             }
             Pending::Call(_) | Pending::Argument(_) => {
                 let token = self.advance()?;

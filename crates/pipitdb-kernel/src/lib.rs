@@ -12,6 +12,8 @@ mod aggregate_builtin;
 pub mod allocator;
 pub mod buffer;
 pub mod bytes;
+#[cfg(feature = "cast")]
+pub(crate) mod cast;
 pub mod column;
 pub mod condition;
 pub mod containers;

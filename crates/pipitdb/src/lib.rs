@@ -744,6 +744,53 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(feature = "cast")]
+    fn casts_between_types() {
+        let db = database();
+        let out = db
+            .query(
+                "FROM ids |> LIMIT 1 |> SELECT \
+                 CAST(1.5 AS BIGINT) AS a, \
+                 CAST(-1.5 AS INT64) AS b, \
+                 CAST(42 AS DOUBLE) AS c, \
+                 CAST(42 AS VARCHAR) AS d, \
+                 CAST(3.0 AS STRING) AS e, \
+                 CAST(' -7 ' AS INT) AS f, \
+                 CAST('3.5' AS FLOAT64) AS g, \
+                 CAST(5 AS BOOL) AS h, \
+                 CAST(0.0 AS BOOLEAN) AS i, \
+                 CAST('true' AS BOOL) AS j, \
+                 CAST(NULL AS STRING) AS k",
+            )
+            .unwrap();
+        assert_eq!(
+            out.rows,
+            [[
+                Value::Int64(2),
+                Value::Int64(-2),
+                Value::Float64(42.0),
+                Value::String(b"42".to_vec()),
+                Value::String(b"3.0".to_vec()),
+                Value::Int64(-7),
+                Value::Float64(3.5),
+                Value::Int64(1),
+                Value::Int64(0),
+                Value::Int64(1),
+                Value::Null,
+            ]]
+        );
+        assert_eq!(
+            db.query("FROM ids |> LIMIT 1 |> SELECT CAST('abc' AS INT64) AS x").unwrap_err(),
+            Error::Run(RunError::Overflow)
+        );
+        assert_eq!(
+            db.query("FROM ids |> LIMIT 1 |> SELECT CAST(CAST('1e30' AS DOUBLE) AS BIGINT) AS x")
+                .unwrap_err(),
+            Error::Run(RunError::Overflow)
+        );
+    }
+
     /// The string and math functions are there to call.
     #[test]
     #[cfg(feature = "math")]
