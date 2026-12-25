@@ -145,7 +145,7 @@ mod tests {
         let input =
             Pipeline::new(DynSource::new(env, rows).unwrap(), SmallVec::new(env, 1).unwrap());
         let (sinks, pipeline) = after_breaker(input, breaker, []);
-        let mut execution = pipeline.start_with_sinks(env, None, &sinks, None).unwrap();
+        let mut execution = pipeline.start_with_sinks(env, None, &sinks, None, &[]).unwrap();
         let mut batch = RowBatch::new();
         let mut out = Vec::new();
         while execution.next(&mut batch).unwrap() {
@@ -231,7 +231,7 @@ mod tests {
         );
         // By the double, then by row, descending, to break ties.
         let (sinks, pipeline) = after_breaker(input, Sort::new(by(&[(0, false), (1, true)])), []);
-        let mut execution = pipeline.start_with_sinks(env, None, &sinks, None).unwrap();
+        let mut execution = pipeline.start_with_sinks(env, None, &sinks, None, &[]).unwrap();
         let mut batch = RowBatch::new();
         let (mut rows, mut zero) = (Vec::new(), None);
         while execution.next(&mut batch).unwrap() {

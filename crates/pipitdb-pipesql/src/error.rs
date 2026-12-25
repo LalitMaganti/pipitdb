@@ -158,7 +158,7 @@ impl From<pipit_kernel::error::Error> for Error {
                 TypeError::Strings => ErrorCode::ExpectedString,
                 TypeError::Condition => ErrorCode::NumberCondition,
                 TypeError::Choices => ErrorCode::ChoicesOfOneType,
-                TypeError::Arguments => ErrorCode::ArgumentType,
+                TypeError::Arguments | TypeError::Parameter => ErrorCode::ArgumentType,
                 TypeError::Inexact => return Error::unsupported(Unsupported::NumberType, UNPLACED),
                 TypeError::Read => {
                     return Error::unsupported(Unsupported::SelectExpression, UNPLACED);

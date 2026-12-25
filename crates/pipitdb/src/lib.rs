@@ -147,7 +147,8 @@ impl From<KernelError> for Error {
             | KernelError::WrongType(_)
             | KernelError::TooDeep
             | KernelError::TooLarge
-            | KernelError::NotInScope => return Error::Query(describe(error).into()),
+            | KernelError::NotInScope
+            | KernelError::ParameterCount => return Error::Query(describe(error).into()),
         })
     }
 }
@@ -172,6 +173,7 @@ fn describe(error: KernelError) -> &'static str {
         KernelError::TooLarge => "the query is too large",
         KernelError::NotInScope => "the query reads a column where it isn't",
         KernelError::TooManyRows => "a subquery used as a value made more than one row",
+        KernelError::ParameterCount => "wrong number of bound parameters",
         KernelError::Pending => "the query is waiting for bytes",
     }
 }

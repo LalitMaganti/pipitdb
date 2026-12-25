@@ -36,6 +36,8 @@ pub enum ExprOp {
     Constant,
     /// A null of its type.
     Null,
+    /// A bound scalar: reads parameter slot `a` from the run's `Context`.
+    Bound,
     /// Int64 to Float64.
     ToDouble,
     /// Float64 to the Int64 `float_key` gives it, which doubles are
@@ -329,32 +331,55 @@ pub(crate) fn constant(
     if !matches!(step.op, ExprOp::Constant | ExprOp::Null) {
         return Ok(None);
     }
+    let valid = step.op == ExprOp::Constant;
+    let word = match step.data_type {
+        DataType::Float64 => step.double_value.to_bits().cast_signed(),
+        DataType::String => i64::from(step.a),
+        DataType::Int64 => step.int_value,
+    };
+    Ok(Some(repeated_scalar(context, step.data_type, valid, word, false)?))
+}
+
+/// Returns a `Bound` step's value sliced to `rows`, lazily materializing it
+/// from `context` on first use.
+fn bound_slice(
+    context: &mut Context,
+    cache: &mut Option<ColumnView>,
+    step: &ExprStep,
+    rows: u32,
+) -> Result<ColumnView, AllocError> {
+    if cache.is_none() {
+        let slot = context.param(step.a);
+        *cache = Some(repeated_scalar(context, step.data_type, slot.valid, slot.word, true)?);
+    }
+    let Some(constant) = cache else { failed!() };
+    Ok(constant.slice(0, rows))
+}
+
+/// Materializes `BATCH_ROWS_MAX` copies of one scalar (or null) value.
+fn repeated_scalar(
+    context: &mut Context,
+    data_type: DataType,
+    valid: bool,
+    word: i64,
+    string_from_pool: bool,
+) -> Result<ColumnView, AllocError> {
     let rows = BATCH_ROWS_MAX as usize;
     let mut validity = None;
-    if step.op == ExprOp::Null {
+    if !valid {
         let mut none = context.small::<u8>(rows / 8)?;
         none.fill(0);
         validity = Some(none.finish());
     }
-    if step.data_type == DataType::String {
-        // Every row's word is of one copy of its string: empty for a null.
-        let text = match step.op {
-            ExprOp::Constant => {
-                let literal = context.literals().and_then(|literals| literals.get(Id::raw(step.a)));
-                let Some(literal) = literal else { failed!() };
-                literal
-            }
-            _ => &[],
-        };
-        return Ok(Some(ColumnView::repeated_string(context, rows, text, validity)?));
+    if data_type == DataType::String {
+        #[expect(clippy::cast_possible_truncation, reason = "StringPool Id is u32")]
+        let id = valid.then_some(Id::raw(word.cast_unsigned() as u32));
+        let bytes = context.string_bytes(string_from_pool, id)?;
+        return ColumnView::repeated_string_bytes(context, rows, bytes, validity);
     }
     let mut values = context.values::<i64>(rows)?;
-    let word = match step.data_type {
-        DataType::Float64 => step.double_value.to_bits().cast_signed(),
-        _ => step.int_value,
-    };
-    values.fill(word);
-    Ok(Some(ColumnView::new(context, step.data_type, values.finish(), validity)?))
+    values.fill(if valid { word } else { 0 });
+    ColumnView::new(context, data_type, values.finish(), validity)
 }
 
 /// Computes `program`'s steps `steps` that `prepared` says it computes,
@@ -387,6 +412,7 @@ pub(crate) fn run(
                 let Some(constant) = &at!(prepared, i).constant else { failed!() };
                 constant.slice(0, rows)
             }
+            ExprOp::Bound => bound_slice(context, &mut at_mut!(prepared, i).constant, step, rows)?,
             ExprOp::In | ExprOp::Like => {
                 test(context, program, at_mut!(prepared, i), step, registers)?
             }
@@ -1212,7 +1238,7 @@ impl Typer<'_> {
                 }
                 Ok((Some(data_type), self.add(read)?))
             }
-            ExprOp::Constant => Ok((Some(node.data_type), self.add(*node)?)),
+            ExprOp::Constant | ExprOp::Bound => Ok((Some(node.data_type), self.add(*node)?)),
             // Its `Case` types a `When`.
             ExprOp::Null | ExprOp::When => Ok((None, 0)),
             ExprOp::Argument | ExprOp::Call => self.type_call(node),
@@ -1493,7 +1519,7 @@ pub fn expr_can_be_null(nodes: &[ExprStep], nullable_of: &dyn Fn(ColumnId) -> bo
     nodes.iter().any(|node| match node.op {
         ExprOp::Column => nullable_of(node.a),
         ExprOp::Div | ExprOp::Mod => nodes.get(node.b as usize).is_none_or(|b| !nonzero(b)),
-        ExprOp::Null => true,
+        ExprOp::Null | ExprOp::Bound => true,
         _ => false,
     })
 }
@@ -1551,7 +1577,7 @@ impl ExprStep {
         let one = |node| (node, 1);
         let none = (0, 0);
         match self.op {
-            ExprOp::Column | ExprOp::Constant | ExprOp::Null => [none, none],
+            ExprOp::Column | ExprOp::Constant | ExprOp::Null | ExprOp::Bound => [none, none],
             ExprOp::ToDouble
             | ExprOp::Key
             | ExprOp::Like

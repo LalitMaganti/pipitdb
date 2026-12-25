@@ -4,22 +4,45 @@
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, HEADER_BYTES, Primitive, Unwritten};
 use crate::bytes::{ByteRange, NeedBytes, PendingIo};
+use crate::column::DataType;
 use crate::condition::Bound;
 use crate::containers::SmallVec;
 use crate::env::{Env, MemoryKind};
 use crate::erase::{RunSinks, Sinks};
-use crate::error::Error;
+use crate::error::{Error, TypeError};
 use crate::function::DynFunction;
 use crate::selection::Selection;
 use crate::slab_allocator::SMALL_BYTES;
-use crate::statement::Statement;
-use crate::string_pool::StringPool;
+use crate::statement::{PARAMS_MAX, Statement};
+use crate::string_pool::{Id, StringPool};
 
 /// The most scratch selections a run can have.
 pub const SCRATCH_SELECTIONS_MAX: usize = 1 << 10;
 
 /// The most bounds a run's steps can publish: more are not published.
 pub const BOUNDS_MAX: u32 = 1 << 6;
+
+/// A scalar value bound to a query parameter for a run.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ParamValue<'a> {
+    /// A SQL `NULL`.
+    Null,
+    /// A 64-bit signed integer.
+    Int64(i64),
+    /// A 64-bit IEEE-754 floating-point number.
+    Float64(f64),
+    /// A UTF-8 or byte string.
+    String(&'a [u8]),
+}
+
+/// A bound scalar stored on `Context` for the current run.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BoundSlot {
+    /// Whether the value is non-null.
+    pub(crate) valid: bool,
+    /// `Int64` value, `Float64::to_bits() as i64`, or `StringPool` `Id::raw_id()`.
+    pub(crate) word: i64,
+}
 
 pub struct Context<'a> {
     /// What states, other metadata and column buffers allocate from.
@@ -39,6 +62,9 @@ pub struct Context<'a> {
     /// published one, so its scan can skip rows that sort after it. Made
     /// when first reserved: most runs publish none.
     bounds: Option<SmallVec<Option<Bound>>>,
+    /// By slot, the scalar parameters bound for this run, or written by a
+    /// dependency pipeline. Made when first bound: most runs bind none.
+    params: Option<SmallVec<BoundSlot>>,
     /// The plan's pipelines that end in sinks, if it has any, and their
     /// states once the run has built them.
     sinks: Option<RunSinks<'a>>,
@@ -58,6 +84,7 @@ impl<'a> Context<'a> {
             literals: statement.and_then(Statement::literals),
             functions: statement.map_or(&[], Statement::functions),
             bounds: None,
+            params: None,
             sinks: None,
             pending_io: None,
         }
@@ -250,6 +277,90 @@ impl<'a> Context<'a> {
         }
         let Some(pool) = &mut self.string_pool else { failed!() };
         Ok(pool)
+    }
+
+    /// Allocates the fixed table of `count` bound scalar slots for this run.
+    /// Must be called once before any step reads or writes a parameter slot.
+    pub(crate) fn init_params(&mut self, count: usize) -> Result<(), AllocError> {
+        check!(count <= PARAMS_MAX);
+        if count == 0 {
+            return Ok(());
+        }
+        check!(self.params.is_none());
+        self.params =
+            Some(SmallVec::fixed_from(self.env, (0..count).map(|_| BoundSlot::default()))?);
+        Ok(())
+    }
+
+    /// The bound scalar in `slot`, which must be within `init_params`.
+    pub(crate) fn param(&self, slot: u32) -> BoundSlot {
+        let params = self.params.as_deref().unwrap_or_default();
+        *at!(params, slot as usize)
+    }
+
+    /// Writes `value` to bound scalar `slot`, which must be within `init_params`.
+    pub(crate) fn set_param(&mut self, slot: u32, value: BoundSlot) {
+        let params = self.params.as_deref_mut().unwrap_or_default();
+        *at_mut!(params, slot as usize) = value;
+    }
+
+    /// Binds external `values` to `declared` parameter slots `0..declared.len()`,
+    /// which must already be allocated by `init_params`.
+    pub(crate) fn bind_params(
+        &mut self,
+        declared: &[DataType],
+        values: &[ParamValue<'_>],
+    ) -> Result<(), Error> {
+        if values.len() != declared.len() {
+            return Err(Error::ParameterCount);
+        }
+        for (i, (&data_type, &value)) in declared.iter().zip(values.iter()).enumerate() {
+            let slot = match (data_type, value) {
+                (_, ParamValue::Null) => BoundSlot::default(),
+                (DataType::Int64, ParamValue::Int64(v)) => BoundSlot { valid: true, word: v },
+                (DataType::Float64, ParamValue::Float64(v)) => {
+                    BoundSlot { valid: true, word: v.to_bits().cast_signed() }
+                }
+                (DataType::Float64, ParamValue::Int64(v)) => {
+                    #[expect(clippy::cast_precision_loss, reason = "as SQL widens integers")]
+                    let f = v as f64;
+                    BoundSlot { valid: true, word: f.to_bits().cast_signed() }
+                }
+                (DataType::String, ParamValue::String(bytes)) => {
+                    let env = self.env;
+                    let id = self.string_pool()?.intern_string(env, Some(bytes))?;
+                    BoundSlot { valid: true, word: i64::from(id.raw_id()) }
+                }
+                _ => return Err(Error::WrongType(TypeError::Parameter)),
+            };
+            #[expect(clippy::cast_possible_truncation, reason = "at most `PARAMS_MAX`")]
+            self.set_param(i as u32, slot);
+        }
+        Ok(())
+    }
+
+    /// Copies `id` from either the run's string pool (`from_pool`) or the
+    /// statement's literals (or empty bytes if `None`) into a length-prefixed
+    /// `bytes` buffer (`[len: u32][bytes]`).
+    pub(crate) fn string_bytes(
+        &mut self,
+        from_pool: bool,
+        id: Option<Id>,
+    ) -> Result<Buffer, AllocError> {
+        let text: &[u8] = match id {
+            None => &[],
+            Some(id) => {
+                let pool = if from_pool { self.string_pool.as_ref() } else { self.literals };
+                let Some(text) = pool.and_then(|pool| pool.get(id)) else { failed!() };
+                text
+            }
+        };
+        let Ok(len) = u32::try_from(text.len()) else { return Err(AllocError) };
+        let size = 4 + text.len();
+        let mut buf = Unwritten::new(self.env, kind(MemoryKind::Base, size), size)?;
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(text);
+        Ok(buf.finish())
     }
 }
 

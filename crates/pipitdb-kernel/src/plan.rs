@@ -460,6 +460,17 @@ impl<'c> LogicalPlan<'c> {
         self.statement.add_function(env, function)
     }
 
+    /// Declares a parameter of `data_type`, allocating from `env`, and
+    /// returns its slot, or `None` if it has the most it can.
+    pub fn add_param(&mut self, env: &Env, data_type: DataType) -> Result<Option<u32>, AllocError> {
+        self.statement.add_param(env, data_type)
+    }
+
+    /// The declared parameters' types, by slot.
+    pub fn params(&self) -> &[DataType] {
+        self.statement.params()
+    }
+
     /// What its runs read, which lowering gives the physical plan.
     pub(crate) fn take_statement(&mut self) -> Statement {
         core::mem::take(&mut self.statement)

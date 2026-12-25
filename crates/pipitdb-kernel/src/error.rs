@@ -29,6 +29,8 @@ pub enum Error {
     NotInScope,
     /// A subquery used as a value made more than one row.
     TooManyRows,
+    /// The number of bound parameters didn't match what the query declared.
+    ParameterCount,
     /// A step needs bytes filled before it can continue.
     Pending,
 }
@@ -54,6 +56,8 @@ pub enum TypeError {
     Choices,
     /// An argument of the type its function takes.
     Arguments,
+    /// A bound parameter value of a type other than what the query declared.
+    Parameter,
     /// A column of a type the operation reading it doesn't take.
     Read,
     /// A column of a type an aggregate doesn't read.

@@ -17,7 +17,7 @@
 use core::cell::Cell;
 
 use crate::containers::{Array, SmallVec};
-use crate::context::Context;
+use crate::context::{Context, ParamValue};
 use crate::env::Env;
 #[cfg(test)]
 use crate::erase::SharedState;
@@ -109,7 +109,8 @@ impl<'a> Pipeline<'a> {
     }
 
     /// As `start`, of a plan whose pipelines that end in sinks are `sinks`,
-    /// which its steps read by their ids.
+    /// which its steps read by their ids, binding `params` to `statement`'s
+    /// declared parameter slots if any.
     #[inline]
     pub fn start_with_sinks<'r>(
         &'r self,
@@ -117,8 +118,15 @@ impl<'a> Pipeline<'a> {
         statement: Option<&'r Statement>,
         sinks: &'r Sinks<'r>,
         memory: Option<&'r mut Array<u8>>,
+        params: &[ParamValue<'_>],
     ) -> Result<Execution<'r>, Error> {
         let mut context = Context::with_sinks(env, statement, sinks);
+        if let Some(statement) = statement {
+            context.init_params(statement.param_slots())?;
+            context.bind_params(statement.params(), params)?;
+        } else if !params.is_empty() {
+            return Err(Error::ParameterCount);
+        }
         let run = Run::new_deferred(self, &mut context, memory)?;
         Ok(Execution {
             run,
@@ -1360,7 +1368,7 @@ pub(crate) mod tests {
         assert_eq!(explained(&pipeline), "Served");
         let query = Env::current();
         assert_eq!(
-            batches(&mut pipeline.start_with_sinks(query, None, &sinks, None).unwrap()),
+            batches(&mut pipeline.start_with_sinks(query, None, &sinks, None, &[]).unwrap()),
             [[[5], [4]], [[3], [2]], [[1], [0]]]
         );
     }
@@ -1370,7 +1378,7 @@ pub(crate) mod tests {
         let input = pipeline(Numbers { batches: 3 }, []);
         let (sinks, pipeline) = after_breaker(input, Backwards, [transform(SkipOdd)]);
         let query = Env::current();
-        let mut execution = pipeline.start_with_sinks(query, None, &sinks, None).unwrap();
+        let mut execution = pipeline.start_with_sinks(query, None, &sinks, None, &[]).unwrap();
         assert_eq!(batches(&mut execution), [[[5], [4]], [[1], [0]]]);
     }
 
@@ -1515,14 +1523,14 @@ pub(crate) mod tests {
         let mut sinks = Sinks::new(env).unwrap();
         let total = sinks.add(env, built, Total { builds: &builds }).unwrap();
         let reads = pipeline(Numbers { batches: 2 }, [operator(WithTotal { total })]);
-        let mut execution = reads.start_with_sinks(env, None, &sinks, None).unwrap();
+        let mut execution = reads.start_with_sinks(env, None, &sinks, None, &[]).unwrap();
         // 0 + 1 + 2 + 3, built once for both batches.
         let expected = [[[0, 0, 6], [1, -1, 6]], [[2, -2, 6], [3, -3, 6]]];
         assert_eq!(batches(&mut execution), expected);
         assert_eq!(builds.get(), 1);
         // A step with no input never reads it, so it isn't built.
         let empty = pipeline(Numbers { batches: 0 }, [operator(WithTotal { total })]);
-        let mut execution = empty.start_with_sinks(env, None, &sinks, None).unwrap();
+        let mut execution = empty.start_with_sinks(env, None, &sinks, None, &[]).unwrap();
         assert!(batches(&mut execution).is_empty());
         assert_eq!(builds.get(), 1);
     }
@@ -1625,7 +1633,7 @@ pub(crate) mod tests {
             [transform(WaitingTransform { file: 4 }), operator(WithTotal { total: sink_b })],
             sink_b.index(),
         );
-        let mut execution = outer.start_with_sinks(env, None, &sinks, None).unwrap();
+        let mut execution = outer.start_with_sinks(env, None, &sinks, None, &[]).unwrap();
         let (mut reads, mut out) = (0, Vec::new());
         loop {
             match execution.step().unwrap() {
@@ -1659,7 +1667,7 @@ pub(crate) mod tests {
             [operator(WithTotal { total: sink_b })],
             sink_b.index(),
         );
-        let mut execution = empty.start_with_sinks(env, None, &sinks, None).unwrap();
+        let mut execution = empty.start_with_sinks(env, None, &sinks, None, &[]).unwrap();
         assert!(matches!(execution.step().unwrap(), RunStep::Done));
         assert_eq!(builds_b.get(), 1);
     }
