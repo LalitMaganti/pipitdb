@@ -159,7 +159,7 @@ impl OutputProperties {
         Ok(self.columns.push(column)?)
     }
 
-    fn columns(&self) -> &[Column] {
+    pub(crate) fn columns(&self) -> &[Column] {
         &self.columns
     }
 
