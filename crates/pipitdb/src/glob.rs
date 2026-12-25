@@ -20,8 +20,11 @@ pub fn paths(pattern: &str) -> io::Result<Vec<PathBuf>> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         let matched = entry.file_name().to_str().is_some_and(|n| matches(name, n));
-        if matched && entry.file_type()?.is_file() {
-            paths.push(entry.path());
+        if matched {
+            let file_type = entry.file_type()?;
+            if file_type.is_file() || (file_type.is_symlink() && entry.path().is_file()) {
+                paths.push(entry.path());
+            }
         }
     }
     if paths.is_empty() {
@@ -70,5 +73,26 @@ mod tests {
         assert!(!matches("part-*.parquet", "part-0.csv"));
         assert!(!matches("a?c", "ac"));
         assert!(matches("*a*b", "xaxab"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn matches_symlinks_to_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(std::format!("pipitdb-glob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = dir.join("real.parquet");
+        std::fs::write(&file, b"").unwrap();
+        symlink(&file, dir.join("link.parquet")).unwrap();
+        symlink(dir.join("sub"), dir.join("dir_link.parquet")).unwrap();
+        symlink(dir.join("missing"), dir.join("broken.parquet")).unwrap();
+
+        let pattern = dir.join("*.parquet");
+        let found = paths(pattern.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(found, std::vec![dir.join("link.parquet"), dir.join("real.parquet")]);
     }
 }
