@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+pipitdb-csv = { path = "../pipitdb-csv", optional = true }
 pipitdb-dates = { path = "../pipitdb-dates", optional = true }
 pipitdb-io = { path = "../pipitdb-io", optional = true }
 pipitdb-kernel = { path = "../pipitdb-kernel" }
@@ -18,7 +19,7 @@ pipitdb-s3 = { path = "../pipitdb-s3", optional = true }
 pipitdb-strings = { path = "../pipitdb-strings" }
 
 [features]
-default = ["std", "file", "http", "s3", "dates", "math", "parquet"]
+default = ["std", "file", "http", "s3", "csv", "dates", "math", "parquet"]
 # `Database::new`, over a heap `Env` for each thread, and Snappy for
 # `parquet`. Without it the crate is `no_std`, and takes the caller's `Env`.
 std = ["pipitdb-parquet?/snappy"]
@@ -32,6 +33,8 @@ http = ["std", "dep:pipitdb-io", "pipitdb-io/http"]
 https = ["http", "pipitdb-io/https"]
 # Tables of objects in S3, read over `http`.
 s3 = ["http", "dep:pipitdb-s3"]
+# Tables of CSV files.
+csv = ["dep:pipitdb-csv"]
 # Date and time functions.
 dates = ["dep:pipitdb-dates"]
 # Math functions, built on libm.
