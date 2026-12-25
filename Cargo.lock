@@ -559,8 +559,8 @@ dependencies = [
 name = "pipitdb-pipesql"
 version = "0.0.0"
 dependencies = [
- "pipitdb-diagnostics",
  "pipitdb-kernel",
+ "pipitdb-syntax",
  "pipitdb-testing",
 ]
 
@@ -573,6 +573,15 @@ dependencies = [
  "pipitdb-testing",
  "regex",
  "regex-lite",
+]
+
+[[package]]
+name = "pipitdb-syntax"
+version = "0.0.0"
+dependencies = [
+ "pipitdb-diagnostics",
+ "pipitdb-kernel",
+ "pipitdb-testing",
 ]
 
 [[package]]

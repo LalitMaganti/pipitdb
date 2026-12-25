@@ -11,8 +11,8 @@ rust-version.workspace = true
 name = "pipit_pipesql"
 
 [dependencies]
-pipitdb-diagnostics = { path = "../pipitdb-diagnostics", optional = true }
 pipitdb-kernel = { path = "../pipitdb-kernel" }
+pipitdb-syntax = { path = "../pipitdb-syntax" }
 
 [dev-dependencies]
 # Tests explain plans, and use each thread's `Env`.
@@ -21,9 +21,9 @@ pipitdb-testing = { path = "../pipitdb-testing" }
 
 [features]
 # `CAST(x AS type)` conversions between integer, double, string, and boolean.
-cast = ["pipitdb-kernel/cast"]
+cast = ["pipitdb-kernel/cast", "pipitdb-syntax/cast"]
 # Error messages, and `pipit-explain` to print them.
-diagnostics = ["dep:pipitdb-diagnostics"]
+diagnostics = ["pipitdb-syntax/diagnostics"]
 
 [[bin]]
 name = "pipit-explain"

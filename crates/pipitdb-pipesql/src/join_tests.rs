@@ -21,7 +21,8 @@ use crate::compile::compile;
 use crate::registry::Registry;
 use crate::stages::{AGGREGATION, JOINS, RELATIONAL};
 
-static REGISTRY: Registry = Registry::new(&[RELATIONAL, JOINS, AGGREGATION]);
+static PIPESQL: crate::PipeSql = crate::PipeSql::new(&[RELATIONAL, JOINS, AGGREGATION]);
+static REGISTRY: Registry = Registry::new(&[&PIPESQL]);
 
 fn int64s(values: &[Option<i64>]) -> ColumnView {
     let mut buffer = Buffer::allocate(pipit_testing::env(), values.len() * 8).unwrap();

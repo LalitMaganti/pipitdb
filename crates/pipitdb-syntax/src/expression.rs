@@ -6,11 +6,11 @@ use pipit_kernel::containers::SmallVec;
 use pipit_kernel::function::DynFunction;
 use pipit_kernel::query::{Binary, Expr, Unary, Value};
 
+use crate::aggregate::aggregate;
 use crate::ast::{Node, Operator, Tag};
 use crate::compile::Compiler;
 use crate::error::{Error, ErrorCode, Unsupported};
 use crate::parser::NESTING_MAX;
-use crate::stages::aggregate;
 use crate::subquery::{self, is_in_subquery};
 
 /// Compiles the expression `node` against the columns in scope.
@@ -154,6 +154,9 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
     // chain of operators is as deep as it is long, but nests no deeper.
     if depth == NESTING_MAX {
         return Err(Error::new(ErrorCode::NestingTooDeep, compiler.span(node)));
+    }
+    if let Some(column) = compiler.substitute(node) {
+        return Ok(compiler.builder.column_value(column)?);
     }
     if let Some(value) = compile_literal(compiler, node)? {
         return Ok(value);

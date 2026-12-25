@@ -25,8 +25,9 @@ use pipit_pipesql::stages::{AGGREGATION, JOINS, RELATIONAL};
 #[path = "common/overrides.rs"]
 mod overrides;
 
-static REGISTRY: Registry =
-    Registry::new(&[RELATIONAL, AGGREGATION, JOINS]).with_functions(&[CHOICES]);
+static PIPESQL: pipit_pipesql::PipeSql =
+    pipit_pipesql::PipeSql::new(&[RELATIONAL, AGGREGATION, JOINS]);
+static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[CHOICES]);
 
 struct Tables<'a>(Vec<(String, DynScannable<'a>)>);
 

@@ -337,7 +337,8 @@ mod tests {
 
     use super::*;
 
-    static REGISTRY: Registry = Registry::new(&[RELATIONAL]).with_functions(&[DATE_FUNCTIONS]);
+    static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[RELATIONAL]);
+    static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[DATE_FUNCTIONS]);
 
     /// Table `t`: `d`, days, and `ms`, milliseconds, of the same times.
     struct Tables(DynScannable<'static>);

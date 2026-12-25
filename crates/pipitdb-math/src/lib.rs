@@ -211,7 +211,8 @@ mod tests {
 
     use super::*;
 
-    static REGISTRY: Registry = Registry::new(&[RELATIONAL]).with_functions(&[MATH_FUNCTIONS]);
+    static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[RELATIONAL]);
+    static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[MATH_FUNCTIONS]);
 
     /// Table `t`, whose `i` is integers, `x` doubles, and `n` nulls.
     struct Tables(DynScannable<'static>);
