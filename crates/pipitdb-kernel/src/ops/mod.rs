@@ -25,7 +25,7 @@ pub use filter::Filter;
 pub use join::{Join, JoinKind, Joining};
 pub use limit::Limit;
 pub use scan::Scan;
-pub use sort::{Order, Sort, Sorting};
+pub use sort::{Nulls, Order, Sort, Sorting};
 
 use crate::column::DataType;
 use crate::error::{Error, TypeError};

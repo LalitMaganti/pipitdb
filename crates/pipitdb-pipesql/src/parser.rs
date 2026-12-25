@@ -866,7 +866,21 @@ impl Parser<'_> {
                 if descending || self.at_word("asc") {
                     self.advance()?;
                 }
-                Ok(Node::sort_key(descending, self.write(&[expression])))
+                let nulls_first = if self.at_word("nulls") {
+                    self.advance()?;
+                    if self.at_word("first") {
+                        self.advance()?;
+                        true
+                    } else if self.at_word("last") {
+                        self.advance()?;
+                        false
+                    } else {
+                        return Err(Error::new(ErrorCode::ExpectedWord, self.current().span));
+                    }
+                } else {
+                    !descending
+                };
+                Ok(Node::sort_key(descending, nulls_first, self.write(&[expression])))
             }
         }
     }

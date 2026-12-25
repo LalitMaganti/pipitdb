@@ -177,6 +177,7 @@ impl<'p, 'c> Lowering<'p, 'c> {
         let keys = keys.iter().map(|key| crate::sort::SortKey {
             column: self.query_position(key.column),
             descending: key.descending,
+            nulls_first: key.nulls_first,
         });
         let keys = SmallVec::fixed_from(self.env, keys)?;
         match *keep {
@@ -533,7 +534,11 @@ mod tests {
             for &(keys, sorted_by) in self.asks {
                 let sorted_by: StdVec<SortKey> = sorted_by
                     .iter()
-                    .map(|&(column, descending)| SortKey { column, descending })
+                    .map(|&(column, descending)| SortKey {
+                        column,
+                        descending,
+                        nulls_first: !descending,
+                    })
                     .collect();
                 self.known.borrow_mut().push(out.is_arranged(keys, &sorted_by));
             }
@@ -654,9 +659,11 @@ mod tests {
             let children = [input];
             input = plan.add_node(aggregate, &children).unwrap();
         }
-        let sort_keys = keys
-            .iter()
-            .map(|&(key, descending)| SortKey { column: bindings[key].column.0, descending });
+        let sort_keys = keys.iter().map(|&(key, descending)| SortKey {
+            column: bindings[key].column.0,
+            descending,
+            nulls_first: !descending,
+        });
         let order_by = crate::order_by::OrderByOp {
             keys: SmallVec::fixed_from(env, sort_keys).unwrap(),
             publish: None,
@@ -722,7 +729,8 @@ mod tests {
         let scan = DynOp::new(env, ScanOp::new(&table, columns)).unwrap();
         let mut node = plan.add_node(scan, &[]).unwrap();
         for (column, descending) in [(1, false), (0, true)] {
-            let key = SortKey { column: ids[column].column.0, descending };
+            let key =
+                SortKey { column: ids[column].column.0, descending, nulls_first: !descending };
             let keys = SmallVec::fixed_from(env, [key].into_iter()).unwrap();
             let order_by =
                 DynOp::new(env, crate::order_by::OrderByOp { keys, publish: None }).unwrap();
@@ -1218,7 +1226,7 @@ mod tests {
             let op = match *stage {
                 Stage::Filter => filter(&mut plan, &compared(ids[0], Comparison::Greater, 0)),
                 Stage::OrderBy => {
-                    let key = SortKey { column: ids[1], descending: true };
+                    let key = SortKey { column: ids[1], descending: true, nulls_first: false };
                     let keys = SmallVec::fixed_from(env, [key].into_iter()).unwrap();
                     DynOp::new(env, crate::order_by::OrderByOp { keys, publish: None }).unwrap()
                 }
@@ -1335,7 +1343,7 @@ mod tests {
         let read = ScanColumn { column: 0, binding: a.column.0, forms: Forms::FLAT };
         let columns = SmallVec::fixed_from(env, [read].into_iter()).unwrap();
         let scan = plan.add_node(DynOp::new(env, ScanOp::new(&table, columns)).unwrap(), &[]);
-        let key = SortKey { column: a.column.0, descending: false };
+        let key = SortKey { column: a.column.0, descending: false, nulls_first: true };
         let keys = SmallVec::fixed_from(env, [key].into_iter()).unwrap();
         let children = [scan.unwrap()];
         let order_by = DynOp::new(env, crate::order_by::OrderByOp { keys, publish: None }).unwrap();

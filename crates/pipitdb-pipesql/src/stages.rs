@@ -7,7 +7,7 @@ use pipit_kernel::error::{Error as KernelError, TypeError};
 use pipit_kernel::names::Name;
 use pipit_kernel::ops::aggregates::{Avg, Count, Max, Min, Sum};
 use pipit_kernel::ops::{
-    Aggregate, Compute, DynAggregate, Extension, Filter, Join, JoinKind, Limit, Order, Sort,
+    Aggregate, Compute, DynAggregate, Extension, Filter, Join, JoinKind, Limit, Nulls, Order, Sort,
 };
 use pipit_kernel::query::{Binary, Expr, SMALL_VEC_MAX};
 
@@ -554,7 +554,9 @@ fn compile_order_by(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), 
             // A key needs no name, as it isn't in scope after.
             value_of(compiler, value, Some(Name::default()), &mut extension)?.column
         };
-        sorting.by(column, if key.descending() { Order::Descending } else { Order::Ascending })?;
+        let order = if key.descending() { Order::Descending } else { Order::Ascending };
+        let nulls = if key.nulls_first() { Nulls::First } else { Nulls::Last };
+        sorting.by_nulls(column, order, nulls)?;
     }
     let rows = compiler.rows();
     let rows = compiler.builder.extended(rows, extension)?;
@@ -694,7 +696,20 @@ mod tests {
                 (rule.keyword.to_uppercase(), u32::try_from(rule.items.len()).unwrap())
             }
             Tag::Named | Tag::Qualified => (format!("{:?}", node.tag()), 2),
-            Tag::SortKey => ((if node.descending() { "DESC" } else { "ASC" }).to_string(), 1),
+            Tag::SortKey => (
+                format!(
+                    "{}{}",
+                    if node.descending() { "DESC" } else { "ASC" },
+                    if node.nulls_first() != node.descending() {
+                        ""
+                    } else if node.nulls_first() {
+                        " NULLS FIRST"
+                    } else {
+                        " NULLS LAST"
+                    }
+                ),
+                1,
+            ),
             Tag::Unary => (format!("{:?}", node.operator()), 1),
             Tag::Binary => (format!("{:?}", node.operator()), 2),
             _ => {
@@ -747,6 +762,10 @@ mod tests {
         );
         assert_eq!(parse("FROM t |> LIMIT 1"), "(Query (FROM (List t)) (LIMIT 1 (List )))");
         assert_eq!(
+            parse("FROM t |> ORDER BY a NULLS LAST, b DESC NULLS FIRST"),
+            "(Query (FROM t (List )) (ORDER (List (ASC NULLS LAST a) (DESC NULLS FIRST b))))"
+        );
+        assert_eq!(
             parse("FROM t |> ORDER BY a, b + 1 DESC |> LIMIT 10"),
             "(Query (FROM (List t)) (ORDER (List (ASC a) (DESC (Add b 1)))) (LIMIT 10 (List )))"
         );
@@ -786,5 +805,6 @@ mod tests {
             (ErrorCode::ExpectedExpression, 37)
         );
         assert_eq!(error("FROM t |> ORDER a"), (ErrorCode::ExpectedWord, 16));
+        assert_eq!(error("FROM t |> ORDER BY a NULLS x"), (ErrorCode::ExpectedWord, 27));
     }
 }

@@ -25,6 +25,7 @@ pub(crate) struct Column {
     pub(crate) data_type: Type,
     pub(crate) nullable: bool,
     pub(crate) descending: bool,
+    pub(crate) nulls_first: bool,
 }
 
 /// Where a column is in each row. Small enough to pass in a register:
@@ -36,11 +37,12 @@ pub(crate) struct Slot {
     pub(crate) stride: u16,
     pub(crate) nullable: bool,
     pub(crate) descending: bool,
+    pub(crate) nulls_first: bool,
 }
 
 /// A slot for each column, one after another in each row. A nullable slot
-/// starts with 0xFF if the row has a value and 0 if not; a descending slot's
-/// bits are inverted.
+/// starts with 0xFF if the row has a value and 0 if not, inverted when nulls
+/// sort last; a descending slot's value bits are inverted.
 pub(crate) struct RowLayout {
     slots: SmallVec<Slot>,
     stride: u32,
@@ -52,8 +54,9 @@ impl RowLayout {
         let mut stride = 0_u32;
         for column in columns {
             let Ok(offset) = u16::try_from(stride) else { return Err(AllocError) };
-            let (nullable, descending) = (column.nullable, column.descending);
-            slots.push(Slot { offset, stride: 0, nullable, descending })?;
+            let (nullable, descending, nulls_first) =
+                (column.nullable, column.descending, column.nulls_first);
+            slots.push(Slot { offset, stride: 0, nullable, descending, nulls_first })?;
             stride += u32::from(nullable) + value_size(column.data_type);
         }
         let Ok(slot_stride) = u16::try_from(stride) else { return Err(AllocError) };
@@ -103,19 +106,18 @@ impl RowLayout {
 /// `value`: as a pair, they order as the bytes do.
 pub(crate) fn encode_nullable<T: Encode>(slot: Slot, value: Option<T>) -> (u8, u64) {
     let invert = if slot.descending { u64::MAX } else { 0 };
-    #[expect(clippy::cast_possible_truncation, reason = "a byte of all ones or none")]
-    let flag = u8::from(value.is_some()).wrapping_neg() ^ invert as u8;
+    let flag_invert = if slot.nulls_first { 0 } else { u8::MAX };
+    let flag = u8::from(value.is_some()).wrapping_neg() ^ flag_invert;
     (flag, value.map_or(0, |value| value.encode() ^ invert))
 }
 
 /// The integer `write` laid out in `slot` of `row`; `None` if it has none.
 /// A double's isn't decoded: its key is of its canonical value.
 pub(crate) fn decode(slot: Slot, row: &[u8]) -> Option<i64> {
-    let invert = if slot.descending { u64::MAX } else { 0 };
     let mut at = usize::from(slot.offset);
     if slot.nullable {
-        #[expect(clippy::cast_possible_truncation, reason = "a byte of all ones or none")]
-        let present = *at!(row, at) ^ invert as u8 != 0;
+        let flag_invert = if slot.nulls_first { 0 } else { u8::MAX };
+        let present = *at!(row, at) ^ flag_invert != 0;
         if !present {
             return None;
         }
@@ -196,8 +198,11 @@ mod tests {
         let env = Env::current();
         let count = u32::try_from(ascending.len()).unwrap();
         for (descending, expected) in [(false, Ordering::Less), (true, Ordering::Greater)] {
-            let layout =
-                RowLayout::new(env, &[Column { data_type, nullable, descending }]).unwrap();
+            let layout = RowLayout::new(
+                env,
+                &[Column { data_type, nullable, descending, nulls_first: !descending }],
+            )
+            .unwrap();
             let mut rows = alloc::vec![0; layout.stride() as usize * ascending.len()];
             RowLayout::write(layout.slot(0), count, |i| ascending[i as usize], &mut rows);
             let rows: Vec<_> = rows.chunks(layout.stride() as usize).collect();
@@ -222,9 +227,19 @@ mod tests {
     fn slots_sit_one_after_another() {
         let env = Env::current();
         let columns = [
-            Column { data_type: Type::Int64, nullable: false, descending: false },
-            Column { data_type: Type::Float64, nullable: true, descending: false },
-            Column { data_type: Type::Int64, nullable: true, descending: true },
+            Column {
+                data_type: Type::Int64,
+                nullable: false,
+                descending: false,
+                nulls_first: true,
+            },
+            Column {
+                data_type: Type::Float64,
+                nullable: true,
+                descending: false,
+                nulls_first: true,
+            },
+            Column { data_type: Type::Int64, nullable: true, descending: true, nulls_first: false },
         ];
         let layout = RowLayout::new(env, &columns).unwrap();
         assert_eq!(layout.slot(0).offset, 0);
@@ -239,16 +254,19 @@ mod tests {
         let env = Env::current();
         let values = [Some(-3), None, Some(0), Some(i64::MAX), Some(i64::MIN)];
         for descending in [false, true] {
-            let column = Column { data_type: Type::Int64, nullable: true, descending };
-            let layout = RowLayout::new(env, &[column]).unwrap();
-            let stride = layout.stride() as usize;
-            let get = |i: u32| values[i as usize].map(|bits| Word { bits, float: false });
-            let mut rows = alloc::vec![0; stride * values.len()];
-            RowLayout::write(layout.slot(0), 5, get, &mut rows);
-            for (i, row) in (0..).zip(rows.chunks(stride)) {
-                assert_eq!(decode(layout.slot(0), row), values[i as usize], "{i}");
-                let (flag, value) = encode_nullable(layout.slot(0), get(i));
-                assert_eq!((row[0], &row[1..]), (flag, &value.to_be_bytes()[..]), "{i}");
+            for nulls_first in [false, true] {
+                let column =
+                    Column { data_type: Type::Int64, nullable: true, descending, nulls_first };
+                let layout = RowLayout::new(env, &[column]).unwrap();
+                let stride = layout.stride() as usize;
+                let get = |i: u32| values[i as usize].map(|bits| Word { bits, float: false });
+                let mut rows = alloc::vec![0; stride * values.len()];
+                RowLayout::write(layout.slot(0), 5, get, &mut rows);
+                for (i, row) in (0..).zip(rows.chunks(stride)) {
+                    assert_eq!(decode(layout.slot(0), row), values[i as usize], "{i}");
+                    let (flag, value) = encode_nullable(layout.slot(0), get(i));
+                    assert_eq!((row[0], &row[1..]), (flag, &value.to_be_bytes()[..]), "{i}");
+                }
             }
         }
     }

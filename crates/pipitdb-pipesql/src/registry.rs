@@ -76,7 +76,8 @@ pub enum Shared {
     Renamed,
     /// A name, `=`, and an expression for it, as a `Named`.
     Assigned,
-    /// An expression, then `ASC` or `DESC`, as a `SortKey`.
+    /// An expression, then optional `ASC`/`DESC` and `NULLS FIRST`/`LAST`, as
+    /// a `SortKey`.
     Ordered,
 }
 

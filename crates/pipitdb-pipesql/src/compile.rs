@@ -1325,6 +1325,41 @@ mod tests {
         assert_eq!(kept("FROM t |> SELECT b, a |> ORDER BY 2 DESC |> SELECT a"), [2.0, 1.0]);
         let top = "FROM t |> AGGREGATE count(*) AS n GROUP BY b |> ORDER BY b DESC |> LIMIT 1";
         assert_eq!(run(top)[0].1, [20.0]);
+        // `NULLS FIRST` and `NULLS LAST`, for both full sort and top-k.
+        let nullable = "FROM ids |> EXTEND CASE WHEN id = 11 THEN NULL ELSE id END AS x";
+        assert_eq!(
+            kept(&format!("{nullable} |> ORDER BY x ASC NULLS FIRST |> SELECT id")),
+            [11.0, 10.0, 12.0]
+        );
+        assert_eq!(
+            kept(&format!("{nullable} |> ORDER BY x ASC NULLS LAST |> SELECT id")),
+            [10.0, 12.0, 11.0]
+        );
+        assert_eq!(
+            kept(&format!("{nullable} |> ORDER BY x DESC NULLS FIRST |> SELECT id")),
+            [11.0, 12.0, 10.0]
+        );
+        assert_eq!(
+            kept(&format!("{nullable} |> ORDER BY x DESC NULLS LAST |> SELECT id")),
+            [12.0, 10.0, 11.0]
+        );
+        assert_eq!(
+            kept(&format!("{nullable} |> ORDER BY x ASC NULLS LAST |> LIMIT 2 |> SELECT id")),
+            [10.0, 12.0]
+        );
+        assert_eq!(
+            kept(&format!("{nullable} |> ORDER BY x DESC NULLS FIRST |> LIMIT 2 |> SELECT id")),
+            [11.0, 12.0]
+        );
+        let nullable_s = "FROM ids |> EXTEND CASE WHEN id = 11 THEN NULL WHEN id = 10 THEN 'a' ELSE 'b' END AS x";
+        assert_eq!(
+            kept(&format!("{nullable_s} |> ORDER BY x ASC NULLS LAST |> LIMIT 2 |> SELECT id")),
+            [10.0, 12.0]
+        );
+        assert_eq!(
+            kept(&format!("{nullable_s} |> ORDER BY x DESC NULLS FIRST |> LIMIT 2 |> SELECT id")),
+            [11.0, 12.0]
+        );
     }
 
     #[test]
