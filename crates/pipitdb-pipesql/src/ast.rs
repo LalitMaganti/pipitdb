@@ -147,6 +147,8 @@ pub enum Operator {
     Between,
     /// `EXISTS (query)`: its child is the `Query`.
     Exists,
+    /// `a || b`, only while parsing: written to the tree as a call of `||`.
+    Concat,
 }
 
 impl Operator {
@@ -175,6 +177,7 @@ impl Operator {
             19 => Operator::Distinct,
             20 => Operator::Between,
             21 => Operator::Exists,
+            22 => Operator::Concat,
             _ => return None,
         })
     }

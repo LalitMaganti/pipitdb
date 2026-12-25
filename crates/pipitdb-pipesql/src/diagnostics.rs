@@ -239,6 +239,7 @@ fn token(kind: TokenKind) -> &'static str {
         TokenKind::Float => "a number",
         TokenKind::String => "a string",
         TokenKind::Pipe => "`|>`",
+        TokenKind::Concat => "`||`",
         TokenKind::LeftParen => "`(`",
         TokenKind::RightParen => "`)`",
         TokenKind::Comma => "`,`",

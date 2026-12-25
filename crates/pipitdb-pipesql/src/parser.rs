@@ -191,6 +191,7 @@ const fn infix() -> [Option<(Operator, u8)>; TOKEN_KIND_COUNT] {
     infix[TokenKind::GreaterEqual as usize] = Some((Operator::GreaterEqual, COMPARISON));
     infix[TokenKind::Plus as usize] = Some((Operator::Add, SUM));
     infix[TokenKind::Minus as usize] = Some((Operator::Subtract, SUM));
+    infix[TokenKind::Concat as usize] = Some((Operator::Concat, SUM));
     infix[TokenKind::Star as usize] = Some((Operator::Multiply, PRODUCT));
     infix[TokenKind::Slash as usize] = Some((Operator::Divide, PRODUCT));
     infix[TokenKind::Percent as usize] = Some((Operator::Modulo, PRODUCT));
@@ -244,6 +245,8 @@ enum Pending {
     Unary(Operator),
     /// A binary operator and its left operand, waiting for its right.
     Binary(Operator, Node),
+    /// `a || b`, waiting for its right operand; keeps `||`'s span for the call.
+    Concat(Node, Span),
     /// A `(`, waiting for the expression in it and its `)`.
     Parenthesis,
     /// A call's name, waiting for its first argument.
@@ -345,7 +348,12 @@ impl Parser<'_> {
                         }
                         _ => {
                             let token = self.advance()?;
-                            stack.push(Pending::Binary(operator, operand), min_power, token)?;
+                            let pending = if operator == Operator::Concat {
+                                Pending::Concat(operand, token.span)
+                            } else {
+                                Pending::Binary(operator, operand)
+                            };
+                            stack.push(pending, min_power, token)?;
                             min_power = power + 1;
                             continue 'operand;
                         }
@@ -370,22 +378,7 @@ impl Parser<'_> {
                     min_power = self.between_and(&mut stack, tested, operand, min_power)?;
                     continue 'operand;
                 }
-                operand = match frame.pending {
-                    Pending::Unary(operator) => self.operation(Tag::Unary, operator, &[operand]),
-                    Pending::Binary(operator, left) => {
-                        self.operation(Tag::Binary, operator, &[left, operand])
-                    }
-                    Pending::Parenthesis => {
-                        self.expect(TokenKind::RightParen)?;
-                        operand
-                    }
-                    Pending::Call(_)
-                    | Pending::Argument(_)
-                    | Pending::Case
-                    | Pending::CasePart(..) => {
-                        pipit_kernel::failed!()
-                    }
-                };
+                operand = self.reduce(frame.pending, operand)?;
             }
         }
     }
@@ -393,6 +386,25 @@ impl Parser<'_> {
     /// The `AND` of `tested BETWEEN low AND high`, from the `AND`: waits for
     /// `high` as the right of `tested >= low AND tested <= high`, at the
     /// binding power it returns.
+    fn reduce(&mut self, pending: Pending, operand: Node) -> Result<Node, Error> {
+        Ok(match pending {
+            Pending::Unary(operator) => self.operation(Tag::Unary, operator, &[operand]),
+            Pending::Concat(left, span) => {
+                Node::list(Tag::Call, 3, self.write(&[Node::leaf(Tag::Name, span), left, operand]))
+            }
+            Pending::Binary(operator, left) => {
+                self.operation(Tag::Binary, operator, &[left, operand])
+            }
+            Pending::Parenthesis => {
+                self.expect(TokenKind::RightParen)?;
+                operand
+            }
+            Pending::Call(_) | Pending::Argument(_) | Pending::Case | Pending::CasePart(..) => {
+                pipit_kernel::failed!()
+            }
+        })
+    }
+
     fn between_and(
         &mut self,
         stack: &mut Stack<'_>,
@@ -568,7 +580,10 @@ impl Parser<'_> {
                 let (call, power) = self.call(stack, operand);
                 Ok(Ended::Closed(call, power))
             }
-            Pending::Unary(_) | Pending::Binary(..) | Pending::Parenthesis => Ok(Ended::No),
+            Pending::Unary(_)
+            | Pending::Binary(..)
+            | Pending::Concat(..)
+            | Pending::Parenthesis => Ok(Ended::No),
         }
     }
 

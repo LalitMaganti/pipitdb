@@ -200,7 +200,7 @@ impl Generator<'_, '_> {
     fn call(&mut self, ty: Ty, depth: usize) -> E {
         let s = |g: &mut Self| g.value(Ty::Str, depth);
         let a = s(self);
-        let (function, duck, arguments) = match (ty, self.choices.below(4)) {
+        let (function, duck, arguments) = match (ty, self.choices.below(6)) {
             (Ty::Int, 0) => ("length", "length", Vec::new()),
             (Ty::Int, 1) => ("octet_length", "strlen", Vec::new()),
             (Ty::Int, _) => ("instr", "instr", Vec::from([s(self)])),
@@ -225,7 +225,21 @@ impl Generator<'_, '_> {
                     if self.choices.below(2) == 1 { Vec::from([s(self)]) } else { Vec::new() };
                 ("trim", "trim", arguments)
             }
-            _ => ("replace", "replace", Vec::from([s(self), s(self)])),
+            (_, 3) => ("replace", "replace", Vec::from([s(self), s(self)])),
+            (_, 4) => {
+                let mut arguments = Vec::from([s(self)]);
+                if self.choices.below(2) == 1 {
+                    arguments.push(s(self));
+                }
+                ("concat", "concat", arguments)
+            }
+            _ => {
+                let b = s(self);
+                return e(
+                    format!("({} || {})", a.pipe, b.pipe),
+                    format!("({} || {})", a.duck, b.duck),
+                );
+            }
         };
         let (mut pipe, mut sql) = (Vec::from([a.pipe]), Vec::from([a.duck]));
         for argument in arguments {
