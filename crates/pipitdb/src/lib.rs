@@ -48,6 +48,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
+#[cfg(feature = "csv")]
+use pipit_csv::CsvTable;
 #[cfg(feature = "std")]
 use pipit_kernel::allocator::Heap;
 use pipit_kernel::column::{ColumnView, DataType, Form};
@@ -356,6 +358,20 @@ impl<'e> Database<'e> {
                 }
                 self.add_table(name, table)
             }
+            #[cfg(not(feature = "csv"))]
+            Format::Csv => {
+                let _ = name;
+                Err(Error::Open(format!("{location}: CSV needs the `csv` feature")))
+            }
+            #[cfg(feature = "csv")]
+            Format::Csv => {
+                let fail = |error| match error {
+                    pipit_csv::Error::OutOfMemory => Error::Run(RunError::OutOfMemory),
+                    error => Error::Open(format!("{location}: {}", describe_csv(error))),
+                };
+                let table = CsvTable::open_sources(self.env, files, &pipit_csv::Options::default());
+                self.add_table(name, table.map_err(fail)?)
+            }
         }
     }
 
@@ -451,6 +467,22 @@ impl Catalog for Database<'_> {
 /// How a table's files are laid out.
 enum Format {
     Parquet,
+    Csv,
+}
+
+/// What a CSV open error means, in words.
+#[cfg(feature = "csv")]
+fn describe_csv(error: pipit_csv::Error) -> &'static str {
+    match error {
+        pipit_csv::Error::OutOfMemory => "out of memory",
+        pipit_csv::Error::BudgetTooSmallToSniff => "memory budget is too small to sniff CSV",
+        pipit_csv::Error::Io => "data couldn't be read",
+        pipit_csv::Error::Empty => "CSV has no rows",
+        pipit_csv::Error::Utf16 => "UTF-16 CSV isn't supported yet",
+        pipit_csv::Error::NotUtf8 { .. } => "CSV header isn't UTF-8",
+        pipit_csv::Error::Unterminated => "CSV has an unterminated quoted field",
+        pipit_csv::Error::Unaccounted => "data is damaged, cut short, or not what it claims to be",
+    }
 }
 
 /// The format of the files at `location`, by its extension or, failing that,
@@ -465,6 +497,9 @@ fn format(location: &str, first: &dyn ByteSource) -> Result<Format, Error> {
     };
     if is(&["parquet", "parq", "pq"], b"PAR1") {
         return Ok(Format::Parquet);
+    }
+    if ["csv", "tsv"].iter().any(|e| extension.eq_ignore_ascii_case(e)) {
+        return Ok(Format::Csv);
     }
     Err(Error::Open(format!("{location}: not a format pipitdb reads")))
 }
@@ -907,5 +942,31 @@ mod tests {
             [Value::Null, Value::Int64(7), Value::Float64(1.5), Value::String(b"a\xffb".to_vec())]
                 .map(|value| value.to_string());
         assert_eq!(shown, ["NULL", "7", "1.5", "a\u{FFFD}b"]);
+    }
+
+    #[test]
+    #[cfg(all(feature = "file", feature = "csv"))]
+    fn reads_csv_files_and_globs() {
+        let dir = std::env::temp_dir().join(format!("pipitdb-csv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.csv"), "id,name\n1,alice\n2,bob\n").unwrap();
+        std::fs::write(dir.join("b.csv"), "id,name\n3,carol\n").unwrap();
+
+        let mut db = Database::new();
+        db.add("one", dir.join("a.csv").to_str().unwrap()).unwrap();
+        db.add("all", dir.join("*.csv").to_str().unwrap()).unwrap();
+        let one = db.query("FROM one |> ORDER BY id").unwrap();
+        let all = db.query("FROM all |> AGGREGATE count(*) AS n, sum(id) AS s").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            one.rows,
+            [
+                [Value::Int64(1), Value::String(b"alice".to_vec())],
+                [Value::Int64(2), Value::String(b"bob".to_vec())],
+            ]
+        );
+        assert_eq!(all.rows, [[Value::Int64(3), Value::Int64(6)]]);
     }
 }

@@ -5,11 +5,12 @@
 //! fields are found, but no other column's values are read.
 
 use core::cell::Cell;
+use core::ops::Deref;
 
 use pipit_kernel::buffer::Buffer;
 use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::column::{ColumnView, DataType, Forms, StringsBuilder};
-use pipit_kernel::containers::{BitSlice, SmallVec};
+use pipit_kernel::containers::{BitSlice, SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::Env;
 use pipit_kernel::error::Error as KernelError;
@@ -26,8 +27,8 @@ const BATCH_ROWS: usize = BATCH_ROWS_MAX as usize;
 /// How much of a value that failed a row is kept, to show.
 const VALUE_BYTES: usize = 40;
 
-pub struct CsvTable<'a> {
-    files: SmallVec<&'a dyn ByteSource>,
+pub struct CsvTable<'a, S = &'a dyn ByteSource> {
+    files: SmallVec<S>,
     sniffed: Sniffed,
     nullstr: &'a [&'a [u8]],
     decimal_separator: u8,
@@ -98,6 +99,38 @@ impl<'a> CsvTable<'a> {
             skipped: Cell::new(0),
         })
     }
+}
+
+impl<'a, S: Deref<Target = dyn ByteSource + 'a>> CsvTable<'a, S> {
+    /// As `open`, with each source held as `S`, such as a `Box` to own it.
+    pub fn open_sources(
+        env: &Env,
+        sources: impl IntoIterator<Item = S>,
+        options: &Options<'a>,
+    ) -> Result<CsvTable<'a, S>, Error> {
+        let mut files = SmallVec::new(env, SMALL_VEC_MAX)?;
+        for source in sources {
+            files.push(source)?;
+        }
+        let sniffed = {
+            let mut refs: SmallVec<&dyn ByteSource> = SmallVec::fixed(env, files.len())?;
+            for file in files.iter() {
+                refs.push(&**file)?;
+            }
+            sniff::sniff(env, &refs, options)?
+        };
+        Ok(CsvTable {
+            files,
+            sniffed,
+            nullstr: options.nullstr,
+            decimal_separator: options.decimal_separator,
+            null_padding: options.null_padding,
+            ignore_errors: options.ignore_errors,
+            buffer_size: options.buffer_size,
+            error: Cell::new(None),
+            skipped: Cell::new(0),
+        })
+    }
 
     /// What was sniffed, and why.
     pub fn describe(&self) -> &Sniffed {
@@ -124,7 +157,7 @@ impl<'a> CsvTable<'a> {
         kind: RowErrorKind,
         value: &[u8],
     ) -> KernelError {
-        let line = count_lines(env, *at!(self.files, file), offset).unwrap_or(0) + 1;
+        let line = count_lines(env, &**at!(self.files, file), offset).unwrap_or(0) + 1;
         let mut error = RowError {
             file: u32::try_from(file).unwrap_or(u32::MAX),
             line,
@@ -176,7 +209,7 @@ impl ScanState<'_> {
     }
 }
 
-impl Scannable for CsvTable<'_> {
+impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for CsvTable<'a, S> {
     type State<'s>
         = ScanState<'s>
     where
@@ -230,8 +263,8 @@ impl Scannable for CsvTable<'_> {
         let mut count = 0;
         while count == 0 {
             if state.rows.is_none() {
-                let Some(&source) = self.files.get(state.file) else { return Ok(false) };
-                state.rows = Some(self.start(env, state.file, source)?);
+                let Some(source) = self.files.get(state.file) else { return Ok(false) };
+                state.rows = Some(self.start(env, state.file, &**source)?);
             }
             let Some(rows) = &mut state.rows else { return Ok(false) };
             rows.compact(env).map_err(kernel)?;
@@ -293,7 +326,7 @@ impl Scannable for CsvTable<'_> {
 
 /// A table scanned by reference, so its caller can still ask where a scan
 /// failed.
-impl Scannable for &CsvTable<'_> {
+impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for &CsvTable<'a, S> {
     type State<'s>
         = ScanState<'s>
     where
@@ -342,7 +375,7 @@ fn kernel(error: Error) -> KernelError {
     }
 }
 
-impl CsvTable<'_> {
+impl<'a, S: Deref<Target = dyn ByteSource + 'a>> CsvTable<'a, S> {
     /// The rows of `source`, file `file`, after its preamble and header.
     fn start<'s>(
         &self,
