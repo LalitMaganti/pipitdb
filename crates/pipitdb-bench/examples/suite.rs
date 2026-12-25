@@ -305,10 +305,25 @@ impl Output {
             DataType::Float64 => f64::from_bits(self.words[row].cast_unsigned()).to_string(),
             DataType::String => {
                 let start = if row == 0 { 0 } else { self.ends[row - 1] };
-                String::from_utf8_lossy(&self.bytes[start..self.ends[row]]).into()
+                escape(&String::from_utf8_lossy(&self.bytes[start..self.ends[row]]))
             }
         }
     }
+}
+
+/// Escapes backslashes, tabs, and newlines so each row stays one TSV line.
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// The result of `query`: a column of its kept rows for each it outputs,

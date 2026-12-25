@@ -16,6 +16,7 @@ them.
 """
 
 import datetime
+import json
 import pathlib
 import re
 import subprocess
@@ -30,11 +31,20 @@ QUERIES = {
 }
 
 
+UNESCAPE = {"\\": "\\", "t": "\t", "n": "\n", "r": "\r"}
+
+
+def unescape(text):
+    return re.sub(r"\\([\\tnr])", lambda m: UNESCAPE[m.group(1)], text)
+
+
 def rows_by_query(lines):
     rows = {}
     for line in lines:
+        if not line:
+            continue
         number, *values = line.split("\t")
-        rows.setdefault(number, []).append(values)
+        rows.setdefault(number, []).append([unescape(v) for v in values])
     return rows
 
 
@@ -81,7 +91,7 @@ def main():
         number, _, report = line.partition(": ")
         if number.startswith("Q") and " peak " not in report:
             errors[number[1:]] = report
-    ours = rows_by_query(ours.stdout.splitlines())
+    ours = rows_by_query(ours.stdout.split("\n"))
 
     tables = {}
     for file in files:
@@ -106,11 +116,16 @@ def main():
             print(f"Q{number}: fails in pipitdb: {errors[number]}")
             continue
         duck = subprocess.run(
-            ["duckdb", "-noheader", "-list", "-separator", "\t", "-nullvalue", "NULL"],
+            ["duckdb", "-json"],
             input=f"{views}{sql};", capture_output=True, text=True, check=True,
         )
+        parsed = json.loads(duck.stdout) if duck.stdout.strip() else []
+        duck_rows = [
+            ["NULL" if v is None else str(v) for v in row.values()]
+            for row in parsed
+        ]
         # Groups come in any order, so rows are compared sorted.
-        expected = sorted((line.split("\t") for line in duck.stdout.splitlines()), key=order)
+        expected = sorted(duck_rows, key=order)
         got = sorted(ours.get(number, []), key=order)
         ok = len(got) == len(expected) and all(
             len(g) == len(e) and all(map(same, g, e)) for g, e in zip(got, expected)
