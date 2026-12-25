@@ -72,6 +72,14 @@ const NARROWED: u8 = 1;
 /// A step narrowing computes, as a test reads it, or what it reads does.
 const COMPUTED: u8 = 2;
 
+impl Filter {
+    /// Dynamic `Bound` slots tested by this filter's program.
+    #[cfg(feature = "wait")]
+    pub(crate) fn bound_slots(&self) -> impl Iterator<Item = u32> + '_ {
+        self.program.steps.iter().filter_map(|step| (step.op == ExprOp::Bounded).then_some(step.b))
+    }
+}
+
 impl Transform for Filter {
     const NAME: &'static str = "Filter";
     type State = ComputeState;

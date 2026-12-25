@@ -23,23 +23,63 @@ use crate::env::Env;
 use crate::erase::SinkPipeline;
 pub(crate) use crate::erase::with_built;
 use crate::erase::{BreakerId, RunCalls, RunStates, SharedState, serve};
+#[cfg(feature = "wait")]
+use crate::erase::{LocalState, is_built, sink_pipeline, store_built, unbuilt_publisher};
 pub use crate::erase::{SinkId, Sinks};
 use crate::error::Error;
+#[cfg(feature = "wait")]
+use crate::plan::PLAN_NODES_MAX;
 use crate::row_batch::RowBatch;
 use crate::statement::Statement;
+#[cfg(feature = "wait")]
+use crate::step::Poll;
 use crate::step::{DynSink, DynSource, Progress, Source, Step};
+
+/// A static sink dependency of a pipeline, recorded during lowering.
+#[cfg(feature = "wait")]
+#[derive(Clone, Copy)]
+pub(crate) enum Dependency {
+    /// Needed before `segment`'s operator `start` runs.
+    BeforeStart { segment: u32, sink: u32 },
+    /// Needed before segment `0`'s source runs.
+    BeforeSource { sink: u32 },
+    /// Needed before `segment` executes on a batch.
+    #[cfg(test)]
+    BeforeSegment { segment: u32, sink: u32 },
+    /// Needed before `segment` executes: the sink publishing bound `slot`.
+    BoundPublisher { segment: u32, slot: u32 },
+}
 
 /// Read-only, so it can be run any number of times. Owns its source and steps.
 pub struct Pipeline<'a> {
     source: DynSource<'a>,
     steps: SmallVec<Step<'a>>,
     segment_count: usize,
+    #[cfg(feature = "wait")]
+    dependencies: Option<SmallVec<Dependency>>,
 }
 
 impl<'a> Pipeline<'a> {
     pub fn new(source: DynSource<'a>, steps: SmallVec<Step<'a>>) -> Pipeline<'a> {
         let operators = steps.iter().filter(|step| matches!(step, Step::Operator(_))).count();
-        Pipeline { source, steps, segment_count: operators + 1 }
+        Pipeline {
+            source,
+            steps,
+            segment_count: operators + 1,
+            #[cfg(feature = "wait")]
+            dependencies: None,
+        }
+    }
+
+    #[cfg(feature = "wait")]
+    pub(crate) fn with_dependencies(
+        source: DynSource<'a>,
+        steps: SmallVec<Step<'a>>,
+        dependencies: SmallVec<Dependency>,
+    ) -> Pipeline<'a> {
+        let operators = steps.iter().filter(|step| matches!(step, Step::Operator(_))).count();
+        let dependencies = (!dependencies.is_empty()).then_some(dependencies);
+        Pipeline { source, steps, segment_count: operators + 1, dependencies }
     }
 
     pub(crate) fn source(&self) -> &DynSource<'a> {
@@ -68,7 +108,13 @@ impl<'a> Pipeline<'a> {
     ) -> Result<Execution<'r>, Error> {
         let mut context = Context::new(env, statement);
         let run = Run::new(self, &mut context, None)?;
-        Ok(Execution { run, context, output: RowBatch::new() })
+        Ok(Execution {
+            run,
+            #[cfg(feature = "wait")]
+            builds: SmallVec::new(env, PLAN_NODES_MAX)?,
+            context,
+            output: RowBatch::new(),
+        })
     }
 
     /// As `start`, of a plan whose pipelines that end in sinks are `sinks`,
@@ -82,8 +128,17 @@ impl<'a> Pipeline<'a> {
         memory: Option<&'r mut Array<u8>>,
     ) -> Result<Execution<'r>, Error> {
         let mut context = Context::with_sinks(env, statement, sinks);
+        #[cfg(not(feature = "wait"))]
         let run = Run::new(self, &mut context, memory)?;
-        Ok(Execution { run, context, output: RowBatch::new() })
+        #[cfg(feature = "wait")]
+        let run = Run::new_deferred(self, &mut context, memory)?;
+        Ok(Execution {
+            run,
+            #[cfg(feature = "wait")]
+            builds: SmallVec::new(env, PLAN_NODES_MAX)?,
+            context,
+            output: RowBatch::new(),
+        })
     }
 
     #[cfg(test)]
@@ -234,8 +289,28 @@ enum Made {
     End,
 }
 
+#[cfg(feature = "wait")]
+struct ActiveBuild<'p> {
+    index: u32,
+    sink: &'p DynSink<'p>,
+    run: Run<'p>,
+    local: LocalState<'p>,
+    batch: RowBatch<'p>,
+}
+
+#[cfg(feature = "wait")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunPoll {
+    Batch,
+    End,
+    Pending,
+    NeedSink(u32),
+}
+
 pub struct Execution<'p> {
     run: Run<'p>,
+    #[cfg(feature = "wait")]
+    builds: SmallVec<ActiveBuild<'p>>,
     context: Context<'p>,
     output: RowBatch<'p>,
 }
@@ -245,6 +320,9 @@ struct Run<'p> {
     /// What's run, with its segments, its steps' slots, and its source's
     /// and steps' states.
     states: RunStates<'p, Segment, Slot<'p>>,
+    /// The next operator segment whose `start` hasn't run yet.
+    #[cfg(feature = "wait")]
+    started: usize,
     /// Why a step failed, if one has. Its segment then reports that it
     /// ended, so the loop pays for failures only where segments end.
     failed: Cell<Option<Error>>,
@@ -286,8 +364,57 @@ impl<'p> Execution<'p> {
     /// The next batch, in the execution's own output batch, lent until the
     /// next call, or `None` once there are no more.
     pub(crate) fn next_batch(&mut self) -> Result<Option<&RowBatch<'p>>, Error> {
-        let more = self.run.next(&mut self.context, &mut self.output)?;
-        Ok(more.then_some(&self.output))
+        #[cfg(not(feature = "wait"))]
+        {
+            let more = self.run.next(&mut self.context, &mut self.output)?;
+            Ok(more.then_some(&self.output))
+        }
+        #[cfg(feature = "wait")]
+        {
+            match self.poll_next()? {
+                Poll::Ready(batch) => Ok(batch),
+                Poll::Pending => failed!(),
+            }
+        }
+    }
+
+    /// As `next_batch`, returning `Poll::Pending` when a source must wait on
+    /// I/O before filling a batch. Sinks are built in this top-level loop,
+    /// only once a step needs them.
+    #[cfg(feature = "wait")]
+    pub fn poll_next(&mut self) -> Result<Poll<Option<&RowBatch<'p>>>, Error> {
+        loop {
+            if let Some(top) = self.builds.last_mut() {
+                match top.run.poll_next(&mut self.context, &mut top.batch)? {
+                    RunPoll::Pending => return Ok(Poll::Pending),
+                    RunPoll::NeedSink(index) => self.push_build(index)?,
+                    RunPoll::Batch => top.local.consume(&mut self.context, &top.batch)?,
+                    RunPoll::End => {
+                        let Some(top) = self.builds.pop() else { failed!() };
+                        let mut state = top.sink.new_shared(&mut self.context)?;
+                        state.combine(&mut self.context, top.local)?;
+                        state.finalize(&mut self.context)?;
+                        store_built(&mut self.context, top.index, state, top.sink)?;
+                    }
+                }
+            } else {
+                match self.run.poll_next(&mut self.context, &mut self.output)? {
+                    RunPoll::Pending => return Ok(Poll::Pending),
+                    RunPoll::NeedSink(index) => self.push_build(index)?,
+                    RunPoll::Batch => return Ok(Poll::Ready(Some(&self.output))),
+                    RunPoll::End => return Ok(Poll::Ready(None)),
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "wait")]
+    fn push_build(&mut self, index: u32) -> Result<(), Error> {
+        let (pipeline, sink) = sink_pipeline(&self.context, index);
+        let local = sink.new_local(&mut self.context)?;
+        let run = Run::new_deferred(pipeline, &mut self.context, None)?;
+        self.builds.push(ActiveBuild { index, sink, run, local, batch: RowBatch::new() })?;
+        Ok(())
     }
 
     /// The batch `next_batch` last filled.
@@ -300,6 +427,40 @@ impl<'p> Run<'p> {
     /// A run of `pipeline` on `context`, whose `Env` its memory is from,
     /// with every state made, or, if one fails, those made dropped.
     fn new(
+        pipeline: &'p Pipeline<'p>,
+        context: &mut Context,
+        lent: Option<&'p mut Array<u8>>,
+    ) -> Result<Run<'p>, Error> {
+        let mut run = Self::new_states(pipeline, context, lent)?;
+        // Each operator, from the first, as each gets input before the next:
+        // once one will output nothing, those before it never run, and those
+        // after get no input.
+        let (segments, _, mut calls) = run.states.split();
+        for segment in segments.iter_mut().skip(1) {
+            if calls.start(segment.head, context)? == Progress::Done {
+                segment.status = Status::Done;
+                break;
+            }
+        }
+        #[cfg(feature = "wait")]
+        {
+            run.started = pipeline.segment_count;
+        }
+        Ok(run)
+    }
+
+    /// As `new`, deferring `Operator::start` until `poll_next` so sinks an
+    /// operator needs can be built in the top-level loop.
+    #[cfg(feature = "wait")]
+    fn new_deferred(
+        pipeline: &'p Pipeline<'p>,
+        context: &mut Context,
+        lent: Option<&'p mut Array<u8>>,
+    ) -> Result<Run<'p>, Error> {
+        Self::new_states(pipeline, context, lent)
+    }
+
+    fn new_states(
         pipeline: &'p Pipeline<'p>,
         context: &mut Context,
         lent: Option<&'p mut Array<u8>>,
@@ -320,19 +481,103 @@ impl<'p> Run<'p> {
             head = Some(end);
             segment
         };
-        let mut states =
+        let states =
             RunStates::new(context, pipeline, lent, segment, |_| Slot { input: RowBatch::new() })?;
-        // Each operator, from the first, as each gets input before the next:
-        // once one will output nothing, those before it never run, and those
-        // after get no input.
-        let (segments, _, mut calls) = states.split();
-        for segment in segments.iter_mut().skip(1) {
-            if calls.start(segment.head, context)? == Progress::Done {
-                segment.status = Status::Done;
-                break;
+        Ok(Run {
+            states,
+            #[cfg(feature = "wait")]
+            started: 1,
+            failed: Cell::new(None),
+        })
+    }
+
+    #[cfg(feature = "wait")]
+    fn poll_next(
+        &mut self,
+        context: &mut Context,
+        output: &mut RowBatch<'p>,
+    ) -> Result<RunPoll, Error> {
+        if let Some(error) = self.failed.get() {
+            return Err(error);
+        }
+        let count = self.states.pipeline().segment_count;
+        while self.started < count {
+            if let Some(sink) = self.unbuilt_start_dep(self.started, context) {
+                return Ok(RunPoll::NeedSink(sink));
+            }
+            let (segments, _, mut calls) = self.states.split();
+            let head = at!(segments, self.started).head;
+            match calls.start(head, context) {
+                Ok(Progress::Done) => {
+                    at_mut!(segments, self.started).status = Status::Done;
+                    self.started = count;
+                }
+                Ok(_) => self.started += 1,
+                Err(error) => {
+                    self.failed.set(Some(error));
+                    return Err(error);
+                }
             }
         }
-        Ok(Run { states, failed: Cell::new(None) })
+        let last = count - 1;
+        let mut k = self.ready(last);
+        loop {
+            if let Some(sink) = self.unbuilt_segment_dep(k, context) {
+                return Ok(RunPoll::NeedSink(sink));
+            }
+            if k == 0 {
+                let (_, _, mut calls) = self.states.split();
+                match calls.poll_ready(context) {
+                    Ok(Poll::Ready(())) => {}
+                    Ok(Poll::Pending) => return Ok(RunPoll::Pending),
+                    Err(error) => {
+                        self.failed.set(Some(error));
+                        return Err(error);
+                    }
+                }
+            }
+            match self.make(context, k, output) {
+                Made::Nothing => k = self.ready(k),
+                Made::Batch if k == last => return Ok(RunPoll::Batch),
+                Made::End if let Some(error) = self.failed.get() => return Err(error),
+                Made::End if k == last => return Ok(RunPoll::End),
+                made => {
+                    k += 1;
+                    let status = if made == Made::Batch { Status::Ready } else { Status::Ended };
+                    self.segment(k).status = status;
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "wait")]
+    fn unbuilt_start_dep(&self, segment: usize, context: &Context) -> Option<u32> {
+        self.states.pipeline().dependencies.as_deref()?.iter().find_map(|&dep| match dep {
+            Dependency::BeforeStart { segment: s, sink }
+                if s as usize == segment && !is_built(context, sink) =>
+            {
+                Some(sink)
+            }
+            _ => None,
+        })
+    }
+
+    #[cfg(feature = "wait")]
+    fn unbuilt_segment_dep(&mut self, k: usize, context: &Context) -> Option<u32> {
+        let ready = k == 0 || self.segment(k).status == Status::Ready;
+        self.states.pipeline().dependencies.as_deref()?.iter().find_map(|&dep| match dep {
+            Dependency::BeforeSource { sink } if k == 0 && !is_built(context, sink) => Some(sink),
+            #[cfg(test)]
+            Dependency::BeforeSegment { segment, sink }
+                if ready && segment as usize == k && !is_built(context, sink) =>
+            {
+                Some(sink)
+            }
+            Dependency::BoundPublisher { segment, slot } if ready && segment as usize == k => {
+                unbuilt_publisher(context, slot)
+            }
+            _ => None,
+        })
     }
 
     /// Fills `output` with the next batch, or returns false when there are
@@ -1270,5 +1515,112 @@ pub(crate) mod tests {
         let mut batch = RowBatch::new();
         // A sum of the first batch alone would be wrong.
         assert_eq!(execution.next(&mut batch), Err(Error::Corrupt));
+    }
+
+    #[cfg(feature = "wait")]
+    struct WaitingNumbers {
+        numbers: Numbers,
+        waits_per_batch: usize,
+    }
+
+    #[cfg(feature = "wait")]
+    impl Source for WaitingNumbers {
+        const NAME: &'static str = "WaitingNumbers";
+        type State = (i64, usize);
+
+        fn new_state(&self, _: &mut Context) -> Result<(i64, usize), Error> {
+            Ok((0, 0))
+        }
+
+        fn poll_ready(&self, _: &mut Context, state: &mut (i64, usize)) -> Result<Poll<()>, Error> {
+            if state.0 < self.numbers.batches && state.1 < self.waits_per_batch {
+                state.1 += 1;
+                return Ok(Poll::Pending);
+            }
+            Ok(Poll::Ready(()))
+        }
+
+        fn next<'s>(
+            &'s self,
+            context: &mut Context,
+            state: &mut (i64, usize),
+            batch: &mut RowBatch<'s>,
+        ) -> Result<bool, Error> {
+            state.1 = 0;
+            self.numbers.next(context, &mut state.0, batch)
+        }
+    }
+
+    #[cfg(feature = "wait")]
+    #[test]
+    fn waits_only_at_sources_and_builds_sinks_in_top_level_loop() {
+        fn with_dep<'a>(
+            env: &Env,
+            source: WaitingNumbers,
+            step: Step<'a>,
+            sink: u32,
+        ) -> Pipeline<'a> {
+            let mut steps = SmallVec::new(env, 8).unwrap();
+            steps.push(step).unwrap();
+            let mut deps = SmallVec::new(env, 8).unwrap();
+            deps.push(Dependency::BeforeSegment { segment: 1, sink }).unwrap();
+            Pipeline::with_dependencies(DynSource::new(env, source).unwrap(), steps, deps)
+        }
+        let (env, builds_a, builds_b) = (Env::current(), Cell::new(0), Cell::new(0));
+        let mut sinks = Sinks::new(env).unwrap();
+        // Sink A reads a waiting source.
+        let pipe_a =
+            pipeline(WaitingNumbers { numbers: Numbers { batches: 2 }, waits_per_batch: 2 }, []);
+        let sink_a = sinks.add(env, pipe_a, Total { builds: &builds_a }).unwrap();
+        // Sink B reads a waiting source and depends on Sink A (nested sink build).
+        let pipe_b = with_dep(
+            env,
+            WaitingNumbers { numbers: Numbers { batches: 2 }, waits_per_batch: 1 },
+            operator(WithTotal { total: sink_a }),
+            sink_a.index(),
+        );
+        let sink_b = sinks.add(env, pipe_b, Total { builds: &builds_b }).unwrap();
+        // Outer pipeline reads a waiting source and depends on Sink B.
+        let outer = with_dep(
+            env,
+            WaitingNumbers { numbers: Numbers { batches: 2 }, waits_per_batch: 2 },
+            operator(WithTotal { total: sink_b }),
+            sink_b.index(),
+        );
+        let mut execution = outer.start_with_sinks(env, None, &sinks, None).unwrap();
+        let mut pending = 0;
+        let mut out = Vec::new();
+        loop {
+            match execution.poll_next().unwrap() {
+                Poll::Pending => pending += 1,
+                Poll::Ready(Some(batch)) => {
+                    let rows = (0..batch.selection().len() as usize)
+                        .map(|r| {
+                            (0..batch.column_count())
+                                .map(|c| batch.column(c).int64s()[r])
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>();
+                    out.push(rows);
+                }
+                Poll::Ready(None) => break,
+            }
+        }
+        // 2 batches * (2 waits in A + 1 wait in B + 2 waits in outer) = 10 pending polls.
+        assert_eq!(pending, 10);
+        assert_eq!(builds_a.get(), 1);
+        assert_eq!(builds_b.get(), 1);
+        assert_eq!(out, [[[0, 0, 6], [1, -1, 6]], [[2, -2, 6], [3, -3, 6]]]);
+
+        // An empty outer source never builds its sink through `poll_next`.
+        let empty = with_dep(
+            env,
+            WaitingNumbers { numbers: Numbers { batches: 0 }, waits_per_batch: 2 },
+            operator(WithTotal { total: sink_b }),
+            sink_b.index(),
+        );
+        let mut execution = empty.start_with_sinks(env, None, &sinks, None).unwrap();
+        assert!(matches!(execution.poll_next().unwrap(), Poll::Ready(None)));
+        assert_eq!(builds_b.get(), 1);
     }
 }

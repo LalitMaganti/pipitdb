@@ -27,3 +27,26 @@ fn compares_most_cases() {
     eprintln!("compared {compared} of {cases}");
     assert!(compared * 2 > cases, "only {compared} of {cases} cases were compared");
 }
+
+#[test]
+fn waiting_runs_match_plain_runs() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../pipitdb-parquet/tests/data/small.parquet");
+    let queries = [
+        "FROM t |> WHERE id > 100 |> ORDER BY id DESC |> LIMIT 20",
+        "FROM t |> AGGREGATE count(*) AS n, sum(id) AS s GROUP BY id % 7 AS k |> ORDER BY k",
+        "FROM t |> LIMIT 50 |> JOIN (FROM t |> WHERE id < 25) AS u ON t.id = u.id |> SELECT t.id",
+        "FROM t |> WHERE id IN (FROM t |> LIMIT 10 |> SELECT id) |> AGGREGATE count(*) AS n",
+    ];
+    for (seed, pipesql) in queries.iter().enumerate() {
+        let case = pipitdb_fuzz::generate::Case {
+            dataset: 0,
+            file: file.into(),
+            setup: Vec::new(),
+            pipesql: (*pipesql).into(),
+            sql: String::new(),
+        };
+        let plain = pipitdb_fuzz::run::pipitdb(&case).unwrap();
+        let waited = pipitdb_fuzz::run::pipitdb_waiting(&case, seed as u64 + 1).unwrap();
+        pipitdb_fuzz::run::compare(&waited, &plain);
+    }
+}

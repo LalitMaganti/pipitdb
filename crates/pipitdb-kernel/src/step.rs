@@ -19,6 +19,14 @@ use crate::erase::{
 use crate::error::Error;
 use crate::row_batch::RowBatch;
 
+/// Whether a source or run is ready, or must wait on I/O before continuing.
+#[cfg(feature = "wait")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Poll<T> {
+    Ready(T),
+    Pending,
+}
+
 /// Produces the batches a pipeline runs over.
 pub trait Source {
     /// What a query's explanation calls it, such as `Filter`.
@@ -27,6 +35,13 @@ pub trait Source {
     type State;
 
     fn new_state(&self, context: &mut Context) -> Result<Self::State, Error>;
+
+    /// Called before `next`, so a source can wait on I/O before filling a
+    /// batch.
+    #[cfg(feature = "wait")]
+    fn poll_ready(&self, _: &mut Context, _: &mut Self::State) -> Result<Poll<()>, Error> {
+        Ok(Poll::Ready(()))
+    }
 
     /// Resets `batch`, which holds the last batch, and fills it, or returns
     /// false when no batches are left. Its columns may view what the source
@@ -271,6 +286,8 @@ impl<'a, T: Source + 'a> Functions<'a, T> {
         name: Name::new(T::NAME),
         state: StateInfo::new(),
         new_state: |source, context, state| Ok(state.write(source.new_state(context)?)),
+        #[cfg(feature = "wait")]
+        poll_ready: |source, context, mut state| source.poll_ready(context, &mut state),
         next: |source, context, mut state, batch| {
             let source: &'a T = ValueRef::get(source);
             source.next(context, &mut state, batch)

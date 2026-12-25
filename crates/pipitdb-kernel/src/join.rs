@@ -481,6 +481,8 @@ impl<'c> Op<'c> for JoinOp {
             keeps_build: self.keeps_build(),
             probe_types,
         };
+        #[cfg(feature = "wait")]
+        lowering.depends_on_start(build)?;
         lowering.add_operator(Step::Operator(DynOperator::new(env, join)?))
     }
 }
