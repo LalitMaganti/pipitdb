@@ -17,7 +17,8 @@ use crate::env::Env;
 use crate::error::{Error, TypeError};
 pub use crate::expression::EXPR_NODES_MAX;
 use crate::expression::{
-    Expr as PlanExpr, ExprBuilder, ExprOp, ExprStep, PLAN_EXPR_VALUES_MAX, PRESENT, check_expr_type,
+    ComputeItem, ComputeOp, Expr as PlanExpr, ExprBuilder, ExprOp, ExprStep, PLAN_EXPR_VALUES_MAX,
+    PRESENT, check_expr_type,
 };
 use crate::function::DynFunction;
 use crate::names::{Name, Names};
@@ -355,6 +356,21 @@ impl<'e> Builder<'e> {
         let op = DynOp::new(self.env, BindScalarOp { column: column.0, data_type, scalar: index })?;
         let relation = self.add(op, [relation, subquery])?;
         Ok((relation, Scalar { index, data_type }))
+    }
+
+    /// Evaluates a column-free `expr` on a 1-row `ComputeOp` into a computed
+    /// scalar slot.
+    #[inline(never)]
+    pub(crate) fn bind_expr(
+        &mut self,
+        relation: Relation,
+        expr: &Expr,
+    ) -> Result<(Relation, Scalar), Error> {
+        let output = self.plan.add_unnamed_column(expr.data_type(), true)?;
+        let mut items = SmallVec::fixed(self.env, 1)?;
+        items.push(ComputeItem { output, expr: expr.plan_expr() })?;
+        let subquery = self.add(DynOp::new(self.env, ComputeOp { items })?, [])?;
+        self.bind_scalar(relation, subquery, Column(output))
     }
 
     /// The value of a computed `scalar` in each row.

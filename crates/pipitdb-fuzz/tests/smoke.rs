@@ -36,6 +36,7 @@ fn waiting_runs_match_plain_runs() {
         "FROM t |> AGGREGATE count(*) AS n, sum(id) AS s GROUP BY id % 7 AS k |> ORDER BY k",
         "FROM t |> LIMIT 50 |> JOIN (FROM t |> WHERE id < 25) AS u ON t.id = u.id |> SELECT t.id",
         "FROM t |> WHERE id IN (FROM t |> LIMIT 10 |> SELECT id) |> AGGREGATE count(*) AS n",
+        "FROM t |> ORDER BY id |> LIMIT (FROM t |> WHERE id < 5 |> AGGREGATE count(*)) OFFSET 1 + 1",
     ];
     for (seed, pipesql) in queries.iter().enumerate() {
         let case = pipitdb_fuzz::generate::Case {

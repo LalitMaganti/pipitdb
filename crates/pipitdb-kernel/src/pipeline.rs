@@ -546,6 +546,9 @@ impl<'p> Run<'p> {
             {
                 Some(sink)
             }
+            Dependency::BoundPublisher { segment: s, slot } if s as usize == segment => {
+                unbuilt_publisher(context, slot)
+            }
             _ => None,
         })
     }

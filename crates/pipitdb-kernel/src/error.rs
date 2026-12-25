@@ -31,6 +31,8 @@ pub enum Error {
     TooManyRows,
     /// The number of bound parameters didn't match what the query declared.
     ParameterCount,
+    /// A `LIMIT` or `OFFSET` evaluated to a negative number.
+    NegativeLimit,
     /// A step needs bytes filled before it can continue.
     Pending,
 }

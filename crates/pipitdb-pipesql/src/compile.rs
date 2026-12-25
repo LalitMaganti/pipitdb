@@ -68,6 +68,9 @@ pub struct Compiler<'q, 'c> {
     /// The first of `aliases` the query being compiled has: those before are
     /// the queries' it's within, which it can't name.
     aliases_start: usize,
+    /// When true, `find_column` rejects all column references (used by
+    /// [`Compiler::without_columns`]).
+    scope_hidden: bool,
     /// The queries `WITH` names, as a `List` of `Named`s, if any.
     named: Option<Node>,
     /// How many of `named` a name can be: those before the one being
@@ -185,11 +188,27 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(false)
     }
 
+    /// Runs `f` with the current columns and table aliases hidden, so any
+    /// column reference fails with `UnknownColumn` while uncorrelated scalar
+    /// subqueries can still join onto the current rows.
+    pub fn without_columns<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let hidden = core::mem::replace(&mut self.scope_hidden, true);
+        let result = f(self);
+        self.scope_hidden = hidden;
+        result
+    }
+
     /// The column in scope that `name`, a `Name` node, names, ignoring ASCII
     /// case, as SQL does. Two columns may share a name, as after `SELECT a,
     /// a`, but then the name can't be used, as in Perfetto.
     #[inline(never)]
     pub fn find_column(&self, name: Node) -> Result<Named, Error> {
+        if self.scope_hidden {
+            return Err(Error::new(ErrorCode::UnknownColumn, self.name_span(name)));
+        }
         if name.tag() != Tag::Qualified {
             return self.find_named(&self.scope, self.bytes(name.span()), name.span());
         }
@@ -316,9 +335,11 @@ impl<'q, 'c> Compiler<'q, 'c> {
         // Its aliases go after the ones in scope, which it can't see, and
         // are dropped once it's compiled.
         let start = core::mem::replace(&mut self.aliases_start, self.aliases.len());
+        let hidden = core::mem::replace(&mut self.scope_hidden, false);
         self.depth += 1;
         let compiled = self.compile_query(query);
         self.depth -= 1;
+        self.scope_hidden = hidden;
         self.clear_aliases();
         self.aliases_start = start;
         let columns = core::mem::replace(&mut self.scope, scope);
@@ -446,6 +467,7 @@ pub fn compile<'e>(
         aliases: SpillVec::new(env, ALIASES_MAX),
         alias_columns: SmallVec::new(env, SMALL_VEC_MAX)?,
         aliases_start: 0,
+        scope_hidden: false,
         named,
         named_visible: named.map_or(0, Node::child_count),
         named_read: 0,
@@ -1440,7 +1462,7 @@ mod tests {
         assert_eq!(error("FROM t |> RENAME a AS b, A AS c"), (ErrorCode::ListedTwice, 25));
         assert_eq!(error("FROM t |> SET a = s + 1"), (ErrorCode::ExpectedNumber, 18));
         assert_eq!(error("FROM t |> EXTEND a |> SELECT a"), (ErrorCode::AmbiguousColumn, 29));
-        assert_eq!(error("FROM t |> LIMIT a"), (ErrorCode::Unsupported, 16));
+        assert_eq!(error("FROM t |> LIMIT a"), (ErrorCode::UnknownColumn, 16));
         assert_eq!(error("FROM t |> LIMIT 1 OFFSET 1, 2"), (ErrorCode::Unsupported, 28));
         assert_eq!(error("FROM t |> SELECT b |> SELECT a"), (ErrorCode::UnknownColumn, 29));
         assert_eq!(error("FROM t |> SELECT a + 1"), (ErrorCode::ExpectedName, 17));
@@ -1525,5 +1547,68 @@ mod tests {
         assert_eq!(names, ["a", "b", "f", "s", "c"]);
         assert_eq!(error("FROM t |> SELECT * AS x"), (ErrorCode::Unsupported, 17));
         assert_eq!(error("FROM t |> EXTEND *"), (ErrorCode::ExpectedName, 17));
+    }
+
+    #[test]
+    fn limits_by_constant_expressions() {
+        let kept = |query: &str| {
+            let catalog = catalog();
+            let mut session = Session::new(pipit_testing::env());
+            let prepared = prepare(&session, &catalog, query.as_bytes());
+            let mut rows = prepared.run(&mut session).unwrap();
+            let mut out = StdVec::new();
+            while let Some(batch) = rows.next().unwrap() {
+                let col = batch.column(prepared.columns()[0].position);
+                for i in 0..batch.selection().len() {
+                    out.push(col.int64s()[batch.selection().kept().row(i) as usize]);
+                }
+            }
+            out
+        };
+        let run_err = |query: &str| {
+            let catalog = catalog();
+            let mut session = Session::new(pipit_testing::env());
+            let prepared = prepare(&session, &catalog, query.as_bytes());
+            let mut rows = prepared.run(&mut session).unwrap();
+            loop {
+                match rows.next() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return None,
+                    Err(e) => return Some(e),
+                }
+            }
+        };
+
+        assert_eq!(kept("FROM t |> LIMIT 1 + 0 |> SELECT a"), [1]);
+        assert_eq!(kept("FROM t |> LIMIT 1 + 1 OFFSET 2 - 1 |> SELECT a"), [2]);
+        assert_eq!(kept("FROM t |> LIMIT 1 - 1 |> SELECT a"), []);
+        // NULL limit keeps all rows; NULL offset skips 0 rows (matches DuckDB).
+        assert_eq!(kept("FROM t |> LIMIT NULL |> SELECT a"), [1, 2]);
+        assert_eq!(kept("FROM t |> LIMIT 1 OFFSET NULL |> SELECT a"), [1]);
+        // Uncorrelated scalar subquery in LIMIT (and empty subquery -> NULL -> all rows).
+        assert_eq!(
+            kept("FROM t |> LIMIT (FROM t |> AGGREGATE count(*) AS n) - 1 |> SELECT a"),
+            [1]
+        );
+        assert_eq!(
+            kept("FROM t |> LIMIT (FROM t |> WHERE a > 99 |> SELECT a) |> SELECT a"),
+            [1, 2],
+        );
+        // Negative limit/offset fails with NegativeLimit.
+        assert_eq!(
+            run_err("FROM t |> LIMIT -1 |> SELECT a"),
+            Some(pipit_kernel::error::Error::NegativeLimit),
+        );
+        assert_eq!(
+            run_err("FROM t |> WHERE a > 99 |> LIMIT -1 |> SELECT a"),
+            Some(pipit_kernel::error::Error::NegativeLimit),
+        );
+        assert_eq!(
+            run_err("FROM t |> LIMIT 1 OFFSET -1 |> SELECT a"),
+            Some(pipit_kernel::error::Error::NegativeLimit),
+        );
+        // Naming an outer column or non-integer expression is rejected at compile time.
+        assert_eq!(error("FROM t |> LIMIT a"), (ErrorCode::UnknownColumn, 16));
+        assert_eq!(error("FROM t |> LIMIT 'x'"), (ErrorCode::ExpectedInteger, 16));
     }
 }

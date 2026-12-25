@@ -110,6 +110,8 @@ pub enum RunError {
     Overflow,
     /// A subquery used as a value made more than one row.
     TooManyRows,
+    /// A `LIMIT` or `OFFSET` evaluated to a negative number.
+    NegativeLimit,
 }
 
 impl fmt::Display for Error {
@@ -125,6 +127,7 @@ impl fmt::Display for Error {
                 }
                 RunError::Overflow => "an integer result didn't fit in 64 bits",
                 RunError::TooManyRows => "a subquery used as a value made more than one row",
+                RunError::NegativeLimit => "LIMIT or OFFSET cannot be negative",
             }),
         }
     }
@@ -143,6 +146,7 @@ impl From<KernelError> for Error {
             KernelError::Unsupported => RunError::Unsupported,
             KernelError::Overflow => RunError::Overflow,
             KernelError::TooManyRows => RunError::TooManyRows,
+            KernelError::NegativeLimit => RunError::NegativeLimit,
             KernelError::WrongSession
             | KernelError::WrongType(_)
             | KernelError::TooDeep
@@ -173,6 +177,7 @@ fn describe(error: KernelError) -> &'static str {
         KernelError::TooLarge => "the query is too large",
         KernelError::NotInScope => "the query reads a column where it isn't",
         KernelError::TooManyRows => "a subquery used as a value made more than one row",
+        KernelError::NegativeLimit => "LIMIT or OFFSET cannot be negative",
         KernelError::ParameterCount => "wrong number of bound parameters",
         KernelError::Pending => "the query is waiting for bytes",
     }

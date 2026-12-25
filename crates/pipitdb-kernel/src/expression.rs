@@ -23,8 +23,9 @@ use crate::plan::{ColumnId, Op, PlanNode, Scope};
 use crate::predicate::{Set, literal};
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::selection::Selection;
-use crate::step::{DynTransform, Step, Transform};
+use crate::step::{DynSource, DynTransform, Step, Transform};
 use crate::string_pool::Id;
+use crate::values::Values;
 
 /// What a step of an `ExprProgram` computes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1765,7 +1766,9 @@ impl<'c> Op<'c> for ComputeOp {
 
     /// Its input's columns, then its items'.
     fn scope(&self, scope: &mut Scope<'_>) -> Result<(), Error> {
-        scope.pass(0);
+        if !scope.inputs.is_empty() {
+            scope.pass(0);
+        }
         for item in self.items.iter() {
             scope.read_expr(item.expr)?;
             scope.make(item.output);
@@ -1776,13 +1779,16 @@ impl<'c> Op<'c> for ComputeOp {
     /// Its input's, with each item's column after them, of the type it was
     /// built with.
     fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
-        let input = c.input(0);
-        let mut out = input.try_clone(c.env())?;
+        let mut out = if c.input_count() == 0 {
+            OutputProperties::none(c.env())
+        } else {
+            c.input(0).try_clone(c.env())?
+        };
         let exprs = c.exprs();
         for item in self.items.iter() {
             let nodes = exprs.nodes(item.expr);
             let data_type = c.column_of(item.output).data_type;
-            let nullable = expr_can_be_null(nodes, &|column| input.nullable_of(column));
+            let nullable = expr_can_be_null(nodes, &|column| c.input(0).nullable_of(column));
             out.push_column(Column { id: item.output, data_type, nullable })?;
         }
         Ok(out)
@@ -1793,9 +1799,14 @@ impl<'c> Op<'c> for ComputeOp {
         node: &PlanNode<'c>,
         lowering: &mut Lowering<'_, 'c>,
     ) -> Result<(), LowerError> {
-        check!(node.children.len() == 1);
-        lowering.lower_input(node, 0)?;
         let env = lowering.env();
+        if node.children.is_empty() {
+            let values = SmallVec::fixed(env, 0)?;
+            lowering.set_source(DynSource::new(env, Values { values })?);
+        } else {
+            check!(node.children.len() == 1);
+            lowering.lower_input(node, 0)?;
+        }
         let mut programs = SmallVec::fixed(env, self.items.len())?;
         for item in self.items.iter() {
             let (nodes, values) = (lowering.exprs().nodes(item.expr), lowering.expr_values());

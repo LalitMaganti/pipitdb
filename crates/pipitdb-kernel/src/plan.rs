@@ -364,7 +364,7 @@ pub struct Scope<'s> {
     /// The plan's expressions, whose columns ops read.
     exprs: &'s Exprs,
     /// Each input's columns, a bit for each of the plan's.
-    inputs: &'s [&'s BitSlice],
+    pub(crate) inputs: &'s [&'s BitSlice],
     /// The node's columns.
     out: &'s mut BitSlice,
 }
