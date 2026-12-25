@@ -5,7 +5,7 @@
 //! none of the query it's in.
 
 use pipit_kernel::ops::{Compute, Join, JoinKind, Limit};
-use pipit_kernel::query::{Binary, Column, Value};
+use pipit_kernel::query::{Binary, Column, Scalar, Value};
 
 use crate::ast::{Node, Operator, Tag};
 use crate::compile::Compiler;
@@ -17,14 +17,18 @@ pub fn is_in_subquery(compiler: &Compiler<'_, '_>, node: Node) -> bool {
     node.operator() == Operator::In && compiler.child(node, 1).tag() == Tag::Query
 }
 
-/// Adds the value of a subquery, `EXISTS` or `IN` to the rows so far, as a
-/// column.
-pub type Add = fn(&mut Compiler<'_, '_>, Node) -> Result<Column, Error>;
+/// What a subquery adds to the plan: a mark column or a computed scalar.
+pub enum Added {
+    Column(Column),
+    Scalar(Scalar),
+}
+
+/// Adds a subquery, `EXISTS`, or `IN` to the plan.
+pub type Add = fn(&mut Compiler<'_, '_>, Node) -> Result<Added, Error>;
 
 /// The value of `node`, a subquery, `EXISTS` or `IN`, in an expression
-/// `depth` deep: the column `add` joins to the rows so far. The expression
-/// being built is set aside meanwhile. Out of line, so as not to add to the
-/// stack each level of nesting takes.
+/// `depth` deep. The expression being built is set aside meanwhile. Out of
+/// line, so as not to add to the stack each level of nesting takes.
 #[inline(never)]
 pub fn value(
     compiler: &mut Compiler<'_, '_>,
@@ -38,11 +42,13 @@ pub fn value(
     }
     let suspended = compiler.builder.suspend();
     let outer = core::mem::replace(&mut compiler.expr_depth, depth);
-    let column = add(compiler, node);
+    let added = add(compiler, node);
     compiler.expr_depth = outer;
     compiler.builder.resume(suspended);
-    let column = column.map_err(|error| correlated(compiler, error))?;
-    Ok(compiler.builder.column_value(column)?)
+    match added.map_err(|error| correlated(compiler, error))? {
+        Added::Column(column) => Ok(compiler.builder.column_value(column)?),
+        Added::Scalar(scalar) => Ok(compiler.builder.scalar_value(scalar)?),
+    }
 }
 
 /// `error`, unless it's of a name the subquery doesn't have but the query
@@ -61,24 +67,24 @@ fn correlated(compiler: &Compiler<'_, '_>, error: Error) -> Error {
     if named { Error::unsupported(Unsupported::Subquery, error.span) } else { error }
 }
 
-/// A scalar subquery: a left join with its rows, which must be one at most,
-/// so a row's value is its one column, or null if it made none.
-pub fn add_scalar(compiler: &mut Compiler<'_, '_>, query: Node) -> Result<Column, Error> {
+/// A scalar subquery: runs as a side pipeline populating a computed scalar
+/// slot before the outer relation runs.
+pub fn add_scalar(compiler: &mut Compiler<'_, '_>, query: Node) -> Result<Added, Error> {
     let subquery = compiler.compile_subquery(query)?;
     let &[value] = &*subquery.columns else {
         return Err(Error::unsupported(Unsupported::Subquery, compiler.span(query)));
     };
-    let joining = compiler.join_rows(JoinKind::Single, subquery.rows, &subquery.columns)?;
-    let joined = compiler.builder.joined(joining, None).map_err(|e| compiler.at(e, query))?;
-    compiler.set_rows(joined);
-    Ok(value.column)
+    let rows = compiler.rows();
+    let (rows, scalar) = compiler.builder.bind_scalar(rows, subquery.rows, value.column)?;
+    compiler.set_rows(rows);
+    Ok(Added::Scalar(scalar))
 }
 
 /// `EXISTS (query)` or `x IN (query)`: a mark join of the rows so far
 /// with the query's, whose column says whether one pairs with each. For
 /// `EXISTS`, its first row, on no condition; for `IN`, on `x` equal to its
 /// one column, `x` computed first, so the join hashes by it.
-pub fn add_mark(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Column, Error> {
+pub fn add_mark(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Added, Error> {
     let is_in = node.tag() == Tag::Binary;
     let query = compiler.child(node, u32::from(is_in));
     if query.tag() != Tag::Query {
@@ -115,5 +121,5 @@ pub fn add_mark(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Column, E
     let Some(mark) = joining.mark() else { failed!() };
     let joined = compiler.builder.joined(joining, condition).map_err(|e| compiler.at(e, node))?;
     compiler.set_rows(joined);
-    Ok(mark)
+    Ok(Added::Column(mark))
 }

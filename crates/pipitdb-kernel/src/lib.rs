@@ -53,6 +53,7 @@ mod row_indices;
 mod row_layout;
 mod row_layout_sort;
 mod row_store;
+pub(crate) mod scalar;
 pub mod scannable;
 pub mod selection;
 pub mod session;

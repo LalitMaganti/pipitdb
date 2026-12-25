@@ -59,6 +59,9 @@ pub struct Context<'a> {
     /// scalars, and dynamic range bounds (stored as `[lo, hi]` pairs). Made
     /// when first initialized or reserved: most runs need none.
     params: Option<SmallVec<BoundSlot>>,
+    /// Number of caller-bound external parameters (`0..declared_params`);
+    /// computed scalars start at `declared_params`.
+    declared_params: u32,
     /// The plan's pipelines that end in sinks, if it has any, and their
     /// states once the run has built them.
     sinks: Option<RunSinks<'a>>,
@@ -78,6 +81,8 @@ impl<'a> Context<'a> {
             literals: statement.and_then(Statement::literals),
             functions: statement.map_or(&[], Statement::functions),
             params: None,
+            #[expect(clippy::cast_possible_truncation, reason = "at most `PARAMS_MAX`")]
+            declared_params: statement.map_or(0, |s| s.params().len() as u32),
             sinks: None,
             pending_io: None,
         }
@@ -293,6 +298,11 @@ impl<'a> Context<'a> {
             params.push(BoundSlot::default())?;
         }
         Ok(())
+    }
+
+    /// The slot index in `self.params` for computed scalar `index`.
+    pub(crate) fn scalar_slot(&self, index: u32) -> u32 {
+        self.declared_params + index
     }
 
     /// The bound scalar in `slot`, which must be within `init_params`.

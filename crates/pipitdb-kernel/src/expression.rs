@@ -349,7 +349,8 @@ fn bound_slice(
     rows: u32,
 ) -> Result<ColumnView, AllocError> {
     if cache.is_none() {
-        let slot = context.param(step.a);
+        let slot_index = if step.b != 0 { context.scalar_slot(step.a) } else { step.a };
+        let slot = context.param(slot_index);
         *cache = Some(repeated_scalar(context, step.data_type, slot.valid, slot.word, true)?);
     }
     let Some(constant) = cache else { failed!() };
@@ -1800,6 +1801,7 @@ impl<'c> Op<'c> for ComputeOp {
             let (nodes, values) = (lowering.exprs().nodes(item.expr), lowering.expr_values());
             let program = type_expr(env, lowering.query_rows(), nodes, values, false)
                 .map_err(|error| lower_error(error, item.output))?;
+            lowering.depends_on_expr(&program.steps, false)?;
             programs.push(program)?;
         }
         let compute = DynTransform::new(env, Compute { programs })?;

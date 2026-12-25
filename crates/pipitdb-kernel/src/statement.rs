@@ -24,8 +24,10 @@ pub struct Statement {
     /// The types of the parameters its expressions read, by slot: made with
     /// the first.
     params: Option<SmallVec<DataType>>,
-    /// Total bound parameter slots needed by a run: external `params` plus any
-    /// internal slots allocated during lowering. Always at most `PARAMS_MAX`.
+    /// Number of computed scalar slots allocated (`declared..declared + scalars`).
+    scalars: u32,
+    /// Total bound scalar slots needed by a run (external `params` + `scalars`
+    /// + dynamic range bounds). Always at most `PARAMS_MAX`.
     param_slots: u32,
 }
 
@@ -76,14 +78,29 @@ impl Statement {
             Some(params) => params,
             None => self.params.insert(SmallVec::new(env, PARAMS_MAX)?),
         };
-        if params.len() == PARAMS_MAX {
+        if params.len() + self.scalars as usize >= PARAMS_MAX {
             return Ok(None);
         }
         params.push(data_type)?;
         #[expect(clippy::cast_possible_truncation, reason = "at most `PARAMS_MAX`")]
         let slot = params.len() as u32 - 1;
-        self.param_slots = self.param_slots.max(slot + 1);
+        self.param_slots = self.param_slots.max(slot + 1 + self.scalars);
         Ok(Some(slot))
+    }
+
+    /// Allocates a computed scalar slot index (`0..scalars`), or `None` if the
+    /// total scalar slots would exceed `PARAMS_MAX`.
+    pub fn add_scalar(&mut self) -> Option<u32> {
+        let used = self.params().len() + self.scalars as usize;
+        if used >= PARAMS_MAX {
+            return None;
+        }
+        let index = self.scalars;
+        self.scalars += 1;
+        #[expect(clippy::cast_possible_truncation, reason = "at most `PARAMS_MAX`")]
+        let total = (used + 1) as u32;
+        self.param_slots = self.param_slots.max(total);
+        Some(index)
     }
 
     /// The declared parameters' types, by slot.
@@ -99,7 +116,8 @@ impl Statement {
     /// Records the total bound parameter slots (external plus internal) needed
     /// by this statement after optimization/lowering.
     pub(crate) fn set_param_slots(&mut self, slots: u32) {
-        check!(slots as usize >= self.params().len() && slots as usize <= PARAMS_MAX);
+        let min = self.params().len() + self.scalars as usize;
+        check!(slots as usize >= min && slots as usize <= PARAMS_MAX);
         self.param_slots = slots;
     }
 }

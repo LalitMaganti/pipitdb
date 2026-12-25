@@ -45,9 +45,6 @@ pub enum JoinKind {
     /// As `Inner`, and each probe row it's true for with no build row, with
     /// nulls for the build side's columns.
     Left,
-    /// As `Left` with no condition, but it fails the query if its second
-    /// child has more than one row: a subquery used as a value.
-    Single,
     /// Each probe row, once, with its first child's columns and a column of
     /// whether a row of its second pairs with it, as `x IN (query)` is:
     /// true if one does; else null if its key is null or a build row's is,
@@ -144,7 +141,7 @@ impl JoinOp {
     /// Whether it outputs the probe rows no build row matched: a left join
     /// that builds its second child.
     fn keeps_probe(&self) -> bool {
-        matches!(self.kind, JoinKind::Left | JoinKind::Single) && self.build == 1
+        self.kind == JoinKind::Left && self.build == 1
     }
 
     /// Whether it outputs the build rows no probe row matched: a left join
@@ -356,9 +353,8 @@ impl<'c> Op<'c> for JoinOp {
     /// its unmatched rows at the end.
     fn choose(&mut self, exprs: &Exprs, inputs: &[Estimate]) {
         let &[first, second] = inputs else { failed!() };
-        // A single join counts its second child's rows as it builds them,
-        // and a mark join only looks for them.
-        if matches!(self.kind, JoinKind::Single | JoinKind::Mark) {
+        // A mark join only looks for build rows.
+        if self.kind == JoinKind::Mark {
             return;
         }
         let keys = self.side_keys(exprs, inputs);
@@ -469,6 +465,9 @@ impl<'c> Op<'c> for JoinOp {
         let build = lowering.add_sink(build, hash)?;
         if let Some(slot) = self.publish {
             lowering.publishes(slot, build)?;
+        }
+        if let Some(condition) = &condition {
+            lowering.depends_on_expr(condition.steps(), true)?;
         }
         let join = Join {
             kind: self.kind,
@@ -1116,7 +1115,7 @@ impl Join {
 
     /// Whether it outputs the probe rows no build row matched.
     fn keeps_probe(&self) -> bool {
-        matches!(self.kind, JoinKind::Left | JoinKind::Single) && !self.keeps_build
+        self.kind == JoinKind::Left && !self.keeps_build
     }
 
     /// Starts joining `input`: no row matched, and with keys, each row's
@@ -1398,9 +1397,6 @@ impl Join {
         input: &RowBatch,
         output: &mut RowBatch,
     ) -> Result<Progress, Error> {
-        if self.kind == JoinKind::Single && built.count > 1 {
-            return Err(Error::TooManyRows);
-        }
         let mark = self.kind == JoinKind::Mark;
         if !probing.started {
             self.start(context, built, probing, input)?;
