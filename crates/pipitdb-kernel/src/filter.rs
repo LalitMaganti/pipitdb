@@ -532,7 +532,7 @@ fn compare_cells<T: Copy>(
 
 /// As `keep_cells`, but first drops the null rows of `column`, in one loop
 /// every test shares, so `test` reads only rows that aren't null.
-fn retain_valid<T: Copy>(
+pub(crate) fn retain_valid<T: Copy>(
     column: &ColumnView,
     selection: &mut Selection,
     cells: &[T],
