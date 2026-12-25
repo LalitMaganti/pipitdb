@@ -386,7 +386,7 @@ impl<'e> Database<'e> {
     /// Runs `pipesql` and collects its whole result.
     pub fn query(&self, pipesql: &str) -> Result<Output, Error> {
         let mut statement = self.prepare(pipesql)?;
-        let columns: Vec<String> = statement.column_names().map(String::from).collect();
+        let columns: Vec<String> = statement.columns().map(|c| String::from(c.name)).collect();
         let mut output = Output { rows: Vec::new(), columns };
         let mut rows = statement.query()?;
         while let Some(row) = rows.next()? {
@@ -469,6 +469,35 @@ fn format(location: &str, first: &dyn ByteSource) -> Result<Format, Error> {
     Err(Error::Open(format!("{location}: not a format pipitdb reads")))
 }
 
+/// The type of a column's values.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Type {
+    Int64,
+    Float64,
+    String,
+}
+
+impl From<DataType> for Type {
+    fn from(data_type: DataType) -> Type {
+        match data_type {
+            DataType::Int64 => Type::Int64,
+            DataType::Float64 => Type::Float64,
+            DataType::String => Type::String,
+        }
+    }
+}
+
+/// A column of a statement's result: its name, type and nullability.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Column<'a> {
+    /// Its name.
+    pub name: &'a str,
+    /// What type its values are.
+    pub data_type: Type,
+    /// Whether it can hold `NULL`.
+    pub nullable: bool,
+}
+
 /// A query, prepared to run any number of times over a database's tables.
 pub struct Statement<'db> {
     /// The query, optimized and lowered.
@@ -478,9 +507,14 @@ pub struct Statement<'db> {
 }
 
 impl Statement<'_> {
-    /// The names of the result's columns, in order.
-    pub fn column_names(&self) -> impl ExactSizeIterator<Item = &str> {
-        self.prepared.columns().iter().map(|&column| self.prepared.name(column))
+    /// The result's columns, in order: each column's name, type and
+    /// nullability, known before the statement runs.
+    pub fn columns(&self) -> impl ExactSizeIterator<Item = Column<'_>> {
+        self.prepared.columns().iter().map(|&column| Column {
+            name: self.prepared.name(column),
+            data_type: column.data_type.into(),
+            nullable: column.nullable,
+        })
     }
 
     /// Starts a run, whose rows are read one at a time.
@@ -759,7 +793,7 @@ mod tests {
         let db = database();
         let query = "FROM ids |> WHERE v != 2 |> SELECT id, 'a' AS s, v * 0.5 AS h";
         let mut statement = db.prepare(query).unwrap();
-        assert!(statement.column_names().eq(["id", "s", "h"]));
+        assert!(statement.columns().map(|c| c.name).eq(["id", "s", "h"]));
         for _ in 0..2 {
             let mut rows = statement.query().unwrap();
             let mut read = Vec::new();
@@ -786,6 +820,25 @@ mod tests {
         assert_eq!(row.get_i64(0), Ok(None));
         assert_eq!(row.get_f64(0), Ok(None));
         assert_eq!(row.get_str(0), Ok(None));
+    }
+
+    #[test]
+    fn describes_columns_before_running() {
+        let db = database();
+        let query = "FROM ids |> WHERE v > 999 |> SELECT id, v * 0.5 AS h, 'a' AS s, NULL AS n";
+        let mut statement = db.prepare(query).unwrap();
+        let columns: Vec<_> = statement.columns().collect();
+        assert_eq!(
+            columns,
+            [
+                Column { name: "id", data_type: Type::Int64, nullable: false },
+                Column { name: "h", data_type: Type::Float64, nullable: false },
+                Column { name: "s", data_type: Type::String, nullable: false },
+                Column { name: "n", data_type: Type::Int64, nullable: true },
+            ]
+        );
+        let mut rows = statement.query().unwrap();
+        assert!(rows.next().unwrap().is_none());
     }
 
     #[test]

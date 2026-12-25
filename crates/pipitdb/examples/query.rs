@@ -26,7 +26,7 @@ fn run(location: &str, query: &str) -> Result<(), pipitdb::Error> {
     let mut db = pipitdb::Database::new();
     db.add("t", location)?;
     let mut statement = db.prepare(query)?;
-    let columns: Vec<&str> = statement.column_names().collect();
+    let columns: Vec<&str> = statement.columns().map(|column| column.name).collect();
     println!("{}", columns.join("\t"));
     let count = columns.len();
     let mut rows = statement.query()?;

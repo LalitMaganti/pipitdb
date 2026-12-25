@@ -4,6 +4,7 @@
 
 use crate::allocator::AllocError;
 use crate::buffer::Buffer;
+use crate::column::DataType;
 use crate::containers::{Array, SmallVec};
 use crate::env::Env;
 use crate::error::Error;
@@ -39,12 +40,14 @@ impl From<AllocError> for LowerError {
 /// The most steps a pipeline from a plan can have.
 pub const LOWERED_STEPS_MAX: usize = 1 << 16;
 
-/// A column of a plan's result: its name, and its position in the batches
-/// the pipeline makes.
+/// A column of a plan's result: its name, type, nullability, and position in
+/// the batches the pipeline makes.
 #[derive(Clone, Copy)]
 pub struct OutputColumn {
     pub name: Name,
     pub position: u32,
+    pub data_type: DataType,
+    pub nullable: bool,
 }
 
 /// Read-only once built, so it can be run any number of times.
@@ -303,7 +306,14 @@ pub fn lower<'c>(
     let mut columns = SmallVec::fixed(env, plan.output.len())?;
     for column in plan.output.iter() {
         let name = names.add(plan.names.get(column.name))?;
-        columns.push(OutputColumn { name, position: lowering.query_position(column.column.0) })?;
+        let position = lowering.query_position(column.column.0);
+        let properties = at!(lowering.query_rows().columns(), position as usize);
+        columns.push(OutputColumn {
+            name,
+            position,
+            data_type: properties.data_type,
+            nullable: properties.nullable,
+        })?;
     }
     let Some(source) = lowering.source else { failed!() };
     let pipeline = Pipeline::new(source, lowering.steps);
