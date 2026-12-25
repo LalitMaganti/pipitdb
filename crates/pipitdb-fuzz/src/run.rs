@@ -3,6 +3,22 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+use pipit_io::file::FileSource;
+use pipit_kernel::allocator::Heap;
+use pipit_kernel::bytes::ByteSource;
+use pipit_kernel::column::{ColumnView, DataType, Form, Forms};
+use pipit_kernel::context::Context;
+use pipit_kernel::env::{Env, Memory};
+use pipit_kernel::error::Error as KernelError;
+use pipit_kernel::row_batch::RowBatch;
+use pipit_kernel::scannable::{Catalog, DynScannable, Key, Scannable, Summary};
+use pipit_kernel::selection::{Kept, Selection};
+use pipit_kernel::session::Session;
+use pipit_kernel::step::Poll;
+use pipit_parquet::codecs::Codecs;
+use pipit_parquet::table::ParquetTable;
+use pipit_pipesql::compile::compile;
+use pipit_pipesql::registry::Registry;
 use pipitdb::{Database, Value};
 
 use crate::generate::Case;
@@ -79,6 +95,188 @@ pub fn pipitdb(case: &Case) -> Result<Vec<Vec<Value>>, pipitdb::Error> {
     let mut db = Database::new();
     db.add("t", &case.file).expect("opens what DuckDB wrote");
     Ok(db.query(&case.pipesql)?.rows)
+}
+
+/// Wraps a `Scannable` so `poll_ready` returns `Poll::Pending` a seeded
+/// number of times before each batch.
+struct Waiting<T> {
+    inner: T,
+    seed: u64,
+}
+
+struct WaitingState<S> {
+    inner: S,
+    state: u64,
+    waits: u8,
+}
+
+impl<T: Scannable> Scannable for Waiting<T> {
+    type State<'s>
+        = WaitingState<T::State<'s>>
+    where
+        Self: 's;
+    type Loader<'s>
+        = T::Loader<'s>
+    where
+        Self: 's;
+
+    fn column_count(&self) -> u32 {
+        self.inner.column_count()
+    }
+
+    fn column_name(&self, column: u32) -> &str {
+        self.inner.column_name(column)
+    }
+
+    fn column_type(&self, column: u32) -> DataType {
+        self.inner.column_type(column)
+    }
+
+    fn column_nullable(&self, column: u32) -> bool {
+        self.inner.column_nullable(column)
+    }
+
+    fn column_key(&self, column: u32) -> Key {
+        self.inner.column_key(column)
+    }
+
+    fn forms(&self, column: u32) -> Forms {
+        self.inner.forms(column)
+    }
+
+    fn summary(&self, column: Option<u32>) -> Option<Summary> {
+        self.inner.summary(column)
+    }
+
+    fn sorted_by(&self) -> &[&[(u32, bool)]] {
+        self.inner.sorted_by()
+    }
+
+    fn open<'s>(
+        &'s self,
+        context: &mut Context,
+        columns: &[(u32, Forms)],
+    ) -> Result<Self::State<'s>, KernelError> {
+        let mut state = self.seed ^ 0x9e37_79b9_7f4a_7c15;
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let waits = ((state >> 62) as u8) + 1;
+        Ok(WaitingState { inner: self.inner.open(context, columns)?, state, waits })
+    }
+
+    fn poll_ready<'s>(
+        &'s self,
+        context: &mut Context,
+        columns: &[(u32, Forms)],
+        state: &mut Self::State<'s>,
+    ) -> Result<Poll<()>, KernelError> {
+        if state.waits > 0 {
+            state.waits -= 1;
+            return Ok(Poll::Pending);
+        }
+        self.inner.poll_ready(context, columns, &mut state.inner)
+    }
+
+    fn next<'s>(
+        &'s self,
+        context: &mut Context,
+        columns: &[(u32, Forms)],
+        state: &mut Self::State<'s>,
+        batch: &mut RowBatch<'s>,
+    ) -> Result<bool, KernelError> {
+        state.state = state.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        state.waits = (state.state >> 62) as u8;
+        self.inner.next(context, columns, &mut state.inner, batch)
+    }
+
+    fn new_loader<'s>(&'s self, context: &mut Context) -> Result<Self::Loader<'s>, KernelError> {
+        self.inner.new_loader(context)
+    }
+
+    fn load<'s>(
+        &'s self,
+        context: &mut Context,
+        loader: &mut Self::Loader<'s>,
+        column: &ColumnView,
+        selection: &Selection,
+        forms: Forms,
+    ) -> Result<ColumnView, KernelError> {
+        self.inner.load(context, loader, column, selection, forms)
+    }
+}
+
+static FUZZ_REGISTRY: Registry = Registry::new(&[
+    pipit_pipesql::stages::RELATIONAL,
+    pipit_pipesql::stages::AGGREGATION,
+    pipit_pipesql::stages::JOINS,
+])
+.with_functions(&[
+    pipit_pipesql::choices::CHOICES,
+    pipit_strings::STRING_FUNCTIONS,
+    pipit_math::MATH_FUNCTIONS,
+]);
+
+struct OneTable<'e>(DynScannable<'e>);
+
+impl Catalog for OneTable<'_> {
+    fn find(&self, name: &str) -> Option<&DynScannable<'_>> {
+        (name == "t").then_some(&self.0)
+    }
+}
+
+/// Runs the case's PipeSQL over its file wrapped in a waiting source,
+/// driving the kernel directly through `session::Rows::poll_next`.
+pub fn pipitdb_waiting(case: &Case, seed: u64) -> Result<Vec<Vec<Value>>, KernelError> {
+    let env = Env::new(Memory::new(Heap, usize::MAX))?;
+    let file = FileSource::open(&case.file).expect("opens what DuckDB wrote");
+    let sources: Vec<Box<dyn ByteSource>> = vec![Box::new(file)];
+    let table = ParquetTable::open_sources(&env, &Codecs, sources).expect("opens Parquet");
+    let catalog = OneTable(DynScannable::new(&env, Waiting { inner: table, seed })?);
+    let query = compile(&env, &FUZZ_REGISTRY, &catalog, case.pipesql.as_bytes())
+        .expect("compiles what plain pipitdb compiled");
+    let mut session = Session::new(&env);
+    let prepared = session.prepare(query)?;
+    let columns = prepared.columns();
+    let mut rows = prepared.run(&mut session)?;
+    let mut out = Vec::new();
+    loop {
+        match rows.poll_next()? {
+            Poll::Pending => {}
+            Poll::Ready(None) => return Ok(out),
+            Poll::Ready(Some(batch)) => {
+                let kept = batch.selection().len();
+                for i in 0..kept {
+                    let at = match batch.selection().kept() {
+                        Kept::Select(rows) => u32::from(rows[i as usize]),
+                        Kept::Prefix | Kept::None => i,
+                    };
+                    let mut row = Vec::with_capacity(columns.len());
+                    for column in columns {
+                        let view = batch.column(column.position);
+                        if view.is_null(at) {
+                            row.push(Value::Null);
+                            continue;
+                        }
+                        let idx = match view.form() {
+                            Form::Sequence(first) => {
+                                row.push(Value::Int64(first + i64::from(at)));
+                                continue;
+                            }
+                            Form::Flat => at as usize,
+                            Form::Constant => 0,
+                            Form::Dictionary(indices) => indices[at as usize] as usize,
+                        };
+                        let values = view.values();
+                        row.push(match view.data_type() {
+                            DataType::Int64 => Value::Int64(values.int64s()[idx]),
+                            DataType::Float64 => Value::Float64(values.float64s()[idx]),
+                            DataType::String => Value::String(values.strings().get(idx).to_vec()),
+                        });
+                    }
+                    out.push(row);
+                }
+            }
+        }
+    }
 }
 
 /// What a value is compared by: -0 is 0, and every NaN one NaN.

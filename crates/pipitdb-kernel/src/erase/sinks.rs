@@ -105,6 +105,13 @@ impl<T> Clone for SinkId<T> {
 
 impl<T> Copy for SinkId<T> {}
 
+#[cfg(feature = "wait")]
+impl<T> SinkId<T> {
+    pub(crate) fn index(self) -> u32 {
+        self.index
+    }
+}
+
 /// The id of a breaker in a list of `Sinks`, of a type only its table
 /// knows.
 #[derive(Clone, Copy)]
@@ -113,6 +120,13 @@ pub(crate) struct BreakerId {
     index: u32,
     /// Its list's number.
     list: u32,
+}
+
+#[cfg(feature = "wait")]
+impl BreakerId {
+    pub(crate) fn index(self) -> u32 {
+        self.index
+    }
 }
 
 /// A run's plan's sinks, and their states, each at its sink's index once the
@@ -172,6 +186,54 @@ pub(crate) fn build_publisher(context: &mut Context, slot: u32) -> Result<(), Er
     if let Some(&(_, index)) = publisher {
         take(context, index, list)?.1.give_back();
     }
+    Ok(())
+}
+
+#[cfg(feature = "wait")]
+pub(crate) fn is_built(context: &Context, index: u32) -> bool {
+    let Some(run) = context.run_sinks_ref() else { return false };
+    run.built.as_deref().and_then(|built| built.get(index as usize)).is_some_and(Option::is_some)
+}
+
+#[cfg(feature = "wait")]
+pub(crate) fn unbuilt_publisher(context: &Context, slot: u32) -> Option<u32> {
+    if context.bound(slot).is_some() {
+        return None;
+    }
+    let run = context.run_sinks_ref()?;
+    let &(_, index) = run.sinks.publishers.iter().find(|&&(s, _)| s == slot)?;
+    (!is_built(context, index)).then_some(index)
+}
+
+#[cfg(feature = "wait")]
+pub(crate) fn sink_pipeline<'r>(
+    context: &Context<'r>,
+    index: u32,
+) -> (&'r Pipeline<'r>, &'r DynSink<'r>) {
+    let Some(run) = context.run_sinks_ref() else { failed!() };
+    let SinkPipeline { pipeline, sink } = at!(run.sinks.pipelines, index as usize);
+    (pipeline, sink)
+}
+
+#[cfg(feature = "wait")]
+pub(crate) fn store_built<'r>(
+    context: &mut Context<'r>,
+    index: u32,
+    state: SharedState<'r>,
+    sink: &'r DynSink<'r>,
+) -> Result<(), Error> {
+    let env = context.env();
+    let Some(run) = context.run_sinks() else { failed!() };
+    let built = match &mut run.built {
+        Some(built) => built,
+        None => run.built.insert(SmallVec::new(env, PLAN_NODES_MAX)?),
+    };
+    while built.len() <= index as usize {
+        built.push(None)?;
+    }
+    let slot = at_mut!(built, index as usize);
+    check!(slot.is_none());
+    *slot = Some(state.of(sink));
     Ok(())
 }
 

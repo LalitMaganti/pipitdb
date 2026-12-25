@@ -73,5 +73,8 @@ pub fn check(bytes: &[u8]) -> bool {
         Err(e) => panic!("the harness wrote SQL DuckDB rejects: {e}"),
     };
     run::compare(&ours, &theirs);
+    let seed = bytes.iter().fold(0u64, |h, &b| h.wrapping_mul(31).wrapping_add(u64::from(b)));
+    let waited = run::pipitdb_waiting(&case, seed).expect("waiting run matches plain run");
+    run::compare(&waited, &ours);
     true
 }

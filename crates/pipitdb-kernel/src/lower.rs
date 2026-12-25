@@ -12,7 +12,11 @@ use crate::expression::Exprs;
 use crate::names::{Name, Names};
 use crate::optimize::optimize;
 use crate::output_properties::{InputSort, OutputProperties, Planned, plan_nodes};
+#[cfg(feature = "wait")]
+use crate::pipeline::Dependency;
 use crate::pipeline::{Execution, Pipeline, Served, SinkId, Sinks};
+#[cfg(feature = "wait")]
+use crate::plan::PLAN_NODES_MAX;
 use crate::plan::{ColumnId, LogicalPlan, PLAN_NAME_BYTES_MAX, PlanNode, PlanNodeId};
 use crate::settings::PLAN_DEPTH_MAX;
 use crate::sort::Sort;
@@ -111,6 +115,9 @@ pub struct Lowering<'p, 'c> {
     source: Option<DynSource<'c>>,
     /// The steps after it, in order.
     steps: SmallVec<Step<'c>>,
+    /// Static sink dependencies of the pipeline being built.
+    #[cfg(feature = "wait")]
+    dependencies: SmallVec<Dependency>,
     /// What is known of the rows the steps so far output.
     rows: &'p OutputProperties,
     /// The values of the plan's expressions' `IN` lists, which each program
@@ -193,6 +200,8 @@ impl<'p, 'c> Lowering<'p, 'c> {
         let input = self.end_pipeline()?;
         let breaker = self.sinks.add_breaker(input, sink)?;
         self.source = Some(DynSource::new(self.env, Served(breaker))?);
+        #[cfg(feature = "wait")]
+        self.dependencies.push(Dependency::BeforeSource { sink: breaker.index() })?;
         Ok(())
     }
 
@@ -200,7 +209,15 @@ impl<'p, 'c> Lowering<'p, 'c> {
     fn end_pipeline(&mut self) -> Result<Pipeline<'c>, LowerError> {
         let Some(source) = self.source.take() else { failed!() };
         let after = SmallVec::new(self.env, LOWERED_STEPS_MAX)?;
-        Ok(Pipeline::new(source, core::mem::replace(&mut self.steps, after)))
+        let steps = core::mem::replace(&mut self.steps, after);
+        #[cfg(not(feature = "wait"))]
+        return Ok(Pipeline::new(source, steps));
+        #[cfg(feature = "wait")]
+        {
+            let deps_after = SmallVec::new(self.env, PLAN_NODES_MAX)?;
+            let dependencies = core::mem::replace(&mut self.dependencies, deps_after);
+            Ok(Pipeline::with_dependencies(source, steps, dependencies))
+        }
     }
 
     /// Lowers input `input` of `node`, the node being lowered, as a pipeline
@@ -213,15 +230,47 @@ impl<'p, 'c> Lowering<'p, 'c> {
         input: u32,
     ) -> Result<(Pipeline<'c>, &'p OutputProperties), LowerError> {
         let side = SmallVec::new(self.env, LOWERED_STEPS_MAX)?;
+        #[cfg(feature = "wait")]
+        let side_deps = SmallVec::new(self.env, PLAN_NODES_MAX)?;
         let (source, steps, rows) =
             (self.source.take(), core::mem::replace(&mut self.steps, side), self.rows);
+        #[cfg(feature = "wait")]
+        let saved_deps = core::mem::replace(&mut self.dependencies, side_deps);
         let lowered = self.lower_input(node, input);
         let side_steps = core::mem::replace(&mut self.steps, steps);
+        #[cfg(feature = "wait")]
+        let side_deps = core::mem::replace(&mut self.dependencies, saved_deps);
         let (side_source, side_rows) = (core::mem::replace(&mut self.source, source), self.rows);
         self.rows = rows;
         lowered?;
         let Some(side_source) = side_source else { failed!() };
-        Ok((Pipeline::new(side_source, side_steps), side_rows))
+        #[cfg(not(feature = "wait"))]
+        return Ok((Pipeline::new(side_source, side_steps), side_rows));
+        #[cfg(feature = "wait")]
+        Ok((Pipeline::with_dependencies(side_source, side_steps, side_deps), side_rows))
+    }
+
+    /// Records that the operator about to be added needs sink `id` before
+    /// its `start` runs.
+    #[cfg(feature = "wait")]
+    pub(crate) fn depends_on_start<T>(&mut self, id: SinkId<T>) -> Result<(), AllocError> {
+        let segment = self.current_segment() + 1;
+        self.dependencies.push(Dependency::BeforeStart { segment, sink: id.index() })
+    }
+
+    /// Records that the transform about to be added tests dynamic bound `slot`.
+    #[cfg(feature = "wait")]
+    pub(crate) fn depends_on_bound(&mut self, slot: u32) -> Result<(), AllocError> {
+        let segment = self.current_segment();
+        self.dependencies.push(Dependency::BoundPublisher { segment, slot })
+    }
+
+    #[cfg(feature = "wait")]
+    fn current_segment(&self) -> u32 {
+        #[expect(clippy::cast_possible_truncation, reason = "at most `LOWERED_STEPS_MAX`")]
+        let count =
+            self.steps.iter().filter(|step| matches!(step, Step::Operator(_))).count() as u32;
+        count
     }
 
     /// Ends `pipeline`, from `lower_side`, in `sink`. Returns the sink's id,
@@ -289,6 +338,8 @@ pub fn lower<'c>(
         env,
         source: None,
         steps: SmallVec::new(env, LOWERED_STEPS_MAX)?,
+        #[cfg(feature = "wait")]
+        dependencies: SmallVec::new(env, PLAN_NODES_MAX)?,
         rows: &at!(planned, plan.root as usize).output,
         expr_values: None,
         depth: 0,
@@ -316,7 +367,10 @@ pub fn lower<'c>(
         })?;
     }
     let Some(source) = lowering.source else { failed!() };
+    #[cfg(not(feature = "wait"))]
     let pipeline = Pipeline::new(source, lowering.steps);
+    #[cfg(feature = "wait")]
+    let pipeline = Pipeline::with_dependencies(source, lowering.steps, lowering.dependencies);
     let (sinks, statement) = (lowering.sinks, plan.take_statement());
     Ok(PhysicalPlan { pipeline, sinks, names, columns, statement })
 }

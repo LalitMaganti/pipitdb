@@ -72,6 +72,11 @@ impl<'a> Context<'a> {
         self.sinks.as_mut()
     }
 
+    #[cfg(feature = "wait")]
+    pub(crate) fn run_sinks_ref(&self) -> Option<&RunSinks<'a>> {
+        self.sinks.as_ref()
+    }
+
     /// The strings the statement's conditions compare with, if it has any.
     pub fn literals(&self) -> Option<&'a StringPool> {
         self.literals

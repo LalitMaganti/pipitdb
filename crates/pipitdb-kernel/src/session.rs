@@ -44,6 +44,8 @@ use crate::lower::PhysicalPlan;
 use crate::pipeline::Execution;
 use crate::query::Query;
 use crate::row_batch::RowBatch;
+#[cfg(feature = "wait")]
+use crate::step::Poll;
 
 /// The next session's id.
 static SESSIONS: AtomicU32 = AtomicU32::new(0);
@@ -159,6 +161,20 @@ impl<'r> Rows<'r> {
         let batch = self.execution.next_batch()?;
         self.lent = batch.is_some();
         Ok(batch)
+    }
+
+    /// As [`Rows::next`], returning [`Poll::Pending`] when a source must wait
+    /// on I/O before filling a batch.
+    #[cfg(feature = "wait")]
+    pub fn poll_next(&mut self) -> Result<Poll<Option<&RowBatch<'r>>>, Error> {
+        self.lent = false;
+        match self.execution.poll_next()? {
+            Poll::Pending => Ok(Poll::Pending),
+            Poll::Ready(batch) => {
+                self.lent = batch.is_some();
+                Ok(Poll::Ready(batch))
+            }
+        }
     }
 
     /// The batch `next` last lent, if it lent one, lent again.

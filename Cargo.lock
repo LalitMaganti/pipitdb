@@ -526,7 +526,12 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "pipitdb",
+ "pipitdb-io",
  "pipitdb-kernel",
+ "pipitdb-math",
+ "pipitdb-parquet",
+ "pipitdb-pipesql",
+ "pipitdb-strings",
 ]
 
 [[package]]
