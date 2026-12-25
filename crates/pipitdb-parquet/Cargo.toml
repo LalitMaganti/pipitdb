@@ -13,6 +13,7 @@ name = "pipit_parquet"
 [dependencies]
 pipitdb-kernel = { path = "../pipitdb-kernel" }
 snap = { version = "1", optional = true }
+zstd-safe = { version = "8", default-features = false, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 snappy_src = { version = "0.2", optional = true }
@@ -23,6 +24,8 @@ snappy = ["dep:snap"]
 # Snappy through Google's C++ library, which decompresses faster than snap
 # but needs a C++ compiler. It doesn't build for Wasm, which uses snap.
 snappy-cpp = ["snappy", "dep:snappy_src"]
+# ZSTD, through libzstd (`zstd-safe`).
+zstd = ["dep:zstd-safe"]
 
 [dev-dependencies]
 # Tests use each thread's `Env`.
