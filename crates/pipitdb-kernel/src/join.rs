@@ -377,12 +377,32 @@ impl<'c> Op<'c> for JoinOp {
         self.selective_build = build.rows.max == u64::MAX || build.rows.estimated < build.rows.max;
     }
 
-    /// As many rows as the probe side, or fewer, and its keys but for ids,
-    /// as rows may be dropped. Not the build side's: one build row may be
-    /// joined to many.
-    fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
-        let mut out = at!(inputs, self.probe() as usize).after_filters();
+    /// As many rows as the probe side, narrowed by any inner-join build key's
+    /// known bounds and unique-key selectivity.
+    fn estimate(&self, exprs: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
+        let probe = at!(inputs, self.probe() as usize);
+        let build = at!(inputs, self.build as usize);
+        let mut out = probe.after_filters();
         out.demote_ids();
+        if self.kind == JoinKind::Inner {
+            for &conjunct in self.conjuncts.iter() {
+                let Some([a, b]) = equality(exprs.nodes(conjunct)) else { continue };
+                let (pk, bk) = if at!(self.columns, self.probe() as usize).contains(&a) {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                let bounds = build.bounds_of(bk);
+                if let Some(bounds) = bounds {
+                    out.keep_within(pk, bounds.min, bounds.max);
+                }
+                if build.rows.max != u64::MAX && build.rows.estimated < build.rows.max {
+                    let b_dom = bounds.map_or(build.rows.max, |b| b.count().min(build.rows.max));
+                    let dom = probe.span(pk).map_or(b_dom, |p| p.min(b_dom)).max(1);
+                    out.scale(build.rows.estimated, dom);
+                }
+            }
+        }
         Some(out)
     }
 
