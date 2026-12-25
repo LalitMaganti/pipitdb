@@ -19,24 +19,24 @@ use core::cell::Cell;
 use crate::containers::{Array, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
+#[cfg(test)]
+use crate::erase::SharedState;
 #[cfg(any(test, feature = "explain"))]
 use crate::erase::SinkPipeline;
 pub(crate) use crate::erase::with_built;
-use crate::erase::{BreakerId, RunCalls, RunStates, SharedState, serve};
-#[cfg(feature = "wait")]
-use crate::erase::{LocalState, is_built, sink_pipeline, store_built, unbuilt_publisher};
+use crate::erase::{
+    BreakerId, LocalState, RunCalls, RunStates, is_built, serve, sink_pipeline, store_built,
+    unbuilt_publisher,
+};
 pub use crate::erase::{SinkId, Sinks};
 use crate::error::Error;
-#[cfg(feature = "wait")]
 use crate::plan::PLAN_NODES_MAX;
 use crate::row_batch::RowBatch;
-#[cfg(feature = "wait")]
 use crate::session::Step as RunStep;
 use crate::statement::Statement;
 use crate::step::{DynSink, DynSource, Progress, Source, Step};
 
 /// A static sink dependency of a pipeline, recorded during lowering.
-#[cfg(feature = "wait")]
 #[derive(Clone, Copy)]
 pub(crate) enum Dependency {
     /// Needed before `segment`'s operator `start` runs.
@@ -55,23 +55,15 @@ pub struct Pipeline<'a> {
     source: DynSource<'a>,
     steps: SmallVec<Step<'a>>,
     segment_count: usize,
-    #[cfg(feature = "wait")]
     dependencies: Option<SmallVec<Dependency>>,
 }
 
 impl<'a> Pipeline<'a> {
     pub fn new(source: DynSource<'a>, steps: SmallVec<Step<'a>>) -> Pipeline<'a> {
         let operators = steps.iter().filter(|step| matches!(step, Step::Operator(_))).count();
-        Pipeline {
-            source,
-            steps,
-            segment_count: operators + 1,
-            #[cfg(feature = "wait")]
-            dependencies: None,
-        }
+        Pipeline { source, steps, segment_count: operators + 1, dependencies: None }
     }
 
-    #[cfg(feature = "wait")]
     pub(crate) fn with_dependencies(
         source: DynSource<'a>,
         steps: SmallVec<Step<'a>>,
@@ -110,7 +102,6 @@ impl<'a> Pipeline<'a> {
         let run = Run::new(self, &mut context, None)?;
         Ok(Execution {
             run,
-            #[cfg(feature = "wait")]
             builds: SmallVec::new(env, PLAN_NODES_MAX)?,
             context,
             output: RowBatch::new(),
@@ -128,13 +119,9 @@ impl<'a> Pipeline<'a> {
         memory: Option<&'r mut Array<u8>>,
     ) -> Result<Execution<'r>, Error> {
         let mut context = Context::with_sinks(env, statement, sinks);
-        #[cfg(not(feature = "wait"))]
-        let run = Run::new(self, &mut context, memory)?;
-        #[cfg(feature = "wait")]
         let run = Run::new_deferred(self, &mut context, memory)?;
         Ok(Execution {
             run,
-            #[cfg(feature = "wait")]
             builds: SmallVec::new(env, PLAN_NODES_MAX)?,
             context,
             output: RowBatch::new(),
@@ -180,6 +167,7 @@ impl Source for Served {
 
 /// `sink`'s state, built by running `pipeline` to its end in one run,
 /// consuming into one local state, which it combines, then finalized.
+#[cfg(test)]
 pub(crate) fn build<'s>(
     context: &mut Context,
     pipeline: &'s Pipeline<'s>,
@@ -288,11 +276,9 @@ enum Made {
     /// No more batches.
     End,
     /// A step needs bytes filled before continuing.
-    #[cfg(feature = "wait")]
     Pending,
 }
 
-#[cfg(feature = "wait")]
 struct ActiveBuild<'p> {
     index: u32,
     sink: &'p DynSink<'p>,
@@ -301,7 +287,6 @@ struct ActiveBuild<'p> {
     batch: RowBatch<'p>,
 }
 
-#[cfg(feature = "wait")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RunPoll {
     Batch,
@@ -312,7 +297,6 @@ enum RunPoll {
 
 pub struct Execution<'p> {
     run: Run<'p>,
-    #[cfg(feature = "wait")]
     builds: SmallVec<ActiveBuild<'p>>,
     context: Context<'p>,
     output: RowBatch<'p>,
@@ -324,11 +308,9 @@ struct Run<'p> {
     /// and steps' states.
     states: RunStates<'p, Segment, Slot<'p>>,
     /// The next operator segment whose `start` hasn't run yet.
-    #[cfg(feature = "wait")]
     started: usize,
     /// If a transform suspended on `Error::Pending`, its `(segment, step)` to
     /// resume on the same batch without re-running earlier steps.
-    #[cfg(feature = "wait")]
     paused_transform: Option<(usize, usize)>,
     /// Why a step failed, if one has. Its segment then reports that it
     /// ended, so the loop pays for failures only where segments end.
@@ -370,26 +352,18 @@ impl<'p> Execution<'p> {
 
     /// The next batch, in the execution's own output batch, lent until the
     /// next call, or `None` once there are no more.
+    #[inline]
     pub(crate) fn next_batch(&mut self) -> Result<Option<&RowBatch<'p>>, Error> {
-        #[cfg(not(feature = "wait"))]
-        {
-            let more = self.run.next(&mut self.context, &mut self.output)?;
-            Ok(more.then_some(&self.output))
-        }
-        #[cfg(feature = "wait")]
-        {
-            match self.step()? {
-                RunStep::Batch(_) => Ok(Some(&self.output)),
-                RunStep::Done => Ok(None),
-                RunStep::NeedBytes(_) => Err(Error::Pending),
-            }
+        match self.step()? {
+            RunStep::Batch(_) => Ok(Some(&self.output)),
+            RunStep::Done => Ok(None),
+            RunStep::NeedBytes(_) => Err(Error::Pending),
         }
     }
 
     /// As `next_batch`, returning [`RunStep::NeedBytes`] when a source or
     /// transform needs bytes filled before continuing. Sinks are built in this
     /// top-level loop, only once a step needs them.
-    #[cfg(feature = "wait")]
     pub fn step(&mut self) -> Result<RunStep<'_>, Error> {
         let result = loop {
             if let Some(top) = self.builds.last_mut() {
@@ -423,7 +397,6 @@ impl<'p> Execution<'p> {
         }
     }
 
-    #[cfg(feature = "wait")]
     fn push_build(&mut self, index: u32) -> Result<(), Error> {
         let (pipeline, sink) = sink_pipeline(&self.context, index);
         let local = sink.new_local(&mut self.context)?;
@@ -441,6 +414,7 @@ impl<'p> Execution<'p> {
 impl<'p> Run<'p> {
     /// A run of `pipeline` on `context`, whose `Env` its memory is from,
     /// with every state made, or, if one fails, those made dropped.
+    #[cfg(test)]
     fn new(
         pipeline: &'p Pipeline<'p>,
         context: &mut Context,
@@ -457,16 +431,12 @@ impl<'p> Run<'p> {
                 break;
             }
         }
-        #[cfg(feature = "wait")]
-        {
-            run.started = pipeline.segment_count;
-        }
+        run.started = pipeline.segment_count;
         Ok(run)
     }
 
     /// As `new`, deferring `Operator::start` until `poll_next` so sinks an
     /// operator needs can be built in the top-level loop.
-    #[cfg(feature = "wait")]
     fn new_deferred(
         pipeline: &'p Pipeline<'p>,
         context: &mut Context,
@@ -498,17 +468,9 @@ impl<'p> Run<'p> {
         };
         let states =
             RunStates::new(context, pipeline, lent, segment, |_| Slot { input: RowBatch::new() })?;
-        Ok(Run {
-            states,
-            #[cfg(feature = "wait")]
-            started: 1,
-            #[cfg(feature = "wait")]
-            paused_transform: None,
-            failed: Cell::new(None),
-        })
+        Ok(Run { states, started: 1, paused_transform: None, failed: Cell::new(None) })
     }
 
-    #[cfg(feature = "wait")]
     fn poll_next(
         &mut self,
         context: &mut Context,
@@ -567,9 +529,10 @@ impl<'p> Run<'p> {
         }
     }
 
-    #[cfg(feature = "wait")]
+    #[inline]
     fn unbuilt_start_dep(&self, segment: usize, context: &Context) -> Option<u32> {
-        self.states.pipeline().dependencies.as_deref()?.iter().find_map(|&dep| match dep {
+        let deps = self.states.pipeline().dependencies.as_deref()?;
+        deps.iter().find_map(|&dep| match dep {
             Dependency::BeforeStart { segment: s, sink }
                 if s as usize == segment && !is_built(context, sink) =>
             {
@@ -579,10 +542,11 @@ impl<'p> Run<'p> {
         })
     }
 
-    #[cfg(feature = "wait")]
+    #[inline]
     fn unbuilt_segment_dep(&mut self, k: usize, context: &Context) -> Option<u32> {
+        let deps = self.states.pipeline().dependencies.as_deref()?;
         let ready = k == 0 || self.segment(k).status == Status::Ready;
-        self.states.pipeline().dependencies.as_deref()?.iter().find_map(|&dep| match dep {
+        deps.iter().find_map(|&dep| match dep {
             Dependency::BeforeSource { sink } if k == 0 && !is_built(context, sink) => Some(sink),
             #[cfg(test)]
             Dependency::BeforeSegment { segment, sink }
@@ -604,6 +568,7 @@ impl<'p> Run<'p> {
     /// Starting from the last segment, it moves to the one before when a
     /// segment's operator needs input, and to the one after when a segment
     /// makes a batch or ends.
+    #[cfg(test)]
     fn next(&mut self, context: &mut Context, output: &mut RowBatch<'p>) -> Result<bool, Error> {
         if let Some(error) = self.failed.get() {
             return Err(error);
@@ -669,9 +634,7 @@ impl<'p> Run<'p> {
         if made == Made::Batch {
             Self::transform(
                 failed,
-                #[cfg(feature = "wait")]
                 &mut self.paused_transform,
-                #[cfg(feature = "wait")]
                 k,
                 &mut calls,
                 context,
@@ -683,7 +646,6 @@ impl<'p> Run<'p> {
         }
     }
 
-    #[cfg(feature = "wait")]
     fn resume_transform(
         &mut self,
         context: &mut Context,
@@ -709,8 +671,8 @@ impl<'p> Run<'p> {
     /// Runs transforms `first` to `end` over `batch`.
     fn transform(
         failed: &Cell<Option<Error>>,
-        #[cfg(feature = "wait")] paused: &mut Option<(usize, usize)>,
-        #[cfg(feature = "wait")] k: usize,
+        paused: &mut Option<(usize, usize)>,
+        k: usize,
         calls: &mut RunCalls<'_, 'p>,
         context: &mut Context,
         (first, end): (usize, usize),
@@ -725,7 +687,6 @@ impl<'p> Run<'p> {
             }
             match calls.process(i, context, batch) {
                 Ok(()) => {}
-                #[cfg(feature = "wait")]
                 Err(Error::Pending) => {
                     *paused = Some((k, i));
                     return Made::Pending;
@@ -747,7 +708,6 @@ impl<'p> Run<'p> {
         match calls.next(context, batch) {
             Ok(true) => Made::Batch,
             Ok(false) => Self::end(batch),
-            #[cfg(feature = "wait")]
             Err(Error::Pending) => Made::Pending,
             Err(error) => Self::fail(failed, error),
         }
@@ -1577,13 +1537,11 @@ pub(crate) mod tests {
         assert_eq!(execution.next(&mut batch), Err(Error::Corrupt));
     }
 
-    #[cfg(feature = "wait")]
     struct WaitingNumbers {
         numbers: Numbers,
         file: u32,
     }
 
-    #[cfg(feature = "wait")]
     impl Source for WaitingNumbers {
         const NAME: &'static str = "WaitingNumbers";
         type State = i64;
@@ -1609,12 +1567,10 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(feature = "wait")]
     struct WaitingTransform {
         file: u32,
     }
 
-    #[cfg(feature = "wait")]
     impl Transform for WaitingTransform {
         const NAME: &'static str = "WaitingTransform";
         type State = u64;
@@ -1636,7 +1592,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(feature = "wait")]
     #[test]
     fn waits_on_need_bytes_in_sources_transforms_and_sinks() {
         fn with_steps<'a>(

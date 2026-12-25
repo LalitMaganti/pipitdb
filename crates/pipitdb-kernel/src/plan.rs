@@ -944,7 +944,6 @@ impl<'c> Op<'c> for FilterOp {
         let (env, exprs, values) = (lowering.env(), lowering.exprs(), lowering.expr_values());
         let rows = lowering.query_rows();
         let filter = Filter::new(env, exprs, values.as_ref(), rows, &self.conjuncts)?;
-        #[cfg(feature = "wait")]
         for slot in filter.bound_slots() {
             lowering.depends_on_bound(slot)?;
         }

@@ -36,7 +36,6 @@
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-#[cfg(feature = "wait")]
 use crate::bytes::NeedBytes;
 use crate::containers::Array;
 use crate::env::Env;
@@ -134,7 +133,6 @@ impl Prepared<'_> {
 }
 
 /// One step of a sans-I/O query run.
-#[cfg(feature = "wait")]
 pub enum Step<'r> {
     /// A step needs bytes filled before the run can continue.
     NeedBytes(NeedBytes<'r>),
@@ -176,7 +174,6 @@ impl<'r> Rows<'r> {
 
     /// As [`Rows::next`], returning [`Step::NeedBytes`] when a source or
     /// transform needs bytes filled before continuing.
-    #[cfg(feature = "wait")]
     pub fn step(&mut self) -> Result<Step<'_>, Error> {
         self.lent = false;
         let step = self.execution.step()?;

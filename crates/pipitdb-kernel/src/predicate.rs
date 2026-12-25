@@ -74,7 +74,6 @@ const COMPUTED: u8 = 2;
 
 impl Filter {
     /// Dynamic `Bound` slots tested by this filter's program.
-    #[cfg(feature = "wait")]
     pub(crate) fn bound_slots(&self) -> impl Iterator<Item = u32> + '_ {
         self.program.steps.iter().filter_map(|step| (step.op == ExprOp::Bounded).then_some(step.b))
     }
@@ -316,11 +315,6 @@ impl Narrowing<'_, '_> {
             return Ok(());
         }
         let test = at!(program.steps, step as usize);
-        // A bound's publisher is built once a batch is tested by it, not
-        // before, so a query that reads no rows builds none.
-        if test.op == ExprOp::Bounded && !selection.is_empty() {
-            self.context.await_bound(test.b)?;
-        }
         let prepared = at_mut!(self.state.prepared, step as usize);
         Ok(self::test(self.context, program, prepared, test, column, want, selection)?)
     }
