@@ -6,7 +6,6 @@ use crate::allocator::AllocError;
 use crate::column::DataType;
 use crate::column::Forms;
 use crate::containers::{Bitmap, SMALL_VEC_MAX, SmallVec, SpillVec};
-use crate::context::BOUNDS_MAX;
 use crate::env::Env;
 use crate::estimate::Estimate;
 use crate::expression::Exprs;
@@ -14,6 +13,7 @@ use crate::expression::{Expr, ExprOp, ExprStep};
 use crate::join_planner::plan_regions;
 use crate::plan::{Children, ColumnId, Given, LogicalPlan, PLAN_NODES_MAX, PlanNode, PlanNodeId};
 use crate::plan::{DynOp, FilterOp};
+use crate::statement::PARAMS_MAX;
 
 /// Runs every pass over `plan`, with scratch memory from `env`.
 pub fn optimize(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
@@ -215,9 +215,10 @@ pub fn place_filters(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocE
 /// conjunct on it: the scan skips row groups by it, and a filter above the
 /// filters on the scan drops rows by it once it's published.
 fn give_bounds(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
-    let (mut slot, mut id) = (0, 0);
-    while id < plan.nodes.len() && slot < BOUNDS_MAX {
-        // A bound is of numbers, or doubles' keys.
+    #[expect(clippy::cast_possible_truncation, reason = "at most `PARAMS_MAX`")]
+    let (mut slot, mut id) = (plan.param_slots() as u32, 0);
+    while id < plan.nodes.len() && (slot as usize) + 2 <= PARAMS_MAX {
+        // A bound is of numbers, or doubles' keys, stored in two scalar slots.
         let (columns, exprs) = (&plan.columns, &plan.exprs);
         let bounded =
             |column: ColumnId| at!(columns, column as usize).data_type != DataType::String;
@@ -231,10 +232,11 @@ fn give_bounds(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> 
             let node = id as PlanNodeId;
             // A filter added below moves this node up one.
             id += usize::from(give_to_scan(env, plan, (node, input), column, bound)?);
-            slot += 1;
+            slot += 2;
         }
         id += 1;
     }
+    plan.set_param_slots(slot);
     Ok(())
 }
 

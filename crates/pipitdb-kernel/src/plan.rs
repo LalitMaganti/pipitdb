@@ -471,6 +471,16 @@ impl<'c> LogicalPlan<'c> {
         self.statement.params()
     }
 
+    /// Total scalar slots allocated on this plan's statement so far.
+    pub(crate) fn param_slots(&self) -> usize {
+        self.statement.param_slots()
+    }
+
+    /// Records the total scalar slots needed by this plan's statement.
+    pub(crate) fn set_param_slots(&mut self, slots: u32) {
+        self.statement.set_param_slots(slots);
+    }
+
     /// What its runs read, which lowering gives the physical plan.
     pub(crate) fn take_statement(&mut self) -> Statement {
         core::mem::take(&mut self.statement)
