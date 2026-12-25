@@ -8,11 +8,10 @@
 use std::hint::black_box;
 
 use gungraun::prelude::*;
+use pipit_io::Source;
 use pipit_io::file::FileSource;
-use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_parquet::codecs::Codecs;
-use pipit_parquet::table::ParquetTable;
 use pipitdb_bench::Ready;
 
 #[library_benchmark]
@@ -102,12 +101,18 @@ fn hits_query(name: &str) -> Option<Ready> {
     }
     let file: &'static FileSource =
         Box::leak(Box::new(FileSource::open(&path).expect("clickbench/fetch.sh fetched it")));
-    let sources: &'static [&dyn ByteSource] = Box::leak(Box::new([file as &dyn ByteSource]));
     let env = pipitdb_bench::env();
-    let table = ParquetTable::open(env, &Codecs, sources).expect("a Parquet file");
+    let table = pipitdb_bench::open_parquet(env, &Codecs, &[(0, file)]).expect("a Parquet file");
     let hits = Hits(DynScannable::new(env, table).expect("allocates"));
     let query = pipitdb_bench::real::clickbench_query(name).expect("a query pipitdb runs");
-    Some(pipitdb_bench::plan(Box::leak(Box::new(hits)), query).expect("compiles"))
+    Some(
+        pipitdb_bench::plan_with_files(
+            Box::leak(Box::new(hits)),
+            vec![file as &'static dyn Source],
+            query,
+        )
+        .expect("compiles"),
+    )
 }
 
 // ClickBench's filters and aggregations over its first file, a million rows. 0 without the
@@ -155,7 +160,10 @@ impl Catalog for Tables {
 /// 0.01, in `$PIPIT_TPC/SUITE`, by default `target/tpc`. `None` without them,
 /// unless `$PIPIT_TPC` says where they should be, as in CI.
 #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
-fn tpc(suite: &str, number: &str) -> Option<(&'static dyn Catalog, &'static str)> {
+fn tpc(
+    suite: &str,
+    number: &str,
+) -> Option<(&'static dyn Catalog, Vec<&'static dyn Source>, &'static str)> {
     let set = std::env::var("PIPIT_TPC").ok();
     let dir = set
         .clone()
@@ -171,28 +179,34 @@ fn tpc(suite: &str, number: &str) -> Option<(&'static dyn Catalog, &'static str)
         .collect();
     paths.sort();
     let mut tables = Vec::new();
+    let mut files: Vec<&'static dyn Source> = Vec::new();
     for path in paths {
         let name = path.file_stem().expect("a file").to_string_lossy().into_owned();
         let file: &'static FileSource =
             Box::leak(Box::new(FileSource::open(&path).expect("readable")));
-        let sources: &'static [&dyn ByteSource] = Box::leak(Box::new([file as &dyn ByteSource]));
-        let table = ParquetTable::open(env, &Codecs, sources).expect("a Parquet file");
+        let id = u32::try_from(files.len()).expect("few files");
+        files.push(file);
+        let table =
+            pipitdb_bench::open_parquet(env, &Codecs, &[(id, file)]).expect("a Parquet file");
         tables.push((name, DynScannable::new(env, table).expect("allocates")));
     }
     let query = pipitdb_bench::real::tpc_query(suite, number).expect("a query pipitdb runs");
-    Some((Box::leak(Box::new(Tables(tables))), query))
+    Some((Box::leak(Box::new(Tables(tables))), files, query))
 }
 
 /// Compiles, plans and runs `query` over `catalog`, as a user would.
 #[expect(clippy::expect_used, reason = "a benchmark of a query that fails is broken")]
-fn run_query(catalog: &'static dyn Catalog, query: &str) -> u64 {
-    let mut ready = pipitdb_bench::plan(black_box(catalog), black_box(query)).expect("compiles");
+fn run_query(catalog: &'static dyn Catalog, files: Vec<&'static dyn Source>, query: &str) -> u64 {
+    let mut ready = pipitdb_bench::plan_with_files(black_box(catalog), files, black_box(query))
+        .expect("compiles");
     ready.run()
 }
 
 // TPC-H's and TPC-DS's queries that pipitdb runs, at scale 0.01: realistic
 // small queries, end to end. 0 without the data, which CI generates. (gungraun
 // allows no doc comment here.)
+type TpcInput = (&'static dyn Catalog, Vec<&'static dyn Source>, &'static str);
+
 #[library_benchmark]
 #[bench::q1(tpc("tpch", "1"))]
 #[bench::q3(tpc("tpch", "3"))]
@@ -203,8 +217,8 @@ fn run_query(catalog: &'static dyn Catalog, query: &str) -> u64 {
 #[bench::q12(tpc("tpch", "12"))]
 #[bench::q13(tpc("tpch", "13"))]
 #[bench::q14(tpc("tpch", "14"))]
-fn tpch(query: Option<(&'static dyn Catalog, &'static str)>) -> u64 {
-    query.map_or(0, |(catalog, query)| black_box(run_query(catalog, query)))
+fn tpch(query: Option<TpcInput>) -> u64 {
+    query.map_or(0, |(catalog, files, query)| black_box(run_query(catalog, files, query)))
 }
 
 #[library_benchmark]
@@ -220,8 +234,8 @@ fn tpch(query: Option<(&'static dyn Catalog, &'static str)>) -> u64 {
 #[bench::q72(tpc("tpcds", "72"))]
 #[bench::q91(tpc("tpcds", "91"))]
 #[bench::q96(tpc("tpcds", "96"))]
-fn tpcds(query: Option<(&'static dyn Catalog, &'static str)>) -> u64 {
-    query.map_or(0, |(catalog, query)| black_box(run_query(catalog, query)))
+fn tpcds(query: Option<TpcInput>) -> u64 {
+    query.map_or(0, |(catalog, files, query)| black_box(run_query(catalog, files, query)))
 }
 
 library_benchmark_group!(name = tpc_group, benchmarks = [tpch, tpcds]);

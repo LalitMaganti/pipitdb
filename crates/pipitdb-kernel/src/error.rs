@@ -1,7 +1,6 @@
 //! `Error`: why a query couldn't be prepared, or a run failed.
 
 use crate::allocator::AllocError;
-use crate::bytes::ReadError;
 use crate::lower::LowerError;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,11 +73,5 @@ impl From<LowerError> for Error {
             LowerError::WrongType(_) => Error::WrongType(TypeError::Read),
             LowerError::TooDeep => Error::TooDeep,
         }
-    }
-}
-
-impl From<ReadError> for Error {
-    fn from(_: ReadError) -> Error {
-        Error::Io
     }
 }

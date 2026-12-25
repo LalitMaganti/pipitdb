@@ -6,24 +6,39 @@
 
 use std::time::Instant;
 
+use pipit_io::Source;
 use pipit_io::file::FileSource;
-use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::column::{DataType, Forms};
 use pipit_kernel::context::Context;
+use pipit_kernel::error::Error;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::Scannable;
 use pipit_parquet::codecs::Codecs;
-use pipit_parquet::table::ParquetTable;
+use pipit_parquet::table::{OpenStep, ParquetTable};
 
 #[expect(clippy::cast_possible_truncation, reason = "floats are summed roughly")]
 fn main() -> Result<(), String> {
     let env = pipit_testing::env();
     let mut files = Vec::new();
-    for path in std::env::args().skip(1) {
-        files.push(FileSource::open(&path).map_err(|e| format!("{path}: {e}"))?);
+    let mut specs = Vec::new();
+    for (id, path) in std::env::args().skip(1).enumerate() {
+        let file = FileSource::open(&path).map_err(|e| format!("{path}: {e}"))?;
+        let id = u32::try_from(id).map_err(|e| e.to_string())?;
+        specs.push((id, file.len()));
+        files.push(file);
     }
-    let sources: Vec<&dyn ByteSource> = files.iter().map(|file| file as &dyn ByteSource).collect();
-    let table = ParquetTable::open(env, &Codecs, &sources).map_err(|e| format!("{e:?}"))?;
+    let mut open = ParquetTable::open(env, &Codecs, &specs).map_err(|e| format!("{e:?}"))?;
+    let table = loop {
+        match open.step().map_err(|e| format!("{e:?}"))? {
+            OpenStep::NeedBytes(mut req) => {
+                files[req.file() as usize]
+                    .read(req.offset(), req.dst())
+                    .map_err(|_| "I/O error".to_string())?;
+                req.complete();
+            }
+            OpenStep::Done(table) => break table,
+        }
+    };
     let start = Instant::now();
     for column in 0..table.column_count() {
         let mut context = Context::new(env, None);
@@ -31,10 +46,20 @@ fn main() -> Result<(), String> {
         let mut state = table.open(&mut context, &read).map_err(|e| format!("{e:?}"))?;
         let mut batch = RowBatch::new();
         let (mut count, mut sum) = (0_u64, 0_i128);
-        while table
-            .next(&mut context, &read, &mut state, &mut batch)
-            .map_err(|e| format!("{}: {e:?}", table.column_name(column)))?
-        {
+        loop {
+            match table.next(&mut context, &read, &mut state, &mut batch) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(Error::Pending) => {
+                    let mut req = context.need_bytes().ok_or("missing pending read")?;
+                    files[req.file() as usize]
+                        .fill(env, &mut req)
+                        .map_err(|_| "I/O error".to_string())?;
+                    req.complete();
+                    continue;
+                }
+                Err(e) => return Err(format!("{}: {e:?}", table.column_name(column))),
+            }
             let mut values = batch.column(0).clone();
             values.make_in(&mut context, Forms::FLAT).map_err(|e| format!("{e:?}"))?;
             for row in (0..values.row_count()).filter(|&row| !values.is_null(row)) {

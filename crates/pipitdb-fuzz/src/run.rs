@@ -3,9 +3,9 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+use pipit_io::Source;
 use pipit_io::file::FileSource;
 use pipit_kernel::allocator::Heap;
-use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::column::{ColumnView, DataType, Form, Forms};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::{Env, Memory};
@@ -15,7 +15,7 @@ use pipit_kernel::scannable::{Catalog, DynScannable, Key, Scannable, Summary};
 use pipit_kernel::selection::{Kept, Selection};
 use pipit_kernel::session::{Session, Step};
 use pipit_parquet::codecs::Codecs;
-use pipit_parquet::table::ParquetTable;
+use pipit_parquet::table::{OpenStep, ParquetTable};
 use pipit_pipesql::compile::compile;
 use pipit_pipesql::registry::Registry;
 use pipitdb::{Database, Value};
@@ -173,9 +173,10 @@ impl<T: Scannable> Scannable for Waiting<T> {
             let _ = context.read_bytes(0, u64::from(state.waits), 1, 0, &[])?;
             state.waits -= 1;
         }
+        let more = self.inner.next(context, columns, &mut state.inner, batch)?;
         state.state = state.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         state.waits = (state.state >> 62) as u8;
-        self.inner.next(context, columns, &mut state.inner, batch)
+        Ok(more)
     }
 
     fn new_loader<'s>(&'s self, context: &mut Context) -> Result<Self::Loader<'s>, KernelError> {
@@ -218,8 +219,16 @@ impl Catalog for OneTable<'_> {
 pub fn pipitdb_waiting(case: &Case, seed: u64) -> Result<Vec<Vec<Value>>, KernelError> {
     let env = Env::new(Memory::new(Heap, usize::MAX))?;
     let file = FileSource::open(&case.file).expect("opens what DuckDB wrote");
-    let sources: Vec<Box<dyn ByteSource>> = vec![Box::new(file)];
-    let table = ParquetTable::open_sources(&env, &Codecs, sources).expect("opens Parquet");
+    let mut open = ParquetTable::open(&env, &Codecs, &[(0, file.len())]).expect("starts open");
+    let table = loop {
+        match open.step().expect("opens Parquet") {
+            OpenStep::NeedBytes(mut req) => {
+                file.read(req.offset(), req.dst()).expect("reads file");
+                req.complete();
+            }
+            OpenStep::Done(table) => break table,
+        }
+    };
     let catalog = OneTable(DynScannable::new(&env, Waiting { inner: table, seed })?);
     let query = compile(&env, &FUZZ_REGISTRY, &catalog, case.pipesql.as_bytes())
         .expect("compiles what plain pipitdb compiled");
@@ -230,7 +239,12 @@ pub fn pipitdb_waiting(case: &Case, seed: u64) -> Result<Vec<Vec<Value>>, Kernel
     let mut out = Vec::new();
     loop {
         match rows.step()? {
-            Step::NeedBytes(req) => req.complete(),
+            Step::NeedBytes(mut req) => {
+                if !req.dst().is_empty() {
+                    file.fill(&env, &mut req).map_err(|_| KernelError::Io)?;
+                }
+                req.complete();
+            }
             Step::Done => return Ok(out),
             Step::Batch(batch) => {
                 let kept = batch.selection().len();

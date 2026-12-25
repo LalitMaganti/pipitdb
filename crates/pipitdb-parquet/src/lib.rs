@@ -1,5 +1,6 @@
-//! A small Parquet reader, reading through a `ByteSource`, so files can be
-//! in memory, on local disk or in object storage. Flat schemas only.
+//! A small sans-I/O Parquet reader yielding
+//! [`NeedBytes`](pipit_kernel::bytes::NeedBytes) requests, so files can be in
+//! memory, on local disk or in object storage. Flat schemas only.
 
 #![no_std]
 

@@ -75,13 +75,27 @@ mod tests {
     #[test]
     fn reads_snappy_pages() {
         let env = pipit_testing::env();
-        let table = ParquetTable::open(env, &Codecs, &[&SNAPPY_FILE]).unwrap();
+        let footer = crate::footer::ParquetFile::from_slice(env, SNAPPY_FILE).unwrap();
+        let table = ParquetTable::from_footers(env, &Codecs, [(0, footer)]).unwrap();
         let mut context = Context::new(env, None);
         let columns = [(0, Forms::FLAT), (1, Forms::FLAT)];
         let mut state = table.open(&mut context, &columns).unwrap();
         let mut batch = RowBatch::new();
         let mut row = 0;
-        while table.next(&mut context, &columns, &mut state, &mut batch).unwrap() {
+        loop {
+            match table.next(&mut context, &columns, &mut state, &mut batch) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(Error::Pending) => {
+                    let mut req = context.need_bytes().unwrap();
+                    let start = usize::try_from(req.offset()).unwrap();
+                    let dst = req.dst();
+                    dst.copy_from_slice(&SNAPPY_FILE[start..start + dst.len()]);
+                    req.complete();
+                    continue;
+                }
+                Err(e) => panic!("{e:?}"),
+            }
             let (mut ids, mut names) = (batch.column(0).clone(), batch.column(1).clone());
             ids.make_in(&mut context, Forms::FLAT).unwrap();
             names.make_in(&mut context, Forms::FLAT).unwrap();
@@ -104,12 +118,24 @@ mod tests {
     #[test]
     fn needs_codecs_for_compressed_pages() {
         let env = pipit_testing::env();
-        let table = ParquetTable::open(env, &Uncompressed, &[&SNAPPY_FILE]).unwrap();
+        let footer = crate::footer::ParquetFile::from_slice(env, SNAPPY_FILE).unwrap();
+        let table = ParquetTable::from_footers(env, &Uncompressed, [(0, footer)]).unwrap();
         let mut context = Context::new(env, None);
         let columns = [(0, Forms::FLAT)];
         let mut state = table.open(&mut context, &columns).unwrap();
         let mut batch = RowBatch::new();
-        let read = table.next(&mut context, &columns, &mut state, &mut batch);
+        let read = loop {
+            match table.next(&mut context, &columns, &mut state, &mut batch) {
+                Err(Error::Pending) => {
+                    let mut req = context.need_bytes().unwrap();
+                    let start = usize::try_from(req.offset()).unwrap();
+                    let dst = req.dst();
+                    dst.copy_from_slice(&SNAPPY_FILE[start..start + dst.len()]);
+                    req.complete();
+                }
+                other => break other,
+            }
+        };
         assert_eq!(read, Err(Error::Unsupported));
     }
 }

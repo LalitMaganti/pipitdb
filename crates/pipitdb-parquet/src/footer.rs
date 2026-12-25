@@ -1,8 +1,6 @@
 //! `ParquetFile`: a file's footer, read once: its columns, and each row
 //! group's size and column chunks.
 
-use pipit_kernel::buffer::Buffer;
-use pipit_kernel::bytes::{ByteRange, ByteSource, Plan};
 use pipit_kernel::column::DataType;
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::env::Env;
@@ -114,36 +112,30 @@ pub fn codec_name(codec: u8) -> &'static str {
 /// The magic bytes at the start and end of every Parquet file.
 const MAGIC: &[u8; 4] = b"PAR1";
 
-/// Most footers are shorter than this.
-const FOOTER_BYTES: u64 = 64 << 10;
-
 impl ParquetFile {
-    /// Reads `source`'s footer, with memory from `env`.
-    pub fn open(env: &Env, source: &dyn ByteSource) -> Result<ParquetFile, Error> {
-        let file = ParquetFile::read(env, source);
-        source.done();
-        file
-    }
-
-    fn read(env: &Env, source: &dyn ByteSource) -> Result<ParquetFile, Error> {
-        // The footer, then its length and the magic bytes again, read in
-        // that order.
-        let len = source.len();
-        let tail_at = len.checked_sub(8).ok_or(Error::Corrupt)?;
-        let before = tail_at.saturating_sub(FOOTER_BYTES);
-        let tail = ByteRange { offset: tail_at, len: 8 };
-        let ranges = [tail, ByteRange { offset: before, len: tail_at - before }];
-        source.plan(env, Plan { ranges: &ranges, now: 1, before: 0 });
-        let mut tail = [0; 8];
-        source.read(tail_at, &mut tail)?;
+    /// Parses the 8-byte Parquet file trailer (`footer_len` + `PAR1`) for a
+    /// file of `len` bytes, returning the footer length in bytes.
+    pub fn parse_tail(tail: &[u8; 8], len: u64) -> Result<usize, Error> {
         let footer_len = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
         if &tail[4..] != MAGIC || footer_len + 12 > len {
             return Err(Error::Corrupt);
         }
-        let size = usize::try_from(footer_len).map_err(|_| Error::Corrupt)?;
-        let mut footer = Buffer::allocate(env, size)?;
-        source.read(len - 8 - footer_len, footer.as_mut_slice::<u8>())?;
-        parse(env, footer.as_slice::<u8>()).ok_or(Error::Corrupt)?
+        usize::try_from(footer_len).map_err(|_| Error::Corrupt)
+    }
+
+    /// Parses a Parquet file's Thrift footer bytes directly, with memory from
+    /// `env`.
+    pub fn from_footer(env: &Env, footer: &[u8]) -> Result<ParquetFile, Error> {
+        parse(env, footer).ok_or(Error::Corrupt)?
+    }
+
+    /// Parses a Parquet file's footer from an in-memory byte slice.
+    pub fn from_slice(env: &Env, bytes: &[u8]) -> Result<ParquetFile, Error> {
+        let len = bytes.len() as u64;
+        let tail_at = bytes.len().checked_sub(8).ok_or(Error::Corrupt)?;
+        let tail: &[u8; 8] = at!(bytes, tail_at..).try_into().map_err(|_| Error::Corrupt)?;
+        let footer_len = Self::parse_tail(tail, len)?;
+        Self::from_footer(env, at!(bytes, tail_at - footer_len..tail_at))
     }
 
     pub fn columns(&self) -> &[Column] {
@@ -459,7 +451,6 @@ fn integer(bytes: &[u8], column: Column) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use pipit_io::file::FileSource;
     use pipit_kernel::allocator::Heap;
     use pipit_kernel::env::Memory;
 
@@ -471,7 +462,7 @@ mod tests {
 
     fn small() -> ParquetFile {
         let env = pipit_testing::env();
-        ParquetFile::open(env, &SMALL).unwrap()
+        ParquetFile::from_slice(env, SMALL).unwrap()
     }
 
     extern crate std;
@@ -513,21 +504,13 @@ mod tests {
     }
 
     #[test]
-    fn reads_through_a_file() {
-        let env = pipit_testing::env();
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/small.parquet");
-        let file = ParquetFile::open(env, &FileSource::open(path).unwrap()).unwrap();
-        assert_eq!(file.row_groups(), 3);
-    }
-
-    #[test]
     fn runs_out_of_memory_as_an_error() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/mixed.parquet");
-        let file = FileSource::open(path).unwrap();
+        let bytes = std::fs::read(path).unwrap();
         let mut failed = false;
-        for limit in (1 << 10..1 << 16).step_by(256) {
+        for limit in (64..1 << 16).step_by(64) {
             let Ok(env) = Env::new(Memory::new(Heap, limit)) else { continue };
-            match ParquetFile::open(&env, &file) {
+            match ParquetFile::from_slice(&env, &bytes) {
                 Ok(_) => {}
                 Err(error) => {
                     assert_eq!(error, Error::OutOfMemory, "at {limit} bytes");
@@ -553,7 +536,7 @@ mod tests {
         for at in (footer..bytes.len() - 8).filter(|&at| bytes[at] == 0x19) {
             let mut changed = bytes.clone();
             changed[at] = 0x29;
-            if let Ok(file) = ParquetFile::open(env, &changed.as_slice()) {
+            if let Ok(file) = ParquetFile::from_slice(env, &changed) {
                 for group in 0..file.row_groups() {
                     for column in 0..file.columns().len() {
                         let _ = file.chunk(group, column);
@@ -567,6 +550,6 @@ mod tests {
     fn rejects_what_isnt_parquet() {
         let env = pipit_testing::env();
         let bytes: &[u8] = b"not parquet at all";
-        assert_eq!(ParquetFile::open(env, &bytes).err(), Some(Error::Corrupt));
+        assert_eq!(ParquetFile::from_slice(env, bytes).err(), Some(Error::Corrupt));
     }
 }
