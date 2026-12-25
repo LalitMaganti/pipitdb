@@ -115,7 +115,9 @@ pub fn add_mark(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Added, Er
         compiler.builder.binary(Binary::Equal, a, b)?;
         condition = Some(finish_expr(compiler, node)?);
     } else {
-        subquery.rows = compiler.builder.limit(subquery.rows, 1, 0)?;
+        compiler.builder.int(1)?;
+        let one = compiler.builder.expr()?;
+        subquery.rows = compiler.builder.limit(subquery.rows, one, None)?;
     }
     let joining = compiler.join_rows(JoinKind::Mark, subquery.rows, &subquery.columns)?;
     let Some(mark) = joining.mark() else { failed!() };

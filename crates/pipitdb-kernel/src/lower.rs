@@ -707,7 +707,7 @@ mod tests {
         let children = [input];
         let ordered = plan.add_node(order_by, &children).unwrap();
         if let Some((count, offset)) = limit {
-            let limit = DynOp::new(env, crate::limit::LimitOp { count, offset }).unwrap();
+            let limit = DynOp::new(env, crate::limit::LimitOp::literal(count, offset)).unwrap();
             plan.add_node(limit, &[ordered]).unwrap();
         }
         assert!(plan.output.push(bindings[keys.first().map_or(0, |key| key.0)]).is_ok());
@@ -1266,7 +1266,7 @@ mod tests {
                     DynOp::new(env, crate::order_by::OrderByOp { keys, publish: None }).unwrap()
                 }
                 Stage::Limit(count) => {
-                    DynOp::new(env, crate::limit::LimitOp { count, offset: 0 }).unwrap()
+                    DynOp::new(env, crate::limit::LimitOp::literal(count, 0)).unwrap()
                 }
             };
             let children = [node];
@@ -1383,7 +1383,7 @@ mod tests {
         let children = [scan.unwrap()];
         let order_by = DynOp::new(env, crate::order_by::OrderByOp { keys, publish: None }).unwrap();
         let children = [plan.add_node(order_by, &children).unwrap()];
-        let limit = DynOp::new(env, crate::limit::LimitOp { count: 3, offset: 0 }).unwrap();
+        let limit = DynOp::new(env, crate::limit::LimitOp::literal(3, 0)).unwrap();
         plan.add_node(limit, &children).unwrap();
         assert!(plan.output.push(a).is_ok());
         crate::optimize::optimize(env, &mut plan).unwrap();
