@@ -14,24 +14,42 @@ use crate::row_batch::RowBatch;
 use crate::selection::Kept;
 use crate::step::{DynOperator, Operator, Progress, Step};
 
+/// A `LIMIT` count or `OFFSET` in the logical plan: a non-negative literal,
+/// an external bound parameter slot, or a computed scalar index.
+#[derive(Clone, Copy)]
+pub(crate) enum LimitSpec {
+    Literal(u64),
+    Param(u32),
+    Scalar(u32),
+}
+
 pub struct LimitOp {
-    pub count: u64,
-    pub offset: u64,
+    pub(crate) count: LimitSpec,
+    pub(crate) offset: LimitSpec,
+}
+
+#[cfg(test)]
+impl LimitOp {
+    pub(crate) fn literal(count: u64, offset: u64) -> LimitOp {
+        LimitOp { count: LimitSpec::Literal(count), offset: LimitSpec::Literal(offset) }
+    }
 }
 
 impl<'c> Op<'c> for LimitOp {
-    /// Makes no columns, and reads none.
+    /// Makes no columns and reads none.
     fn prune(&mut self, _: &mut Needed) -> Pruned {
         Pruned::Keep
     }
 
     fn reads(&self, _: &mut Needed) {}
 
-    /// At most `count` rows, after skipping `offset`.
+    /// At most `count` rows, after skipping `offset`, when both are literals.
     fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         let mut out = inputs.first()?.after_filters();
         out.demote_ids();
-        out.keep_at_most(self.offset, self.count);
+        if let (LimitSpec::Literal(count), LimitSpec::Literal(offset)) = (self.count, self.offset) {
+            out.keep_at_most(offset, count);
+        }
         Some(out)
     }
 
@@ -39,9 +57,11 @@ impl<'c> Op<'c> for LimitOp {
     /// to output the rows read here, if a `TopK` can count them.
     fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
         let mut out = c.input(0).try_clone(c.env())?;
-        let read = self.count.checked_add(self.offset).and_then(|read| u32::try_from(read).ok());
-        if let (Some(sort), Some(read)) = (out.open_sort, read) {
-            c.limit_sort(sort, read);
+        if let (LimitSpec::Literal(count), LimitSpec::Literal(offset)) = (self.count, self.offset) {
+            let read = count.checked_add(offset).and_then(|read| u32::try_from(read).ok());
+            if let (Some(sort), Some(read)) = (out.open_sort, read) {
+                c.limit_sort(sort, read);
+            }
         }
         out.drop_rows();
         out.scan = None;
@@ -56,23 +76,63 @@ impl<'c> Op<'c> for LimitOp {
         check!(node.children.len() == 1);
         lowering.lower_input(node, 0)?;
         // A sort which outputs only the rows read here leaves nothing to drop.
-        if self.offset == 0 && lowering.query_sort_keep().map(u64::from) == Some(self.count) {
+        if let (LimitSpec::Literal(count), LimitSpec::Literal(0)) = (self.count, self.offset)
+            && lowering.query_sort_keep().map(u64::from) == Some(count)
+        {
             return Ok(());
         }
-        let limit = Limit { count: self.count, offset: self.offset };
+        let mut bounds = [LimitBound::Literal(0); 2];
+        for (bound, spec) in bounds.iter_mut().zip([self.count, self.offset]) {
+            *bound = match spec {
+                LimitSpec::Literal(n) => LimitBound::Literal(n),
+                LimitSpec::Param(slot) => LimitBound::Slot(slot),
+                LimitSpec::Scalar(index) => {
+                    let slot = lowering.declared_params() + index;
+                    lowering.depends_on_slot(slot, true)?;
+                    LimitBound::Slot(slot)
+                }
+            };
+        }
+        let limit = Limit { count: bounds[0], offset: bounds[1] };
         lowering.add_operator(Step::Operator(DynOperator::new(lowering.env(), limit)?))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LimitBound {
+    Literal(u64),
+    Slot(u32),
+}
+
+impl LimitBound {
+    fn read(self, context: &Context, null_default: u64) -> Result<u64, Error> {
+        match self {
+            LimitBound::Literal(n) => Ok(n),
+            LimitBound::Slot(slot) => {
+                let value = context.param(slot);
+                if value.valid {
+                    u64::try_from(value.word).map_err(|_| Error::NegativeLimit)
+                } else {
+                    Ok(null_default)
+                }
+            }
+        }
     }
 }
 
 /// Drops the first `offset` rows, then keeps up to `count` rows, in order, by
 /// narrowing each batch's selection: nothing is copied, and no values read.
 struct Limit {
-    count: u64,
-    offset: u64,
+    count: LimitBound,
+    offset: LimitBound,
 }
 
-/// How many rows of the offset are dropped, and how many are kept.
+/// Resolved count/offset, how many rows of the offset are dropped, and how
+/// many are kept.
+#[derive(Default)]
 struct Counted {
+    count: u64,
+    offset: u64,
     skipped: u64,
     kept: u64,
 }
@@ -82,7 +142,13 @@ impl Operator for Limit {
     type State = Counted;
 
     fn new_state(&self, _: &mut Context) -> Result<Counted, Error> {
-        Ok(Counted { skipped: 0, kept: 0 })
+        Ok(Counted::default())
+    }
+
+    fn start(&self, context: &mut Context, counted: &mut Counted) -> Result<Progress, Error> {
+        counted.count = self.count.read(context, u64::MAX)?;
+        counted.offset = self.offset.read(context, 0)?;
+        Ok(if counted.count == 0 { Progress::Done } else { Progress::NeedInput })
     }
 
     #[expect(clippy::cast_possible_truncation, reason = "at most a batch's rows")]
@@ -94,9 +160,9 @@ impl Operator for Limit {
         output: &mut RowBatch,
     ) -> Result<Progress, Error> {
         let size = u64::from(input.selection().len());
-        let skip = (self.offset - counted.skipped).min(size);
+        let skip = (counted.offset - counted.skipped).min(size);
         counted.skipped += skip;
-        let keep = (size - skip).min(self.count - counted.kept);
+        let keep = (size - skip).min(counted.count - counted.kept);
         counted.kept += keep;
         if keep != size && matches!(input.selection().kept(), Kept::Prefix) {
             // The rows kept are a run of the batch's, so its columns are cut
@@ -113,7 +179,7 @@ impl Operator for Limit {
                 output.selection_mut().keep_range(skip as u32, keep as u32);
             }
         }
-        Ok(if counted.kept == self.count { Progress::Done } else { Progress::NeedInput })
+        Ok(if counted.kept == counted.count { Progress::Done } else { Progress::NeedInput })
     }
 
     fn finish(
@@ -180,7 +246,11 @@ mod tests {
         let pulled = Cell::new(0);
         let source = DynSource::new(env, Counting { batches: 5, pulled: &pulled }).unwrap();
         let mut steps = SmallVec::new(env, 1).unwrap();
-        let limit = DynOperator::new(env, Limit { count, offset }).unwrap();
+        let limit = DynOperator::new(
+            env,
+            Limit { count: LimitBound::Literal(count), offset: LimitBound::Literal(offset) },
+        )
+        .unwrap();
         assert!(steps.push(Step::Operator(limit)).is_ok());
         let pipeline = Pipeline::new(source, steps);
         let query = Env::current();
@@ -204,7 +274,7 @@ mod tests {
         // Rows 1 to 3 are in the first two batches, so no more are read.
         assert_eq!(limited(3, 1), ([1, 2, 3].to_vec(), 2));
         assert_eq!(limited(100, 8), ([8, 9].to_vec(), 5));
-        assert_eq!(limited(0, 0), (Vec::new(), 1));
+        assert_eq!(limited(0, 0), (Vec::new(), 0));
         // Kept rows are a prefix of the batch, or a range after an offset.
         assert_eq!(limited(1, 0), ([0].to_vec(), 1));
         assert_eq!(limited(3, 3), ([3, 4, 5].to_vec(), 3));

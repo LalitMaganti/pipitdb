@@ -357,6 +357,11 @@ impl<'p> DeriveContext<'p, '_> {
         self.self_
     }
 
+    /// How many inputs the node being derived has.
+    pub(crate) fn input_count(&self) -> usize {
+        at!(self.planned, self.self_ as usize).inputs.len()
+    }
+
     /// What is known of input `i` once its needs are met.
     pub fn input(&self, i: u32) -> &OutputProperties {
         &at!(at!(self.planned, self.self_ as usize).inputs, i as usize).rows

@@ -565,31 +565,39 @@ fn compile_order_by(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), 
     Ok(())
 }
 
-/// `LIMIT 10 OFFSET 20`: the first 10 rows after skipping 20. Both are
-/// integers.
+/// `LIMIT expr OFFSET expr`: keeps the first `count` rows after skipping
+/// `offset`. Both are compiled as `Int64` expressions with the outer column
+/// scope hidden so outer columns are denied while literals, constant
+/// expressions, and uncorrelated scalar subqueries work uniformly.
 fn compile_limit(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
-    let count = count(compiler, compiler.child(stage, 0))?;
+    let count_node = compiler.child(stage, 0);
     let offsets = compiler.child(stage, 1);
-    let offset = match offsets.child_count() {
-        0 => 0,
-        1 => self::count(compiler, compiler.child(offsets, 0))?,
+    let offset_node = match offsets.child_count() {
+        0 => None,
+        1 => Some(compiler.child(offsets, 0)),
         _ => {
             let second = compiler.child(offsets, 1);
             return Err(Error::unsupported(Unsupported::Limit, compiler.span(second)));
         }
     };
+    let (count, offset) = compiler.without_columns(|compiler| {
+        let count = compile_limit_expr(compiler, count_node)?;
+        let offset = offset_node.map(|node| compile_limit_expr(compiler, node)).transpose()?;
+        Ok((count, offset))
+    })?;
     let rows = compiler.rows();
     let rows = compiler.builder.limit(rows, count, offset)?;
     compiler.set_rows(rows);
     Ok(())
 }
 
-/// The number of rows `node`, an integer, says.
-fn count(compiler: &Compiler<'_, '_>, node: Node) -> Result<u64, Error> {
-    if node.tag() != Tag::Integer {
-        return Err(Error::unsupported(Unsupported::Limit, compiler.span(node)));
+/// Compiles one `LIMIT` or `OFFSET` expression and verifies it is `Int64`.
+fn compile_limit_expr(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Expr, Error> {
+    let expr = compile_expr(compiler, node)?;
+    if expr.data_type() != DataType::Int64 {
+        return Err(Error::new(ErrorCode::ExpectedInteger, compiler.span(node)));
     }
-    compiler.integer(node)
+    Ok(expr)
 }
 
 /// `AGGREGATE COUNT(*), SUM(a) GROUP BY k`: a row for each group of rows
