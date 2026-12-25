@@ -13,8 +13,7 @@ use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::{Catalog, DynScannable, Key, Scannable, Summary};
 use pipit_kernel::selection::{Kept, Selection};
-use pipit_kernel::session::Session;
-use pipit_kernel::step::Poll;
+use pipit_kernel::session::{Session, Step};
 use pipit_parquet::codecs::Codecs;
 use pipit_parquet::table::ParquetTable;
 use pipit_pipesql::compile::compile;
@@ -163,19 +162,6 @@ impl<T: Scannable> Scannable for Waiting<T> {
         Ok(WaitingState { inner: self.inner.open(context, columns)?, state, waits })
     }
 
-    fn poll_ready<'s>(
-        &'s self,
-        context: &mut Context,
-        columns: &[(u32, Forms)],
-        state: &mut Self::State<'s>,
-    ) -> Result<Poll<()>, KernelError> {
-        if state.waits > 0 {
-            state.waits -= 1;
-            return Ok(Poll::Pending);
-        }
-        self.inner.poll_ready(context, columns, &mut state.inner)
-    }
-
     fn next<'s>(
         &'s self,
         context: &mut Context,
@@ -183,6 +169,10 @@ impl<T: Scannable> Scannable for Waiting<T> {
         state: &mut Self::State<'s>,
         batch: &mut RowBatch<'s>,
     ) -> Result<bool, KernelError> {
+        while state.waits > 0 {
+            let _ = context.read_bytes(0, u64::from(state.waits), 1, 0, &[])?;
+            state.waits -= 1;
+        }
         state.state = state.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         state.waits = (state.state >> 62) as u8;
         self.inner.next(context, columns, &mut state.inner, batch)
@@ -239,10 +229,10 @@ pub fn pipitdb_waiting(case: &Case, seed: u64) -> Result<Vec<Vec<Value>>, Kernel
     let mut rows = prepared.run(&mut session)?;
     let mut out = Vec::new();
     loop {
-        match rows.poll_next()? {
-            Poll::Pending => {}
-            Poll::Ready(None) => return Ok(out),
-            Poll::Ready(Some(batch)) => {
+        match rows.step()? {
+            Step::NeedBytes(req) => req.complete(),
+            Step::Done => return Ok(out),
+            Step::Batch(batch) => {
                 let kept = batch.selection().len();
                 for i in 0..kept {
                     let at = match batch.selection().kept() {

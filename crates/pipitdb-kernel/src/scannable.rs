@@ -20,8 +20,6 @@ use crate::erase::{
 use crate::error::Error;
 use crate::row_batch::RowBatch;
 use crate::selection::Selection;
-#[cfg(feature = "wait")]
-use crate::step::Poll;
 use crate::step::{DynSource, DynTransform, Name};
 
 /// Named, typed columns, read into batches. Where a read is lives in
@@ -70,18 +68,6 @@ pub trait Scannable {
         context: &mut Context,
         columns: &[(u32, Forms)],
     ) -> Result<Self::State<'s>, Error>;
-
-    /// Called before `next` when `wait` is enabled, so a scan can wait on
-    /// I/O before reading the next batch.
-    #[cfg(feature = "wait")]
-    fn poll_ready<'s>(
-        &'s self,
-        _: &mut Context,
-        _: &[(u32, Forms)],
-        _: &mut Self::State<'s>,
-    ) -> Result<Poll<()>, Error> {
-        Ok(Poll::Ready(()))
-    }
 
     /// Resets `batch`, which holds the last batch, and fills it with the
     /// next rows of `columns`, which `state` was opened with, or returns
@@ -219,11 +205,6 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
         new_state: |scan, context, state| {
             let scan = ValueRef::get(scan);
             Ok(state.write(scan.value().open(context, scan.extra())?))
-        },
-        #[cfg(feature = "wait")]
-        poll_ready: |scan, context, mut state| {
-            let scan = ValueRef::get(scan);
-            scan.value().poll_ready(context, scan.extra(), &mut state)
         },
         next: |scan, context, mut state, batch| {
             let scan = ValueRef::get(scan);

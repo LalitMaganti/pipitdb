@@ -3,6 +3,8 @@
 
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, HEADER_BYTES, Primitive, Unwritten};
+#[cfg(feature = "wait")]
+use crate::bytes::{ByteRange, NeedBytes, PendingIo};
 use crate::condition::Bound;
 use crate::containers::SmallVec;
 use crate::env::{Env, MemoryKind};
@@ -41,6 +43,10 @@ pub struct Context<'a> {
     /// The plan's pipelines that end in sinks, if it has any, and their
     /// states once the run has built them.
     sinks: Option<RunSinks<'a>>,
+    /// An in-flight sans-I/O byte read, held here so the caller fills the
+    /// engine's `Env`-budgeted buffer directly without an extra copy.
+    #[cfg(feature = "wait")]
+    pending_io: Option<PendingIo>,
 }
 
 impl<'a> Context<'a> {
@@ -55,6 +61,8 @@ impl<'a> Context<'a> {
             functions: statement.map_or(&[], Statement::functions),
             bounds: None,
             sinks: None,
+            #[cfg(feature = "wait")]
+            pending_io: None,
         }
     }
 
@@ -75,6 +83,40 @@ impl<'a> Context<'a> {
     #[cfg(feature = "wait")]
     pub(crate) fn run_sinks_ref(&self) -> Option<&RunSinks<'a>> {
         self.sinks.as_ref()
+    }
+
+    /// Requests `len` bytes from `(file, offset)` in a `Buffer` of `len + pad`
+    /// bytes allocated from `self.env()`. Returns `Err(Error::Pending)` until
+    /// the caller fills the buffer via [`NeedBytes::complete`], at which point
+    /// the next call returns that `Buffer` directly without copying.
+    #[cfg(feature = "wait")]
+    pub fn read_bytes(
+        &mut self,
+        file: u32,
+        offset: u64,
+        len: usize,
+        pad: usize,
+        plan: &[ByteRange],
+    ) -> Result<Buffer, Error> {
+        if let Some(pending) = &self.pending_io {
+            check!(pending.file == file && pending.offset == offset && pending.len == len);
+            if pending.filled {
+                let Some(pending) = self.pending_io.take() else { failed!() };
+                return Ok(pending.buffer);
+            }
+            return Err(Error::Pending);
+        }
+        let size = len.checked_add(pad).ok_or(Error::OutOfMemory)?;
+        let buffer = Buffer::allocate(self.env, size)?;
+        let plan = SmallVec::fixed_from(self.env, plan.iter().copied())?;
+        self.pending_io = Some(PendingIo { file, offset, buffer, len, plan, filled: false });
+        Err(Error::Pending)
+    }
+
+    /// The in-flight byte read waiting to be filled by the caller, if any.
+    #[cfg(feature = "wait")]
+    pub(crate) fn need_bytes(&mut self) -> Option<NeedBytes<'_>> {
+        self.pending_io.as_mut().filter(|p| !p.filled).map(NeedBytes)
     }
 
     /// The strings the statement's conditions compare with, if it has any.

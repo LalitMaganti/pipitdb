@@ -13,8 +13,6 @@ use crate::context::Context;
 use crate::error::Error;
 use crate::pipeline::Pipeline;
 use crate::row_batch::RowBatch;
-#[cfg(feature = "wait")]
-use crate::step::Poll;
 use crate::step::{Progress, Step};
 
 /// One run of a pipeline's states, in one block of memory, lent to the run
@@ -245,14 +243,6 @@ pub(crate) struct RunCalls<'r, 'p> {
 }
 
 impl<'p> RunCalls<'_, 'p> {
-    /// As `Source::poll_ready`.
-    #[cfg(feature = "wait")]
-    pub(crate) fn poll_ready(&mut self, context: &mut Context) -> Result<Poll<()>, Error> {
-        // SAFETY: the source's state, which its source made, lent one call
-        // at a time.
-        unsafe { self.pipeline.source().poll_ready(context, self.memory.add(self.source_state)) }
-    }
-
     /// As `Source::next`.
     pub(crate) fn next(
         &mut self,

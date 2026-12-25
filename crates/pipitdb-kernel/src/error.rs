@@ -30,6 +30,8 @@ pub enum Error {
     NotInScope,
     /// A subquery used as a value made more than one row.
     TooManyRows,
+    /// A step needs bytes filled before it can continue.
+    Pending,
 }
 
 /// How a query's values aren't of the types they're used as.
