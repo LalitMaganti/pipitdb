@@ -30,9 +30,9 @@ use crate::error::Error;
 #[cfg(feature = "wait")]
 use crate::plan::PLAN_NODES_MAX;
 use crate::row_batch::RowBatch;
-use crate::statement::Statement;
 #[cfg(feature = "wait")]
-use crate::step::Poll;
+use crate::session::Step as RunStep;
+use crate::statement::Statement;
 use crate::step::{DynSink, DynSource, Progress, Source, Step};
 
 /// A static sink dependency of a pipeline, recorded during lowering.
@@ -287,6 +287,9 @@ enum Made {
     Nothing,
     /// No more batches.
     End,
+    /// A step needs bytes filled before continuing.
+    #[cfg(feature = "wait")]
+    Pending,
 }
 
 #[cfg(feature = "wait")]
@@ -323,6 +326,10 @@ struct Run<'p> {
     /// The next operator segment whose `start` hasn't run yet.
     #[cfg(feature = "wait")]
     started: usize,
+    /// If a transform suspended on `Error::Pending`, its `(segment, step)` to
+    /// resume on the same batch without re-running earlier steps.
+    #[cfg(feature = "wait")]
+    paused_transform: Option<(usize, usize)>,
     /// Why a step failed, if one has. Its segment then reports that it
     /// ended, so the loop pays for failures only where segments end.
     failed: Cell<Option<Error>>,
@@ -371,22 +378,23 @@ impl<'p> Execution<'p> {
         }
         #[cfg(feature = "wait")]
         {
-            match self.poll_next()? {
-                Poll::Ready(batch) => Ok(batch),
-                Poll::Pending => failed!(),
+            match self.step()? {
+                RunStep::Batch(_) => Ok(Some(&self.output)),
+                RunStep::Done => Ok(None),
+                RunStep::NeedBytes(_) => Err(Error::Pending),
             }
         }
     }
 
-    /// As `next_batch`, returning `Poll::Pending` when a source must wait on
-    /// I/O before filling a batch. Sinks are built in this top-level loop,
-    /// only once a step needs them.
+    /// As `next_batch`, returning [`RunStep::NeedBytes`] when a source or
+    /// transform needs bytes filled before continuing. Sinks are built in this
+    /// top-level loop, only once a step needs them.
     #[cfg(feature = "wait")]
-    pub fn poll_next(&mut self) -> Result<Poll<Option<&RowBatch<'p>>>, Error> {
-        loop {
+    pub fn step(&mut self) -> Result<RunStep<'_>, Error> {
+        let result = loop {
             if let Some(top) = self.builds.last_mut() {
                 match top.run.poll_next(&mut self.context, &mut top.batch)? {
-                    RunPoll::Pending => return Ok(Poll::Pending),
+                    RunPoll::Pending => break RunPoll::Pending,
                     RunPoll::NeedSink(index) => self.push_build(index)?,
                     RunPoll::Batch => top.local.consume(&mut self.context, &top.batch)?,
                     RunPoll::End => {
@@ -399,12 +407,19 @@ impl<'p> Execution<'p> {
                 }
             } else {
                 match self.run.poll_next(&mut self.context, &mut self.output)? {
-                    RunPoll::Pending => return Ok(Poll::Pending),
                     RunPoll::NeedSink(index) => self.push_build(index)?,
-                    RunPoll::Batch => return Ok(Poll::Ready(Some(&self.output))),
-                    RunPoll::End => return Ok(Poll::Ready(None)),
+                    done => break done,
                 }
             }
+        };
+        match result {
+            RunPoll::Pending => {
+                let Some(need) = self.context.need_bytes() else { failed!() };
+                Ok(RunStep::NeedBytes(need))
+            }
+            RunPoll::Batch => Ok(RunStep::Batch(&self.output)),
+            RunPoll::End => Ok(RunStep::Done),
+            RunPoll::NeedSink(_) => failed!(),
         }
     }
 
@@ -487,6 +502,8 @@ impl<'p> Run<'p> {
             states,
             #[cfg(feature = "wait")]
             started: 1,
+            #[cfg(feature = "wait")]
+            paused_transform: None,
             failed: Cell::new(None),
         })
     }
@@ -520,24 +537,24 @@ impl<'p> Run<'p> {
             }
         }
         let last = count - 1;
-        let mut k = self.ready(last);
+        let (mut k, mut resume_transform) = match self.paused_transform.take() {
+            Some((k, i)) => (k, Some(i)),
+            None => (self.ready(last), None),
+        };
         loop {
-            if let Some(sink) = self.unbuilt_segment_dep(k, context) {
+            if resume_transform.is_none()
+                && let Some(sink) = self.unbuilt_segment_dep(k, context)
+            {
                 return Ok(RunPoll::NeedSink(sink));
             }
-            if k == 0 {
-                let (_, _, mut calls) = self.states.split();
-                match calls.poll_ready(context) {
-                    Ok(Poll::Ready(())) => {}
-                    Ok(Poll::Pending) => return Ok(RunPoll::Pending),
-                    Err(error) => {
-                        self.failed.set(Some(error));
-                        return Err(error);
-                    }
-                }
-            }
-            match self.make(context, k, output) {
+            let made = if let Some(first) = resume_transform.take() {
+                self.resume_transform(context, k, first, output)
+            } else {
+                self.make(context, k, output)
+            };
+            match made {
                 Made::Nothing => k = self.ready(k),
+                Made::Pending => return Ok(RunPoll::Pending),
                 Made::Batch if k == last => return Ok(RunPoll::Batch),
                 Made::End if let Some(error) = self.failed.get() => return Err(error),
                 Made::End if k == last => return Ok(RunPoll::End),
@@ -650,15 +667,50 @@ impl<'p> Run<'p> {
             (made, segment.head + 1)
         };
         if made == Made::Batch {
-            Self::transform(failed, &mut calls, context, (first, end), batch)
+            Self::transform(
+                failed,
+                #[cfg(feature = "wait")]
+                &mut self.paused_transform,
+                #[cfg(feature = "wait")]
+                k,
+                &mut calls,
+                context,
+                (first, end),
+                batch,
+            )
         } else {
             made
         }
     }
 
+    #[cfg(feature = "wait")]
+    fn resume_transform(
+        &mut self,
+        context: &mut Context,
+        k: usize,
+        first: usize,
+        output: &mut RowBatch<'p>,
+    ) -> Made {
+        let (segments, slots, mut calls) = self.states.split();
+        let end = at!(segments, k).end;
+        let (_, after) = slots.split_at_mut(end);
+        let batch = if after.is_empty() { output } else { &mut at_mut!(after, 0).input };
+        Self::transform(
+            &self.failed,
+            &mut self.paused_transform,
+            k,
+            &mut calls,
+            context,
+            (first, end),
+            batch,
+        )
+    }
+
     /// Runs transforms `first` to `end` over `batch`.
     fn transform(
         failed: &Cell<Option<Error>>,
+        #[cfg(feature = "wait")] paused: &mut Option<(usize, usize)>,
+        #[cfg(feature = "wait")] k: usize,
         calls: &mut RunCalls<'_, 'p>,
         context: &mut Context,
         (first, end): (usize, usize),
@@ -671,8 +723,14 @@ impl<'p> Run<'p> {
             if i == end {
                 return Made::Batch;
             }
-            if let Err(error) = calls.process(i, context, batch) {
-                return Self::fail(failed, error);
+            match calls.process(i, context, batch) {
+                Ok(()) => {}
+                #[cfg(feature = "wait")]
+                Err(Error::Pending) => {
+                    *paused = Some((k, i));
+                    return Made::Pending;
+                }
+                Err(error) => return Self::fail(failed, error),
             }
             i += 1;
         }
@@ -689,6 +747,8 @@ impl<'p> Run<'p> {
         match calls.next(context, batch) {
             Ok(true) => Made::Batch,
             Ok(false) => Self::end(batch),
+            #[cfg(feature = "wait")]
+            Err(Error::Pending) => Made::Pending,
             Err(error) => Self::fail(failed, error),
         }
     }
@@ -1520,80 +1580,110 @@ pub(crate) mod tests {
     #[cfg(feature = "wait")]
     struct WaitingNumbers {
         numbers: Numbers,
-        waits_per_batch: usize,
+        file: u32,
     }
 
     #[cfg(feature = "wait")]
     impl Source for WaitingNumbers {
         const NAME: &'static str = "WaitingNumbers";
-        type State = (i64, usize);
+        type State = i64;
 
-        fn new_state(&self, _: &mut Context) -> Result<(i64, usize), Error> {
-            Ok((0, 0))
-        }
-
-        fn poll_ready(&self, _: &mut Context, state: &mut (i64, usize)) -> Result<Poll<()>, Error> {
-            if state.0 < self.numbers.batches && state.1 < self.waits_per_batch {
-                state.1 += 1;
-                return Ok(Poll::Pending);
-            }
-            Ok(Poll::Ready(()))
+        fn new_state(&self, _: &mut Context) -> Result<i64, Error> {
+            Ok(0)
         }
 
         fn next<'s>(
             &'s self,
             context: &mut Context,
-            state: &mut (i64, usize),
+            state: &mut i64,
             batch: &mut RowBatch<'s>,
         ) -> Result<bool, Error> {
-            state.1 = 0;
-            self.numbers.next(context, &mut state.0, batch)
+            if *state >= self.numbers.batches {
+                return Ok(false);
+            }
+            let offset = (*state).cast_unsigned() * 8;
+            let plan = [crate::bytes::ByteRange { offset, len: 8 }];
+            let buf = context.read_bytes(self.file, offset, 8, 0, &plan)?;
+            assert_eq!(buf.as_slice::<u8>(), &offset.to_le_bytes());
+            self.numbers.next(context, state, batch)
+        }
+    }
+
+    #[cfg(feature = "wait")]
+    struct WaitingTransform {
+        file: u32,
+    }
+
+    #[cfg(feature = "wait")]
+    impl Transform for WaitingTransform {
+        const NAME: &'static str = "WaitingTransform";
+        type State = u64;
+
+        fn new_state(&self, _: &mut Context) -> Result<u64, Error> {
+            Ok(0)
+        }
+
+        fn process(
+            &self,
+            context: &mut Context,
+            offset: &mut u64,
+            _batch: &mut RowBatch,
+        ) -> Result<(), Error> {
+            let buf = context.read_bytes(self.file, *offset, 8, 0, &[])?;
+            assert_eq!(buf.as_slice::<u8>(), &offset.to_le_bytes());
+            *offset += 8;
+            Ok(())
         }
     }
 
     #[cfg(feature = "wait")]
     #[test]
-    fn waits_only_at_sources_and_builds_sinks_in_top_level_loop() {
-        fn with_dep<'a>(
+    fn waits_on_need_bytes_in_sources_transforms_and_sinks() {
+        fn with_steps<'a>(
             env: &Env,
             source: WaitingNumbers,
-            step: Step<'a>,
+            extra: impl IntoIterator<Item = Step<'a>>,
             sink: u32,
         ) -> Pipeline<'a> {
             let mut steps = SmallVec::new(env, 8).unwrap();
-            steps.push(step).unwrap();
+            for step in extra {
+                steps.push(step).unwrap();
+            }
             let mut deps = SmallVec::new(env, 8).unwrap();
             deps.push(Dependency::BeforeSegment { segment: 1, sink }).unwrap();
             Pipeline::with_dependencies(DynSource::new(env, source).unwrap(), steps, deps)
         }
         let (env, builds_a, builds_b) = (Env::current(), Cell::new(0), Cell::new(0));
         let mut sinks = Sinks::new(env).unwrap();
-        // Sink A reads a waiting source.
-        let pipe_a =
-            pipeline(WaitingNumbers { numbers: Numbers { batches: 2 }, waits_per_batch: 2 }, []);
+        let pipe_a = pipeline(WaitingNumbers { numbers: Numbers { batches: 2 }, file: 1 }, []);
         let sink_a = sinks.add(env, pipe_a, Total { builds: &builds_a }).unwrap();
-        // Sink B reads a waiting source and depends on Sink A (nested sink build).
-        let pipe_b = with_dep(
+        let pipe_b = with_steps(
             env,
-            WaitingNumbers { numbers: Numbers { batches: 2 }, waits_per_batch: 1 },
-            operator(WithTotal { total: sink_a }),
+            WaitingNumbers { numbers: Numbers { batches: 2 }, file: 2 },
+            [operator(WithTotal { total: sink_a })],
             sink_a.index(),
         );
         let sink_b = sinks.add(env, pipe_b, Total { builds: &builds_b }).unwrap();
-        // Outer pipeline reads a waiting source and depends on Sink B.
-        let outer = with_dep(
+        let outer = with_steps(
             env,
-            WaitingNumbers { numbers: Numbers { batches: 2 }, waits_per_batch: 2 },
-            operator(WithTotal { total: sink_b }),
+            WaitingNumbers { numbers: Numbers { batches: 2 }, file: 3 },
+            [transform(WaitingTransform { file: 4 }), operator(WithTotal { total: sink_b })],
             sink_b.index(),
         );
         let mut execution = outer.start_with_sinks(env, None, &sinks, None).unwrap();
-        let mut pending = 0;
-        let mut out = Vec::new();
+        let (mut reads, mut out) = (0, Vec::new());
         loop {
-            match execution.poll_next().unwrap() {
-                Poll::Pending => pending += 1,
-                Poll::Ready(Some(batch)) => {
+            match execution.step().unwrap() {
+                RunStep::NeedBytes(mut req) => {
+                    reads += 1;
+                    let offset = req.offset();
+                    if req.file() != 4 {
+                        assert_eq!(req.plan(), &[crate::bytes::ByteRange { offset, len: 8 }]);
+                    }
+                    req.dst().copy_from_slice(&offset.to_le_bytes());
+                    req.complete();
+                }
+                RunStep::Batch(batch) => {
                     let rows = (0..batch.selection().len() as usize)
                         .map(|r| {
                             (0..batch.column_count())
@@ -1603,24 +1693,19 @@ pub(crate) mod tests {
                         .collect::<Vec<_>>();
                     out.push(rows);
                 }
-                Poll::Ready(None) => break,
+                RunStep::Done => break,
             }
         }
-        // 2 batches * (2 waits in A + 1 wait in B + 2 waits in outer) = 10 pending polls.
-        assert_eq!(pending, 10);
-        assert_eq!(builds_a.get(), 1);
-        assert_eq!(builds_b.get(), 1);
+        assert_eq!((reads, builds_a.get(), builds_b.get()), (8, 1, 1));
         assert_eq!(out, [[[0, 0, 6], [1, -1, 6]], [[2, -2, 6], [3, -3, 6]]]);
-
-        // An empty outer source never builds its sink through `poll_next`.
-        let empty = with_dep(
+        let empty = with_steps(
             env,
-            WaitingNumbers { numbers: Numbers { batches: 0 }, waits_per_batch: 2 },
-            operator(WithTotal { total: sink_b }),
+            WaitingNumbers { numbers: Numbers { batches: 0 }, file: 5 },
+            [operator(WithTotal { total: sink_b })],
             sink_b.index(),
         );
         let mut execution = empty.start_with_sinks(env, None, &sinks, None).unwrap();
-        assert!(matches!(execution.poll_next().unwrap(), Poll::Ready(None)));
+        assert!(matches!(execution.step().unwrap(), RunStep::Done));
         assert_eq!(builds_b.get(), 1);
     }
 }

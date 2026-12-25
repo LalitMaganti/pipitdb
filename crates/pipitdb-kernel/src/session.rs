@@ -36,6 +36,8 @@
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(feature = "wait")]
+use crate::bytes::NeedBytes;
 use crate::containers::Array;
 use crate::env::Env;
 use crate::error::Error;
@@ -44,8 +46,6 @@ use crate::lower::PhysicalPlan;
 use crate::pipeline::Execution;
 use crate::query::Query;
 use crate::row_batch::RowBatch;
-#[cfg(feature = "wait")]
-use crate::step::Poll;
 
 /// The next session's id.
 static SESSIONS: AtomicU32 = AtomicU32::new(0);
@@ -133,6 +133,17 @@ impl Prepared<'_> {
     }
 }
 
+/// One step of a sans-I/O query run.
+#[cfg(feature = "wait")]
+pub enum Step<'r> {
+    /// A step needs bytes filled before the run can continue.
+    NeedBytes(NeedBytes<'r>),
+    /// The next batch of the result.
+    Batch(&'r RowBatch<'r>),
+    /// The run has finished.
+    Done,
+}
+
 /// One run of a prepared query: its result, a batch at a time.
 pub struct Rows<'r> {
     /// The run's state, and the batch `next` lends.
@@ -163,18 +174,14 @@ impl<'r> Rows<'r> {
         Ok(batch)
     }
 
-    /// As [`Rows::next`], returning [`Poll::Pending`] when a source must wait
-    /// on I/O before filling a batch.
+    /// As [`Rows::next`], returning [`Step::NeedBytes`] when a source or
+    /// transform needs bytes filled before continuing.
     #[cfg(feature = "wait")]
-    pub fn poll_next(&mut self) -> Result<Poll<Option<&RowBatch<'r>>>, Error> {
+    pub fn step(&mut self) -> Result<Step<'_>, Error> {
         self.lent = false;
-        match self.execution.poll_next()? {
-            Poll::Pending => Ok(Poll::Pending),
-            Poll::Ready(batch) => {
-                self.lent = batch.is_some();
-                Ok(Poll::Ready(batch))
-            }
-        }
+        let step = self.execution.step()?;
+        self.lent = matches!(step, Step::Batch(_));
+        Ok(step)
     }
 
     /// The batch `next` last lent, if it lent one, lent again.

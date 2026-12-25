@@ -6,7 +6,11 @@
 //! A reader tells its source what it will read, as a `Plan`, and each source
 //! fetches as suits it: a local file as it's read, a remote one ahead.
 
+#[cfg(feature = "wait")]
+use crate::buffer::Buffer;
 use crate::buffer::Unwritten;
+#[cfg(feature = "wait")]
+use crate::containers::SmallVec;
 use crate::env::Env;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,6 +59,55 @@ pub trait ByteSource {
     /// Hears that the reader is done with its plan, so the source frees what
     /// it read ahead: a reader says so before its `env` is freed.
     fn done(&self) {}
+}
+
+/// An in-flight byte range read requested by a step, held in [`Context`].
+#[cfg(feature = "wait")]
+pub(crate) struct PendingIo {
+    /// Opaque file identifier chosen by the table or caller.
+    pub(crate) file: u32,
+    /// Byte offset in `file`.
+    pub(crate) offset: u64,
+    /// Destination buffer allocated from `Env`; `0..len` is filled by caller.
+    pub(crate) buffer: Buffer,
+    /// Number of bytes to fill in `buffer` (`len <= buffer.size_bytes()`).
+    pub(crate) len: usize,
+    /// Optional upcoming ranges the reader expects to read next.
+    pub(crate) plan: SmallVec<ByteRange>,
+    /// Whether the caller has filled `buffer[..len]`.
+    pub(crate) filled: bool,
+}
+
+/// A byte range a step needs filled before a sans-I/O run can continue.
+#[cfg(feature = "wait")]
+pub struct NeedBytes<'a>(pub(crate) &'a mut PendingIo);
+
+#[cfg(feature = "wait")]
+impl NeedBytes<'_> {
+    /// Opaque file identifier chosen by the table or caller.
+    pub fn file(&self) -> u32 {
+        self.0.file
+    }
+
+    /// Byte offset in the file to read from.
+    pub fn offset(&self) -> u64 {
+        self.0.offset
+    }
+
+    /// Destination slice inside the engine's `Env`-budgeted `Buffer`.
+    pub fn dst(&mut self) -> &mut [u8] {
+        at_mut!(self.0.buffer.as_mut_slice::<u8>(), ..self.0.len)
+    }
+
+    /// Upcoming ranges the reader expects to read next (prefetch hint).
+    pub fn plan(&self) -> &[ByteRange] {
+        &self.0.plan
+    }
+
+    /// Marks the request as filled so the next `step()` resumes with it.
+    pub fn complete(self) {
+        self.0.filled = true;
+    }
 }
 
 /// What a reader will read next.

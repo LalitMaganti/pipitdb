@@ -43,8 +43,6 @@ use crate::env::Env;
 use crate::error::Error;
 use crate::row_batch::RowBatch;
 use crate::scannable::{Key, Summary};
-#[cfg(feature = "wait")]
-use crate::step::Poll;
 use crate::step::{DynSource, DynTransform, Name, Progress};
 
 /// Drops the `S` at `state`.
@@ -354,9 +352,6 @@ pub type NewState<V, S> =
     for<'v> fn(ValueRef<'v, V>, &mut Context, Place<'v, S>) -> Result<Written<'v>, Error>;
 
 // The functions steps' tables hold, as `Source` and the rest describe.
-#[cfg(feature = "wait")]
-pub type SourcePollReady<V, S> =
-    for<'v> fn(ValueRef<'v, V>, &mut Context, StateRef<'v, S>) -> Result<Poll<()>, Error>;
 pub type SourceNext<'a, V, S> = for<'v> fn(
     ValueRef<'a, V>,
     &mut Context,
@@ -403,8 +398,6 @@ pub struct SourceTable<'a, V, S> {
     pub name: Name,
     pub state: StateInfo<S>,
     pub new_state: NewState<V, S>,
-    #[cfg(feature = "wait")]
-    pub poll_ready: SourcePollReady<V, S>,
     pub next: SourceNext<'a, V, S>,
 }
 
@@ -520,20 +513,6 @@ impl<Raw: StepTable> Erased<'_, Raw> {
 }
 
 impl<'a> Erased<'a, SourceTable<'static, Opaque, Opaque>> {
-    /// As `Source::poll_ready`.
-    ///
-    /// # Safety
-    ///
-    /// `state` must hold a state `new_state_at` made, not otherwise borrowed.
-    #[cfg(feature = "wait")]
-    unsafe fn poll_ready(
-        &self,
-        context: &mut Context,
-        state: NonNull<u8>,
-    ) -> Result<Poll<()>, Error> {
-        (self.table.poll_ready)(self.value(), context, StateRef(state.cast(), PhantomData))
-    }
-
     /// As `Source::next`.
     ///
     /// # Safety

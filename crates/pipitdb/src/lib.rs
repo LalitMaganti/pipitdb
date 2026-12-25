@@ -145,7 +145,7 @@ impl From<KernelError> for Error {
     fn from(error: KernelError) -> Error {
         Error::Run(match error {
             KernelError::OutOfMemory => RunError::OutOfMemory,
-            KernelError::Io => RunError::Io,
+            KernelError::Io | KernelError::Pending => RunError::Io,
             KernelError::Corrupt => RunError::Corrupt,
             KernelError::Unsupported => RunError::Unsupported,
             KernelError::Overflow => RunError::Overflow,
@@ -179,6 +179,7 @@ fn describe(error: KernelError) -> &'static str {
         KernelError::TooLarge => "the query is too large",
         KernelError::NotInScope => "the query reads a column where it isn't",
         KernelError::TooManyRows => "a subquery used as a value made more than one row",
+        KernelError::Pending => "the query is waiting for bytes",
     }
 }
 
