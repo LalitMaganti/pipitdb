@@ -6,9 +6,13 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "wait")]
+extern crate alloc;
 #[cfg(any(feature = "file", feature = "http"))]
 extern crate std;
 
+#[cfg(feature = "wait")]
+pub mod fed;
 #[cfg(feature = "file")]
 pub mod file;
 #[cfg(feature = "http")]

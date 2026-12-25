@@ -8,6 +8,8 @@ use core::cell::Cell;
 use core::ops::Deref;
 
 use pipit_kernel::buffer::Buffer;
+#[cfg(feature = "wait")]
+use pipit_kernel::bytes::ByteRange;
 use pipit_kernel::bytes::ByteSource;
 use pipit_kernel::column::{ColumnView, DataType, Forms, StringsBuilder};
 use pipit_kernel::containers::{BitSlice, SMALL_VEC_MAX, SmallVec};
@@ -16,6 +18,8 @@ use pipit_kernel::env::Env;
 use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use pipit_kernel::scannable::Scannable;
+#[cfg(feature = "wait")]
+use pipit_kernel::step::Poll;
 
 use crate::dialect::{ESCAPED, Field};
 use crate::reader::{Rows, Step, count_lines};
@@ -248,6 +252,29 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for CsvTable<'a, S> {
         let mut starts = SmallVec::fixed(env, BATCH_ROWS)?;
         starts.extend_within(core::iter::repeat_n((0, 0, 0), BATCH_ROWS));
         Ok(ScanState { slots: columns.len(), slot_of, file: 0, rows: None, fields, starts })
+    }
+
+    #[cfg(feature = "wait")]
+    fn poll_ready<'s>(
+        &'s self,
+        context: &mut Context,
+        _: &[(u32, Forms)],
+        state: &mut ScanState<'s>,
+    ) -> Result<Poll<()>, KernelError> {
+        let Some(source) = self.files.get(state.file) else {
+            return Ok(Poll::Ready(()));
+        };
+        let total = source.len();
+        let offset = match &state.rows {
+            None => 0,
+            Some(rows) => match rows.next_read_offset() {
+                Some(offset) => offset,
+                None => return Ok(Poll::Ready(())),
+            },
+        };
+        let len = total.saturating_sub(offset).min(self.buffer_size as u64);
+        let ready = source.ready(context.env(), &[ByteRange { offset, len }]);
+        Ok(if ready { Poll::Ready(()) } else { Poll::Pending })
     }
 
     fn next<'s>(

@@ -38,6 +38,14 @@ dates = ["dep:pipitdb-dates"]
 math = ["dep:pipitdb-math"]
 # Tables of Parquet files: uncompressed, or with `std` compressed with Snappy.
 parquet = ["dep:pipitdb-parquet"]
+# Sans-I/O host-fed API (`pipitdb::sansio`), works in `no_std` and Wasm.
+sansio = [
+    "pipitdb-kernel/wait",
+    "dep:pipitdb-io",
+    "pipitdb-io/wait",
+    "pipitdb-parquet?/wait",
+    "pipitdb-csv?/wait",
+]
 
 [[example]]
 name = "query"

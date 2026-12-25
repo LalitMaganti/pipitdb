@@ -79,6 +79,11 @@ impl<'s> Rows<'s> {
         Ok(rows)
     }
 
+    #[cfg(feature = "wait")]
+    pub fn next_read_offset(&self) -> Option<u64> {
+        (!self.last).then_some(self.offset + self.len as u64)
+    }
+
     pub fn machine(&self) -> &Machine {
         &self.machine
     }

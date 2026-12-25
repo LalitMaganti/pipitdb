@@ -52,6 +52,15 @@ pub trait ByteSource {
         let _ = (env, plan);
     }
 
+    /// Whether every range in `ranges` is already held in memory and can be
+    /// read without blocking. Blocking sources always return `true`; a
+    /// host-fed source records any missing ranges and returns `false` until
+    /// the host feeds them.
+    #[cfg(feature = "wait")]
+    fn ready(&self, _env: &Env, _ranges: &[ByteRange]) -> bool {
+        true
+    }
+
     /// Hears that the reader is done with its plan, so the source frees what
     /// it read ahead: a reader says so before its `env` is freed.
     fn done(&self) {}

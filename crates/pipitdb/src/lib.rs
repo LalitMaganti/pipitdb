@@ -39,6 +39,8 @@ extern crate std;
 
 #[cfg(feature = "file")]
 mod glob;
+#[cfg(feature = "sansio")]
+pub mod sansio;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -53,9 +55,6 @@ use pipit_csv::CsvTable;
 #[cfg(feature = "std")]
 use pipit_kernel::allocator::Heap;
 use pipit_kernel::column::{ColumnView, DataType, Form};
-use pipit_kernel::env::Env;
-#[cfg(feature = "std")]
-use pipit_kernel::env::Memory;
 use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::{Catalog, DynScannable};
@@ -71,6 +70,7 @@ use pipit_pipesql::registry::Registry;
 #[cfg(feature = "http")]
 pub use pipit_io::http::Transport;
 pub use pipit_kernel::bytes::ByteSource;
+pub use pipit_kernel::env::{Env, Memory, OwnedEnv};
 pub use pipit_kernel::scannable::Scannable;
 
 /// Every stage and function PipeSQL has, and the string, date and math functions.

@@ -25,6 +25,8 @@ file = []
 http = []
 # `Ureq`, a `Transport` over HTTP and HTTPS, with ureq and rustls.
 https = ["http", "dep:ureq"]
+# `FedSource`, a host-fed `ByteSource` whose bytes count against the budget.
+wait = ["pipitdb-kernel/wait"]
 
 [dev-dependencies]
 # Tests use each thread's `Env`.

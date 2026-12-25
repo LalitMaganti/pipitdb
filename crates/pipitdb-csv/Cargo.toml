@@ -13,6 +13,10 @@ name = "pipit_csv"
 [dependencies]
 pipitdb-kernel = { path = "../pipitdb-kernel" }
 
+[features]
+# Wait on host-fed `ByteSource`s before reading a block.
+wait = ["pipitdb-kernel/wait"]
+
 [dev-dependencies]
 # Tests compare our parser with csv-core's.
 csv-core = { version = "0.1.13", default-features = false }

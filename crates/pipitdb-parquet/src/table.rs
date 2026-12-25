@@ -11,6 +11,8 @@ use pipit_kernel::context::Context;
 use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use pipit_kernel::scannable::{Scannable, Summary};
 use pipit_kernel::selection::{Kept, Selection};
+#[cfg(feature = "wait")]
+use pipit_kernel::step::Poll;
 use pipit_kernel::step::{DynSource, Source};
 
 use crate::chunk::ChunkReader;
@@ -207,6 +209,42 @@ impl<'p, 'a, S: Deref<Target = dyn ByteSource + 'a>> Source for Pruned<'p, 'a, S
 
     fn new_state(&self, context: &mut Context) -> Result<(usize, Rows<'p>), Error> {
         Ok((0, Rows::new(context.env(), self.columns.len())?))
+    }
+
+    #[cfg(feature = "wait")]
+    fn poll_ready(
+        &self,
+        context: &mut Context,
+        (started, rows): &mut (usize, Rows<'p>),
+    ) -> Result<Poll<()>, Error> {
+        if rows.started {
+            return Ok(Poll::Ready(()));
+        }
+        loop {
+            let Some(&(file, group)) = self.groups.get(*started) else {
+                return Ok(Poll::Ready(()));
+            };
+            let entry = at!(self.table.files, file);
+            let footer = &entry.footer;
+            let may_keep = |dynamic: &Dynamic| {
+                let c = dynamic.column as usize;
+                let chunk = footer.chunk(group, c);
+                let bounds = bounds::of_keys(footer.ordered(), *at!(footer.columns(), c), chunk);
+                dynamic.may_keep(context, bounds, chunk.nulls, footer.group_rows(group))
+            };
+            if !self.dynamic.iter().all(may_keep) {
+                *started += 1;
+                continue;
+            }
+            let env = context.env();
+            let mut ranges = SmallVec::new(env, PLAN_RANGES_MAX)?;
+            let _ = entry.chunks(&self.columns, group, &mut ranges);
+            return Ok(if entry.source.ready(env, &ranges) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            });
+        }
     }
 
     fn next<'s>(
@@ -511,6 +549,35 @@ impl<'a, S: Deref<Target = dyn ByteSource + 'a>> Scannable for ParquetTable<'a, 
         check!(columns.iter().all(|&(column, _)| column < self.column_count()));
         let rows = Rows::new(context.env(), columns.len())?;
         Ok(ScanState { file: 0, group: 0, rows })
+    }
+
+    #[cfg(feature = "wait")]
+    fn poll_ready<'s>(
+        &'s self,
+        context: &mut Context,
+        columns: &[(u32, Forms)],
+        state: &mut ScanState<'s>,
+    ) -> Result<Poll<()>, Error> {
+        if state.rows.started {
+            return Ok(Poll::Ready(()));
+        }
+        loop {
+            let Some(file) = self.files.get(state.file) else {
+                return Ok(Poll::Ready(()));
+            };
+            if state.group == file.footer.row_groups() {
+                (state.file, state.group) = (state.file + 1, 0);
+                continue;
+            }
+            let env = context.env();
+            let mut ranges = SmallVec::new(env, PLAN_RANGES_MAX)?;
+            let _ = file.chunks(columns, state.group, &mut ranges);
+            return Ok(if file.source.ready(env, &ranges) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            });
+        }
     }
 
     fn next<'s>(
