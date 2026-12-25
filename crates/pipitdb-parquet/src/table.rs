@@ -962,17 +962,18 @@ mod tests {
         let files = [MIXED];
         let table = open_slices(env, &files).unwrap();
         let names: Vec<_> = (0..table.column_count()).map(|c| table.column_name(c)).collect();
-        assert_eq!(names, ["id", "name", "n"]);
+        assert_eq!(names, ["id", "flag", "name", "n"]);
         let mut context = Context::new(env, None);
-        let read = [(1, Forms::FLAT), (2, Forms::FLAT)];
+        let read = [(1, Forms::FLAT), (2, Forms::FLAT), (3, Forms::FLAT)];
         let mut state = table.open(&mut context, &read).unwrap();
         let mut batch = RowBatch::new();
         assert!(
             drive(&mut context, &files, |ctx| table.next(ctx, &read, &mut state, &mut batch))
                 .unwrap()
         );
-        assert_eq!(cells(&mut context, batch.column(0))[7], "name7");
-        assert_eq!(cells(&mut context, batch.column(1))[7], "21");
+        assert_eq!(cells(&mut context, batch.column(0))[..4], ["1", "0", "1", "0"]);
+        assert_eq!(cells(&mut context, batch.column(1))[7], "name7");
+        assert_eq!(cells(&mut context, batch.column(2))[7], "21");
     }
 
     #[test]
