@@ -2,6 +2,7 @@
 //! as `LIMIT count OFFSET offset` does; and `Limit`, the operator that runs
 //! it, which stops its pipeline once it has them.
 
+use crate::column::{ColumnView, Form};
 use crate::context::Context;
 use crate::error::Error;
 use crate::estimate::Estimate;
@@ -9,29 +10,60 @@ use crate::expression::Exprs;
 use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{DeriveContext, OutputProperties};
-use crate::plan::{Op, PlanNode};
+use crate::plan::{ColumnId, Op, PlanNode, Scope};
 use crate::row_batch::RowBatch;
 use crate::selection::Kept;
 use crate::step::{DynOperator, Operator, Progress, Step};
 
+/// A row count or offset for `LimitOp`: either a known constant, or an `Int64`
+/// column of the input holding the same value on every row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LimitBound {
+    /// A known non-negative count.
+    Constant(u64),
+    /// Read from this `Int64` column on the first non-empty batch.
+    Column(ColumnId),
+}
+
 pub struct LimitOp {
-    pub count: u64,
-    pub offset: u64,
+    pub count: LimitBound,
+    pub offset: LimitBound,
 }
 
 impl<'c> Op<'c> for LimitOp {
-    /// Makes no columns, and reads none.
-    fn prune(&mut self, _: &mut Needed) -> Pruned {
+    /// Marks any dynamic bound columns as needed.
+    fn prune(&mut self, needed: &mut Needed) -> Pruned {
+        self.reads(needed);
         Pruned::Keep
     }
 
-    fn reads(&self, _: &mut Needed) {}
+    fn reads(&self, reads: &mut Needed) {
+        for bound in [self.count, self.offset] {
+            if let LimitBound::Column(column) = bound {
+                reads.need(column);
+            }
+        }
+    }
 
-    /// At most `count` rows, after skipping `offset`.
+    fn scope(&self, scope: &mut Scope<'_>) -> Result<(), Error> {
+        scope.pass(0);
+        for bound in [self.count, self.offset] {
+            if let LimitBound::Column(column) = bound {
+                scope.read(0, column)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// At most `count` rows, after skipping `offset`, when both are known.
     fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         let mut out = inputs.first()?.after_filters();
         out.demote_ids();
-        out.keep_at_most(self.offset, self.count);
+        if let (LimitBound::Constant(count), LimitBound::Constant(offset)) =
+            (self.count, self.offset)
+        {
+            out.keep_at_most(offset, count);
+        }
         Some(out)
     }
 
@@ -39,9 +71,13 @@ impl<'c> Op<'c> for LimitOp {
     /// to output the rows read here, if a `TopK` can count them.
     fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
         let mut out = c.input(0).try_clone(c.env())?;
-        let read = self.count.checked_add(self.offset).and_then(|read| u32::try_from(read).ok());
-        if let (Some(sort), Some(read)) = (out.open_sort, read) {
-            c.limit_sort(sort, read);
+        if let (LimitBound::Constant(count), LimitBound::Constant(offset)) =
+            (self.count, self.offset)
+        {
+            let read = count.checked_add(offset).and_then(|read| u32::try_from(read).ok());
+            if let (Some(sort), Some(read)) = (out.open_sort, read) {
+                c.limit_sort(sort, read);
+            }
         }
         out.drop_rows();
         out.scan = None;
@@ -56,25 +92,80 @@ impl<'c> Op<'c> for LimitOp {
         check!(node.children.len() == 1);
         lowering.lower_input(node, 0)?;
         // A sort which outputs only the rows read here leaves nothing to drop.
-        if self.offset == 0 && lowering.query_sort_keep().map(u64::from) == Some(self.count) {
+        if let (LimitBound::Constant(count), LimitBound::Constant(0)) = (self.count, self.offset)
+            && lowering.query_sort_keep().map(u64::from) == Some(count)
+        {
             return Ok(());
         }
-        let limit = Limit { count: self.count, offset: self.offset };
+        let lower_bound = |bound: LimitBound| match bound {
+            LimitBound::Constant(n) => LoweredBound::Constant(n),
+            LimitBound::Column(column) => LoweredBound::Column(lowering.query_position(column)),
+        };
+        let limit = Limit { count: lower_bound(self.count), offset: lower_bound(self.offset) };
         lowering.add_operator(Step::Operator(DynOperator::new(lowering.env(), limit)?))
     }
+}
+
+/// A lowered bound: constant or batch column index.
+#[derive(Clone, Copy)]
+enum LoweredBound {
+    Constant(u64),
+    Column(u32),
 }
 
 /// Drops the first `offset` rows, then keeps up to `count` rows, in order, by
 /// narrowing each batch's selection: nothing is copied, and no values read.
 struct Limit {
-    count: u64,
-    offset: u64,
+    count: LoweredBound,
+    offset: LoweredBound,
 }
 
-/// How many rows of the offset are dropped, and how many are kept.
+/// Resolved bounds and how many rows of the offset are dropped and kept.
 struct Counted {
+    resolved: bool,
+    count: u64,
+    offset: u64,
     skipped: u64,
     kept: u64,
+}
+
+/// Reads a single non-negative `u64` bound from `column` at `row`, returning
+/// `null_default` on null and `Error::Overflow` on negative values.
+fn read_bound(column: &ColumnView, row: u32, null_default: u64) -> Result<u64, Error> {
+    if column.is_null(row) {
+        return Ok(null_default);
+    }
+    let value = match column.form() {
+        Form::Flat => *at!(column.values().int64s(), row as usize),
+        Form::Constant => *at!(column.values().int64s(), 0),
+        Form::Dictionary(indices) => {
+            *at!(column.values().int64s(), *at!(indices, row as usize) as usize)
+        }
+        Form::Sequence(first) => first.wrapping_add(i64::from(row)),
+    };
+    u64::try_from(value).map_err(|_| Error::Overflow)
+}
+
+impl Limit {
+    #[cold]
+    #[inline(never)]
+    fn resolve(&self, counted: &mut Counted, input: &RowBatch) -> Result<(), Error> {
+        let first = match input.selection().kept() {
+            Kept::Prefix => 0,
+            Kept::Select(kept) => u32::from(*at!(kept, 0)),
+            Kept::None => failed!(),
+        };
+        counted.count = match self.count {
+            LoweredBound::Constant(n) => n,
+            LoweredBound::Column(col) => read_bound(input.column(col), first, u64::MAX)?,
+        };
+        counted.offset = match self.offset {
+            LoweredBound::Constant(n) => n,
+            LoweredBound::Column(col) => read_bound(input.column(col), first, 0)?,
+        };
+        counted.resolved = true;
+        Ok(())
+    }
 }
 
 impl Operator for Limit {
@@ -82,7 +173,11 @@ impl Operator for Limit {
     type State = Counted;
 
     fn new_state(&self, _: &mut Context) -> Result<Counted, Error> {
-        Ok(Counted { skipped: 0, kept: 0 })
+        let (resolved, count, offset) = match (self.count, self.offset) {
+            (LoweredBound::Constant(c), LoweredBound::Constant(o)) => (true, c, o),
+            _ => (false, 0, 0),
+        };
+        Ok(Counted { resolved, count, offset, skipped: 0, kept: 0 })
     }
 
     #[expect(clippy::cast_possible_truncation, reason = "at most a batch's rows")]
@@ -94,9 +189,16 @@ impl Operator for Limit {
         output: &mut RowBatch,
     ) -> Result<Progress, Error> {
         let size = u64::from(input.selection().len());
-        let skip = (self.offset - counted.skipped).min(size);
+        if !counted.resolved {
+            if size == 0 {
+                output.reset(0);
+                return Ok(Progress::NeedInput);
+            }
+            self.resolve(counted, input)?;
+        }
+        let skip = (counted.offset - counted.skipped).min(size);
         counted.skipped += skip;
-        let keep = (size - skip).min(self.count - counted.kept);
+        let keep = (size - skip).min(counted.count - counted.kept);
         counted.kept += keep;
         if keep != size && matches!(input.selection().kept(), Kept::Prefix) {
             // The rows kept are a run of the batch's, so its columns are cut
@@ -113,7 +215,7 @@ impl Operator for Limit {
                 output.selection_mut().keep_range(skip as u32, keep as u32);
             }
         }
-        Ok(if counted.kept == self.count { Progress::Done } else { Progress::NeedInput })
+        Ok(if counted.kept == counted.count { Progress::Done } else { Progress::NeedInput })
     }
 
     fn finish(
@@ -180,7 +282,11 @@ mod tests {
         let pulled = Cell::new(0);
         let source = DynSource::new(env, Counting { batches: 5, pulled: &pulled }).unwrap();
         let mut steps = SmallVec::new(env, 1).unwrap();
-        let limit = DynOperator::new(env, Limit { count, offset }).unwrap();
+        let limit = DynOperator::new(
+            env,
+            Limit { count: LoweredBound::Constant(count), offset: LoweredBound::Constant(offset) },
+        )
+        .unwrap();
         assert!(steps.push(Step::Operator(limit)).is_ok());
         let pipeline = Pipeline::new(source, steps);
         let query = Env::current();

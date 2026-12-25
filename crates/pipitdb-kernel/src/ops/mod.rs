@@ -23,7 +23,7 @@ pub use aggregate::{Aggregate, DynAggregate, Grouping};
 pub use compute::{Compute, Extension};
 pub use filter::Filter;
 pub use join::{Join, JoinKind, Joining};
-pub use limit::Limit;
+pub use limit::{Limit, LimitBound};
 pub use scan::Scan;
 pub use sort::{Nulls, Order, Sort, Sorting};
 

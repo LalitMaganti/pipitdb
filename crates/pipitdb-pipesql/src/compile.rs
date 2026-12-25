@@ -331,6 +331,21 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(Scanned { rows: made, columns, table: None })
     }
 
+    /// Compiles `node` with no columns or aliases in scope (so outer columns
+    /// cannot be named), while keeping `rows` so uncorrelated scalar
+    /// subqueries can join onto them.
+    pub(crate) fn compile_constant_expr(
+        &mut self,
+        node: Node,
+    ) -> Result<pipit_kernel::query::Expr, Error> {
+        let scope = core::mem::replace(&mut self.scope, SmallVec::new(self.env, SMALL_VEC_MAX)?);
+        let aliases_start = core::mem::replace(&mut self.aliases_start, self.aliases.len());
+        let expr = crate::expression::compile_expr(self, node);
+        self.aliases_start = aliases_start;
+        self.scope = scope;
+        expr
+    }
+
     /// Compiles each stage of `query`, a `Query`, by its rule.
     fn compile_query(&mut self, query: Node) -> Result<(), Error> {
         for i in 0..query.child_count() {
@@ -1225,6 +1240,31 @@ mod tests {
         assert_eq!(kept("FROM t |> LIMIT 1 |> SELECT b"), [10.0]);
         assert_eq!(kept("FROM t |> LIMIT 5 OFFSET 1 |> SELECT b"), [20.0]);
         assert_eq!(kept("FROM t |> WHERE a > 1 |> LIMIT 0 |> SELECT b"), []);
+        // Constant expressions, NULL, and scalar subqueries.
+        assert_eq!(kept("FROM t |> LIMIT 1 + 0 OFFSET 2 - 1 |> SELECT b"), [20.0]);
+        assert_eq!(kept("FROM t |> LIMIT NULL OFFSET NULL |> SELECT b"), [10.0, 20.0]);
+        assert_eq!(
+            kept(
+                "FROM t |> LIMIT (FROM t |> AGGREGATE count(*) AS n |> SELECT n - 1 AS n) |> SELECT b"
+            ),
+            [10.0]
+        );
+        assert_eq!(
+            kept("FROM t |> LIMIT (FROM t |> WHERE a < 0 |> SELECT a) |> SELECT b"),
+            [10.0, 20.0]
+        );
+        assert_eq!(error("FROM t |> LIMIT 'x'"), (ErrorCode::ExpectedInteger, 16));
+        assert_eq!(error("FROM t |> LIMIT 1.5"), (ErrorCode::ExpectedInteger, 16));
+        // Negative limits fail at runtime with Overflow.
+        for sql in ["FROM t |> LIMIT -1", "FROM t |> LIMIT 1 OFFSET -1", "FROM t |> LIMIT 1 - 5"] {
+            let catalog = catalog();
+            let mut session = Session::new(pipit_testing::env());
+            let prepared = prepare(&session, &catalog, sql.as_bytes());
+            assert_eq!(
+                prepared.run(&mut session).unwrap().next().err(),
+                Some(pipit_kernel::error::Error::Overflow)
+            );
+        }
     }
 
     #[test]
@@ -1440,7 +1480,7 @@ mod tests {
         assert_eq!(error("FROM t |> RENAME a AS b, A AS c"), (ErrorCode::ListedTwice, 25));
         assert_eq!(error("FROM t |> SET a = s + 1"), (ErrorCode::ExpectedNumber, 18));
         assert_eq!(error("FROM t |> EXTEND a |> SELECT a"), (ErrorCode::AmbiguousColumn, 29));
-        assert_eq!(error("FROM t |> LIMIT a"), (ErrorCode::Unsupported, 16));
+        assert_eq!(error("FROM t |> LIMIT a"), (ErrorCode::UnknownColumn, 16));
         assert_eq!(error("FROM t |> LIMIT 1 OFFSET 1, 2"), (ErrorCode::Unsupported, 28));
         assert_eq!(error("FROM t |> SELECT b |> SELECT a"), (ErrorCode::UnknownColumn, 29));
         assert_eq!(error("FROM t |> SELECT a + 1"), (ErrorCode::ExpectedName, 17));

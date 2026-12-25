@@ -7,7 +7,8 @@ use pipit_kernel::error::{Error as KernelError, TypeError};
 use pipit_kernel::names::Name;
 use pipit_kernel::ops::aggregates::{Avg, Count, Max, Min, Sum};
 use pipit_kernel::ops::{
-    Aggregate, Compute, DynAggregate, Extension, Filter, Join, JoinKind, Limit, Nulls, Order, Sort,
+    Aggregate, Compute, DynAggregate, Extension, Filter, Join, JoinKind, Limit, LimitBound, Nulls,
+    Order, Sort,
 };
 use pipit_kernel::query::{Binary, Expr, SMALL_VEC_MAX};
 
@@ -565,31 +566,43 @@ fn compile_order_by(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), 
     Ok(())
 }
 
-/// `LIMIT 10 OFFSET 20`: the first 10 rows after skipping 20. Both are
-/// integers.
+/// `LIMIT expr [OFFSET expr]`: the first `count` rows after skipping `offset`.
+/// Both may be any constant integer expression (including uncorrelated scalar
+/// subqueries) or `NULL`.
 fn compile_limit(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
-    let count = count(compiler, compiler.child(stage, 0))?;
+    let mut extension = compiler.builder.extend(2)?;
+    let count = limit_bound(compiler, compiler.child(stage, 0), &mut extension)?;
     let offsets = compiler.child(stage, 1);
     let offset = match offsets.child_count() {
-        0 => 0,
-        1 => self::count(compiler, compiler.child(offsets, 0))?,
+        0 => LimitBound::Constant(0),
+        1 => limit_bound(compiler, compiler.child(offsets, 0), &mut extension)?,
         _ => {
             let second = compiler.child(offsets, 1);
             return Err(Error::unsupported(Unsupported::Limit, compiler.span(second)));
         }
     };
     let rows = compiler.rows();
-    let rows = compiler.builder.limit(rows, count, offset)?;
+    let rows = compiler.builder.extended(rows, extension)?;
+    let rows = compiler.builder.limit_by(rows, count, offset)?;
     compiler.set_rows(rows);
     Ok(())
 }
 
-/// The number of rows `node`, an integer, says.
-fn count(compiler: &Compiler<'_, '_>, node: Node) -> Result<u64, Error> {
-    if node.tag() != Tag::Integer {
-        return Err(Error::unsupported(Unsupported::Limit, compiler.span(node)));
+/// Compiles a `LIMIT` or `OFFSET` bound expression.
+fn limit_bound(
+    compiler: &mut Compiler<'_, '_>,
+    node: Node,
+    extension: &mut Extension,
+) -> Result<LimitBound, Error> {
+    if node.tag() == Tag::Integer {
+        return Ok(LimitBound::Constant(compiler.integer(node)?));
     }
-    compiler.integer(node)
+    let expr = compiler.compile_constant_expr(node)?;
+    if expr.data_type() != DataType::Int64 {
+        return Err(Error::new(ErrorCode::ExpectedInteger, compiler.span(node)));
+    }
+    let column = compiler.builder.compute(extension, expr)?;
+    Ok(LimitBound::Column(column))
 }
 
 /// `AGGREGATE COUNT(*), SUM(a) GROUP BY k`: a row for each group of rows

@@ -672,7 +672,11 @@ mod tests {
         let children = [input];
         let ordered = plan.add_node(order_by, &children).unwrap();
         if let Some((count, offset)) = limit {
-            let limit = DynOp::new(env, crate::limit::LimitOp { count, offset }).unwrap();
+            let op = crate::limit::LimitOp {
+                count: crate::limit::LimitBound::Constant(count),
+                offset: crate::limit::LimitBound::Constant(offset),
+            };
+            let limit = DynOp::new(env, op).unwrap();
             plan.add_node(limit, &[ordered]).unwrap();
         }
         assert!(plan.output.push(bindings[keys.first().map_or(0, |key| key.0)]).is_ok());
@@ -1230,9 +1234,14 @@ mod tests {
                     let keys = SmallVec::fixed_from(env, [key].into_iter()).unwrap();
                     DynOp::new(env, crate::order_by::OrderByOp { keys, publish: None }).unwrap()
                 }
-                Stage::Limit(count) => {
-                    DynOp::new(env, crate::limit::LimitOp { count, offset: 0 }).unwrap()
-                }
+                Stage::Limit(count) => DynOp::new(
+                    env,
+                    crate::limit::LimitOp {
+                        count: crate::limit::LimitBound::Constant(count),
+                        offset: crate::limit::LimitBound::Constant(0),
+                    },
+                )
+                .unwrap(),
             };
             let children = [node];
             node = plan.add_node(op, &children).unwrap();
@@ -1348,7 +1357,14 @@ mod tests {
         let children = [scan.unwrap()];
         let order_by = DynOp::new(env, crate::order_by::OrderByOp { keys, publish: None }).unwrap();
         let children = [plan.add_node(order_by, &children).unwrap()];
-        let limit = DynOp::new(env, crate::limit::LimitOp { count: 3, offset: 0 }).unwrap();
+        let limit = DynOp::new(
+            env,
+            crate::limit::LimitOp {
+                count: crate::limit::LimitBound::Constant(3),
+                offset: crate::limit::LimitBound::Constant(0),
+            },
+        )
+        .unwrap();
         plan.add_node(limit, &children).unwrap();
         assert!(plan.output.push(a).is_ok());
         crate::optimize::optimize(env, &mut plan).unwrap();

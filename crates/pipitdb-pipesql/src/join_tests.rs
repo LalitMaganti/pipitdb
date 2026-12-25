@@ -692,7 +692,6 @@ fn takes_the_value_of_a_subquery() {
     for query in [
         "FROM p |> WHERE pv = (FROM b |> WHERE bk = pk |> AGGREGATE max(bv))",
         "FROM p |> WHERE pv = (FROM b |> SELECT bk, bv |> LIMIT 1)",
-        "FROM p |> LIMIT (FROM b |> AGGREGATE count(*))",
         "FROM p |> JOIN b ON bk = (FROM b |> AGGREGATE max(bk))",
     ] {
         let compiled = compile(pipit_testing::env(), &REGISTRY, &tables, query.as_bytes());
