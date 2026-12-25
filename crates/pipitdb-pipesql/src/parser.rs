@@ -43,7 +43,12 @@ pub fn parse_query<'a>(
     let mut parser = Parser::new(env, source)?;
     parser.registry = Some(registry);
     let root = if parser.at_word("with") { parser.with() } else { parser.query() };
-    let root = root.and_then(|root| parser.end(root));
+    let root = root.and_then(|root| {
+        if parser.current().kind == TokenKind::Semicolon {
+            parser.advance()?;
+        }
+        parser.end(root)
+    });
     parser.finish(root)
 }
 

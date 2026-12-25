@@ -182,7 +182,7 @@ impl<'a> Lexer<'a> {
     /// Returns `TokenKind::End` once the source is used up.
     pub fn next_token(&mut self) -> Result<Token, Error> {
         self.previous_end = self.position;
-        self.skip_whitespace_and_comments();
+        self.skip_whitespace_and_comments()?;
         let start = self.position;
         let Some(byte) = self.peek(0) else {
             return Ok(self.token(TokenKind::End, start));
@@ -230,13 +230,21 @@ impl<'a> Lexer<'a> {
 
     fn number(&mut self) -> TokenKind {
         self.skip_classes(DIGIT, DIGIT);
-        let has_fraction = self.peek(0) == Some(b'.') && self.peek(1).is_some_and(is_digit);
-        if !has_fraction {
-            return TokenKind::Integer;
+        let mut float = false;
+        if self.peek(0) == Some(b'.') && self.peek(1).is_some_and(is_digit) {
+            self.position += 1;
+            self.skip_classes(DIGIT, DIGIT);
+            float = true;
         }
-        self.position += 1;
-        self.skip_classes(DIGIT, DIGIT);
-        TokenKind::Float
+        if matches!(self.peek(0), Some(b'e' | b'E')) {
+            let sign = u32::from(matches!(self.peek(1), Some(b'+' | b'-')));
+            if self.peek(1 + sign).is_some_and(is_digit) {
+                self.position += 1 + sign;
+                self.skip_classes(DIGIT, DIGIT);
+                float = true;
+            }
+        }
+        if float { TokenKind::Float } else { TokenKind::Integer }
     }
 
     /// Strings are in single quotes; `''` inside one is a quote.
@@ -270,13 +278,32 @@ impl<'a> Lexer<'a> {
         Ok(Token { kind: TokenKind::Quoted, span })
     }
 
-    fn skip_whitespace_and_comments(&mut self) {
+    fn skip_whitespace_and_comments(&mut self) -> Result<(), Error> {
         loop {
             self.skip_classes(SPACE, SPACE);
-            if self.peek(0) != Some(b'-') || self.peek(1) != Some(b'-') {
-                return;
+            if self.peek(0) == Some(b'-') && self.peek(1) == Some(b'-') {
+                self.skip_comment();
+            } else if self.peek(0) == Some(b'/') && self.peek(1) == Some(b'*') {
+                self.skip_block_comment()?;
+            } else {
+                return Ok(());
             }
-            self.skip_comment();
+        }
+    }
+
+    #[inline(never)]
+    fn skip_block_comment(&mut self) -> Result<(), Error> {
+        let start = self.position;
+        self.position += 2;
+        loop {
+            let Some(star) = find_byte(self.rest(), b'*') else {
+                self.position = u32::try_from(self.source.len()).unwrap_or(u32::MAX);
+                return Err(self.error(ErrorCode::UnterminatedString, start));
+            };
+            self.advance(star + 1);
+            if self.eat(b'/') {
+                return Ok(());
+            }
         }
     }
 
@@ -389,5 +416,25 @@ mod tests {
         let error = lexer.next_token().unwrap_err();
         assert_eq!(error.code, ErrorCode::UnexpectedCharacter);
         assert_eq!(error.span, Span { start: 2, len: 1 });
+
+        let mut lexer = Lexer::new(b"/* unterminated").unwrap();
+        assert_eq!(lexer.next_token().unwrap_err().code, ErrorCode::UnterminatedString);
+    }
+
+    #[test]
+    fn lexes_block_comments_and_scientific_notation() {
+        use TokenKind::*;
+        let query = "/* head */ 1e5 + 1.5e-3 /* mid * / still */ * 2E+10;";
+        assert_eq!(
+            kinds_and_text(query),
+            [
+                (Float, "1e5"),
+                (Plus, "+"),
+                (Float, "1.5e-3"),
+                (Star, "*"),
+                (Float, "2E+10"),
+                (Semicolon, ";"),
+            ]
+        );
     }
 }
