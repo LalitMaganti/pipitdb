@@ -8,7 +8,7 @@ use pipit_kernel::ops::{Join, JoinKind, Joining, Scan};
 pub use pipit_kernel::query::Named;
 use pipit_kernel::query::{Builder, Query, Relation};
 use pipit_kernel::query::{PLAN_NODES_MAX, SMALL_VEC_MAX};
-use pipit_kernel::scannable::Catalog;
+use pipit_kernel::scannable::{Catalog, DynScannable};
 
 use crate::ast::{Ast, Node, Tag};
 use crate::error::{Error, ErrorCode, Span, Unsupported};
@@ -19,19 +19,21 @@ use pipit_kernel::env::Env;
 
 /// What a query reads rows from, compiled: its rows, and its columns, by
 /// name.
-pub struct Scanned {
+pub struct Scanned<'c> {
     pub rows: Relation,
     pub columns: SmallVec<Named>,
+    pub table: Option<&'c DynScannable<'c>>,
 }
 
 /// A table alias, as `GoogleSQL`'s: a name for the columns a table had when
 /// it was named, so `t.x` is that `x` whatever stages since have done to
 /// the scope. Its columns are `alias_columns[start..end]`.
 #[derive(Clone, Copy)]
-struct TableAlias {
+struct TableAlias<'c> {
     name: Name,
     start: u32,
     end: u32,
+    table: Option<&'c DynScannable<'c>>,
 }
 
 /// The most aliases in scope at once, one for each table joined: as many
@@ -60,7 +62,7 @@ pub struct Compiler<'q, 'c> {
     /// The columns the stages so far make, by name.
     pub scope: SmallVec<Named>,
     /// The aliases `t.x` can name columns by.
-    aliases: SpillVec<'q, TableAlias, ALIASES_INLINE>,
+    aliases: SpillVec<'q, TableAlias<'c>, ALIASES_INLINE>,
     /// The columns of `aliases`, each alias's after the one before's.
     alias_columns: SmallVec<Named>,
     /// The first of `aliases` the query being compiled has: those before are
@@ -226,7 +228,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
             |column: &&Named| same_word(self.builder.names().get(column.name).as_bytes(), text);
         let mut found = columns.iter().filter(named);
         let Some(&column) = found.next() else {
-            return Err(Error::new(ErrorCode::UnknownColumn, span));
+            return Err(self.unknown_column(text, span));
         };
         if found.next().is_some() {
             return Err(Error::new(ErrorCode::AmbiguousColumn, span));
@@ -234,12 +236,30 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(column)
     }
 
+    /// `UnreadableColumn` if a table in scope skipped a column named `text`,
+    /// or `UnknownColumn` otherwise.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unknown_column(&self, text: &[u8], span: Span) -> Error {
+        for alias in self.aliases.get(self.aliases_start..).unwrap_or(&[]) {
+            let Some(table) = alias.table else { continue };
+            let mut i = 0;
+            while let Some((name, kind)) = table.unreadable_column(i) {
+                if same_word(name.as_bytes(), text) {
+                    return Error { code: ErrorCode::UnreadableColumn, detail: kind as u16, span };
+                }
+                i += 1;
+            }
+        }
+        Error::new(ErrorCode::UnknownColumn, span)
+    }
+
     /// The relation `source` reads: a query in parentheses, compiled; or a
     /// name, of a query `WITH` named, compiled where it's read, or else of a
     /// table in the catalog, scanned. Every source of rows is compiled
     /// through this, as Perfetto's pipe sources are.
     #[inline]
-    pub fn compile_relation(&mut self, source: Node) -> Result<Scanned, Error> {
+    pub fn compile_relation(&mut self, source: Node) -> Result<Scanned<'c>, Error> {
         if source.tag() == Tag::Query {
             return self.compile_subquery(source);
         }
@@ -269,7 +289,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         if self.repeats_a_name(&columns)? {
             return Err(Error::new(ErrorCode::DuplicateColumn, span));
         }
-        Ok(Scanned { rows: relation, columns })
+        Ok(Scanned { rows: relation, columns, table: Some(table) })
     }
 
     /// The query `WITH` named as `span`'s text, ignoring case, if one before
@@ -287,7 +307,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// The query `query`, a `Query`, compiled into the plan in a scope of its
     /// own, as Perfetto's `CompileSubpipeline` does: its root and its columns.
     #[inline(never)]
-    pub(crate) fn compile_subquery(&mut self, query: Node) -> Result<Scanned, Error> {
+    pub(crate) fn compile_subquery(&mut self, query: Node) -> Result<Scanned<'c>, Error> {
         if self.depth == QUERIES_NESTED_MAX {
             return Err(Error::new(ErrorCode::NestingTooDeep, self.span(query)));
         }
@@ -308,7 +328,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
             return Err(Error::new(ErrorCode::DuplicateColumn, self.span(query)));
         }
         let Some(made) = made else { failed!() };
-        Ok(Scanned { rows: made, columns })
+        Ok(Scanned { rows: made, columns, table: None })
     }
 
     /// Compiles each stage of `query`, a `Query`, by its rule.
@@ -336,15 +356,20 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(self.builder.join(kind, (so_far, carried.iter().copied()), build)?)
     }
 
-    /// Adds the alias `name`, a name, for `columns`.
-    pub fn add_alias(&mut self, name: Node, columns: &[Named]) -> Result<(), Error> {
+    /// Adds the alias `name`, a name, for `columns` (and `table`, if scanned).
+    pub fn add_alias(
+        &mut self,
+        name: Node,
+        columns: &[Named],
+        table: Option<&'c DynScannable<'c>>,
+    ) -> Result<(), Error> {
         let name = self.add_name(name.span())?;
         #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
         let start = self.alias_columns.len() as u32;
         self.alias_columns.extend_from_slice(columns)?;
         #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
         let end = self.alias_columns.len() as u32;
-        Ok(self.aliases.push(TableAlias { name, start, end })?)
+        Ok(self.aliases.push(TableAlias { name, start, end, table })?)
     }
 
     /// Drops every alias of the query being compiled, as a stage that makes a

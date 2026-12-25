@@ -9,7 +9,7 @@ use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::Env;
 use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
-use pipit_kernel::scannable::{Scannable, Summary};
+use pipit_kernel::scannable::{Scannable, Summary, Unreadable};
 use pipit_kernel::selection::{Kept, Selection};
 use pipit_kernel::step::{DynSource, Source};
 
@@ -516,6 +516,10 @@ impl Scannable for ParquetTable<'_> {
         data_type
     }
 
+    fn unreadable_column(&self, index: u32) -> Option<(&str, Unreadable)> {
+        self.first().unreadable_column(index)
+    }
+
     /// A required column holds no nulls, and nor does an optional one whose
     /// every row group counts none. One that doesn't count them may.
     fn column_nullable(&self, column: u32) -> bool {
@@ -963,6 +967,8 @@ mod tests {
         let table = open_slices(env, &files).unwrap();
         let names: Vec<_> = (0..table.column_count()).map(|c| table.column_name(c)).collect();
         assert_eq!(names, ["id", "flag", "name", "n"]);
+        let skipped: Vec<_> = (0..).map_while(|i| table.unreadable_column(i)).collect();
+        assert_eq!(skipped, [("tags", Unreadable::Nested), ("pair", Unreadable::Nested)]);
         let mut context = Context::new(env, None);
         let read = [(1, Forms::FLAT), (2, Forms::FLAT), (3, Forms::FLAT)];
         let mut state = table.open(&mut context, &read).unwrap();

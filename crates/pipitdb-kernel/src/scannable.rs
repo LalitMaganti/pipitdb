@@ -58,6 +58,12 @@ pub trait Scannable {
         Key::None
     }
 
+    /// The `index`-th column left out of this scannable because its type
+    /// can't be read yet, or `None` once past the last.
+    fn unreadable_column(&self, _index: u32) -> Option<(&str, Unreadable)> {
+        None
+    }
+
     /// A read of `columns`, in that order, from the first row, each with
     /// the forms it may be written in, some of those `forms` says it can
     /// write it in. What depends only on which columns are read
@@ -152,6 +158,39 @@ pub struct Summary {
     pub bounds: Option<Bounds>,
 }
 
+/// Why a column a table skipped can't be read yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u16)]
+pub enum Unreadable {
+    /// A Parquet `INT96` column.
+    Int96 = 1,
+    /// A Parquet `FIXED_LEN_BYTE_ARRAY` column.
+    FixedLenByteArray = 2,
+    /// A Parquet unsigned 64-bit integer column.
+    Uint64 = 3,
+    /// A Parquet `DECIMAL` column.
+    Decimal = 4,
+    /// A Parquet nested column (struct, list, or map).
+    Nested = 5,
+    /// A Parquet repeated column.
+    Repeated = 6,
+}
+
+impl Unreadable {
+    /// The kind whose value is `value`, if any.
+    pub const fn from_u16(value: u16) -> Option<Unreadable> {
+        Some(match value {
+            1 => Unreadable::Int96,
+            2 => Unreadable::FixedLenByteArray,
+            3 => Unreadable::Uint64,
+            4 => Unreadable::Decimal,
+            5 => Unreadable::Nested,
+            6 => Unreadable::Repeated,
+            _ => return None,
+        })
+    }
+}
+
 /// What kind of key a column is known to be, from least to most known, as
 /// Perfetto's dataframe columns record. Each kind implies the ones before
 /// it.
@@ -188,6 +227,7 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
         column_type: |scannable, column| scannable.column_type(column),
         column_nullable: |scannable, column| scannable.column_nullable(column),
         column_key: |scannable, column| scannable.column_key(column),
+        unreadable_column: |scannable, index| ValueRef::get(scannable).unreadable_column(index),
         forms: |scannable, column| scannable.forms(column),
         summary: |scannable, column| scannable.summary(column),
         sorted_by: |scannable| ValueRef::get(scannable).sorted_by(),
@@ -257,6 +297,10 @@ impl<'a> DynScannable<'a> {
 
     pub fn column_key(&self, column: u32) -> Key {
         self.0.column_key(column)
+    }
+
+    pub fn unreadable_column(&self, index: u32) -> Option<(&str, Unreadable)> {
+        self.0.unreadable_column(index)
     }
 
     /// The forms `column` can be written in.

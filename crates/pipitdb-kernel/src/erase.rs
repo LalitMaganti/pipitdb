@@ -45,7 +45,7 @@ use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
 use crate::row_batch::RowBatch;
-use crate::scannable::{Key, Summary};
+use crate::scannable::{Key, Summary, Unreadable};
 use crate::step::{DynSource, DynTransform, Name, Progress};
 
 /// Drops the `S` at `state`.
@@ -620,6 +620,9 @@ pub type Columns = SmallVec<(u32, Forms)>;
 /// the forms each may be loaded in.
 pub type LazyColumns = (SmallVec<u32>, SmallVec<Forms>);
 
+/// `Scannable::unreadable_column` in a `ScannableTable`.
+type UnreadableColumn<V> = for<'v> fn(ValueRef<'v, V>, u32) -> Option<(&'v str, Unreadable)>;
+
 /// A `Scannable` type's table: what it holds, and the tables of the steps
 /// that read it, which only this file pairs with a `Reads` of it.
 #[repr(C)]
@@ -629,6 +632,7 @@ pub struct ScannableTable<'a, V> {
     pub column_type: for<'v> fn(ValueRef<'v, V>, u32) -> DataType,
     pub column_nullable: for<'v> fn(ValueRef<'v, V>, u32) -> bool,
     pub column_key: for<'v> fn(ValueRef<'v, V>, u32) -> Key,
+    pub unreadable_column: UnreadableColumn<V>,
     pub forms: for<'v> fn(ValueRef<'v, V>, u32) -> Forms,
     pub summary: for<'v> fn(ValueRef<'v, V>, Option<u32>) -> Option<Summary>,
     pub sorted_by: SortedBy<V>,
@@ -690,6 +694,10 @@ impl Erased<'_, ScannableTable<'static, Opaque>> {
 
     pub(crate) fn column_key(&self, column: u32) -> Key {
         (self.table.column_key)(self.value(), column)
+    }
+
+    pub(crate) fn unreadable_column(&self, index: u32) -> Option<(&str, Unreadable)> {
+        (self.table.unreadable_column)(self.value(), index)
     }
 
     pub(crate) fn forms(&self, column: u32) -> Forms {

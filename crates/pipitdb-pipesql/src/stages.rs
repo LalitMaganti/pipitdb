@@ -175,7 +175,7 @@ fn compile_from(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Erro
     let (source, alias) = source_of(compiler, compiler.child(list, 0));
     let relation = compiler.compile_relation(source)?;
     if let Some(alias) = alias {
-        compiler.add_alias(alias, &relation.columns)?;
+        compiler.add_alias(alias, &relation.columns, relation.table)?;
     }
     compiler.scope = relation.columns;
     compiler.set_rows(relation.rows);
@@ -190,7 +190,7 @@ fn compile_as(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error>
     compiler.clear_aliases();
     let mut scope = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
     scope.extend_from_slice(&compiler.scope)?;
-    compiler.add_alias(compiler.child(stage, 0), &scope)
+    compiler.add_alias(compiler.child(stage, 0), &scope, None)
 }
 
 /// Unpacks a `Shared::Source` node into the source and its alias: the `AS`
@@ -264,7 +264,7 @@ fn join_source(
     let (table, alias) = source_of(compiler, source);
     let build = compiler.compile_relation(table)?;
     if let Some(alias) = alias {
-        compiler.add_alias(alias, &build.columns)?;
+        compiler.add_alias(alias, &build.columns, build.table)?;
     }
     let joining = compiler.join_rows(kind, build.rows, &build.columns)?;
     // The condition, and the node it's of, which a type error is about.
@@ -425,7 +425,7 @@ fn compile_drop(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Erro
         let before = scope.len();
         scope.retain(kept);
         if scope.len() == before {
-            return Err(Error::new(ErrorCode::UnknownColumn, compiler.name_span(name)));
+            return Err(compiler.unknown_column(text, compiler.name_span(name)));
         }
     }
     if scope.is_empty() {

@@ -409,7 +409,7 @@ mod tests {
         }
 
         // Budget smaller than footer fails with OutOfMemory.
-        let tiny = Env::new(Memory::new(Heap, 512)).unwrap();
+        let tiny = Env::new(Memory::new(Heap, 768)).unwrap();
         let mut tiny_db = Database::with_env(&tiny);
         let mut open = tiny_db.open_table("t", Format::Parquet, &[data.len() as u64]).unwrap();
         let OpenStep::NeedBytes(mut req) = open.step().unwrap() else { panic!("expected tail") };

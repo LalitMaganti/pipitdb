@@ -6,6 +6,7 @@ use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::env::Env;
 use pipit_kernel::filter::float_key;
 use pipit_kernel::names::{Name, Names};
+use pipit_kernel::scannable::Unreadable;
 
 use crate::Error;
 use crate::thrift::{Cursor, LIST, STRUCT, Value};
@@ -33,6 +34,10 @@ pub enum Logical {
     Unsigned,
     /// Something reading as stored would get wrong, such as decimals.
     Other,
+    /// A nested column (struct, list, or map), skipped by this reader.
+    Nested,
+    /// A repeated column, skipped by this reader.
+    Repeated,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -48,19 +53,27 @@ pub struct Column {
 }
 
 impl Column {
+    /// What the column reads as, or why this reader can't read it yet.
+    pub fn kind(&self) -> Result<DataType, Unreadable> {
+        match (self.physical, self.logical) {
+            (_, Logical::Nested) => Err(Unreadable::Nested),
+            (_, Logical::Repeated) => Err(Unreadable::Repeated),
+            (_, Logical::Other) => Err(Unreadable::Decimal),
+            (Physical::Int64, Logical::Unsigned) => Err(Unreadable::Uint64),
+            (Physical::Int96, _) => Err(Unreadable::Int96),
+            (Physical::FixedLenByteArray, _) => Err(Unreadable::FixedLenByteArray),
+            (Physical::Boolean | Physical::Int32 | Physical::Int64, _) => Ok(DataType::Int64),
+            (Physical::Float | Physical::Double, _) => Ok(DataType::Float64),
+            // Whether annotated as text or not, as strings are bytes,
+            // which needn't be UTF-8.
+            (Physical::ByteArray, _) => Ok(DataType::String),
+        }
+    }
+
     /// What the column reads as, if this reader can read it. Unsigned 64-bit
     /// integers can't all be held.
     pub fn data_type(&self) -> Option<DataType> {
-        match (self.physical, self.logical) {
-            (_, Logical::Other)
-            | (Physical::Int64, Logical::Unsigned)
-            | (Physical::Int96 | Physical::FixedLenByteArray, _) => None,
-            (Physical::Boolean | Physical::Int32 | Physical::Int64, _) => Some(DataType::Int64),
-            (Physical::Float | Physical::Double, _) => Some(DataType::Float64),
-            // Whether annotated as text or not, as strings are bytes,
-            // which needn't be UTF-8.
-            (Physical::ByteArray, _) => Some(DataType::String),
-        }
+        self.kind().ok()
     }
 }
 
@@ -92,6 +105,8 @@ pub struct ParquetFile {
     names: Names,
     /// The columns, in order.
     columns: SmallVec<Column>,
+    /// Columns left out because this reader can't read them yet.
+    skipped: SmallVec<Column>,
     /// How many rows each row group has.
     group_rows: SmallVec<u64>,
     /// Row group by row group, a chunk for each column.
@@ -142,6 +157,13 @@ impl ParquetFile {
         &self.columns
     }
 
+    /// The `index`-th column left out of this file, with why, or `None`.
+    #[cold]
+    pub fn unreadable_column(&self, index: u32) -> Option<(&str, Unreadable)> {
+        let column = self.skipped.get(index as usize)?;
+        Some((self.names.get(column.name), column.kind().err()?))
+    }
+
     pub fn name(&self, column: &Column) -> &str {
         self.names.get(column.name)
     }
@@ -166,8 +188,9 @@ impl ParquetFile {
 /// The footer's `FileMetaData`: `None` if it's damaged, and an error if it
 /// can't be read.
 fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
-    let (Ok(mut names), Ok(mut columns), Ok(mut group_rows), Ok(mut chunks)) = (
+    let (Ok(mut names), Ok(mut columns), Ok(mut skipped), Ok(mut group_rows), Ok(mut chunks)) = (
         Names::new(env, SMALL_VEC_MAX),
+        SmallVec::new(env, SMALL_VEC_MAX),
         SmallVec::new(env, SMALL_VEC_MAX),
         SmallVec::new(env, SMALL_VEC_MAX),
         SmallVec::new(env, SMALL_VEC_MAX),
@@ -185,7 +208,9 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
     loop {
         match c.field(&mut last)?? {
             (2, _) => {
-                if let Err(error) = schema(&mut c, &mut names, &mut columns, &mut kept)? {
+                if let Err(error) =
+                    schema(&mut c, &mut names, &mut columns, &mut skipped, &mut kept)?
+                {
                     return Some(Err(error));
                 }
             }
@@ -234,7 +259,7 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
         }
     }
     let ordered = ordered(c, last, kept.len()) == Some(true);
-    Some(Ok(ParquetFile { names, columns, group_rows, chunks, ordered }))
+    Some(Ok(ParquetFile { names, columns, skipped, group_rows, chunks, ordered }))
 }
 
 /// Whether the rest of the `FileMetaData` at `c`, after field `last`, says
@@ -272,6 +297,7 @@ fn schema(
     c: &mut Cursor<'_>,
     names: &mut Names,
     columns: &mut SmallVec<Column>,
+    skipped: &mut SmallVec<Column>,
     kept: &mut SmallVec<bool>,
 ) -> Option<Result<(), Error>> {
     let (_, len) = c.list()?;
@@ -286,40 +312,51 @@ fn schema(
         if i == 0 {
             continue;
         }
-        // Nested and repeated columns need repetition levels.
-        if nested > 0 || children > 0 {
-            nested = (nested + children).checked_sub(usize::from(nested > 0))?;
+        // Skip elements inside a nested column (already recorded at its root).
+        if nested > 0 {
+            nested = (nested + children).checked_sub(1)?;
             if children == 0 && kept.push(false).is_err() {
                 return Some(Err(Error::OutOfMemory));
             }
             continue;
         }
-        let physical = match element[0].int() {
-            Some(0) => Physical::Boolean,
-            Some(1) => Physical::Int32,
-            Some(2) => Physical::Int64,
-            Some(3) => Physical::Int96,
-            Some(4) => Physical::Float,
-            Some(5) => Physical::Double,
-            Some(6) => Physical::ByteArray,
-            Some(7) => Physical::FixedLenByteArray,
-            _ => return None,
-        };
-        let optional = element[1].int() == Some(1);
-        let logical = logical(c, element[4], element[5])?;
-        let name = Name::default();
-        let column = Column { name, physical, logical, optional };
-        let readable = column.data_type().is_some() && element[1].int() != Some(2);
-        if kept.push(readable).is_err() {
-            return Some(Err(Error::OutOfMemory));
-        }
-        if !readable {
-            continue;
-        }
         let Ok(name) = names.add(core::str::from_utf8(element[2].bytes()?).ok()?) else {
             return Some(Err(Error::OutOfMemory));
         };
-        if columns.push(Column { name, ..column }).is_err() {
+        let column = if children > 0 {
+            nested = children;
+            Column {
+                name,
+                physical: Physical::ByteArray,
+                logical: Logical::Nested,
+                optional: false,
+            }
+        } else {
+            let physical = match element[0].int() {
+                Some(0) => Physical::Boolean,
+                Some(1) => Physical::Int32,
+                Some(2) => Physical::Int64,
+                Some(3) => Physical::Int96,
+                Some(4) => Physical::Float,
+                Some(5) => Physical::Double,
+                Some(6) => Physical::ByteArray,
+                Some(7) => Physical::FixedLenByteArray,
+                _ => return None,
+            };
+            let optional = element[1].int() == Some(1);
+            let logical = if element[1].int() == Some(2) {
+                Logical::Repeated
+            } else {
+                logical(c, element[4], element[5])?
+            };
+            let column = Column { name, physical, logical, optional };
+            if kept.push(column.data_type().is_some()).is_err() {
+                return Some(Err(Error::OutOfMemory));
+            }
+            column
+        };
+        let dst = if column.data_type().is_some() { &mut *columns } else { &mut *skipped };
+        if dst.push(column).is_err() {
             return Some(Err(Error::OutOfMemory));
         }
     }
