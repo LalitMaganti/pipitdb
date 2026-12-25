@@ -758,6 +758,12 @@ mod tests {
         let mut a = kept("FROM t |> CROSS JOIN ids |> SELECT a");
         a.sort_by(f64::total_cmp);
         assert_eq!(a, [1.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
+        // Comma-separated sources in `FROM` cross-join, with optional aliases.
+        let (a, id) = joined("FROM t, ids |> SELECT t.a, ids.id");
+        let mut comma: StdVec<(f64, f64)> = a.into_iter().zip(id).collect();
+        comma.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.total_cmp(&y.1)));
+        assert_eq!(comma, pairs);
+        assert_eq!(kept("FROM t AS x, t AS y |> WHERE x.a < y.a |> SELECT y.b"), [20.0]);
     }
 
     #[test]

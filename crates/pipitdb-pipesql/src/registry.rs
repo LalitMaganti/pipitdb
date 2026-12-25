@@ -61,7 +61,8 @@ pub enum Shared {
     /// A column's name, or an alias's column's, as `t.x`: as one `Name`.
     Column,
     /// What rows are read from: a table's or a `WITH` query's name, as a
-    /// `Name`, or a query in parentheses, as a `Query`.
+    /// `Name`, or a query in parentheses, as a `Query`, optionally followed
+    /// by `AS` and an alias, as a `Named`.
     Source,
     /// An expression.
     Expr,

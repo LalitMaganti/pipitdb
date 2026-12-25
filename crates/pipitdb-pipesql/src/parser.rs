@@ -843,8 +843,19 @@ impl Parser<'_> {
                 let token = self.name()?;
                 self.qualified(token)
             }
-            Shared::Source if self.current().kind == TokenKind::LeftParen => self.subquery(),
-            Shared::Source => self.shared(Shared::Name),
+            Shared::Source => {
+                let source = if self.current().kind == TokenKind::LeftParen {
+                    self.subquery()?
+                } else {
+                    self.shared(Shared::Name)?
+                };
+                if !self.at_word("as") {
+                    return Ok(source);
+                }
+                self.advance()?;
+                let alias = self.shared(Shared::Name)?;
+                Ok(Node::list(Tag::Named, 2, self.write(&[source, alias])))
+            }
             Shared::Expr => self.expression(),
             Shared::Aliased | Shared::Written | Shared::Renamed | Shared::Assigned => {
                 self.named(shared)
