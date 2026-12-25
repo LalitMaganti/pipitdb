@@ -517,7 +517,7 @@ fn value_of(
 /// `ORDER BY a, b + 1 DESC`: the rows sorted by `a`, then `b + 1`
 /// descending, stably. A key that's an expression is computed first, as an
 /// `EXTEND` before the stage would, but isn't in scope after it. A bare
-/// integer, which SQL takes as a column's position, isn't taken yet.
+/// integer names a 1-based column position in scope.
 fn compile_order_by(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
     let list = compiler.child(stage, 0);
     let count = list.child_count() as usize;
@@ -526,11 +526,20 @@ fn compile_order_by(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), 
     for i in 0..list.child_count() {
         let key = compiler.child(list, i);
         let value = compiler.child(key, 0);
-        if value.tag() == Tag::Integer {
-            return Err(Error::unsupported(Unsupported::OrderBy, compiler.span(value)));
-        }
-        // A key needs no name, as it isn't in scope after.
-        let column = value_of(compiler, value, Some(Name::default()), &mut extension)?.column;
+        let column = if value.tag() == Tag::Integer {
+            let pos = compiler.integer(value)?;
+            let Some(named) = pos
+                .checked_sub(1)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| compiler.scope.get(i))
+            else {
+                return Err(Error::new(ErrorCode::UnknownColumn, compiler.span(value)));
+            };
+            named.column
+        } else {
+            // A key needs no name, as it isn't in scope after.
+            value_of(compiler, value, Some(Name::default()), &mut extension)?.column
+        };
         sorting.by(column, if key.descending() { Order::Descending } else { Order::Ascending })?;
     }
     let rows = compiler.rows();
