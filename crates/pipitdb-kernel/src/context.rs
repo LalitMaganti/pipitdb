@@ -19,9 +19,6 @@ use crate::string_pool::{Id, StringPool};
 /// The most scratch selections a run can have.
 pub const SCRATCH_SELECTIONS_MAX: usize = 1 << 10;
 
-/// The most bounds a run's steps can publish: more are not published.
-pub const BOUNDS_MAX: u32 = 1 << 6;
-
 /// A scalar value bound to a query parameter for a run.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ParamValue<'a> {
@@ -58,12 +55,9 @@ pub struct Context<'a> {
     literals: Option<&'a StringPool>,
     /// The functions the statement's expressions call, by id.
     functions: &'a [DynFunction],
-    /// By slot, the first key of the last row a `TopK` keeps, once it has
-    /// published one, so its scan can skip rows that sort after it. Made
-    /// when first reserved: most runs publish none.
-    bounds: Option<SmallVec<Option<Bound>>>,
-    /// By slot, the scalar parameters bound for this run, or written by a
-    /// dependency pipeline. Made when first bound: most runs bind none.
+    /// By slot, the run's scalar values: caller-bound parameters, computed
+    /// scalars, and dynamic range bounds (stored as `[lo, hi]` pairs). Made
+    /// when first initialized or reserved: most runs need none.
     params: Option<SmallVec<BoundSlot>>,
     /// The plan's pipelines that end in sinks, if it has any, and their
     /// states once the run has built them.
@@ -83,7 +77,6 @@ impl<'a> Context<'a> {
             string_pool: None,
             literals: statement.and_then(Statement::literals),
             functions: statement.map_or(&[], Statement::functions),
-            bounds: None,
             params: None,
             sinks: None,
             pending_io: None,
@@ -243,30 +236,36 @@ impl<'a> Context<'a> {
         self.selections = selections;
     }
 
-    /// Makes sure there is a bound in `slot`, below `BOUNDS_MAX`, for a step
-    /// to publish in. Steps call this when making their states, so
-    /// publishing doesn't allocate.
+    /// Makes sure scalar slots `slot` and `slot + 1` exist for publishing a
+    /// dynamic `Bound` (`[lo, hi]` pair). Steps call this when making their
+    /// states, so publishing doesn't allocate.
     pub fn reserve_bound(&mut self, slot: u32) -> Result<(), AllocError> {
-        check!(slot < BOUNDS_MAX);
-        let bounds = match &mut self.bounds {
-            Some(bounds) => bounds,
-            None => self.bounds.insert(SmallVec::new(self.env, BOUNDS_MAX as usize)?),
-        };
-        while bounds.len() <= slot as usize {
-            bounds.push(None)?;
-        }
-        Ok(())
+        self.init_params(slot as usize + 2)
     }
 
-    /// The bound a step published in `slot`, if any.
+    /// The bound a step published in scalar slots `(slot, slot + 1)`, if any.
     pub fn bound(&self, slot: u32) -> Option<Bound> {
-        self.bounds.as_deref()?.get(slot as usize).copied().flatten()
+        let params = self.params.as_deref()?;
+        let lo = *params.get(slot as usize)?;
+        if !lo.valid {
+            return None;
+        }
+        let hi = *at!(params, slot as usize + 1);
+        Some(Bound::between(lo.word, hi.word, hi.valid))
     }
 
-    /// Publishes `bound` in `slot`, which must be reserved.
+    /// Publishes `bound` into scalar slots `(slot, slot + 1)`, which must be
+    /// reserved.
     pub fn set_bound(&mut self, slot: u32, bound: Option<Bound>) {
-        let bounds = self.bounds.as_deref_mut().unwrap_or_default();
-        *at_mut!(bounds, slot as usize) = bound;
+        let params = self.params.as_deref_mut().unwrap_or_default();
+        match bound {
+            None => *at_mut!(params, slot as usize) = BoundSlot::default(),
+            Some(bound) => {
+                let (lo, hi, nulls) = bound.parts();
+                *at_mut!(params, slot as usize) = BoundSlot { valid: true, word: lo };
+                *at_mut!(params, slot as usize + 1) = BoundSlot { valid: nulls, word: hi };
+            }
+        }
     }
 
     /// The run's string pool, so the ids of strings interned anywhere in it
@@ -279,16 +278,20 @@ impl<'a> Context<'a> {
         Ok(pool)
     }
 
-    /// Allocates the fixed table of `count` bound scalar slots for this run.
-    /// Must be called once before any step reads or writes a parameter slot.
+    /// Ensures at least `count` scalar slots exist for this run.
     pub(crate) fn init_params(&mut self, count: usize) -> Result<(), AllocError> {
         check!(count <= PARAMS_MAX);
         if count == 0 {
             return Ok(());
         }
-        check!(self.params.is_none());
-        self.params =
-            Some(SmallVec::fixed_from(self.env, (0..count).map(|_| BoundSlot::default()))?);
+        let params = match &mut self.params {
+            Some(params) if params.len() >= count => return Ok(()),
+            Some(params) => params,
+            None => self.params.insert(SmallVec::new(self.env, PARAMS_MAX)?),
+        };
+        while params.len() < count {
+            params.push(BoundSlot::default())?;
+        }
         Ok(())
     }
 

@@ -97,8 +97,7 @@ impl Statement {
     }
 
     /// Records the total bound parameter slots (external plus internal) needed
-    /// by this statement after lowering.
-    #[allow(dead_code)]
+    /// by this statement after optimization/lowering.
     pub(crate) fn set_param_slots(&mut self, slots: u32) {
         check!(slots as usize >= self.params().len() && slots as usize <= PARAMS_MAX);
         self.param_slots = slots;
