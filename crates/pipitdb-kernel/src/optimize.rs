@@ -26,6 +26,8 @@ pub fn optimize(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError>
     // order choose again, and keep only the columns needed.
     let estimates = choose_by_estimates(env, plan)?;
     if plan_regions(env, plan, &estimates)? {
+        remove_unreachable_nodes(env, plan)?;
+        place_filters(env, plan)?;
         prune_columns(env, plan)?;
         choose_by_estimates(env, plan)?;
     }
@@ -85,6 +87,7 @@ pub enum Pruned {
 /// Drops columns that nothing in the plan uses, so sources read less and ops
 /// skip work nobody reads, as Perfetto's `PruneColumns`. From the output down,
 /// each op drops what it makes that isn't needed, and marks what it reads.
+#[inline(never)]
 pub fn prune_columns(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
     let mut needed = Needed::none(env, plan.columns.len(), &plan.exprs)?;
     for column in plan.output.iter() {
@@ -202,6 +205,7 @@ pub fn answer_from_summaries(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<()
 /// (`Op::moves_condition`), and the condition becomes a filter on that input.
 /// This repeats until nothing moves. A filter left with no conditions is
 /// removed.
+#[inline(never)]
 pub fn place_filters(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
     // Filters only move down, so this ends.
     while move_one_filter(env, plan)? {}

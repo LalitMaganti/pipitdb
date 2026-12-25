@@ -38,7 +38,7 @@ pub const BUILD_COST: f64 = 10.0;
 /// one or two relations, which have one plan, or if greedy ordering is
 /// stuck, which hyperedges can cause.
 pub fn plan(env: &Env, graph: &QueryGraph) -> Result<Option<JoinTree>, Error> {
-    if graph.relations.len() <= 2 {
+    if graph.relations.len() < 2 {
         return Ok(None);
     }
     let mut stamps = Array::zeroed(env, Estimator::stamps(graph.equivalences.len()))?;
