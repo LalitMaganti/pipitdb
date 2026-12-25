@@ -3,8 +3,6 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use pipit_io::Source;
-use pipit_io::file::FileSource;
 use pipit_kernel::allocator::Heap;
 use pipit_kernel::column::{ColumnView, DataType, Form, Forms};
 use pipit_kernel::context::Context;
@@ -18,6 +16,8 @@ use pipit_parquet::codecs::Codecs;
 use pipit_parquet::table::{OpenStep, ParquetTable};
 use pipit_pipesql::compile::compile;
 use pipit_pipesql::registry::Registry;
+use pipitdb::io::Source;
+use pipitdb::io::file::FileSource;
 use pipitdb::{Database, Value};
 
 use crate::generate::Case;

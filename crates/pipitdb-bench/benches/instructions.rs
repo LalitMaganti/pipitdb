@@ -8,10 +8,10 @@
 use std::hint::black_box;
 
 use gungraun::prelude::*;
-use pipit_io::Source;
-use pipit_io::file::FileSource;
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_parquet::codecs::Codecs;
+use pipitdb::io::Source;
+use pipitdb::io::file::FileSource;
 use pipitdb_bench::Ready;
 
 #[library_benchmark]

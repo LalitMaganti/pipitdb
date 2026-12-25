@@ -4,10 +4,10 @@
 //!
 //! Usage: `cargo run --release -p pipitdb-parquet --features snappy --example scan -- FILE...`
 
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
 
-use pipit_io::Source;
-use pipit_io::file::FileSource;
 use pipit_kernel::column::{DataType, Forms};
 use pipit_kernel::context::Context;
 use pipit_kernel::error::Error;
@@ -16,24 +16,28 @@ use pipit_kernel::scannable::Scannable;
 use pipit_parquet::codecs::Codecs;
 use pipit_parquet::table::{OpenStep, ParquetTable};
 
+fn read_at(file: &mut File, offset: u64, dst: &mut [u8]) -> Result<(), String> {
+    file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    file.read_exact(dst).map_err(|e| e.to_string())
+}
+
 #[expect(clippy::cast_possible_truncation, reason = "floats are summed roughly")]
 fn main() -> Result<(), String> {
     let env = pipit_testing::env();
     let mut files = Vec::new();
     let mut specs = Vec::new();
     for (id, path) in std::env::args().skip(1).enumerate() {
-        let file = FileSource::open(&path).map_err(|e| format!("{path}: {e}"))?;
+        let file = File::open(&path).map_err(|e| format!("{path}: {e}"))?;
+        let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
         let id = u32::try_from(id).map_err(|e| e.to_string())?;
-        specs.push((id, file.len()));
+        specs.push((id, len));
         files.push(file);
     }
     let mut open = ParquetTable::open(env, &Codecs, &specs).map_err(|e| format!("{e:?}"))?;
     let table = loop {
         match open.step().map_err(|e| format!("{e:?}"))? {
             OpenStep::NeedBytes(mut req) => {
-                files[req.file() as usize]
-                    .read(req.offset(), req.dst())
-                    .map_err(|_| "I/O error".to_string())?;
+                read_at(&mut files[req.file() as usize], req.offset(), req.dst())?;
                 req.complete();
             }
             OpenStep::Done(table) => break table,
@@ -52,9 +56,7 @@ fn main() -> Result<(), String> {
                 Ok(false) => break,
                 Err(Error::Pending) => {
                     let mut req = context.need_bytes().ok_or("missing pending read")?;
-                    files[req.file() as usize]
-                        .fill(env, &mut req)
-                        .map_err(|_| "I/O error".to_string())?;
+                    read_at(&mut files[req.file() as usize], req.offset(), req.dst())?;
                     req.complete();
                     continue;
                 }

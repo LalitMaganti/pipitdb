@@ -468,13 +468,13 @@ version = "0.0.0"
 dependencies = [
  "pipitdb-csv",
  "pipitdb-dates",
- "pipitdb-io",
  "pipitdb-kernel",
  "pipitdb-math",
  "pipitdb-parquet",
  "pipitdb-pipesql",
  "pipitdb-strings",
  "pipitdb-testing",
+ "ureq",
 ]
 
 [[package]]
@@ -483,9 +483,9 @@ version = "0.0.0"
 dependencies = [
  "criterion",
  "gungraun",
+ "pipitdb",
  "pipitdb-csv",
  "pipitdb-dates",
- "pipitdb-io",
  "pipitdb-kernel",
  "pipitdb-math",
  "pipitdb-parquet",
@@ -499,7 +499,6 @@ name = "pipitdb-csv"
 version = "0.0.0"
 dependencies = [
  "csv-core",
- "pipitdb-io",
  "pipitdb-kernel",
  "pipitdb-pipesql",
  "pipitdb-testing",
@@ -524,21 +523,11 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "pipitdb",
- "pipitdb-io",
  "pipitdb-kernel",
  "pipitdb-math",
  "pipitdb-parquet",
  "pipitdb-pipesql",
  "pipitdb-strings",
-]
-
-[[package]]
-name = "pipitdb-io"
-version = "0.0.0"
-dependencies = [
- "pipitdb-kernel",
- "pipitdb-testing",
- "ureq",
 ]
 
 [[package]]
@@ -559,7 +548,6 @@ dependencies = [
 name = "pipitdb-parquet"
 version = "0.0.0"
 dependencies = [
- "pipitdb-io",
  "pipitdb-kernel",
  "pipitdb-testing",
  "snap",

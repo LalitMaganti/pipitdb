@@ -2,12 +2,6 @@
 //! [`NeedBytes`](pipit_kernel::bytes::NeedBytes) requests from local files or
 //! HTTP(S). Without features this is `no_std`; `file` and `http` use `std`.
 
-#![no_std]
-#![forbid(unsafe_code)]
-
-#[cfg(any(feature = "file", feature = "http"))]
-extern crate std;
-
 #[cfg(feature = "file")]
 pub mod file;
 #[cfg(feature = "http")]

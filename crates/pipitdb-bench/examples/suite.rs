@@ -9,7 +9,7 @@
 //! `hits_0.parquet` and `hits_1.parquet` are both `hits`.
 //!
 //! A file can be an `http://` or `https://` URL, read with `Range` requests
-//! by `pipitdb-io`.
+//! by `pipitdb::io`.
 //!
 //! `QUERY` runs only that query, `REPEAT` runs each that many times and times
 //! the last, `QUIET` doesn't print rows, and `BUDGET` limits each timed
@@ -19,9 +19,6 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Instant;
 
-use pipit_io::Source;
-use pipit_io::file::FileSource;
-use pipit_io::http::{HttpSource, Transport, Ureq};
 use pipit_kernel::allocator::Heap;
 use pipit_kernel::column::{ColumnView, DataType, Form};
 use pipit_kernel::env::{Env, Memory};
@@ -32,6 +29,9 @@ use pipit_parquet::Codec;
 use pipit_parquet::codecs::Codecs;
 use pipit_pipesql::compile::compile;
 use pipit_pipesql::registry::Registry;
+use pipitdb::io::Source;
+use pipitdb::io::file::FileSource;
+use pipitdb::io::http::{HttpSource, Transport, Ureq};
 
 static REGISTRY: Registry = Registry::new(&[
     pipit_pipesql::stages::RELATIONAL,
