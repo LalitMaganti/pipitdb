@@ -73,9 +73,9 @@ const NARROWED: u8 = 1;
 const COMPUTED: u8 = 2;
 
 impl Filter {
-    /// Dynamic `Bound` slots tested by this filter's program.
-    pub(crate) fn bound_slots(&self) -> impl Iterator<Item = u32> + '_ {
-        self.program.steps.iter().filter_map(|step| (step.op == ExprOp::Bounded).then_some(step.b))
+    /// Steps of this filter's program.
+    pub(crate) fn steps(&self) -> &[ExprStep] {
+        &self.program.steps
     }
 }
 

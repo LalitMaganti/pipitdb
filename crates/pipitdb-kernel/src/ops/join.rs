@@ -64,7 +64,7 @@ impl Join for Builder<'_> {
         let env = self.env;
         let probe_columns = SmallVec::fixed_from(env, probe_columns.map(|column| column.0))?;
         let build_columns = SmallVec::fixed_from(env, build_columns.map(|column| column.0))?;
-        if matches!(kind, JoinKind::Left | JoinKind::Single) {
+        if kind == JoinKind::Left {
             for &column in build_columns.iter() {
                 at_mut!(self.plan.columns, column as usize).nullable = true;
             }

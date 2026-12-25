@@ -181,9 +181,6 @@ pub(crate) fn is_built(context: &Context, index: u32) -> bool {
 }
 
 pub(crate) fn unbuilt_publisher(context: &Context, slot: u32) -> Option<u32> {
-    if context.bound(slot).is_some() {
-        return None;
-    }
     let run = context.run_sinks_ref()?;
     let &(_, index) = run.sinks.publishers.iter().find(|&&(s, _)| s == slot)?;
     (!is_built(context, index)).then_some(index)

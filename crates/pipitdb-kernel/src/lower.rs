@@ -9,7 +9,7 @@ use crate::containers::{Array, SmallVec};
 use crate::context::ParamValue;
 use crate::env::Env;
 use crate::error::Error;
-use crate::expression::Exprs;
+use crate::expression::{ExprOp, ExprStep, Exprs};
 use crate::names::{Name, Names};
 use crate::optimize::optimize;
 use crate::output_properties::{InputSort, OutputProperties, Planned, plan_nodes};
@@ -256,10 +256,32 @@ impl<'p, 'c> Lowering<'p, 'c> {
         self.dependencies.push(Dependency::BeforeStart { segment, sink: id.index() })
     }
 
-    /// Records that the transform about to be added tests dynamic bound `slot`.
-    pub(crate) fn depends_on_bound(&mut self, slot: u32) -> Result<(), AllocError> {
-        let segment = self.current_segment();
-        self.dependencies.push(Dependency::BoundPublisher { segment, slot })
+    /// Number of caller-declared external parameters on the plan.
+    pub(crate) fn declared_params(&self) -> u32 {
+        #[expect(clippy::cast_possible_truncation, reason = "at most `PARAMS_MAX`")]
+        let count = self.plan.params().len() as u32;
+        count
+    }
+
+    /// Records dependencies on any dynamic `Bound` (`ExprOp::Bounded`) or
+    /// computed scalar (`ExprOp::Bound` with `b != 0`) read by `steps`.
+    /// Set `operator` when attaching to an `Operator` about to be added.
+    pub(crate) fn depends_on_expr(
+        &mut self,
+        steps: &[ExprStep],
+        operator: bool,
+    ) -> Result<(), AllocError> {
+        let segment = self.current_segment() + u32::from(operator);
+        let declared = self.declared_params();
+        for step in steps {
+            let slot = match step.op {
+                ExprOp::Bounded => step.b,
+                ExprOp::Bound if step.b != 0 => declared + step.a,
+                _ => continue,
+            };
+            self.dependencies.push(Dependency::BoundPublisher { segment, slot })?;
+        }
+        Ok(())
     }
 
     fn current_segment(&self) -> u32 {

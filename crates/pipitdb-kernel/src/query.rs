@@ -24,6 +24,7 @@ use crate::names::{Name, Names};
 use crate::ordered::float_key;
 pub use crate::plan::PLAN_NODES_MAX;
 use crate::plan::{CHILDREN_MAX, ColumnId, DynOp, LogicalPlan, PlanNodeId, Scope, has};
+use crate::scalar::BindScalarOp;
 
 /// What a front end asks to compute: a query, built but not yet prepared.
 pub struct Query<'e> {
@@ -167,6 +168,13 @@ pub struct Column(pub(crate) ColumnId);
 /// A bound parameter declared on a query.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Param(pub(crate) u32);
+
+/// A computed scalar bound from an uncorrelated subquery.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Scalar {
+    pub(crate) index: u32,
+    pub(crate) data_type: DataType,
+}
 
 /// A column, and what it's called: in a front end's scope, or in a query's
 /// output.
@@ -321,6 +329,42 @@ impl<'e> Builder<'e> {
     pub fn param_value(&mut self, param: Param) -> Result<Value, Error> {
         let mut step = ExprStep::new(ExprOp::Bound, param.0, 0, 0);
         step.data_type = *at!(self.plan.params(), param.0 as usize);
+        self.push(step)
+    }
+
+    /// Binds the single value of `column` from `subquery` (which must output
+    /// at most one row) into a computed scalar slot before `relation` runs,
+    /// returning the updated `relation` and a [`Scalar`] handle to read via
+    /// [`Builder::scalar_value`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotInScope`] if `column` is not in `subquery`,
+    /// [`Error::TooLarge`] if the query has the most scalar slots, or
+    /// [`Error::OutOfMemory`] if `env` has too little left.
+    pub fn bind_scalar(
+        &mut self,
+        relation: Relation,
+        subquery: Relation,
+        column: Column,
+    ) -> Result<(Relation, Scalar), Error> {
+        let Some(index) = self.plan.add_scalar() else {
+            return Err(Error::TooLarge);
+        };
+        let data_type = self.column_type(column);
+        let op = DynOp::new(self.env, BindScalarOp { column: column.0, data_type, scalar: index })?;
+        let relation = self.add(op, [relation, subquery])?;
+        Ok((relation, Scalar { index, data_type }))
+    }
+
+    /// The value of a computed `scalar` in each row.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    pub fn scalar_value(&mut self, scalar: Scalar) -> Result<Value, Error> {
+        let mut step = ExprStep::new(ExprOp::Bound, scalar.index, 1, 0);
+        step.data_type = scalar.data_type;
         self.push(step)
     }
 
