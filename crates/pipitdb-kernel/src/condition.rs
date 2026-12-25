@@ -97,7 +97,6 @@ impl Bound {
         Bound { range: Range::between(lo, hi), nulls }
     }
 
-    #[cfg(test)]
     /// Its least and greatest values, and whether it keeps nulls.
     pub(crate) fn parts(self) -> (i64, i64, bool) {
         (self.range.lo, self.range.lo.wrapping_add_unsigned(self.range.span), self.nulls)
@@ -550,21 +549,21 @@ mod tests {
     fn bounds_skip_only_rows_they_rule_out() {
         let env = Env::current();
         let mut context = Context::new(env, None);
-        let scan = Dynamic { slot: 1, column: 0 };
+        let scan = Dynamic { slot: 2, column: 0 };
         let bounds = Some(Bounds { min: 10, max: 20 });
         // Until one is published, nothing is skipped.
         assert!(scan.may_keep(&context, bounds, Some(0), 10));
-        context.reserve_bound(1).unwrap();
+        context.reserve_bound(2).unwrap();
         // As a `TopK` ascending publishes: at most 5, and nulls, which come
         // first.
-        context.set_bound(1, Some(Bound::between(i64::MIN, 5, true)));
+        context.set_bound(2, Some(Bound::between(i64::MIN, 5, true)));
         assert!(!scan.may_keep(&context, bounds, Some(0), 10));
         assert!(scan.may_keep(&context, bounds, None, 10));
         // A tie may win on later keys.
-        context.set_bound(1, Some(Bound::between(i64::MIN, 10, true)));
+        context.set_bound(2, Some(Bound::between(i64::MIN, 10, true)));
         assert!(scan.may_keep(&context, bounds, Some(0), 10));
         // As one descending publishes: at least 25, and no nulls.
-        context.set_bound(1, Some(Bound::between(25, i64::MAX, false)));
+        context.set_bound(2, Some(Bound::between(25, i64::MAX, false)));
         assert!(!scan.may_keep(&context, bounds, None, 10));
         assert!(scan.may_keep(&context, None, Some(0), 10));
         // A bound in another slot is another step's, for another scan.
