@@ -763,7 +763,7 @@ mod tests {
         assert_eq!(parse("FROM t |> LIMIT 1"), "(Query (FROM (List t)) (LIMIT 1 (List )))");
         assert_eq!(
             parse("FROM t |> ORDER BY a NULLS LAST, b DESC NULLS FIRST"),
-            "(Query (FROM t (List )) (ORDER (List (ASC NULLS LAST a) (DESC NULLS FIRST b))))"
+            "(Query (FROM (List t)) (ORDER (List (ASC NULLS LAST a) (DESC NULLS FIRST b))))"
         );
         assert_eq!(
             parse("FROM t |> ORDER BY a, b + 1 DESC |> LIMIT 10"),
