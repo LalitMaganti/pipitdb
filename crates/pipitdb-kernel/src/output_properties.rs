@@ -26,7 +26,7 @@ impl Arrangement {
     const NONE: Arrangement = Arrangement {
         grouped: 0,
         sorted: 0,
-        keys: [SortKey { column: 0, descending: false }; ARRANGEMENT_KEYS_MAX],
+        keys: [SortKey { column: 0, descending: false, nulls_first: false }; ARRANGEMENT_KEYS_MAX],
     };
 
     fn grouped_by(&self) -> impl Iterator<Item = ColumnId> + '_ {
@@ -75,7 +75,8 @@ impl Arrangements {
             return;
         };
         let mut arrangement = Arrangement { grouped, sorted, ..Arrangement::NONE };
-        let grouped_by = keys.iter().map(|&column| SortKey { column, descending: false });
+        let grouped_by =
+            keys.iter().map(|&column| SortKey { column, descending: false, nulls_first: true });
         for (slot, key) in
             arrangement.keys.iter_mut().zip(grouped_by.chain(sorted_by.iter().copied()))
         {
@@ -516,7 +517,7 @@ mod tests {
     #[test]
     fn keeps_the_start_of_sorts_too_long_to_hold() {
         let mut rows = OutputProperties::none(Env::current());
-        let key = |column| SortKey { column, descending: false };
+        let key = |column| SortKey { column, descending: false, nulls_first: true };
         let sorted_by: Vec<SortKey> = (0..10).map(key).collect();
         rows.arrangements.push(&[10], &sorted_by);
         assert!(rows.is_arranged(&[10], &sorted_by[..7]));
@@ -530,7 +531,7 @@ mod tests {
     #[test]
     fn groups_only_by_the_keys_asked_for() {
         let mut rows = OutputProperties::none(Env::current());
-        let key = |column| SortKey { column, descending: false };
+        let key = |column| SortKey { column, descending: false, nulls_first: true };
         // Two keys on one column group by it once, not by two columns.
         rows.arrangements.push(&[], &[key(0), key(0)]);
         assert!(!rows.is_arranged(&[0, 1], &[]));

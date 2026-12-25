@@ -17,11 +17,12 @@ use crate::row_layout_sort::{SlotInWords, Sorted, sort_row_layout};
 use crate::row_store::RowStore;
 use crate::selection::Selection;
 
-/// A column to sort by, and its direction.
+/// A column to sort by, its direction, and where nulls go.
 #[derive(Clone, Copy)]
 pub struct SortKey {
     pub column: u32,
     pub descending: bool,
+    pub nulls_first: bool,
 }
 
 /// A key's column, as the first batch has it.
@@ -173,8 +174,13 @@ impl SortedRows {
                     DataType::Float64 => row_layout::Type::Float64,
                     DataType::String => row_layout::Type::Uint32,
                 };
-                let descending = key.descending;
-                columns.push(row_layout::Column { data_type, nullable: true, descending })?;
+                let (descending, nulls_first) = (key.descending, key.nulls_first);
+                columns.push(row_layout::Column {
+                    data_type,
+                    nullable: true,
+                    descending,
+                    nulls_first,
+                })?;
             }
             self.layout = Some(RowLayout::new(env, &columns)?);
         }

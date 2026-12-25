@@ -261,8 +261,12 @@ impl Node {
         Node { tag: tag as u8, data: [a, b, c], payload: first_child }
     }
 
-    pub(crate) fn sort_key(descending: bool, first_child: u32) -> Node {
-        Node { tag: Tag::SortKey as u8, data: [u8::from(descending), 0, 0], payload: first_child }
+    pub(crate) fn sort_key(descending: bool, nulls_first: bool, first_child: u32) -> Node {
+        Node {
+            tag: Tag::SortKey as u8,
+            data: [u8::from(descending), u8::from(nulls_first), 0],
+            payload: first_child,
+        }
     }
 
     pub(crate) fn operation(tag: Tag, operator: Operator, first_child: u32) -> Node {
@@ -300,6 +304,12 @@ impl Node {
     pub fn descending(self) -> bool {
         check!(self.tag() == Tag::SortKey);
         self.data[0] != 0
+    }
+
+    /// For `SortKey`: whether nulls sort first.
+    pub fn nulls_first(self) -> bool {
+        check!(self.tag() == Tag::SortKey);
+        self.data[1] != 0
     }
 
     /// For `Stage`: its rule's id in the registry it was parsed with.

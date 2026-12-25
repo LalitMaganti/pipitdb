@@ -43,6 +43,7 @@ pub type PlanNodeId = u32;
 pub struct SortKey {
     pub column: ColumnId,
     pub descending: bool,
+    pub nulls_first: bool,
 }
 
 pub struct ColumnSchema {
@@ -674,10 +675,11 @@ impl<'c> Op<'c> for ScanOp<'c> {
         out.scan = Some(c.node());
         let read = |&(column, descending): &(u32, bool)| {
             let read = self.columns.iter().find(|read| read.column == column);
-            read.map(|read| SortKey { column: read.binding, descending })
+            read.map(|read| SortKey { column: read.binding, descending, nulls_first: !descending })
         };
         for order in self.scannable.sorted_by() {
-            let mut sorted = [SortKey { column: 0, descending: false }; ARRANGEMENT_KEYS_MAX];
+            let mut sorted = [SortKey { column: 0, descending: false, nulls_first: false };
+                ARRANGEMENT_KEYS_MAX];
             let mut len = 0;
             for (slot, key) in sorted.iter_mut().zip(order.iter().map_while(read)) {
                 (*slot, len) = (key, len + 1);

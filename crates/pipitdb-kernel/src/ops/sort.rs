@@ -13,15 +13,28 @@ pub struct Sorting {
 }
 
 impl Sorting {
-    /// Sorts by `column`, in `order`, after the keys before.
+    /// Sorts by `column`, in `order`, after the keys before. Nulls sort first
+    /// ascending and last descending.
     ///
     /// # Errors
     ///
     /// [`Error::OutOfMemory`] if there are more keys than the sorting was
     /// made for.
     pub fn by(&mut self, column: Column, order: Order) -> Result<(), Error> {
+        let nulls = if order == Order::Descending { Nulls::Last } else { Nulls::First };
+        self.by_nulls(column, order, nulls)
+    }
+
+    /// Sorts by `column`, in `order` with `nulls`, after the keys before.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfMemory`] if there are more keys than the sorting was
+    /// made for.
+    pub fn by_nulls(&mut self, column: Column, order: Order, nulls: Nulls) -> Result<(), Error> {
         let descending = order == Order::Descending;
-        Ok(self.keys.push(SortKey { column: column.0, descending })?)
+        let nulls_first = nulls == Nulls::First;
+        Ok(self.keys.push(SortKey { column: column.0, descending, nulls_first })?)
     }
 }
 
@@ -30,6 +43,13 @@ impl Sorting {
 pub enum Order {
     Ascending,
     Descending,
+}
+
+/// Where a sort key puts nulls.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Nulls {
+    First,
+    Last,
 }
 
 /// Sorts rows.

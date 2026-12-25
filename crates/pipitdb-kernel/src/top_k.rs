@@ -62,12 +62,37 @@ impl Cutoff {
 }
 
 /// How row `row` of `values`, a string column, compares with the cutoff's
-/// string `theirs`, nulls first, as `None` orders.
+/// string `theirs`.
 #[inline]
-fn compare_string(values: Values, row: u32, theirs: Option<&[u8]>, descending: bool) -> Ordering {
+fn compare_string(
+    values: Values,
+    row: u32,
+    theirs: Option<&[u8]>,
+    descending: bool,
+    nulls_first: bool,
+) -> Ordering {
     let mine = (!values.is_null(row)).then(|| values.strings().get(row as usize));
-    let ordering = mine.cmp(&theirs);
-    if descending { ordering.reverse() } else { ordering }
+    match (mine, theirs) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => {
+            if nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (Some(_), None) => {
+            if nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (Some(a), Some(b)) => {
+            let ordering = a.cmp(b);
+            if descending { ordering.reverse() } else { ordering }
+        }
+    }
 }
 
 impl Breaker for TopK {
@@ -164,7 +189,7 @@ impl TopK {
             let row = u32::from(row);
             let present = !values.is_null(row);
             let ordering = if string {
-                compare_string(values, row, their_string, slot.descending)
+                compare_string(values, row, their_string, slot.descending, slot.nulls_first)
             } else {
                 let mine = present.then(|| Word { bits: *at!(words, row as usize), float });
                 encode_nullable(slot, mine).cmp(&theirs)
@@ -199,12 +224,11 @@ impl TopK {
         let keys = SmallVec::fixed_from(env, first.keys_of(last).iter().copied())?;
         if let Some(slot) = self.publish {
             // Later rows must come no later than this one on the first key.
-            // Nulls come first, so they're kept ascending.
             let slot0 = first.layout().slot(0);
             let descending = slot0.descending;
             let bound = decode(slot0, &keys).map(|key| {
                 let (lo, hi) = if descending { (key, i64::MAX) } else { (i64::MIN, key) };
-                Bound::between(lo, hi, !descending)
+                Bound::between(lo, hi, slot0.nulls_first)
             });
             context.set_bound(slot, bound);
         }
@@ -254,7 +278,13 @@ fn compare(
     for (k, key) in columns.iter().enumerate() {
         let slot = layout.slot(k);
         let ordering = if let Some(column) = key.string() {
-            compare_string(input.column(column).values(), row, cutoff.string(k), slot.descending)
+            compare_string(
+                input.column(column).values(),
+                row,
+                cutoff.string(k),
+                slot.descending,
+                slot.nulls_first,
+            )
         } else {
             let start = usize::from(slot.offset);
             let end = columns

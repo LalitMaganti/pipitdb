@@ -128,7 +128,11 @@ mod tests {
     /// Keys of `(column, descending)`.
     fn by(keys: &[(u32, bool)]) -> SmallVec<SortKey> {
         let env = Env::current();
-        let keys = keys.iter().map(|&(column, descending)| SortKey { column, descending });
+        let keys = keys.iter().map(|&(column, descending)| SortKey {
+            column,
+            descending,
+            nulls_first: !descending,
+        });
         SmallVec::fixed_from(env, keys).unwrap()
     }
 
@@ -246,7 +250,7 @@ mod tests {
     fn fails_if_a_key_changes_type() {
         let env = Env::current();
         let mut context = Context::new(env, None);
-        let keys = [SortKey { column: 0, descending: false }];
+        let keys = [SortKey { column: 0, descending: false, nulls_first: true }];
         let mut held = SortedRows::new(env).unwrap();
         let mut batch = RowBatch::new();
         batch_of(&[(Some(1), 1, "a")], &mut batch);

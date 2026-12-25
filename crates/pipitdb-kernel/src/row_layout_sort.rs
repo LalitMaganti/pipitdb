@@ -329,8 +329,8 @@ impl SlotInWords {
     /// and their bytes are one run in the key, returning whether it did.
     pub(crate) fn decode_all(&self, words: &[u64], out: &mut Unwritten<i64>) -> bool {
         let invert = if self.slot.descending { u64::MAX } else { 0 };
-        #[expect(clippy::cast_possible_truncation, reason = "a byte of all ones or none")]
-        let present = !self.slot.nullable || self.flag ^ invert as u8 != 0;
+        let flag_invert = if self.slot.nulls_first { 0 } else { u8::MAX };
+        let present = !self.slot.nullable || self.flag ^ flag_invert != 0;
         if self.flag_mask != 0 || !present || self.len != 1 {
             return false;
         }
@@ -359,8 +359,8 @@ impl SlotInWords {
         #[expect(clippy::cast_possible_truncation, reason = "a byte")]
         let flag = self.flag & !self.flag_mask | (key >> self.flag_shift) as u8 & self.flag_mask;
         let invert = if self.slot.descending { u64::MAX } else { 0 };
-        #[expect(clippy::cast_possible_truncation, reason = "a byte of all ones or none")]
-        if self.slot.nullable && flag ^ invert as u8 == 0 {
+        let flag_invert = if self.slot.nulls_first { 0 } else { u8::MAX };
+        if self.slot.nullable && flag ^ flag_invert == 0 {
             return None;
         }
         Some(key_value(value, invert))
