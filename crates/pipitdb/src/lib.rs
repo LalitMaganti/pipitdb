@@ -71,7 +71,7 @@ pub use pipit_io::http::Transport;
 pub use pipit_kernel::bytes::ByteSource;
 pub use pipit_kernel::scannable::Scannable;
 
-/// Every stage and function PipeSQL has, and the string and math functions.
+/// Every stage and function PipeSQL has, and the string, date and math functions.
 static REGISTRY: Registry = Registry::new(&[
     pipit_pipesql::stages::RELATIONAL,
     pipit_pipesql::stages::AGGREGATION,
@@ -80,6 +80,8 @@ static REGISTRY: Registry = Registry::new(&[
 .with_functions(&[
     pipit_pipesql::choices::CHOICES,
     pipit_strings::STRING_FUNCTIONS,
+    #[cfg(feature = "dates")]
+    pipit_dates::DATE_FUNCTIONS,
     #[cfg(feature = "math")]
     pipit_math::MATH_FUNCTIONS,
 ]);
@@ -729,6 +731,14 @@ mod tests {
         let query = "FROM ids |> LIMIT 1 |> SELECT upper('é') AS s, floor(2.5) AS f";
         let rows = database().query(query).unwrap().rows;
         assert_eq!(rows, [[Value::String("É".into()), Value::Float64(2.0)]]);
+    }
+
+    #[test]
+    #[cfg(feature = "dates")]
+    fn computes_date_functions() {
+        let query = "FROM ids |> LIMIT 1 |> SELECT date_trunc('day', 90000, 's') AS d, date(0, 'days') AS s";
+        let rows = database().query(query).unwrap().rows;
+        assert_eq!(rows, [[Value::Int64(86400), Value::String("1970-01-01".into())]]);
     }
 
     #[test]
