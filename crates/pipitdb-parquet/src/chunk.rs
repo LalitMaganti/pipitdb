@@ -43,6 +43,8 @@ pub struct ChunkReader<'s> {
     stored: Option<Buffer>,
     /// Reusable buffer for page header windows.
     header_buf: Option<Buffer>,
+    /// Current read window size for `header`, preserved across `Pending` resumes.
+    header_window: u64,
     /// The chunk's dictionary page's body and how many values it has, once
     /// its header is read.
     dictionary_page: Option<(Body, usize)>,
@@ -157,6 +159,7 @@ impl<'s> ChunkReader<'s> {
             body: None,
             stored: None,
             header_buf: None,
+            header_window: HEADER_BYTES as u64,
         })
     }
 
@@ -211,6 +214,7 @@ impl<'s> ChunkReader<'s> {
     /// Goes back, or on, to `position`, which this reader gave.
     pub fn seek(&mut self, position: Position) {
         self.position = position;
+        self.header_window = HEADER_BYTES as u64;
     }
 
     /// Where reading is, to come back to with `go_to`: where the page being
@@ -658,9 +662,8 @@ impl<'s> ChunkReader<'s> {
         plan: &[ByteRange],
     ) -> Result<(page::Header, u64), Error> {
         let next = self.position.next;
-        let mut window = HEADER_BYTES as u64;
         loop {
-            let len = (self.end - next).min(window);
+            let len = (self.end - next).min(self.header_window);
             let len_usize = usize::try_from(len).map_err(|_| Error::Corrupt)?;
             let bytes = context.read_bytes_into(
                 self.file,
@@ -675,12 +678,13 @@ impl<'s> ChunkReader<'s> {
             let pos = c.pos as u64;
             self.header_buf = Some(bytes);
             if let Some(header) = parsed {
+                self.header_window = HEADER_BYTES as u64;
                 return Ok((header, next + pos));
             }
-            if len < window {
+            if len < self.header_window {
                 return Err(Error::Corrupt);
             }
-            window *= 4;
+            self.header_window *= 4;
         }
     }
 }
@@ -1368,5 +1372,44 @@ mod tests {
                 [Cell::Int(1), Cell::Null, Cell::Int(0)]
             );
         }
+    }
+
+    #[test]
+    fn reads_page_header_larger_than_initial_window() {
+        use crate::footer::Logical;
+        use pipit_kernel::names::Name;
+
+        let body = 42_i32.to_le_bytes();
+        let mut page = make_v1_page(1, 0, &body);
+        // Splice a 300-byte unknown binary field into DataPageHeader (before
+        // the two closing 0x00 struct terminators) so the header exceeds
+        // HEADER_BYTES (256) and must widen its read window across Pending.
+        let header_end = page.len() - body.len() - 2;
+        let mut extra = std::vec![0x68, 0xac, 0x02]; // delta +6 (field 9), BINARY, varint(300)
+        extra.resize(extra.len() + 300, b'x');
+        page.splice(header_end..header_end, extra);
+
+        let env = pipit_testing::env();
+        let mut context = Context::new(env, None);
+        let col = Column {
+            name: Name::default(),
+            physical: Physical::Int32,
+            logical: Logical::Plain,
+            optional: false,
+        };
+        let chunk = Chunk {
+            start: 0,
+            len: page.len() as u64,
+            codec: 0,
+            values: 1,
+            min: None,
+            max: None,
+            nulls: None,
+            exact: false,
+        };
+        let mut reader = ChunkReader::new(0, &Uncompressed, col, &chunk).unwrap();
+        assert_eq!(drive(&mut context, &page, |ctx| reader.page_left(ctx)).unwrap(), 1);
+        let got = cells(&drive(&mut context, &page, |ctx| reader.read(ctx, 1, ANY)).unwrap());
+        assert_eq!(got, [Cell::Int(42)]);
     }
 }
