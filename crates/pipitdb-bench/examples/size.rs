@@ -23,11 +23,16 @@ use pipit_pipesql::compile::compile;
 use pipit_pipesql::registry::Registry;
 use pipit_pipesql::stages::{AGGREGATION, JOINS, RELATIONAL};
 
-/// Every stage and function PipeSQL comes with, and the string, math and
-/// date functions if their features are on.
+/// Every stage and function PipeSQL comes with, and plain SQL and the string,
+/// math and date functions if their features are on.
 static PIPESQL: pipit_pipesql::PipeSql =
     pipit_pipesql::PipeSql::new(&[RELATIONAL, AGGREGATION, JOINS]);
-static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[
+static REGISTRY: Registry = Registry::new(&[
+    &PIPESQL,
+    #[cfg(feature = "sql")]
+    &pipit_sql::SQL,
+])
+.with_functions(&[
     CHOICES,
     #[cfg(feature = "strings")]
     pipit_strings::STRING_FUNCTIONS,

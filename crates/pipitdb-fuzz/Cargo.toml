@@ -19,6 +19,7 @@ pipitdb-kernel = { path = "../pipitdb-kernel", features = ["check-lines"] }
 pipitdb-math = { path = "../pipitdb-math" }
 pipitdb-parquet = { path = "../pipitdb-parquet", features = ["snappy"] }
 pipitdb-pipesql = { path = "../pipitdb-pipesql" }
+pipitdb-sql = { path = "../pipitdb-sql" }
 pipitdb-strings = { path = "../pipitdb-strings" }
 pipitdb = { path = "../pipitdb" }
 

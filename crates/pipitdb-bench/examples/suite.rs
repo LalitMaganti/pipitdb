@@ -39,7 +39,7 @@ static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
     pipit_pipesql::stages::JOINS,
 ]);
 
-static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[
+static REGISTRY: Registry = Registry::new(&[&PIPESQL, &pipit_sql::SQL]).with_functions(&[
     pipit_pipesql::choices::CHOICES,
     pipit_strings::STRING_FUNCTIONS,
     pipit_strings::REGEX_FUNCTIONS,
