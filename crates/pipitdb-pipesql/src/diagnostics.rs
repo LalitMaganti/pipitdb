@@ -86,6 +86,7 @@ fn describe(found: &str, error: &Error) -> Message {
         | ErrorCode::NoColumnsLeft
         | ErrorCode::DuplicateColumn
         | ErrorCode::UnknownFunction => named(found, error.code),
+        ErrorCode::UnreadableColumn => unreadable(found, error.detail),
         ErrorCode::Unsupported => unsupported(found, error.detail),
     };
     Message { title, label }
@@ -186,6 +187,24 @@ fn named(found: &str, code: ErrorCode) -> (String, String) {
         }
         _ => pipit_kernel::failed!(),
     }
+}
+
+/// The title and label for an `UnreadableColumn` error of kind `detail`.
+fn unreadable(found: &str, detail: u16) -> (String, String) {
+    use pipit_kernel::scannable::Unreadable;
+    let kind = match Unreadable::from_u16(detail) {
+        Some(Unreadable::Int96) => "INT96",
+        Some(Unreadable::FixedLenByteArray) => "FIXED_LEN_BYTE_ARRAY",
+        Some(Unreadable::Uint64) => "UINT64",
+        Some(Unreadable::Decimal) => "DECIMAL",
+        Some(Unreadable::Nested) => "nested",
+        Some(Unreadable::Repeated) => "repeated",
+        None => "unsupported",
+    };
+    (
+        format!("column {found} is {kind}, which pipitdb can't read yet"),
+        format!("can't read {kind} columns yet"),
+    )
 }
 
 /// The title and label for an `Unsupported` error about `detail`.

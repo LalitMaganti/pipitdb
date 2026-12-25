@@ -91,6 +91,9 @@ pub enum ErrorCode {
     /// An argument a function can't take, such as a pattern that isn't a
     /// string literal, or isn't valid.
     InvalidArgument = 36,
+    /// A column the table skipped because its type can't be read yet.
+    /// `detail` is the `Unreadable` kind.
+    UnreadableColumn = 37,
 }
 
 /// What an `Unsupported` error is about. Only ever added to, as codes are.
@@ -233,6 +236,7 @@ impl ErrorCode {
             34 => ErrorCode::NumberCondition,
             35 => ErrorCode::ArgumentType,
             36 => ErrorCode::InvalidArgument,
+            37 => ErrorCode::UnreadableColumn,
             _ => return None,
         })
     }

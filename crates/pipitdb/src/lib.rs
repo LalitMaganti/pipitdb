@@ -825,6 +825,29 @@ mod tests {
 
     #[test]
     #[cfg(feature = "parquet")]
+    fn names_unreadable_parquet_columns() {
+        let path =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../pipitdb-parquet/tests/data/mixed.parquet");
+        let mut db = Database::new();
+        db.add("mixed", path).unwrap();
+
+        let err = db.query("FROM mixed |> SELECT tags").unwrap_err().to_string();
+        assert!(err.contains("E0037"), "{err}");
+        assert!(err.contains("`tags`"), "{err}");
+        assert!(err.contains("nested"), "{err}");
+        assert!(err.contains("can't read"), "{err}");
+
+        let err = db.query("FROM mixed |> SELECT PAIR").unwrap_err().to_string();
+        assert!(err.contains("E0037"), "{err}");
+        assert!(err.contains("`PAIR`"), "{err}");
+        assert!(err.contains("nested"), "{err}");
+
+        let err = db.query("FROM mixed |> SELECT missing").unwrap_err().to_string();
+        assert!(err.contains("E0015"), "{err}");
+    }
+
+    #[test]
+    #[cfg(feature = "parquet")]
     fn opens_files_by_scheme_and_first_bytes() {
         let mut db = database();
         db.add("small", "memory://small.parquet").unwrap();
