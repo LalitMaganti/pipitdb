@@ -651,11 +651,17 @@ mod tests {
             ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, None).unwrap();
         let schema = [("id", DataType::Int64), ("v", DataType::Int64)];
         let open = |location: &str| {
+            const GZIP_FILE: [u8; 562] = {
+                let mut bytes = *include_bytes!("../../pipitdb-parquet/tests/data/zstd.parquet");
+                bytes[294] = 4; // zigzag(2) = GZIP
+                bytes
+            };
             let file = |name: &str| -> Box<dyn Source> {
                 Box::new(match name {
                     "zstd.parquet" => {
-                        include_bytes!("../../pipitdb-parquet/tests/data/zstd.parquet")
+                        include_bytes!("../../pipitdb-parquet/tests/data/zstd.parquet").as_slice()
                     }
+                    "gzip.parquet" => GZIP_FILE.as_slice(),
                     _ => {
                         include_bytes!("../../pipitdb-parquet/tests/data/small.parquet").as_slice()
                     }
@@ -690,12 +696,21 @@ mod tests {
     #[cfg(feature = "parquet")]
     fn names_a_file_of_a_codec_it_lacks() {
         let mut db = database();
-        let location = "memory://small.parquet,zstd.parquet";
+        let location = "memory://small.parquet,gzip.parquet";
         let lacks = format!(
-            "{location}: file 1 is compressed with ZSTD, which this build can't decompress"
+            "{location}: file 1 is compressed with GZIP, which this build can't decompress"
         );
         assert_eq!(db.add("t", location), Err(Error::Open(lacks)));
         assert!(matches!(db.query("FROM t"), Err(Error::Query(_))));
+    }
+
+    #[test]
+    #[cfg(all(feature = "parquet", feature = "zstd"))]
+    fn reads_zstd_parquet() {
+        let mut db = database();
+        db.add("z", "memory://zstd.parquet").unwrap();
+        let out = db.query("FROM z |> AGGREGATE sum(id) AS s").unwrap();
+        assert_eq!(out.rows, [[Value::Int64(45)]]);
     }
 
     /// A cross join of tables nothing reads a column of makes batches of no

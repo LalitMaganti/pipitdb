@@ -6,18 +6,26 @@ use pipit_kernel::buffer::Unwritten;
 use crate::{Codec, Error};
 
 /// Parquet's codec numbers.
+#[cfg(feature = "snappy")]
 const SNAPPY: u8 = 1;
+#[cfg(feature = "zstd")]
+const ZSTD: u8 = 6;
 
-/// The codecs this crate has: Snappy, the one most Parquet files use.
+/// The codecs enabled by this crate's features.
 pub struct Codecs;
 
 impl Codec for Codecs {
+    #[cfg_attr(not(any(feature = "snappy", feature = "zstd")), expect(unused_variables))]
     fn decompress(&self, codec: u8, input: &[u8], output: &mut [u8]) -> Result<(), Error> {
-        match codec {
-            SNAPPY if snappy(input, output) => Ok(()),
-            SNAPPY => Err(Error::Corrupt),
-            _ => Err(Error::Unsupported),
+        #[cfg(feature = "snappy")]
+        if codec == SNAPPY {
+            return if snappy(input, output) { Ok(()) } else { Err(Error::Corrupt) };
         }
+        #[cfg(feature = "zstd")]
+        if codec == ZSTD {
+            return if zstd(input, output) { Ok(()) } else { Err(Error::Corrupt) };
+        }
+        Err(Error::Unsupported)
     }
 
     /// With Google's library, writes into the room directly, rather than
@@ -33,17 +41,32 @@ impl Codec for Codecs {
         match codec {
             SNAPPY if snappy_into(input, len, into) => Ok(()),
             SNAPPY => Err(Error::Corrupt),
+            #[cfg(feature = "zstd")]
+            ZSTD => {
+                let at = into.written().len();
+                into.extend(core::iter::repeat_n(0, len));
+                self.decompress(codec, input, at_mut!(into.written_mut(), at..))
+            }
             _ => Err(Error::Unsupported),
         }
     }
 
+    #[cfg_attr(not(any(feature = "snappy", feature = "zstd")), expect(unused_variables))]
     fn has(&self, codec: u8) -> bool {
-        codec == SNAPPY
+        #[cfg(feature = "snappy")]
+        if codec == SNAPPY {
+            return true;
+        }
+        #[cfg(feature = "zstd")]
+        if codec == ZSTD {
+            return true;
+        }
+        false
     }
 }
 
 /// Decompresses Snappy's `input` into all of `output`, or says it couldn't.
-#[cfg(not(all(feature = "snappy-cpp", not(target_family = "wasm"))))]
+#[cfg(all(feature = "snappy", not(all(feature = "snappy-cpp", not(target_family = "wasm")))))]
 fn snappy(input: &[u8], output: &mut [u8]) -> bool {
     snap::raw::Decoder::new().decompress(input, output).is_ok_and(|len| len == output.len())
 }
@@ -51,10 +74,17 @@ fn snappy(input: &[u8], output: &mut [u8]) -> bool {
 #[cfg(all(feature = "snappy-cpp", not(target_family = "wasm")))]
 use crate::ffi::{snappy, snappy_into};
 
+/// Decompresses ZSTD's `input` into all of `output`, or says it couldn't.
+#[cfg(feature = "zstd")]
+fn zstd(input: &[u8], output: &mut [u8]) -> bool {
+    zstd_safe::decompress(output, input).is_ok_and(|len| len == output.len())
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
 
+    #[cfg(feature = "snappy")]
     use std::format;
 
     use pipit_kernel::column::Forms;
@@ -73,6 +103,7 @@ mod tests {
     const SNAPPY_FILE: &[u8] = include_bytes!("../tests/data/snappy.parquet");
 
     #[test]
+    #[cfg(feature = "snappy")]
     fn reads_snappy_pages() {
         let env = pipit_testing::env();
         let footer = crate::footer::ParquetFile::from_slice(env, SNAPPY_FILE).unwrap();
@@ -137,5 +168,35 @@ mod tests {
             }
         };
         assert_eq!(read, Err(Error::Unsupported));
+    }
+
+    #[test]
+    #[cfg(feature = "zstd")]
+    fn reads_zstd_pages() {
+        const ZSTD_FILE: &[u8] = include_bytes!("../tests/data/zstd.parquet");
+        let env = pipit_testing::env();
+        let footer = crate::footer::ParquetFile::from_slice(env, ZSTD_FILE).unwrap();
+        assert!(Codecs.has(ZSTD));
+        let table = ParquetTable::from_footers(env, &Codecs, [(0, footer)]).unwrap();
+        let mut context = Context::new(env, None);
+        let columns = [(0, Forms::FLAT)];
+        let mut state = table.open(&mut context, &columns).unwrap();
+        let mut batch = RowBatch::new();
+        let mut rows = 0;
+        loop {
+            match table.next(&mut context, &columns, &mut state, &mut batch) {
+                Ok(true) => rows += batch.row_count(),
+                Ok(false) => break,
+                Err(Error::Pending) => {
+                    let mut req = context.need_bytes().unwrap();
+                    let start = usize::try_from(req.offset()).unwrap();
+                    let dst = req.dst();
+                    dst.copy_from_slice(&ZSTD_FILE[start..start + dst.len()]);
+                    req.complete();
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert_eq!(rows, 10);
     }
 }

@@ -12,7 +12,6 @@ use pipit_kernel::buffer::Unwritten;
 mod bits;
 mod bounds;
 pub mod chunk;
-#[cfg(feature = "snappy")]
 pub mod codecs;
 #[cfg(all(feature = "snappy-cpp", not(target_family = "wasm")))]
 mod ffi;

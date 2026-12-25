@@ -117,10 +117,7 @@ impl<'e> Database<'e> {
             }
             #[cfg(feature = "parquet")]
             Format::Parquet => {
-                #[cfg(feature = "std")]
                 let codecs = &pipit_parquet::codecs::Codecs;
-                #[cfg(not(feature = "std"))]
-                let codecs = &pipit_parquet::Uncompressed;
                 let specs: Vec<(u32, u64)> = file_sizes
                     .iter()
                     .enumerate()
