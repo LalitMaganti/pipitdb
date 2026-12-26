@@ -8,8 +8,8 @@
 use core::mem::MaybeUninit;
 
 use crate::containers::BitSlice;
-use crate::eight::Halves;
 use crate::row_batch::BATCH_ROWS_MAX;
+use crate::simd::Halves;
 
 /// For each 4 bits, the rows of four they keep, for the first four of
 /// eight, then for the last, and how many. One table, so a loop holds one

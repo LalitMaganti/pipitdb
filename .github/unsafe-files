@@ -15,9 +15,7 @@ crates/pipitdb-kernel/src/slab_allocator.rs
 crates/pipitdb-kernel/src/column.rs
 
 # SIMD.
-crates/pipitdb-kernel/src/eight.rs
-crates/pipitdb-kernel/src/like.rs
-crates/pipitdb-kernel/src/listed.rs
+crates/pipitdb-kernel/src/simd.rs
 
 # Type erasure: to go through one primitive in the core.
 crates/pipitdb-kernel/src/erase.rs

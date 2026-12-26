@@ -9,13 +9,13 @@ use core::cmp::Ordering;
 
 use crate::allocator::AllocError;
 use crate::column::{ColumnView, DataType, Form, Forms, Strings};
-use crate::eight;
 use crate::env::Env;
 use crate::flat_hash_map::{FlatHashMap, Key};
 use crate::murmur_hash;
 pub use crate::ordered::{float_key, string_key};
 use crate::row_batch::BATCH_ROWS_MAX;
 use crate::selection::Selection;
+use crate::simd;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Comparison {
@@ -120,9 +120,9 @@ pub(crate) fn keep_within(column: &ColumnView, range: Range, selection: &mut Sel
     // Eight at a time, but where a slice's first row isn't a byte's first
     // bit, which is rare.
     let aligned = validity.is_none_or(|validity| validity.bits().1 == 0);
-    if eight::EIGHT_AT_A_TIME && flat && selection.is_prefix() && aligned {
+    if simd::EIGHT_AT_A_TIME && flat && selection.is_prefix() && aligned {
         let cells = at!(cells, ..selection.len() as usize);
-        let kept = |eight| eight::in_range(eight, range.lo, range.span);
+        let kept = |eight| simd::in_range(eight, range.lo, range.span);
         let eights = cells.as_chunks::<8>().0;
         let one = |row: usize| {
             let valid = validity.is_none_or(|validity| {
@@ -138,7 +138,7 @@ pub(crate) fn keep_within(column: &ColumnView, range: Range, selection: &mut Sel
         // Every row has a bit, so each eight's bits are a byte of the bitmap.
         check!(bits.len() * 8 >= cells.len());
         // Each half kept and not null.
-        let both = |(low, high): eight::Halves, valid: u8| (low & valid, high & valid >> 4);
+        let both = |(low, high): simd::Halves, valid: u8| (low & valid, high & valid >> 4);
         let eights = eights.iter().zip(bits).map(|(eight, &valid)| both(kept(eight), valid));
         return selection.keep_prefix(eights, one);
     }
@@ -221,7 +221,7 @@ fn scan<const N: usize>(
     list: [i64; N],
     want: bool,
 ) {
-    let listed = move |cell| crate::listed::listed(&list, cell) == want;
+    let listed = move |cell| crate::simd::listed(&list, cell) == want;
     retain_valid(column, selection, cells, listed);
 }
 
@@ -411,10 +411,10 @@ pub fn keep_entries(column: &ColumnView, entries: &Entries, selection: &mut Sele
         return;
     }
     let only = entries.matched == 1;
-    if eight::EIGHT_AT_A_TIME && only && selection.is_prefix() {
+    if simd::EIGHT_AT_A_TIME && only && selection.is_prefix() {
         let indices = at!(indices, ..selection.len() as usize);
         let eights =
-            indices.as_chunks::<8>().0.iter().map(|eight| eight::equal(eight, entries.only));
+            indices.as_chunks::<8>().0.iter().map(|eight| simd::equal(eight, entries.only));
         return selection.keep_prefix(eights, |row| *at!(indices, row) == entries.only);
     }
     // One entry, as an equality's, is tested as Perfetto tests an interned
