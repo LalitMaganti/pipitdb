@@ -23,9 +23,8 @@ use crate::plan::{ColumnId, Op, PlanNode, Scope};
 use crate::predicate::{Set, literal};
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::selection::Selection;
-use crate::step::{DynSource, DynTransform, Step, Transform};
+use crate::step::{DynSource, DynTransform, Step, Transform, Values};
 use crate::string_pool::Id;
-use crate::values::Values;
 
 /// What a step of an `ExprProgram` computes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

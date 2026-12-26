@@ -11,6 +11,8 @@
 use core::marker::PhantomData;
 
 use crate::allocator::AllocError;
+use crate::column::{ColumnView, DataType};
+use crate::containers::SmallVec;
 use crate::context::Context;
 use crate::env::Env;
 use crate::erase::{
@@ -339,5 +341,40 @@ impl<'a> DynOperator<'a> {
 impl<'a> DynSink<'a> {
     pub fn new<T: Sink + 'a>(env: &Env, sink: T) -> Result<DynSink<'a>, AllocError> {
         Erased::with_table(env, sink, &Functions::<'a, T>::SINK)
+    }
+}
+
+/// Outputs one row: each column's `Int64`, such as an aggregate known without
+/// reading any rows.
+pub struct Values {
+    pub values: SmallVec<i64>,
+}
+
+impl Source for Values {
+    const NAME: &'static str = "Values";
+    /// Whether the row was output.
+    type State = bool;
+
+    fn new_state(&self, _: &mut Context) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    fn next(
+        &self,
+        context: &mut Context,
+        done: &mut bool,
+        batch: &mut RowBatch,
+    ) -> Result<bool, Error> {
+        if core::mem::replace(done, true) {
+            return Ok(false);
+        }
+        batch.reset(1);
+        for &value in self.values.iter() {
+            let mut values = context.values::<i64>(1)?;
+            values.push(value);
+            let column = ColumnView::new(context, DataType::Int64, values.finish(), None)?;
+            batch.push_column(context.env(), column)?;
+        }
+        Ok(true)
     }
 }

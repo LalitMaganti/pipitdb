@@ -56,10 +56,6 @@ pub(crate) struct GroupTable {
     /// Whether a key not found gets no group, `NONE`, rather than a new
     /// one: a join's build side, once built.
     frozen: bool,
-    /// Each run's group, as `find_or_create` finds them: kept between
-    /// batches, so it's written before it's read without being allocated
-    /// for each.
-    run_groups: SmallVec<u32>,
 }
 
 /// No group.
@@ -103,7 +99,6 @@ impl GroupTable {
             dictionaries: SmallVec::fixed_from(env, (0..keys).map(|_| None))?,
             number_groups: SmallVec::new(env, 1 << 31)?,
             frozen: false,
-            run_groups: SmallVec::new(env, BATCH_ROWS_MAX as usize)?,
         })
     }
 
@@ -240,29 +235,14 @@ impl GroupTable {
         }
         let first_nulls = first_nulls.as_ref().map(|nulls| at!(nulls.as_slice(), ..runs));
         let first_keys = at!(first_keys, ..self.keys);
-        self.find_runs(context, first_keys, first_nulls, runs)?;
-        for (i, (&start, &group)) in starts.iter().zip(self.run_groups.iter()).enumerate() {
+        let mut run_groups = context.indices::<u32>(runs)?;
+        run_groups.fill_zeroed();
+        self.find_rows(context, first_keys, first_nulls, run_groups.written_mut())?;
+        for (i, (&start, &group)) in starts.iter().zip(run_groups.written().iter()).enumerate() {
             let end = starts.get(i + 1).map_or(count, |&end| end as usize);
             at_mut!(groups, start as usize..end).fill(group);
         }
         Ok(())
-    }
-
-    /// As `find_rows`, for each of `runs` runs' first row, to `run_groups`.
-    fn find_runs(
-        &mut self,
-        context: &mut Context,
-        keys: &[&[i64]],
-        nulls: Option<&[u64]>,
-        runs: usize,
-    ) -> Result<(), Error> {
-        if self.run_groups.len() < runs {
-            self.run_groups.extend_zeroed(runs - self.run_groups.len())?;
-        }
-        let mut groups = core::mem::replace(&mut self.run_groups, SmallVec::none(context.env()));
-        let found = self.find_rows(context, keys, nulls, at_mut!(groups, ..runs));
-        self.run_groups = groups;
-        found
     }
 
     /// As `find_or_create`, given each key as a word a row, and each row's

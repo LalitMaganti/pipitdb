@@ -4,12 +4,12 @@
 
 use core::fmt::{self, Write as _};
 
+use crate::buffer::StringPacker;
 use crate::column::{ColumnView, DataType};
 use crate::containers::SmallVec;
 use crate::context::Context;
 use crate::error::Error;
 use crate::expression::validity_of;
-use crate::query::SMALL_VEC_MAX;
 use crate::selection::{Kept, Selection};
 
 /// Target type of [`Builder::cast`](crate::query::Builder::cast).
@@ -264,40 +264,35 @@ fn cast_to_string(
 ) -> Result<ColumnView, Error> {
     let rows = input.row_count() as usize;
     let validity = validity_of(context, &[input])?;
-    let mut words = context.values::<u64>(rows)?;
-    let mut out = SmallVec::<u8>::new(context.env(), SMALL_VEC_MAX)?;
-    out.extend_from_slice(&[0; 4])?;
+    let mut packer = StringPacker::new(context.env(), context.values::<i64>(rows)?)?;
     let mut kept = KeptCursor::new(selection);
     for row in 0..rows {
         #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
         let r = row as u32;
         if !kept.next_is_kept(r) || input.is_null(r) {
-            words.push(0);
+            packer.push(&[])?;
             continue;
         }
-        let start = out.len();
-        out.extend_from_slice(&[0; 4])?;
-        match input.data_type() {
-            DataType::Int64 => {
-                write!(Writer(&mut out), "{}", *at!(input.int64s(), row))
-                    .map_err(|_| Error::OutOfMemory)?;
-            }
-            DataType::Float64 => {
-                let v = *at!(input.float64s(), row);
-                write!(Writer(&mut out), "{v}").map_err(|_| Error::OutOfMemory)?;
-                let written = at!(&*out, start + 4..);
-                if v.is_finite() && !written.iter().any(|&b| matches!(b, b'.' | b'e' | b'E')) {
-                    out.extend_from_slice(b".0")?;
+        packer.push_written(|out| {
+            let start = out.len();
+            match input.data_type() {
+                DataType::Int64 => {
+                    write!(Writer(out), "{}", *at!(input.int64s(), row))
+                        .map_err(|_| Error::OutOfMemory)?;
                 }
+                DataType::Float64 => {
+                    let v = *at!(input.float64s(), row);
+                    write!(Writer(out), "{v}").map_err(|_| Error::OutOfMemory)?;
+                    let written = at!(&**out, start..);
+                    if v.is_finite() && !written.iter().any(|&b| matches!(b, b'.' | b'e' | b'E')) {
+                        out.extend_from_slice(b".0")?;
+                    }
+                }
+                DataType::String => failed!(),
             }
-            DataType::String => failed!(),
-        }
-        let len = out.len() - start - 4;
-        #[expect(clippy::cast_possible_truncation, reason = "at most `1 << 31` bytes")]
-        at_mut!(out, start..start + 4).copy_from_slice(&(len as u32).to_le_bytes());
-        words.push(start as u64);
+            Ok::<(), Error>(())
+        })?;
     }
-    let mut bytes = context.bytes::<u8>(out.len())?;
-    bytes.extend_from_slice(&out);
-    Ok(ColumnView::strings(context, words.finish(), bytes.finish(), validity)?)
+    let bytes = context.bytes::<u8>(packer.byte_len())?;
+    Ok(ColumnView::built_strings(context, packer.finish(bytes), validity)?)
 }
