@@ -35,10 +35,10 @@ pub(crate) fn of_chunk(column: Column, chunk: &Chunk) -> Option<Bounds> {
 }
 
 /// Bounds of the keys filters compare `column`'s values in `chunk` by:
-/// `of_chunk`'s for integers, and doubles' `float_key`s if their statistics
-/// are `ordered` as those are.
+/// `of_chunk`'s for integers, and doubles' `float_key`s or strings'
+/// `string_key`s if their statistics are `ordered` as those are.
 pub(crate) fn of_keys(ordered: bool, column: Column, chunk: &Chunk) -> Option<Bounds> {
-    if column.data_type() != Some(DataType::Float64) {
+    if column.data_type() == Some(DataType::Int64) {
         return of_chunk(column, chunk);
     }
     let (min, max) = chunk.min.zip(chunk.max).filter(|_| ordered)?;

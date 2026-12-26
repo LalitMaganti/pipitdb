@@ -52,8 +52,14 @@ pub type GiveBound<V> =
     for<'v> fn(ValueMut<'v, V>, &Exprs, u32, Bounded<'_>) -> Option<(u32, ColumnId)>;
 
 /// As `Op::take_condition`.
-pub type TakeCondition<V> =
-    for<'v> fn(ValueMut<'v, V>, &Exprs, &Env, ColumnId, Conjuncts) -> Result<(), AllocError>;
+pub type TakeCondition<V> = for<'v> fn(
+    ValueMut<'v, V>,
+    &Exprs,
+    Option<&crate::string_pool::StringPool>,
+    &Env,
+    ColumnId,
+    Conjuncts,
+) -> Result<(), AllocError>;
 
 /// As `Op::materialize`.
 pub type Materialize<'c, V> =
@@ -131,11 +137,12 @@ impl<'c> Erased<'c, OpTable<'c, Opaque>> {
     pub(crate) fn take_condition(
         &mut self,
         exprs: &Exprs,
+        literals: Option<&crate::string_pool::StringPool>,
         env: &Env,
         column: ColumnId,
         condition: Conjuncts,
     ) -> Result<(), AllocError> {
-        (self.table.take_condition)(self.value_mut(), exprs, env, column, condition)
+        (self.table.take_condition)(self.value_mut(), exprs, literals, env, column, condition)
     }
 
     #[inline]
