@@ -14,7 +14,7 @@ use pipit_syntax::registry::Frontend;
 
 /// How many stage keywords a `PipeSql` frontend has room for. Set at build
 /// time with `PIPIT_STAGE_SLOTS`.
-pub const STAGE_SLOTS: usize = build_setting(option_env!("PIPIT_STAGE_SLOTS"), 64);
+pub const STAGE_SLOTS: usize = build_setting(option_env!("PIPIT_STAGE_SLOTS"), 32);
 
 /// How many items a stage rule can have.
 pub const ITEMS_MAX: usize = 8;
@@ -39,17 +39,19 @@ pub enum Item {
     /// As `List`, unless the query has this word next: then an empty `List`,
     /// as AGGREGATE's before `GROUP BY`.
     ListUnless(&'static str, Shared),
-    /// If the query has these words next, a list of the rest after them, as
-    /// `List` does; if not, an empty `List`. Words are matched ignoring case.
-    Clause(&'static [&'static str], Shared),
-    /// These words, then a list, as `List` does: `Clause`, but required.
-    After(&'static [&'static str], Shared),
+    /// If the query has these space-separated words next, a list of the rest
+    /// after them, as `List` does; if not, an empty `List`. Words are matched
+    /// ignoring case.
+    Clause(&'static str, Shared),
+    /// These space-separated words, then a list, as `List` does: `Clause`,
+    /// but required.
+    After(&'static str, Shared),
     /// This word, if the query has it next, as `OUTER` in `LEFT OUTER JOIN`:
     /// an empty `List` either way.
     Optional(&'static str),
-    /// If the query has these words next, a list, as `List` does, in
-    /// parentheses, as `USING (a, b)`; if not, an empty `List`.
-    Parenthesized(&'static [&'static str], Shared),
+    /// If the query has these space-separated words next, a list, as `List`
+    /// does, in parentheses, as `USING (a, b)`; if not, an empty `List`.
+    Parenthesized(&'static str, Shared),
 }
 
 /// The pieces of grammar PipeSQL stages are built from.
@@ -270,7 +272,7 @@ fn parse_list_of(parser: &mut Parser<'_>, shared: Shared) -> Result<Node, Error>
 
 fn parse_clause(
     parser: &mut Parser<'_>,
-    words: &[&str],
+    words: &str,
     shared: Shared,
     required: bool,
 ) -> Result<Node, Error> {
@@ -279,7 +281,7 @@ fn parse_clause(
 
 fn parse_parenthesized(
     parser: &mut Parser<'_>,
-    words: &[&str],
+    words: &str,
     shared: Shared,
 ) -> Result<Node, Error> {
     parse_words_list(parser, words, shared, false, true)
@@ -288,24 +290,27 @@ fn parse_parenthesized(
 #[inline(never)]
 fn parse_words_list(
     parser: &mut Parser<'_>,
-    words: &[&str],
+    words: &str,
     shared: Shared,
     required: bool,
     parenthesized: bool,
 ) -> Result<Node, Error> {
-    let Some((first, rest)) = words.split_first() else { pipit_kernel::failed!() };
-    if !parser.at_word(first) {
-        if required {
-            return Err(Error::new(ErrorCode::ExpectedWord, parser.current().span));
-        }
-        return Ok(parser.list(Tag::List, &[]));
-    }
-    parser.advance()?;
-    for word in rest {
+    let mut rest = words;
+    let mut first = true;
+    while !rest.is_empty() {
+        let (word, tail) = match rest.as_bytes().iter().position(|&b| b == b' ') {
+            Some(i) => (at!(rest, ..i), at!(rest, i + 1..)),
+            None => (rest, ""),
+        };
         if !parser.at_word(word) {
+            if first && !required {
+                return Ok(parser.list(Tag::List, &[]));
+            }
             return Err(Error::new(ErrorCode::ExpectedWord, parser.current().span));
         }
         parser.advance()?;
+        rest = tail;
+        first = false;
     }
     if parenthesized {
         parser.expect(TokenKind::LeftParen)?;

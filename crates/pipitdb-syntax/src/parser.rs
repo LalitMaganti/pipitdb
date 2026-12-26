@@ -702,24 +702,43 @@ impl Parser<'_> {
 
     /// The keyword `token` is, if it's one.
     fn keyword(&self, token: Token) -> Keyword {
-        static KEYWORDS: [(u64, Keyword); 17] = [
-            (packed(b"or"), Keyword::Or),
-            (packed(b"is"), Keyword::Is),
-            (packed(b"in"), Keyword::In),
-            (packed(b"and"), Keyword::And),
-            (packed(b"end"), Keyword::End),
-            (packed(b"not"), Keyword::Not),
-            (packed(b"case"), Keyword::Case),
-            (packed(b"when"), Keyword::When),
-            (packed(b"then"), Keyword::Then),
-            (packed(b"true"), Keyword::True),
-            (packed(b"null"), Keyword::Null),
-            (packed(b"else"), Keyword::Else),
-            (packed(b"like"), Keyword::Like),
-            (packed(b"false"), Keyword::False),
-            (packed(b"exists"), Keyword::Exists),
-            (packed(b"between"), Keyword::Between),
-            (packed(b"distinct"), Keyword::Distinct),
+        static PACKED: [u64; 17] = [
+            packed(b"or"),
+            packed(b"is"),
+            packed(b"in"),
+            packed(b"and"),
+            packed(b"end"),
+            packed(b"not"),
+            packed(b"case"),
+            packed(b"when"),
+            packed(b"then"),
+            packed(b"true"),
+            packed(b"null"),
+            packed(b"else"),
+            packed(b"like"),
+            packed(b"false"),
+            packed(b"exists"),
+            packed(b"between"),
+            packed(b"distinct"),
+        ];
+        static KINDS: [Keyword; 17] = [
+            Keyword::Or,
+            Keyword::Is,
+            Keyword::In,
+            Keyword::And,
+            Keyword::End,
+            Keyword::Not,
+            Keyword::Case,
+            Keyword::When,
+            Keyword::Then,
+            Keyword::True,
+            Keyword::Null,
+            Keyword::Else,
+            Keyword::Like,
+            Keyword::False,
+            Keyword::Exists,
+            Keyword::Between,
+            Keyword::Distinct,
         ];
         if token.kind != TokenKind::Identifier {
             return Keyword::None;
@@ -731,7 +750,7 @@ impl Parser<'_> {
         // Setting the bit only case changes lowers a letter, and keywords are
         // only letters.
         let word = text.iter().rev().fold(0, |word, &byte| word << 8 | u64::from(byte | 0x20));
-        KEYWORDS.iter().find(|&&(packed, _)| packed == word).map_or(Keyword::None, |&(_, k)| k)
+        PACKED.iter().position(|&p| p == word).map_or(Keyword::None, |i| *at!(KINDS, i))
     }
 }
 

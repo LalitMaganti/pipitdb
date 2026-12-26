@@ -66,24 +66,21 @@ pub const SET: Rule = Rule {
 pub const LIMIT: Rule = Rule {
     keyword: "limit",
     point: Point::Stage,
-    items: &[Item::One(Shared::Expr), Item::Clause(&["offset"], Shared::Expr)],
+    items: &[Item::One(Shared::Expr), Item::Clause("offset", Shared::Expr)],
     compile: compile_limit,
 };
 
 pub const AGGREGATE: Rule = Rule {
     keyword: "aggregate",
     point: Point::Stage,
-    items: &[
-        Item::ListUnless("group", Shared::Written),
-        Item::Clause(&["group", "by"], Shared::Written),
-    ],
+    items: &[Item::ListUnless("group", Shared::Written), Item::Clause("group by", Shared::Written)],
     compile: compile_aggregate,
 };
 
 pub const ORDER_BY: Rule = Rule {
     keyword: "order",
     point: Point::Stage,
-    items: &[Item::After(&["by"], Shared::Ordered)],
+    items: &[Item::After("by", Shared::Ordered)],
     compile: compile_order_by,
 };
 
@@ -99,8 +96,8 @@ pub const JOIN: Rule = Rule {
     point: Point::Stage,
     items: &[
         Item::One(Shared::Source),
-        Item::Clause(&["on"], Shared::Expr),
-        Item::Parenthesized(&["using"], Shared::Name),
+        Item::Clause("on", Shared::Expr),
+        Item::Parenthesized("using", Shared::Name),
     ],
     compile: compile_inner_join,
 };
@@ -109,9 +106,9 @@ pub const INNER_JOIN: Rule = Rule {
     keyword: "inner",
     point: Point::Stage,
     items: &[
-        Item::After(&["join"], Shared::Source),
-        Item::Clause(&["on"], Shared::Expr),
-        Item::Parenthesized(&["using"], Shared::Name),
+        Item::After("join", Shared::Source),
+        Item::Clause("on", Shared::Expr),
+        Item::Parenthesized("using", Shared::Name),
     ],
     compile: compile_inner_join,
 };
@@ -121,9 +118,9 @@ pub const LEFT_JOIN: Rule = Rule {
     point: Point::Stage,
     items: &[
         Item::Optional("outer"),
-        Item::After(&["join"], Shared::Source),
-        Item::Clause(&["on"], Shared::Expr),
-        Item::Parenthesized(&["using"], Shared::Name),
+        Item::After("join", Shared::Source),
+        Item::Clause("on", Shared::Expr),
+        Item::Parenthesized("using", Shared::Name),
     ],
     compile: compile_left_join,
 };
@@ -131,28 +128,28 @@ pub const LEFT_JOIN: Rule = Rule {
 pub const CROSS_JOIN: Rule = Rule {
     keyword: "cross",
     point: Point::Stage,
-    items: &[Item::After(&["join"], Shared::Source)],
+    items: &[Item::After("join", Shared::Source)],
     compile: compile_cross_join,
 };
 
 pub const UNION: Rule = Rule {
     keyword: "union",
     point: Point::Stage,
-    items: &[Item::Clause(&["all"], Shared::Source), Item::Clause(&["distinct"], Shared::Source)],
+    items: &[Item::Clause("all", Shared::Source), Item::Clause("distinct", Shared::Source)],
     compile: compile_union,
 };
 
 pub const INTERSECT: Rule = Rule {
     keyword: "intersect",
     point: Point::Stage,
-    items: &[Item::After(&["distinct"], Shared::Source)],
+    items: &[Item::After("distinct", Shared::Source)],
     compile: compile_intersect,
 };
 
 pub const EXCEPT: Rule = Rule {
     keyword: "except",
     point: Point::Stage,
-    items: &[Item::After(&["distinct"], Shared::Source)],
+    items: &[Item::After("distinct", Shared::Source)],
     compile: compile_except,
 };
 
