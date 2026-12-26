@@ -516,10 +516,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pipitdb-diagnostics"
-version = "0.0.0"
-
-[[package]]
 name = "pipitdb-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -592,7 +588,6 @@ dependencies = [
 name = "pipitdb-syntax"
 version = "0.0.0"
 dependencies = [
- "pipitdb-diagnostics",
  "pipitdb-kernel",
  "pipitdb-testing",
 ]

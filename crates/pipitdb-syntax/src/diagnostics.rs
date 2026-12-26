@@ -1,12 +1,51 @@
-//! PipeSQL's error messages, laid out by `pipitdb-diagnostics`.
+//! Error messages and compact encoding for query errors.
+//!
+//! Errors carry no text, so that small builds stay small. They can be printed
+//! in a compact form, `pipit:E0007:2+0:5` (code, span start and length,
+//! detail), and explained later against the query.
 
 use alloc::format;
-use alloc::string::String;
-
-use pipitdb_diagnostics::{Compact, Message, found};
+use alloc::string::{String, ToString};
+use core::fmt::Write;
 
 use crate::error::{Error, ErrorCode, Span, Unsupported};
 use crate::lexer::TokenKind;
+
+/// An error as numbers, which is all its compact form holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Compact {
+    code: u16,
+    start: u32,
+    len: u32,
+    detail: u16,
+}
+
+impl Compact {
+    /// The error `text`, as `format` writes it, describes; `None` if it isn't
+    /// one.
+    fn parse(text: &str) -> Option<Compact> {
+        let rest = text.strip_prefix("pipit:E")?;
+        let mut parts = rest.split(':');
+        let code = parts.next()?.parse().ok()?;
+        let (start, len) = parts.next()?.split_once('+')?;
+        let detail = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Compact { code, start: start.parse().ok()?, len: len.parse().ok()?, detail })
+    }
+
+    fn format(&self) -> String {
+        let Compact { code, start, len, detail } = self;
+        format!("pipit:E{code:04}:{start}+{len}:{detail}")
+    }
+}
+
+/// What a message says: a title, and a label under the source.
+struct Message {
+    title: String,
+    label: String,
+}
 
 /// `error` in its compact form, `pipit:E0007:2+0:5`.
 pub fn compact(error: &Error) -> String {
@@ -24,7 +63,58 @@ pub fn parse_compact(text: &str) -> Option<Error> {
 pub fn render(source: &str, name: &str, error: &Error) -> String {
     let Span { start, len } = error.span;
     let message = describe(&found(source, start, len), error);
-    pipitdb_diagnostics::render(source, name, error.code as u16, start, len, &message)
+    render_message(source, name, error.code as u16, start, len, &message)
+}
+
+/// Lays out `message`, about error `code` at bytes `start..start + len` of
+/// `source`, which is called `name`.
+fn render_message(
+    source: &str,
+    name: &str,
+    code: u16,
+    start: u32,
+    len: u32,
+    message: &Message,
+) -> String {
+    let (line_number, line, column) = locate(source, start as usize);
+    let width = underline_width(line, column, len as usize);
+    let gutter = " ".repeat(line_number.to_string().len());
+
+    let mut out = format!("error[E{code:04}]: {}\n", message.title);
+    let _ = writeln!(out, "{gutter}--> {name}:{line_number}:{}", column + 1);
+    let _ = writeln!(out, "{gutter} |");
+    let _ = writeln!(out, "{line_number} | {line}");
+    let carets = "^".repeat(width);
+    let _ = writeln!(out, "{gutter} | {}{carets} {}", " ".repeat(column), message.label);
+    out
+}
+
+/// What bytes `start..start + len` of `source` hold, for "found ...".
+fn found(source: &str, start: u32, len: u32) -> String {
+    let start = start as usize;
+    match source.get(start..start + len as usize) {
+        Some("") | None => "the end of the query".into(),
+        Some(text) => format!("`{text}`"),
+    }
+}
+
+/// The 1-based line number of byte `offset`, that line's text, and the
+/// 0-based column of `offset` in characters.
+fn locate(source: &str, offset: usize) -> (usize, &str, usize) {
+    let offset = offset.min(source.len());
+    let line_start = at!(source, ..offset).rfind('\n').map_or(0, |i| i + 1);
+    let line_end = at!(source, offset..).find('\n').map_or(source.len(), |i| offset + i);
+    let line_number = at!(source, ..line_start).matches('\n').count() + 1;
+    let column = at!(source, line_start..offset).chars().count();
+    (line_number, at!(source, line_start..line_end), column)
+}
+
+/// How many carets to draw: the span's characters on its first line, and at
+/// least one.
+fn underline_width(line: &str, column: usize, len: usize) -> usize {
+    let rest: String = line.chars().skip(column).collect();
+    let covered = rest.char_indices().take_while(|&(i, _)| i < len).count();
+    covered.max(1)
 }
 
 /// The title and the label under the source for `error`.
