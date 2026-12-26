@@ -366,57 +366,40 @@ impl<T> SmallVec<T> {
     /// Adds copies of `values` at the end, in one go, growing if there isn't
     /// room. Fails, adding none, if that would take it past `max` or it
     /// can't grow.
+    #[inline]
     pub fn extend_from_slice(&mut self, values: &[T]) -> Result<(), AllocError>
     where
         T: Copy,
     {
-        if values.len() > self.capacity() - self.raw.len() {
-            self.raw.make_room(size_of::<T>(), values.len())?;
-        }
-        // SAFETY: there is room for `values` from `len`, and they can't
-        // overlap the `SmallVec`, which `values` doesn't borrow.
-        unsafe {
-            self.slot(self.raw.len())
-                .copy_from_nonoverlapping(NonNull::from(values).cast(), values.len());
-        };
-        self.raw.set_len(self.raw.len() + values.len());
-        Ok(())
+        // SAFETY: `values` doesn't borrow `self`, and `T: Copy`.
+        unsafe { self.raw.extend_bytes(size_of::<T>(), NonNull::from(values).cast(), values.len()) }
     }
 
     /// Adds `count` zeros at the end, growing if there isn't room. Fails,
     /// adding none, if that would take it past `max` or it can't grow.
+    #[inline]
     pub fn extend_zeroed(&mut self, count: usize) -> Result<(), AllocError>
     where
         T: Primitive,
     {
-        if count > self.capacity() - self.raw.len() {
-            self.raw.make_room(size_of::<T>(), count)?;
-        }
-        // SAFETY: there is room for `count` values from `len`, and zero bits
-        // are a valid `Primitive`.
-        unsafe { self.slot(self.raw.len()).write_bytes(0, count) };
-        self.raw.set_len(self.raw.len() + count);
-        Ok(())
+        self.raw.extend_zeroed_bytes(size_of::<T>(), count)
     }
 
     /// Empties it and frees its memory, so it holds no more than one made by
     /// `new`.
+    #[inline]
     pub fn free(&mut self)
     where
         T: Primitive,
     {
-        // The values need no dropping.
-        self.raw.replace(Array::empty(self.raw.memory.env()));
-        self.raw.len = 0;
+        self.raw.free();
     }
 
     /// Makes room for `additional` more values, growing if there isn't
     /// any. Fails if that would take it past `max` or it can't grow.
+    #[inline]
     pub fn reserve(&mut self, additional: usize) -> Result<(), AllocError> {
-        if additional > self.capacity() - self.raw.len() {
-            self.raw.make_room(size_of::<T>(), additional)?;
-        }
-        Ok(())
+        self.raw.reserve(size_of::<T>(), additional)
     }
 
     /// Empties it, dropping its values and keeping its memory.
@@ -526,6 +509,62 @@ impl RawVec {
         let slot = unsafe { self.memory.as_non_null().add(self.len() * item) };
         self.len += 1;
         Ok(slot)
+    }
+
+    /// Empties it and frees its memory without dropping values.
+    #[inline(never)]
+    fn free(&mut self) {
+        self.replace(Array::empty(self.memory.env()));
+        self.len = 0;
+    }
+
+    /// Makes room for `additional` more values of `item` bytes.
+    #[inline(never)]
+    fn reserve(&mut self, item: usize, additional: usize) -> Result<(), AllocError> {
+        if additional > self.memory.len() / item - self.len() {
+            self.make_room(item, additional)?;
+        }
+        Ok(())
+    }
+
+    /// Makes room for `count` more values of `item` bytes and returns where
+    /// they go, advancing `len`.
+    #[inline(never)]
+    fn extend_slots(&mut self, item: usize, count: usize) -> Result<NonNull<u8>, AllocError> {
+        self.reserve(item, count)?;
+        let at = self.len();
+        // SAFETY: `reserve` ensured room for `count` values from `at`.
+        let slot = unsafe { self.memory.as_non_null().add(at * item) };
+        self.set_len(at + count);
+        Ok(slot)
+    }
+
+    /// Copies `count` values of `item` bytes from `src` to the end.
+    ///
+    /// # Safety
+    ///
+    /// `src` must be valid for `count * item` bytes and not overlap `self`.
+    #[inline(never)]
+    unsafe fn extend_bytes(
+        &mut self,
+        item: usize,
+        src: NonNull<u8>,
+        count: usize,
+    ) -> Result<(), AllocError> {
+        let dst = self.extend_slots(item, count)?;
+        // SAFETY: `extend_slots` made room for `count * item` bytes, and `src`
+        // satisfies the caller's contract.
+        unsafe { dst.copy_from_nonoverlapping(src, count * item) };
+        Ok(())
+    }
+
+    /// Appends `count` zeroed values of `item` bytes.
+    #[inline(never)]
+    fn extend_zeroed_bytes(&mut self, item: usize, count: usize) -> Result<(), AllocError> {
+        let dst = self.extend_slots(item, count)?;
+        // SAFETY: `extend_slots` made room for `count * item` bytes.
+        unsafe { dst.write_bytes(0, count * item) };
+        Ok(())
     }
 
     /// Grows so `additional` more values of `item` bytes fit, unless that's
