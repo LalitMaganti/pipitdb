@@ -5,8 +5,6 @@
 //! the others are found in order between. There's no escape character, as
 //! in DuckDB by default.
 
-#![allow(unsafe_code)]
-
 use core::cell::Cell;
 
 /// How to match strings with `pattern`: as `like`, or as `like_characters`
@@ -153,26 +151,12 @@ fn find(text: &[u8], segment: &[u8]) -> Option<usize> {
         return Some(0);
     };
     let gap = segment.len() - 1;
-    let mut at = 0;
-    // Where a block's last byte, `gap` on, is still in `text`.
-    let blocks_end = text.len().saturating_sub(gap + 31);
-    while at < blocks_end {
-        // SAFETY: `at + gap + 32` is at most `text.len()`, so both blocks
-        // are in it.
-        let (firsts, lasts) = unsafe {
-            let block = |at: usize| &*text.as_ptr().add(at).cast::<[u8; 32]>();
-            (block(at), block(at + gap))
-        };
-        let mut found = block::pairs(firsts, lasts, first, last);
-        while found != 0 {
-            let candidate = at + found.trailing_zeros() as usize;
-            if starts_with(at!(text, candidate..), segment) {
-                return Some(candidate);
-            }
-            found &= found - 1;
-        }
-        at += 32;
-    }
+    let mut at = match crate::simd::find_pair_blocks(text, gap, first, last, |candidate| {
+        starts_with(at!(text, candidate..), segment)
+    }) {
+        Ok(candidate) => return Some(candidate),
+        Err(at) => at,
+    };
     while at <= starts {
         at += at!(text, at..=starts).iter().position(|&byte| byte == first)?;
         if starts_with(at!(text, at..), segment) {
@@ -181,107 +165,6 @@ fn find(text: &[u8], segment: &[u8]) -> Option<usize> {
         at += 1;
     }
     None
-}
-
-/// Which places of a block of 32 bytes hold a pair of bytes, compared with
-/// every byte at once with each target's vector instructions. Left to
-/// itself, the compiler vectorizes the comparison or not depending on what
-/// it's inlined into.
-mod block {
-    /// Which of 32 places hold `first`, and `last` the same distance on,
-    /// in `firsts` and `lasts`: a bit each.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    #[inline]
-    pub(super) fn pairs(firsts: &[u8; 32], lasts: &[u8; 32], first: u8, last: u8) -> u32 {
-        use core::arch::x86_64::{
-            __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
-            _mm256_set1_epi8,
-        };
-        // SAFETY: the build has AVX2, and the loads read the blocks' 32 bytes.
-        unsafe {
-            let equal = |block: &[u8; 32], byte: u8| {
-                #[expect(clippy::cast_ptr_alignment, reason = "an unaligned load")]
-                let bytes = _mm256_loadu_si256(block.as_ptr().cast::<__m256i>());
-                _mm256_cmpeq_epi8(bytes, _mm256_set1_epi8(byte.cast_signed()))
-            };
-            let both = _mm256_and_si256(equal(firsts, first), equal(lasts, last));
-            _mm256_movemask_epi8(both).cast_unsigned()
-        }
-    }
-
-    /// Anywhere else: a fold the compiler can vectorize.
-    #[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2"), target_arch = "wasm32")))]
-    #[inline]
-    pub(super) fn pairs(firsts: &[u8; 32], lasts: &[u8; 32], first: u8, last: u8) -> u32 {
-        let places = firsts.iter().zip(lasts).enumerate();
-        places.fold(0, |found, (i, (&a, &b))| found | u32::from(a == first && b == last) << i)
-    }
-
-    /// Wasm with SIMD: 16 places at a time.
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    #[inline]
-    pub(super) fn pairs(firsts: &[u8; 32], lasts: &[u8; 32], first: u8, last: u8) -> u32 {
-        use core::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat, v128, v128_and, v128_load};
-        let half = |h: usize| {
-            // SAFETY: the loads read 16 of the blocks' 32 bytes.
-            let (a, b) = unsafe {
-                #[expect(clippy::cast_ptr_alignment, reason = "wasm's loads are unaligned")]
-                let load = |block: &[u8; 32]| v128_load(block.as_ptr().add(16 * h).cast::<v128>());
-                (load(firsts), load(lasts))
-            };
-            let both = v128_and(u8x16_eq(a, u8x16_splat(first)), u8x16_eq(b, u8x16_splat(last)));
-            u32::from(u8x16_bitmask(both))
-        };
-        half(0) | half(1) << 16
-    }
-
-    #[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
-    pub(super) use swar::pairs;
-
-    /// Eight bytes at a time in a `u64`, for wasm without SIMD, where the
-    /// fold runs a byte at a time.
-    #[cfg_attr(
-        not(any(all(target_arch = "wasm32", not(target_feature = "simd128")), test)),
-        expect(dead_code, reason = "wasm without SIMD only")
-    )]
-    pub(super) mod swar {
-        const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-
-        #[inline]
-        pub(in super::super) fn pairs(
-            firsts: &[u8; 32],
-            lasts: &[u8; 32],
-            first: u8,
-            last: u8,
-        ) -> u32 {
-            let mut found = 0;
-            for w in 0..4 {
-                let both =
-                    zeros(word(firsts, w) ^ splat(first)) & zeros(word(lasts, w) ^ splat(last));
-                let bits = ((both >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u32;
-                found |= bits << (8 * w);
-            }
-            found
-        }
-
-        /// The top bit of each byte of `v` that is zero.
-        #[inline]
-        fn zeros(v: u64) -> u64 {
-            !(((v & LOW7) + LOW7) | v | LOW7)
-        }
-
-        #[inline]
-        fn splat(byte: u8) -> u64 {
-            u64::from(byte) * 0x0101_0101_0101_0101
-        }
-
-        #[inline]
-        fn word(block: &[u8; 32], w: usize) -> u64 {
-            let mut bytes = [0; 8];
-            bytes.copy_from_slice(at!(block, 8 * w..8 * w + 8));
-            u64::from_le_bytes(bytes)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -339,24 +222,6 @@ mod tests {
                 expected,
                 "{text} LIKE {pattern}"
             );
-        }
-    }
-
-    #[test]
-    fn swar_finds_what_a_fold_does() {
-        let mut seed = 1u64;
-        for _ in 0..10_000 {
-            let mut firsts = [0u8; 32];
-            let mut lasts = [0u8; 32];
-            for b in firsts.iter_mut().chain(lasts.iter_mut()) {
-                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                *b = [b'a', b'b', 0, 0x80, 0xff][(seed >> 60) as usize % 5];
-            }
-            for (first, last) in [(b'a', b'b'), (0, 0x80), (0xff, b'a')] {
-                let want = (0..32)
-                    .fold(0u32, |f, i| f | u32::from(firsts[i] == first && lasts[i] == last) << i);
-                assert_eq!(block::swar::pairs(&firsts, &lasts, first, last), want);
-            }
         }
     }
 
