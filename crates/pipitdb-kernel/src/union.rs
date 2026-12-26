@@ -120,9 +120,12 @@ impl<'c> Op<'c> for UnionOp {
         Ok(())
     }
 
-    fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
+    fn derive<'p>(
+        &self,
+        c: &mut DeriveContext<'p, '_, 'c>,
+    ) -> Result<OutputProperties<'p>, LowerError> {
         let (left, right) = (c.input(0), c.input(1));
-        let mut out = OutputProperties::none(c.env());
+        let mut out = OutputProperties::none(c.scoped())?;
         for &[l, r, o] in self.columns.as_chunks::<3>().0 {
             let (lt, rt) = (left.type_of(l), right.type_of(r));
             let data_type = if lt == rt { lt } else { DataType::Float64 };
@@ -135,7 +138,7 @@ impl<'c> Op<'c> for UnionOp {
     fn lower(
         &self,
         node: &PlanNode<'c>,
-        lowering: &mut Lowering<'_, 'c>,
+        lowering: &mut Lowering<'_, '_, 'c>,
     ) -> Result<(), LowerError> {
         check!(node.children.len() == 2);
         lowering.lower_input(node, 0)?;
@@ -152,8 +155,8 @@ impl<'c> Op<'c> for UnionOp {
 #[inline(never)]
 fn push_positions(
     out: &mut SmallVec<u32>,
-    rows: &OutputProperties,
-    other: &OutputProperties,
+    rows: &OutputProperties<'_>,
+    other: &OutputProperties<'_>,
     triples: &[ColumnId],
     side: usize,
 ) -> Result<(), LowerError> {

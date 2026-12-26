@@ -99,6 +99,12 @@ impl<'a> RowBatch<'a> {
         self.room(env, 1)?.push(column)
     }
 
+    /// Marks every column currently in the batch as borrowed.
+    pub(crate) fn mark_all_borrowed(&mut self) {
+        let n = self.column_count() as usize;
+        self.lent = if n >= 64 { u64::MAX } else { (1 << n) - 1 };
+    }
+
     /// Adds a copy of each of `columns`, which outlive the batch, lent to it.
     /// Fails, adding none, if the batch can't grow.
     #[inline]

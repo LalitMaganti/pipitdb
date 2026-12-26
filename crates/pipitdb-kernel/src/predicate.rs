@@ -52,7 +52,7 @@ impl Filter {
         env: &Env,
         exprs: &Exprs,
         values: Option<&Buffer>,
-        rows: &OutputProperties,
+        rows: &OutputProperties<'_>,
         conjuncts: &[Expr],
     ) -> Result<Filter, LowerError> {
         // Typed when the query was built.
@@ -612,7 +612,8 @@ mod tests {
         batches: &[&[ColumnView]],
     ) -> StdVec<StdVec<u16>> {
         let (env, values) = (Env::current(), exprs.values());
-        let mut rows = OutputProperties::none(env);
+        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        let mut rows = OutputProperties::none(&scoped).unwrap();
         for (id, column) in (0..).zip(batches[0].iter()) {
             let data_type = column.data_type();
             rows.push_column(Column { id, data_type, nullable: true }).unwrap();
@@ -730,9 +731,10 @@ mod tests {
         // false, nested in another: an `AND` wanted true narrows in place.
         let depth = |condition: &Condition| {
             let env = Env::current();
+            let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
             let mut exprs = Exprs::new(env).unwrap();
             let conjunct = exprs.add(plan_of(condition).0.nodes()).unwrap();
-            let mut rows = OutputProperties::none(env);
+            let mut rows = OutputProperties::none(&scoped).unwrap();
             for id in 0..2 {
                 let int = DataType::Int64;
                 rows.push_column(Column { id, data_type: int, nullable: true }).unwrap();

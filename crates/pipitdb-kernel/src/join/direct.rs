@@ -33,12 +33,18 @@ impl Direct {
         Direct { keys, rows: None }
     }
 
-    /// For build rows of keys `keys`, one integer each, if they're close
-    /// enough and none repeats.
-    pub(super) fn of(env: &Env, keys: &[i64]) -> Result<Option<Direct>, AllocError> {
+    /// For build rows of keys `keys`, one integer each, with bounds `(min, max)`,
+    /// if they're close enough and none repeats.
+    pub(super) fn of(
+        env: &Env,
+        keys: &[i64],
+        bounds: (i64, i64),
+    ) -> Result<Option<Direct>, AllocError> {
         let len = keys.len() as u64;
         // Keys that repeat are found below, so taken not to.
-        let Some(set) = KeySet::of(env, keys, len * KEYS_PER_ROW, true)? else { return Ok(None) };
+        let Some(set) = KeySet::of(env, keys, bounds, len * KEYS_PER_ROW, true)? else {
+            return Ok(None);
+        };
         // Each build row its key's number above the first.
         if keys.iter().enumerate().all(|(row, &key)| row == set.above(key) as usize) {
             return Ok(Some(Direct { keys: set, rows: None }));
@@ -94,7 +100,7 @@ impl Direct {
         };
         // Most rows often have no build row, so those go before the rest's
         // rows are found.
-        pairs.selection_mut().retain(|row| present.get(*at!(paired, usize::from(row)) as usize));
+        pairs.selection_mut().retain_bits_at(paired, present.words());
         let selection = pairs.selection();
         for i in 0..selection.len() {
             let paired = at_mut!(paired, selection.kept().row(i) as usize);

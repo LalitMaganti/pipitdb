@@ -138,12 +138,12 @@ mod tests {
     use super::*;
     use crate::env::Env;
     use crate::join_planner::QueryGraph;
-    use crate::plan_env::QueryPlanEnv;
+    use crate::scoped_allocator::ScopedAllocator;
 
     /// A graph with equivalence sets of domains 10 and 100, and an edge on
     /// each.
-    fn graph<'p>(plan_env: &'p QueryPlanEnv<'_>) -> QueryGraph<'p> {
-        let graph = QueryGraph::new(plan_env).unwrap();
+    fn graph<'p>(scoped: &'p ScopedAllocator<'_>) -> QueryGraph<'p> {
+        let graph = QueryGraph::new(scoped).unwrap();
         for domain in [10, 100] {
             graph.equivalences.push(EquivalenceSet { domain }).unwrap();
         }
@@ -157,8 +157,8 @@ mod tests {
 
     /// The rows of joining 1000 rows to 4, by edges `edges` of `graph()`.
     fn rows(edges: &[usize]) -> f64 {
-        let plan_env = QueryPlanEnv::new(Env::current());
-        let graph = graph(&plan_env);
+        let scoped = ScopedAllocator::new(Env::current());
+        let graph = graph(&scoped);
         let mut estimator = Estimator::new(&graph, &mut []);
         estimator.start(1000.0, 4.0);
         for &edge in edges {
@@ -177,8 +177,8 @@ mod tests {
     /// The rows of joining relations of 6000 and 800 rows on two keys, of
     /// domains `domains`.
     fn composite(domains: [u64; 2]) -> f64 {
-        let plan_env = QueryPlanEnv::new(Env::current());
-        let graph = QueryGraph::new(&plan_env).unwrap();
+        let scoped = ScopedAllocator::new(Env::current());
+        let graph = QueryGraph::new(&scoped).unwrap();
         for rows in [6000, 800] {
             let relation = Relation { rows, max_rows: rows };
             graph.relations.push(relation).unwrap();
@@ -206,8 +206,8 @@ mod tests {
 
     #[test]
     fn estimates_saturate() {
-        let plan_env = QueryPlanEnv::new(Env::current());
-        let graph = graph(&plan_env);
+        let scoped = ScopedAllocator::new(Env::current());
+        let graph = graph(&scoped);
         let mut estimator = Estimator::new(&graph, &mut []);
         estimator.start(ROWS_MAX, ROWS_MAX);
         assert!(estimator.finish() <= ROWS_MAX);

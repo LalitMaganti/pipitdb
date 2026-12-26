@@ -310,7 +310,7 @@ pub fn compile_arguments<'q>(
     if count < fewest || count > most {
         return Err(Error::new(ErrorCode::ArgumentCount, compiler.span(node)));
     }
-    let values = SmallVec::fixed_in(compiler.plan_env(), count as usize)?;
+    let values = SmallVec::fixed_in(compiler.scoped(), count as usize)?;
     for i in 1..=count {
         values.push(compile(compiler, compiler.child(node, i), depth + 1)?)?;
     }
@@ -335,7 +335,7 @@ pub fn call_bound(
     let Ok(count) = u32::try_from(arguments.len()) else { failed!() };
     let values = compile_arguments(compiler, (node, depth), count, count)?;
     let function = bind(compiler, node)?;
-    let typed = SmallVec::fixed_in(compiler.plan_env(), arguments.len())?;
+    let typed = SmallVec::fixed_in(compiler.scoped(), arguments.len())?;
     for (&value, &data_type) in values.iter().zip(arguments) {
         typed.push((value, data_type))?;
     }
@@ -350,7 +350,7 @@ fn case(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Val
     let subject =
         if subject.is_empty() { None } else { Some(compile(compiler, subject, depth + 1)?) };
     // Each `WHEN`'s condition and value.
-    let branches = SmallVec::fixed_in(compiler.plan_env(), (count as usize - 2) / 2)?;
+    let branches = SmallVec::fixed_in(compiler.scoped(), (count as usize - 2) / 2)?;
     for i in (1..count - 1).step_by(2) {
         let mut condition = compile(compiler, compiler.child(node, i), depth + 1)?;
         if let Some(subject) = subject {
@@ -407,7 +407,7 @@ pub fn unquoted<'q>(compiler: &Compiler<'q, '_>, node: Node) -> Result<&'q [u8],
     let quoted = compiler.bytes(node.span());
     // Between its quotes, which the lexer checked are there.
     let inside = at!(quoted, 1..quoted.len() - 1);
-    let unquoted = SmallVec::fixed_in(compiler.plan_env(), inside.len())?;
+    let unquoted = SmallVec::fixed_in(compiler.scoped(), inside.len())?;
     let mut quote = false;
     for &byte in inside {
         // The second quote of each `''` is the one kept.

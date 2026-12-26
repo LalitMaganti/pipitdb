@@ -13,11 +13,11 @@ use pipit_kernel::ops::{
     Aggregate, Compute, DynAggregate, Filter, Join, JoinKind, Joining, Limit, Nulls, Order, Scan,
     Sort, Union,
 };
-use pipit_kernel::plan_env::QueryPlanEnv;
 pub use pipit_kernel::query::Named;
 use pipit_kernel::query::{Binary, Builder, Column, Expr, Query, Relation};
 use pipit_kernel::query::{PLAN_NODES_MAX, SMALL_VEC_MAX};
 use pipit_kernel::scannable::{Catalog, DynScannable};
+use pipit_kernel::scoped_allocator::ScopedAllocator;
 
 use crate::ast::{Ast, Node, Tag};
 use crate::error::{Error, ErrorCode, Span, Unsupported};
@@ -76,7 +76,7 @@ pub struct Compiler<'q, 'c> {
     /// What the plan's memory comes from.
     env: &'q Env,
     /// Temporary planning allocations, freed when compilation finishes.
-    plan_env: &'q QueryPlanEnv<'q>,
+    scoped: &'q ScopedAllocator<'q>,
     /// What builds the query.
     pub builder: Builder<'c>,
     /// The rows the stages so far make, once `FROM` has made some.
@@ -193,8 +193,8 @@ impl<'q, 'c> Compiler<'q, 'c> {
     }
 
     /// Temporary planning allocations, freed when compilation finishes.
-    pub fn plan_env(&self) -> &'q QueryPlanEnv<'q> {
-        self.plan_env
+    pub fn scoped(&self) -> &'q ScopedAllocator<'q> {
+        self.scoped
     }
 
     /// Whether two of `columns` have one name, ignoring case: a relation's
@@ -205,7 +205,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         let names = self.builder.names();
         let mask = (columns.len() * 2).next_power_of_two() - 1;
         // Each slot holds one more than a column's index, or 0 if empty.
-        let slots = self.plan_env.slice_zeroed::<u32>(mask + 1)?;
+        let slots = self.scoped.slice_zeroed::<u32>(mask + 1)?;
         for (i, column) in (1..).zip(columns) {
             let word = names.get(column.name).as_bytes();
             let mut slot = hash(word) as usize;
@@ -322,7 +322,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         }
         let tagged = matches!(kind, SetOp::Intersect | SetOp::Except);
         let stride = n + usize::from(tagged);
-        let cols = SmallVec::new_in(self.plan_env, SMALL_VEC_MAX)?;
+        let cols = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
         let (mut left_rows, mut right_rows) = (self.rows(), right.rows);
         for named in self.scope.iter() {
             cols.push(named.column)?;
@@ -500,9 +500,9 @@ impl<'q, 'c> Compiler<'q, 'c> {
         using: Node,
         right_outer: bool,
     ) -> Result<Expr, Error> {
-        let scope = SmallVec::new_in(self.plan_env, SMALL_VEC_MAX)?;
-        let joined_left = SmallVec::new_in(self.plan_env, SMALL_VEC_MAX)?;
-        let joined_right = SmallVec::new_in(self.plan_env, SMALL_VEC_MAX)?;
+        let scope = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
+        let joined_left = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
+        let joined_right = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
         let mut before = None;
         for i in 0..using.child_count() {
             let name = self.child(using, i);
@@ -608,7 +608,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
             return Err(Error::new(ErrorCode::UnknownTable, span));
         };
         let (relation, made) = self.builder.scan(table)?;
-        let columns = SmallVec::new_in(self.plan_env, SMALL_VEC_MAX)?;
+        let columns = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
         for (i, column) in (0..).zip(made.iter()) {
             columns.push(Named {
                 name: self.builder.names_mut().add(table.column_name(i))?,
@@ -642,14 +642,14 @@ impl<'q, 'c> Compiler<'q, 'c> {
         }
         let rows = self.rows.take();
         let scope =
-            core::mem::replace(&mut self.scope, SmallVec::new_in(self.plan_env, SMALL_VEC_MAX)?);
+            core::mem::replace(&mut self.scope, SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?);
         // Its aliases go after the ones in scope, which it can't see, and
         // are dropped once it's compiled.
         let start = core::mem::replace(&mut self.aliases_start, self.aliases.len());
         let hidden = core::mem::replace(&mut self.scope_hidden, false);
         let subs = core::mem::replace(
             &mut self.substitutions,
-            SmallVec::new_in(self.plan_env, SMALL_VEC_MAX)?,
+            SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?,
         );
         self.depth += 1;
         let compiled = self.compile_query(query);
@@ -768,19 +768,19 @@ pub fn compile<'e>(
         let past = ast.node(named.first_child() + 64);
         return Err(Error::new(ErrorCode::ListTooLong, ast.node(past.first_child() + 1).span()));
     }
-    let plan_env = QueryPlanEnv::new(env);
+    let scoped = ScopedAllocator::new(env);
     let mut compiler = Compiler {
         source,
         ast: &ast,
         catalog,
         registry,
         env,
-        plan_env: &plan_env,
+        scoped: &scoped,
         builder: Builder::new(env)?,
         rows: None,
-        scope: SmallVec::new_in(&plan_env, SMALL_VEC_MAX)?,
+        scope: SmallVec::new_in(&scoped, SMALL_VEC_MAX)?,
         aliases: SpillVec::new(env, ALIASES_MAX),
-        alias_columns: SmallVec::new_in(&plan_env, SMALL_VEC_MAX)?,
+        alias_columns: SmallVec::new_in(&scoped, SMALL_VEC_MAX)?,
         aliases_start: 0,
         scope_hidden: false,
         named,
@@ -788,7 +788,7 @@ pub fn compile<'e>(
         named_read: 0,
         depth: 0,
         expr_depth: 0,
-        substitutions: SmallVec::new_in(&plan_env, SMALL_VEC_MAX)?,
+        substitutions: SmallVec::new_in(&scoped, SMALL_VEC_MAX)?,
     };
     compiler.compile_query(query)?;
     let rows = compiler.rows();

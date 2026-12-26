@@ -64,14 +64,17 @@ impl<'c> Op<'c> for OrderByOp {
         InputNeeds { arranged, ..InputNeeds::NONE }
     }
 
-    fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
-        Ok(c.input(0).try_clone(c.env())?)
+    fn derive<'p>(
+        &self,
+        c: &mut DeriveContext<'p, '_, 'c>,
+    ) -> Result<OutputProperties<'p>, LowerError> {
+        Ok(c.input(0).try_clone(c.scoped())?)
     }
 
     fn lower(
         &self,
         node: &PlanNode<'c>,
-        lowering: &mut Lowering<'_, 'c>,
+        lowering: &mut Lowering<'_, '_, 'c>,
     ) -> Result<(), LowerError> {
         check!(node.children.len() == 1);
         lowering.lower_input(node, 0)

@@ -64,14 +64,17 @@ pub type SplitBelow<'c, V> =
     for<'v> fn(ValueMut<'v, V>, &Exprs, &Env, &DynOp<'c>) -> Result<Moved<'c>, AllocError>;
 
 /// As `Op::derive`.
-pub type Derive<'c, V> = for<'v, 'p> fn(
+pub type Derive<'c, V> = for<'v, 'p, 'a> fn(
     ValueRef<'v, V>,
-    &mut DeriveContext<'p, 'c>,
-) -> Result<OutputProperties, LowerError>;
+    &mut DeriveContext<'p, 'a, 'c>,
+) -> Result<OutputProperties<'p>, LowerError>;
 
 /// As `Op::lower`.
-pub type Lower<'c, V> =
-    for<'v, 'l> fn(ValueRef<'v, V>, &PlanNode<'c>, &mut Lowering<'l, 'c>) -> Result<(), LowerError>;
+pub type Lower<'c, V> = for<'v, 'a, 'p> fn(
+    ValueRef<'v, V>,
+    &PlanNode<'c>,
+    &mut Lowering<'a, 'p, 'c>,
+) -> Result<(), LowerError>;
 
 // SAFETY: the same struct, for `Opaque`.
 unsafe impl<'c, V> TableOf<V> for OpTable<'c, V> {
@@ -211,10 +214,10 @@ impl<'c> Erased<'c, OpTable<'c, Opaque>> {
     }
 
     #[inline]
-    pub(crate) fn derive(
+    pub(crate) fn derive<'p>(
         &self,
-        derive: &mut DeriveContext<'_, 'c>,
-    ) -> Result<OutputProperties, LowerError> {
+        derive: &mut DeriveContext<'p, '_, 'c>,
+    ) -> Result<OutputProperties<'p>, LowerError> {
         (self.table.derive)(self.value(), derive)
     }
 
@@ -222,7 +225,7 @@ impl<'c> Erased<'c, OpTable<'c, Opaque>> {
     pub(crate) fn lower(
         &self,
         node: &PlanNode<'c>,
-        lowering: &mut Lowering<'_, 'c>,
+        lowering: &mut Lowering<'_, '_, 'c>,
     ) -> Result<(), LowerError> {
         (self.table.lower)(self.value(), node, lowering)
     }

@@ -492,9 +492,12 @@ impl<'c> Op<'c> for AggregateOp {
     /// the order first seen, so if the input is sorted by the keys, the
     /// output is too. Its keys can be of any type, and each aggregate's
     /// function was bound to its input's type.
-    fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
+    fn derive<'p>(
+        &self,
+        c: &mut DeriveContext<'p, '_, 'c>,
+    ) -> Result<OutputProperties<'p>, LowerError> {
         check!(self.keys.len() <= KEYS_MAX);
-        let mut out = OutputProperties::none(c.env());
+        let mut out = OutputProperties::none(c.scoped())?;
         for &key in self.keys.iter() {
             out.push_column(c.column_of(key))?;
         }
@@ -513,7 +516,7 @@ impl<'c> Op<'c> for AggregateOp {
     fn lower(
         &self,
         node: &PlanNode<'c>,
-        lowering: &mut Lowering<'_, 'c>,
+        lowering: &mut Lowering<'_, '_, 'c>,
     ) -> Result<(), LowerError> {
         let env = lowering.env();
         if let Some(values) = &self.from_summary {

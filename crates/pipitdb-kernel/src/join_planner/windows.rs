@@ -8,7 +8,7 @@ use super::graph::{LIST_MAX, QueryGraph};
 use super::tree::{JoinNode, JoinTree, Node};
 use crate::containers::SmallVec;
 use crate::error::Error;
-use crate::plan_env::QueryPlanEnv;
+use crate::scoped_allocator::ScopedAllocator;
 
 /// How many subtrees a window joins.
 const WINDOW: usize = 8;
@@ -16,7 +16,7 @@ const WINDOW: usize = 8;
 /// The plan as it's improved, and what it reads of the graph.
 struct Windows<'p, 'g, 'q, 'e, 't> {
     /// Where the windows' searches get their memory.
-    plan_env: &'p QueryPlanEnv<'p>,
+    scoped: &'p ScopedAllocator<'p>,
     /// The graph being planned.
     graph: &'g QueryGraph<'q>,
     /// Estimates the rows of the joins it tries.
@@ -34,14 +34,14 @@ struct Windows<'p, 'g, 'q, 'e, 't> {
 /// Improves `tree`, a plan of `graph` whose joins come after their
 /// children, with windows, drawing on `work`. Once it's spent, windows stop.
 pub(super) fn improve<'p, 'g>(
-    plan_env: &'p QueryPlanEnv<'_>,
+    scoped: &'p ScopedAllocator<'_>,
     graph: &'g QueryGraph<'_>,
     estimator: &mut Estimator<'g>,
     tree: &mut JoinTree<'p>,
     work: &mut usize,
 ) -> Result<(), Error> {
     let count = graph.relations.len();
-    let sets = plan_env.slice_zeroed(tree.nodes.len())?;
+    let sets = scoped.slice_zeroed(tree.nodes.len())?;
     for (node, found) in tree.nodes.iter().enumerate() {
         *at_mut!(sets, node) = match found.kind {
             JoinNode::Relation(relation) => 1_u64 << relation,
@@ -51,13 +51,13 @@ pub(super) fn improve<'p, 'g>(
         };
     }
     let mut windows = Windows {
-        plan_env,
+        scoped,
         graph,
         estimator,
         tree,
         sets,
-        label: plan_env.slice_zeroed(count)?,
-        links: SmallVec::new_in(plan_env, LIST_MAX)?,
+        label: scoped.slice_zeroed(count)?,
+        links: SmallVec::new_in(scoped, LIST_MAX)?,
     };
     // Joins come after their children, so each window's subtrees have
     // already been improved.
@@ -131,7 +131,7 @@ impl Windows<'_, '_, '_, '_, '_> {
             }
         });
         let (rows, links) = (at!(rows, ..k), &self.links);
-        let solved = exact::solve(self.plan_env, graph, self.estimator, links, rows, single)?;
+        let solved = exact::solve(self.scoped, graph, self.estimator, links, rows, single)?;
         let Some(solved) = solved else { return Ok(()) };
         // Its nodes come after their children and its root last, so the new
         // root goes in `root`, the first slot, which is taken last.
@@ -197,11 +197,11 @@ mod tests {
     /// A graph of relations of `rows`, each a pair of rows and the most rows,
     /// and inner joins between pairs of relations on domains of `edges`.
     fn graph<'p>(
-        plan_env: &'p crate::plan_env::QueryPlanEnv<'_>,
+        scoped: &'p crate::scoped_allocator::ScopedAllocator<'_>,
         rows: &[(u64, u64)],
         edges: &[(u32, u32, u64)],
     ) -> QueryGraph<'p> {
-        let graph = QueryGraph::new(plan_env).unwrap();
+        let graph = QueryGraph::new(scoped).unwrap();
         for &(rows, max_rows) in rows {
             graph.relations.push(Relation { rows, max_rows }).unwrap();
         }
@@ -225,9 +225,9 @@ mod tests {
                 edges.push((i, j, 10));
             }
         }
-        let plan_env = crate::plan_env::QueryPlanEnv::new(Env::current());
-        let graph = graph(&plan_env, &rows, &edges);
-        let tree = plan(&plan_env, &graph).unwrap().unwrap();
+        let scoped = crate::scoped_allocator::ScopedAllocator::new(Env::current());
+        let graph = graph(&scoped, &rows, &edges);
+        let tree = plan(&scoped, &graph).unwrap().unwrap();
         let mut seen = [false; 16];
         for node in tree.nodes.iter() {
             if let JoinNode::Relation(relation) = node.kind {

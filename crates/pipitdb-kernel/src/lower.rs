@@ -67,14 +67,14 @@ pub struct PhysicalPlan<'c> {
 impl<'c> PhysicalPlan<'c> {
     /// `plan` optimized, planned and lowered: what an embedder runs.
     #[inline(never)]
-    pub fn from_logical(
-        plan_env: &crate::plan_env::QueryPlanEnv<'_>,
+    pub fn from_logical<'p>(
+        scoped: &'p crate::scoped_allocator::ScopedAllocator<'p>,
         env: &Env,
         plan: &mut LogicalPlan<'c>,
     ) -> Result<PhysicalPlan<'c>, LowerError> {
-        optimize(plan_env, env, plan)?;
-        let planned = plan_nodes(env, plan)?;
-        lower(env, plan, &planned)
+        optimize(scoped, env, plan)?;
+        let planned = plan_nodes(scoped, plan)?;
+        lower(scoped, env, plan, planned)
     }
 
     /// Starts a run of its statement, in `memory`, which the run grows if
@@ -117,13 +117,15 @@ impl<'c> PhysicalPlan<'c> {
 
 /// A pipeline being built from a planned plan, which each operation adds
 /// to.
-pub struct Lowering<'p, 'c> {
+pub struct Lowering<'a, 'p, 'c> {
+    /// Phase-scoped scratch for lowering.
+    scoped: &'p crate::scoped_allocator::ScopedAllocator<'p>,
     /// The plan being lowered.
-    plan: &'p LogicalPlan<'c>,
+    plan: &'a LogicalPlan<'c>,
     /// What planning decided of each node.
-    planned: &'p Planned,
+    planned: &'a Planned<'p>,
     /// What steps are made with.
-    env: &'p Env,
+    env: &'a Env,
     /// The pipeline's source, once a node sets it.
     source: Option<DynSource<'c>>,
     /// The steps after it, in order.
@@ -131,7 +133,7 @@ pub struct Lowering<'p, 'c> {
     /// Static sink dependencies of the pipeline being built.
     dependencies: SmallVec<Dependency>,
     /// What is known of the rows the steps so far output.
-    rows: &'p OutputProperties,
+    rows: &'a OutputProperties<'p>,
     /// The values of the plan's expressions' `IN` lists, which each program
     /// and predicate shares.
     expr_values: Option<Buffer>,
@@ -143,20 +145,25 @@ pub struct Lowering<'p, 'c> {
 
 /// Its methods are named by what they do. Building ones add to the
 /// pipeline, and `query_` ones only read what's known.
-impl<'p, 'c> Lowering<'p, 'c> {
+impl<'a, 'p, 'c> Lowering<'a, 'p, 'c> {
+    /// Phase-scoped scratch for lowering.
+    pub fn scoped(&self) -> &'p crate::scoped_allocator::ScopedAllocator<'p> {
+        self.scoped
+    }
+
     /// What to make steps with.
-    pub fn env(&self) -> &'p Env {
+    pub fn env(&self) -> &'a Env {
         self.env
     }
 
     /// The plan's expressions.
-    pub fn exprs(&self) -> &'p Exprs {
+    pub fn exprs(&self) -> &'a Exprs {
         &self.plan.exprs
     }
 
     /// The values of the plan's expressions' `IN` lists, if any.
-    pub fn expr_values(&self) -> Option<Buffer> {
-        self.expr_values.clone()
+    pub fn expr_values(&self) -> Option<&Buffer> {
+        self.expr_values.as_ref()
     }
 
     fn lower_node(&mut self, id: PlanNodeId) -> Result<(), LowerError> {
@@ -187,7 +194,7 @@ impl<'p, 'c> Lowering<'p, 'c> {
         Ok(())
     }
 
-    fn apply(&mut self, sort: &InputSort) -> Result<(), LowerError> {
+    fn apply(&mut self, sort: &InputSort<'p>) -> Result<(), LowerError> {
         let InputSort { keys, keep, publish, .. } = sort;
         let keys = keys.iter().map(|key| crate::sort::SortKey {
             column: self.query_position(key.column),
@@ -235,7 +242,7 @@ impl<'p, 'c> Lowering<'p, 'c> {
         &mut self,
         node: &PlanNode<'c>,
         input: u32,
-    ) -> Result<(Pipeline<'c>, &'p OutputProperties), LowerError> {
+    ) -> Result<(Pipeline<'c>, &'a OutputProperties<'p>), LowerError> {
         let side = SmallVec::new(self.env, LOWERED_STEPS_MAX)?;
         let side_deps = SmallVec::new(self.env, PLAN_NODES_MAX)?;
         let (source, steps, rows) =
@@ -317,7 +324,7 @@ impl<'p, 'c> Lowering<'p, 'c> {
         &mut self,
         node: &PlanNode<'c>,
         input: u32,
-    ) -> Result<(BreakerId, &'p OutputProperties), LowerError> {
+    ) -> Result<(BreakerId, &'a OutputProperties<'p>), LowerError> {
         let (pipeline, rows) = self.lower_side(node, input)?;
         Ok((self.sinks.add_stream(pipeline)?, rows))
     }
@@ -342,7 +349,7 @@ impl<'p, 'c> Lowering<'p, 'c> {
     }
 
     /// What is known of the rows the steps added so far output.
-    pub fn query_rows(&self) -> &OutputProperties {
+    pub fn query_rows(&self) -> &'a OutputProperties<'p> {
         self.rows
     }
 
@@ -367,12 +374,14 @@ impl<'p, 'c> Lowering<'p, 'c> {
 /// Builds the pipeline of `plan`, once `planned` by `plan_nodes`, from its
 /// root, with memory from `env`. The physical plan takes the plan's
 /// statement.
-pub fn lower<'c>(
+pub fn lower<'p, 'c>(
+    scoped: &'p crate::scoped_allocator::ScopedAllocator<'p>,
     env: &Env,
     plan: &mut LogicalPlan<'c>,
-    planned: &Planned,
+    planned: &Planned<'p>,
 ) -> Result<PhysicalPlan<'c>, LowerError> {
     let mut lowering = Lowering {
+        scoped,
         plan: &*plan,
         planned,
         env,
@@ -407,7 +416,8 @@ pub fn lower<'c>(
     }
     let Some(source) = lowering.source else { failed!() };
     let pipeline = Pipeline::with_dependencies(source, lowering.steps, lowering.dependencies);
-    let (sinks, statement) = (lowering.sinks, plan.take_statement());
+    let sinks = lowering.sinks;
+    let statement = plan.take_statement();
     Ok(PhysicalPlan { pipeline, sinks, names, columns, statement })
 }
 
@@ -465,8 +475,9 @@ mod tests {
     /// Plans `plan`, then lowers it.
     fn lower_planned<'c>(plan: &mut LogicalPlan<'c>) -> Result<PhysicalPlan<'c>, LowerError> {
         let env = Env::current();
-        let planned = plan_nodes(env, plan)?;
-        lower(env, plan, &planned)
+        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        let planned = plan_nodes(&scoped, plan)?;
+        lower(&scoped, env, plan, planned)
     }
 
     /// One batch of two rows: column `a` holds 1 and 2, `b` 10 and 20,
@@ -586,8 +597,11 @@ mod tests {
     }
 
     impl<'c> Op<'c> for Knows<'_> {
-        fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
-            let out = c.input(0).try_clone(c.env())?;
+        fn derive<'p>(
+            &self,
+            c: &mut DeriveContext<'p, '_, 'c>,
+        ) -> Result<OutputProperties<'p>, LowerError> {
+            let out = c.input(0).try_clone(c.scoped())?;
             for &(keys, sorted_by) in self.asks {
                 let sorted_by: StdVec<SortKey> = sorted_by
                     .iter()
@@ -606,7 +620,7 @@ mod tests {
         fn lower(
             &self,
             node: &PlanNode<'c>,
-            lowering: &mut Lowering<'_, 'c>,
+            lowering: &mut Lowering<'_, '_, 'c>,
         ) -> Result<(), LowerError> {
             lowering.lower_input(node, 0)
         }
@@ -820,8 +834,8 @@ mod tests {
         for &i in output {
             assert!(plan.output.push(bindings[i]).is_ok());
         }
-        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
-        crate::optimize::optimize(&plan_env, env, &mut plan).unwrap();
+        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        crate::optimize::optimize(&scoped, env, &mut plan).unwrap();
 
         let physical = lower_planned(&mut plan).unwrap();
         let query = Env::current();
@@ -940,8 +954,8 @@ mod tests {
         let filter = filter(&mut plan, &nodes);
         plan.add_node(filter, &[scan]).unwrap();
         assert!(plan.output.push(bindings[1]).is_ok());
-        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
-        crate::optimize::optimize(&plan_env, env, &mut plan).unwrap();
+        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        crate::optimize::optimize(&scoped, env, &mut plan).unwrap();
 
         let physical = lower_planned(&mut plan).unwrap();
         let query = Env::current();
@@ -1174,8 +1188,8 @@ mod tests {
         for &i in output {
             assert!(plan.output.push(bindings[i]).is_ok());
         }
-        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
-        crate::optimize::optimize(&plan_env, env, &mut plan).unwrap();
+        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        crate::optimize::optimize(&scoped, env, &mut plan).unwrap();
 
         let physical = lower_planned(&mut plan).unwrap();
         let query = Env::current();
@@ -1299,8 +1313,8 @@ mod tests {
         }
         let a = Named { name: plan.names.add("a").unwrap(), column: Column(ids[0]) };
         assert!(plan.output.push(a).is_ok());
-        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
-        crate::optimize::optimize(&plan_env, env, &mut plan).unwrap();
+        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        crate::optimize::optimize(&scoped, env, &mut plan).unwrap();
         lower_planned(&mut plan).unwrap();
         drop(plan);
         conditions.borrow().clone()
@@ -1412,8 +1426,8 @@ mod tests {
         let limit = DynOp::new(env, crate::limit::LimitOp::literal(3, 0)).unwrap();
         plan.add_node(limit, &children).unwrap();
         assert!(plan.output.push(a).is_ok());
-        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
-        crate::optimize::optimize(&plan_env, env, &mut plan).unwrap();
+        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        crate::optimize::optimize(&scoped, env, &mut plan).unwrap();
         let physical = lower_planned(&mut plan).unwrap();
         let mut memory = Array::empty(env);
         let mut execution = physical.start(env, &mut memory, &[]).unwrap();
@@ -1514,8 +1528,8 @@ mod tests {
         };
         let aggregate = DynOp::new(env, aggregate).unwrap();
         plan.add_node(aggregate, &[scan]).unwrap();
-        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
-        crate::optimize::optimize(&plan_env, env, &mut plan).unwrap();
+        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        crate::optimize::optimize(&scoped, env, &mut plan).unwrap();
         let physical = lower_planned(&mut plan).unwrap();
         let query = Env::current();
         let mut memory = Array::empty(query);
@@ -1553,11 +1567,14 @@ mod tests {
             if column == self.column { self.accepts } else { Forms::FLAT }
         }
 
-        fn derive(&self, _: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
+        fn derive<'p>(
+            &self,
+            _: &mut DeriveContext<'p, '_, 'c>,
+        ) -> Result<OutputProperties<'p>, LowerError> {
             failed!()
         }
 
-        fn lower(&self, _: &PlanNode<'c>, _: &mut Lowering<'_, 'c>) -> Result<(), LowerError> {
+        fn lower(&self, _: &PlanNode<'c>, _: &mut Lowering<'_, '_, 'c>) -> Result<(), LowerError> {
             failed!()
         }
     }
@@ -1592,8 +1609,8 @@ mod tests {
             let children = [below];
             below = plan.add_node(reads, &children).unwrap();
         }
-        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
-        choose_forms(&plan_env, env, &mut plan).unwrap();
+        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        choose_forms(&scoped, env, &mut plan).unwrap();
         plan.nodes.len()
     }
 

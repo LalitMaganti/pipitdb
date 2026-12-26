@@ -23,17 +23,17 @@ impl KeySet {
         KeySet { range, present: None }
     }
 
-    /// The set of `keys`, if their span is at most `span_max`, so a bit can
-    /// be held for each key within it. If `distinct`, no key repeats, so
-    /// when there are as many keys as the span holds, none is missing.
+    /// The set of `keys`, whose least and greatest values are `min` and `max`,
+    /// if their span is at most `span_max`, so a bit can be held for each key
+    /// within it. If `distinct`, no key repeats, so when there are as many
+    /// keys as the span holds, none is missing.
     pub(crate) fn of(
         env: &Env,
         keys: &[i64],
+        (min, max): (i64, i64),
         span_max: u64,
         distinct: bool,
     ) -> Result<Option<KeySet>, AllocError> {
-        let bounds = |(min, max): (i64, i64), &key: &i64| (key.min(min), key.max(max));
-        let (min, max) = keys.iter().fold((i64::MAX, i64::MIN), bounds);
         let span = max.wrapping_sub(min).cast_unsigned();
         if keys.is_empty() || span > span_max.min(u32::MAX.into()) {
             return Ok(None);

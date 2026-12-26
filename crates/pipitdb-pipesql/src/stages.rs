@@ -234,7 +234,7 @@ fn compile_except(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Er
 /// `AS a`: the columns in scope, named by alias `a`, the only one.
 fn compile_as(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
     compiler.clear_aliases();
-    let scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     scope.extend_from_slice(compiler.scope)?;
     compiler.add_alias(compiler.child(stage, 0), scope, None)
 }
@@ -366,7 +366,7 @@ fn compile_extend(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Er
 /// The column of each item of `stage`'s list, under its alias if it has
 /// one, after the scope's columns if `extend`, are the new scope.
 fn project(compiler: &mut Compiler<'_, '_>, stage: Node, extend: bool) -> Result<(), Error> {
-    let scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     if extend {
         scope.extend_from_slice(compiler.scope)?;
     }
@@ -410,7 +410,7 @@ fn name_of(compiler: &mut Compiler<'_, '_>, alias: Option<Node>) -> Result<Optio
 /// `DROP a, b`: removes every column named `a` or `b`. One must be left.
 fn compile_drop(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
     let list = compiler.child(stage, 0);
-    let scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     scope.extend_from_slice(compiler.scope)?;
     for i in 0..list.child_count() {
         let name = listed_once(compiler, list, i, 0)?;
@@ -458,7 +458,7 @@ fn change_in_place(
     renames: bool,
 ) -> Result<(), Error> {
     let list = compiler.child(stage, 0);
-    let scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     scope.extend_from_slice(compiler.scope)?;
     let mut extension = compiler.builder.extend(list.child_count() as usize)?;
     let target = u32::from(!renames);
@@ -561,7 +561,7 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
     let by = compiler.child(stage, 1);
     let (keys, aggregates) = (by.child_count() as usize, list.child_count() as usize);
     let mut grouping = compiler.builder.group(keys, aggregates)?;
-    let scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     let mut extension = compiler.builder.extend(keys + aggregates)?;
     for i in 0..by.child_count() {
         let (key, alias) = unalias(compiler, compiler.child(by, i));

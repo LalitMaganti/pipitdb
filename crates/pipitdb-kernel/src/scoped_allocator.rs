@@ -1,10 +1,10 @@
-//! `QueryPlanEnv`: a planning-scoped environment that owns temporary objects
+//! `ScopedAllocator`: a planning-scoped environment that owns temporary objects
 //! and hands out mutable references to them.
 //!
 //! Callers hold plain `&mut` references (never owning containers directly), so
 //! planning code emits no per-object destructors or error-path cleanup blocks.
-//! Every type placed in a `QueryPlanEnv` implements `DeferredDrop`; when the
-//! `QueryPlanEnv` drops at the end of planning, it walks its live allocations
+//! Every type placed in a `ScopedAllocator` implements `DeferredDrop`; when the
+//! `ScopedAllocator` drops at the end of planning, it walks its live allocations
 //! once, running each registered destructor and freeing the memory back to
 //! `Env`.
 
@@ -18,7 +18,7 @@ use crate::buffer::{BUFFER_ALIGNMENT_BYTES, Primitive};
 use crate::containers::{allocate_bytes, free_bytes};
 use crate::env::Env;
 
-/// A value whose destruction can be deferred to a `QueryPlanEnv`.
+/// A value whose destruction can be deferred to a `ScopedAllocator`.
 pub trait DeferredDrop: Sized {
     /// Drops a value of `Self` in place.
     ///
@@ -38,7 +38,7 @@ pub(crate) unsafe fn drop_value<T>(this: NonNull<()>) {
     unsafe { this.cast::<T>().drop_in_place() };
 }
 
-/// Header placed before every allocation owned by a `QueryPlanEnv`.
+/// Header placed before every allocation owned by a `ScopedAllocator`.
 /// Aligned to `BUFFER_ALIGNMENT_BYTES` so the payload immediately following
 /// it satisfies any alignment up to `BUFFER_ALIGNMENT_BYTES`.
 #[repr(C, align(64))]
@@ -56,21 +56,21 @@ const _: () = assert!(size_of::<Header>() == BUFFER_ALIGNMENT_BYTES);
 /// Scoped environment for query planning. Owns temporary allocations and
 /// objects, hands out plain `&mut` references, and frees everything in one
 /// pass when dropped.
-pub struct QueryPlanEnv<'e> {
+pub struct ScopedAllocator<'e> {
     /// The `Env` every allocation comes from and returns to.
     env: &'e Env,
     /// Most recent allocation, if any.
     head: Cell<Option<NonNull<Header>>>,
 }
 
-impl<'e> QueryPlanEnv<'e> {
-    /// An empty `QueryPlanEnv` backed by `env`. Allocates nothing until used.
-    pub fn new(env: &'e Env) -> QueryPlanEnv<'e> {
-        QueryPlanEnv { env, head: Cell::new(None) }
+impl<'e> ScopedAllocator<'e> {
+    /// An empty `ScopedAllocator` backed by `env`. Allocates nothing until used.
+    pub fn new(env: &'e Env) -> ScopedAllocator<'e> {
+        ScopedAllocator { env, head: Cell::new(None) }
     }
 
-    /// Moves `value` into this `QueryPlanEnv` and returns a mutable reference
-    /// to it. Its destructor runs when this `QueryPlanEnv` drops.
+    /// Moves `value` into this `ScopedAllocator` and returns a mutable reference
+    /// to it. Its destructor runs when this `ScopedAllocator` drops.
     #[inline]
     #[expect(clippy::mut_from_ref, reason = "allocates fresh non-aliasing storage")]
     pub fn own<T: DeferredDrop>(&self, value: T) -> Result<&mut T, AllocError> {
@@ -85,7 +85,7 @@ impl<'e> QueryPlanEnv<'e> {
         }
     }
 
-    /// A zero-initialized slice of `len` `T`s, freed when this `QueryPlanEnv`
+    /// A zero-initialized slice of `len` `T`s, freed when this `ScopedAllocator`
     /// drops.
     #[inline]
     #[expect(clippy::mut_from_ref, reason = "allocates fresh non-aliasing storage")]
@@ -96,7 +96,7 @@ impl<'e> QueryPlanEnv<'e> {
         Ok(unsafe { core::slice::from_raw_parts_mut(ptr.cast::<T>().as_ptr(), len) })
     }
 
-    /// A slice of `len` copies of `value`, freed when this `QueryPlanEnv`
+    /// A slice of `len` copies of `value`, freed when this `ScopedAllocator`
     /// drops.
     #[inline]
     #[expect(clippy::mut_from_ref, reason = "allocates fresh non-aliasing storage")]
@@ -139,7 +139,7 @@ impl<'e> QueryPlanEnv<'e> {
     ) -> Result<NonNull<u8>, AllocError> {
         if bytes == 0 && drop.is_none() {
             // SAFETY: `BUFFER_ALIGNMENT_BYTES` is non-zero and aligned for
-            // every `T` accepted by `QueryPlanEnv`.
+            // every `T` accepted by `ScopedAllocator`.
             return Ok(unsafe { NonNull::new_unchecked(BUFFER_ALIGNMENT_BYTES as *mut u8) });
         }
         let total = size_of::<Header>().checked_add(bytes).ok_or(AllocError)?;
@@ -157,7 +157,7 @@ impl<'e> QueryPlanEnv<'e> {
     }
 }
 
-impl Drop for QueryPlanEnv<'_> {
+impl Drop for ScopedAllocator<'_> {
     #[inline(never)]
     fn drop(&mut self) {
         let mut cur = self.head.get();
@@ -188,15 +188,15 @@ mod tests {
         let env = Env::current();
         let before = env.used();
         {
-            let plan_env = QueryPlanEnv::new(env);
-            let slice = plan_env.slice_zeroed::<u64>(200).unwrap();
+            let scoped = ScopedAllocator::new(env);
+            let slice = scoped.slice_zeroed::<u64>(200).unwrap();
             assert!(slice.iter().all(|&x| x == 0));
             *at_mut!(slice, 199) = 42;
 
-            let filled = plan_env.slice_fill(64, 7u32).unwrap();
+            let filled = scoped.slice_fill(64, 7u32).unwrap();
             assert!(filled.iter().all(|&x| x == 7));
 
-            let vec = SmallVec::<u64>::new_in(&plan_env, 1024).unwrap();
+            let vec = SmallVec::<u64>::new_in(&scoped, 1024).unwrap();
             for i in 0..500u64 {
                 vec.push(i).unwrap();
             }
@@ -231,10 +231,10 @@ mod tests {
         let log = Cell::new([0u32; 4]);
         let count = Cell::new(0usize);
         {
-            let plan_env = QueryPlanEnv::new(env);
-            plan_env.own(Tracked { id: 1, log: &log, count: &count }).unwrap();
-            plan_env.own(Tracked { id: 2, log: &log, count: &count }).unwrap();
-            plan_env.own(Tracked { id: 3, log: &log, count: &count }).unwrap();
+            let scoped = ScopedAllocator::new(env);
+            scoped.own(Tracked { id: 1, log: &log, count: &count }).unwrap();
+            scoped.own(Tracked { id: 2, log: &log, count: &count }).unwrap();
+            scoped.own(Tracked { id: 3, log: &log, count: &count }).unwrap();
             assert_eq!(count.get(), 0);
         }
         assert_eq!(count.get(), 3);
