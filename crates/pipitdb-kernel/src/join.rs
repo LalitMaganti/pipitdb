@@ -78,6 +78,9 @@ pub struct JoinOp {
     /// The slot its build side publishes its one integer key's `Bound` in,
     /// for the probe side's scan, if planning gave it one.
     publish: Option<u32>,
+    /// Whether the chosen build side is estimated to be filtered (or has
+    /// unknown row bounds), making a runtime probe bound worthwhile.
+    selective_build: bool,
 }
 
 impl JoinOp {
@@ -106,6 +109,7 @@ impl JoinOp {
             build: 1,
             mark: None,
             publish: None,
+            selective_build: true,
         })
     }
 
@@ -239,6 +243,9 @@ impl<'c> Op<'c> for JoinOp {
         let (&[condition], JoinKind::Inner) = (&self.conjuncts[..], self.kind) else {
             return None;
         };
+        if !self.selective_build {
+            return None;
+        }
         let [a, b] = equality(exprs.nodes(condition))?;
         let probe = self.probe();
         let key = if at!(self.columns, probe as usize).contains(&a) { a } else { b };
@@ -366,6 +373,8 @@ impl<'c> Op<'c> for JoinOp {
         };
         // As written if nothing tells them apart.
         self.build = u32::from(rank(0, &first) <= rank(1, &second));
+        let build = at!(inputs, self.build as usize);
+        self.selective_build = build.rows.max == u64::MAX || build.rows.estimated < build.rows.max;
     }
 
     /// As many rows as the probe side, or fewer, and its keys but for ids,
