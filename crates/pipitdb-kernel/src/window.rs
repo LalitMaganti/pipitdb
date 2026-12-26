@@ -219,7 +219,7 @@ impl<'c> Op<'c> for WindowOp {
             keys: &self.keys,
             publish: None,
         });
-        InputNeeds { arranged, ..InputNeeds::NONE }
+        InputNeeds { arranged }
     }
 
     fn derive<'p>(

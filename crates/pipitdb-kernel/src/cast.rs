@@ -62,20 +62,40 @@ pub(crate) fn eval(
         (_, CastTarget::Int64) => cast_to_int64(context, input, selection),
         (_, CastTarget::Float64) => cast_to_float64(context, input, selection),
         (_, CastTarget::Bool) => cast_to_bool(context, input, selection),
-        (_, CastTarget::String) => cast_to_string(context, input),
+        (_, CastTarget::String) => cast_to_string(context, input, selection),
     }
 }
 
-/// Whether row `row` is kept by `selection`.
-fn is_kept(selection: &Selection, row: u32) -> bool {
-    match selection.kept() {
-        Kept::Prefix => row < selection.len(),
-        Kept::Select(kept) =>
-        {
-            #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
-            kept.binary_search(&(row as u16)).is_ok()
+/// Linear cursor over `selection` for scanning rows `0..rows` in O(N) time.
+enum KeptCursor<'a> {
+    Prefix(u32),
+    Select(&'a [u16], usize),
+    None,
+}
+
+impl<'a> KeptCursor<'a> {
+    fn new(selection: &'a Selection) -> KeptCursor<'a> {
+        match selection.kept() {
+            Kept::Prefix => KeptCursor::Prefix(selection.len()),
+            Kept::Select(kept) => KeptCursor::Select(kept, 0),
+            Kept::None => KeptCursor::None,
         }
-        Kept::None => false,
+    }
+
+    #[inline]
+    fn next_is_kept(&mut self, row: u32) -> bool {
+        match self {
+            KeptCursor::Prefix(len) => row < *len,
+            KeptCursor::Select(kept, cursor) => {
+                if *cursor < kept.len() && u32::from(*at!(*kept, *cursor)) == row {
+                    *cursor += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            KeptCursor::None => false,
+        }
     }
 }
 
@@ -110,13 +130,14 @@ fn cast_to_int64(
     let rows = input.row_count() as usize;
     let validity = validity_of(context, &[input])?;
     let mut out = context.values::<i64>(rows)?;
+    let mut kept = KeptCursor::new(selection);
     match input.data_type() {
         DataType::Float64 => {
             let src = input.float64s();
             for row in 0..rows {
                 #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
                 let r = row as u32;
-                if input.is_null(r) || !is_kept(selection, r) {
+                if !kept.next_is_kept(r) || input.is_null(r) {
                     out.push(0);
                 } else {
                     out.push(float_to_int64(*at!(src, row)).ok_or(Error::Overflow)?);
@@ -128,7 +149,7 @@ fn cast_to_int64(
             for row in 0..rows {
                 #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
                 let r = row as u32;
-                if input.is_null(r) || !is_kept(selection, r) {
+                if !kept.next_is_kept(r) || input.is_null(r) {
                     out.push(0);
                 } else {
                     let s = core::str::from_utf8(strings.get(row)).map_err(|_| Error::Overflow)?;
@@ -158,10 +179,11 @@ fn cast_to_float64(
         }
         DataType::String => {
             let strings = input.string_values();
+            let mut kept = KeptCursor::new(selection);
             for row in 0..rows {
                 #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
                 let r = row as u32;
-                if input.is_null(r) || !is_kept(selection, r) {
+                if !kept.next_is_kept(r) || input.is_null(r) {
                     out.push(0.0);
                 } else {
                     let s = core::str::from_utf8(strings.get(row)).map_err(|_| Error::Overflow)?;
@@ -211,10 +233,11 @@ fn cast_to_bool(
         DataType::Float64 => out.extend(input.float64s().iter().map(|&v| i64::from(v != 0.0))),
         DataType::String => {
             let strings = input.string_values();
+            let mut kept = KeptCursor::new(selection);
             for row in 0..rows {
                 #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
                 let r = row as u32;
-                if input.is_null(r) || !is_kept(selection, r) {
+                if !kept.next_is_kept(r) || input.is_null(r) {
                     out.push(0);
                 } else {
                     out.push(parse_bool(strings.get(row)).ok_or(Error::Overflow)?);
@@ -234,15 +257,21 @@ impl fmt::Write for Writer<'_> {
     }
 }
 
-fn cast_to_string(context: &mut Context, input: &ColumnView) -> Result<ColumnView, Error> {
+fn cast_to_string(
+    context: &mut Context,
+    input: &ColumnView,
+    selection: &Selection,
+) -> Result<ColumnView, Error> {
     let rows = input.row_count() as usize;
     let validity = validity_of(context, &[input])?;
     let mut words = context.values::<u64>(rows)?;
     let mut out = SmallVec::<u8>::new(context.env(), SMALL_VEC_MAX)?;
     out.extend_from_slice(&[0; 4])?;
+    let mut kept = KeptCursor::new(selection);
     for row in 0..rows {
         #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
-        if input.is_null(row as u32) {
+        let r = row as u32;
+        if !kept.next_is_kept(r) || input.is_null(r) {
             words.push(0);
             continue;
         }

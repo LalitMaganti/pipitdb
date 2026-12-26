@@ -237,17 +237,25 @@ pub(crate) fn apply_estimate(summary: &Summary, out: &mut Estimate) {
 struct OutExprs {
     buf: [Expr; 32],
     len: usize,
+    overflow: bool,
 }
 
 impl OutExprs {
     const fn new() -> OutExprs {
-        OutExprs { buf: [Expr { start: 0, root: 0 }; 32], len: 0 }
+        OutExprs { buf: [Expr { start: 0, root: 0 }; 32], len: 0, overflow: false }
+    }
+
+    fn reset(&mut self) {
+        self.len = 0;
+        self.overflow = false;
     }
 
     fn push(&mut self, expr: Expr) {
         if self.len < self.buf.len() {
             *at_mut!(self.buf, self.len) = expr;
             self.len += 1;
+        } else {
+            self.overflow = true;
         }
     }
 }
@@ -261,7 +269,7 @@ pub(crate) fn simplify_filters(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<
     for id in 0..plan.nodes.len() {
         let changed = {
             let Some(filter) = at!(plan.nodes, id).op.as_filter() else { continue };
-            out.len = 0;
+            out.reset();
             rewrite_filter(
                 &mut plan.exprs,
                 &plan.columns,
@@ -355,7 +363,7 @@ fn rewrite_filter(
             out.push(exprs.add(&steps)?);
         }
     }
-    Ok(replaced_any || out.len != before_hoist)
+    Ok(!out.overflow && (replaced_any || out.len != before_hoist))
 }
 
 /// Whether `e` can be emitted as a tight `Eq`/`Ge`/`Le` filter conjunct.
