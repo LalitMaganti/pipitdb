@@ -15,7 +15,7 @@ use pipit_kernel::env::{Env, Memory};
 use pipit_kernel::ops::aggregates::{Avg, Count, Max, Min, Sum};
 use pipit_kernel::ops::windows::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
 use pipit_kernel::ops::{
-    Aggregate, Compute, DynAggregate, DynWindowFunction, Filter, Join, JoinKind, Limit, Nulls,
+    Aggregate, Compute, Cte, DynAggregate, DynWindowFunction, Filter, Join, JoinKind, Limit, Nulls,
     Order, Scan, Sort, Union, Window,
 };
 use pipit_kernel::query::{Binary, Builder, Named, Unary};
@@ -67,8 +67,12 @@ fn run(env: &Env, input: &[i64], mode: u32) -> Option<u64> {
     let scannable = kernel_table(env, input)?;
 
     let mut builder = Builder::new(env).ok()?;
-    let (r1, c1) = builder.scan(&scannable).ok()?;
-    let (r2, c2) = builder.scan(&scannable).ok()?;
+    let (r0, c0) = builder.scan(&scannable).ok()?;
+    let mut i0 = c0.iter();
+    let (k0, v0) = (i0.next()?, i0.next()?);
+    let cte = builder.define_cte(r0, &[k0, v0]).ok()?;
+    let (r1, c1) = builder.read_cte(cte).ok()?;
+    let (r2, c2) = builder.read_cte(cte).ok()?;
     let mut i1 = c1.iter();
     let (k1, v1) = (i1.next()?, i1.next()?);
     let mut i2 = c2.iter();

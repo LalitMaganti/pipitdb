@@ -102,31 +102,92 @@ pub fn prune_columns(
     for column in plan.output.iter() {
         needed.need(column.column.0);
     }
-    // Nodes left to prune, and where each is referred to from: its parent's
-    // children, or the root if `None`.
+    let cte_count = plan.ctes.len();
+    let cte_used = scoped.slice_fill(cte_count, false)?;
+    let cte_offsets = scoped.slice_fill(cte_count, 0_usize)?;
+    let mut total_cte_cols = 0_usize;
+    for (i, cte) in plan.ctes.iter().enumerate() {
+        *at_mut!(cte_offsets, i) = total_cte_cols;
+        total_cte_cols += cte.columns.len();
+    }
+    let col_used = scoped.slice_fill(total_cte_cols, false)?;
     let pending = SmallVec::new_in(scoped, PLAN_NODES_MAX)?;
-    pending.push((plan.root, None::<(PlanNodeId, usize)>))?;
+
+    plan.root = prune_tree(
+        &mut plan.nodes,
+        &mut needed,
+        pending,
+        cte_offsets,
+        cte_used,
+        col_used,
+        plan.root,
+    )?;
+    // Prune CTEs in reverse definition order so CTE j marks CTE i < j as used.
+    for i in (0..cte_count).rev() {
+        let used = *at!(cte_used, i);
+        at_mut!(plan.ctes, i).used = used;
+        if !used {
+            continue;
+        }
+        let offset = *at!(cte_offsets, i);
+        let cte_root = at!(plan.ctes, i).root;
+        for (j, slot) in at_mut!(plan.ctes, i).columns.iter_mut().enumerate() {
+            if *at!(col_used, offset + j) {
+                if let Some(col) = *slot {
+                    needed.need(col);
+                }
+            } else {
+                *slot = None;
+            }
+        }
+        at_mut!(plan.ctes, i).root = prune_tree(
+            &mut plan.nodes,
+            &mut needed,
+            pending,
+            cte_offsets,
+            cte_used,
+            col_used,
+            cte_root,
+        )?;
+    }
+    remove_unreachable_nodes(scoped, plan)?;
+    Ok(())
+}
+
+#[inline(never)]
+fn prune_tree(
+    nodes: &mut SmallVec<PlanNode<'_>>,
+    needed: &mut Needed<'_>,
+    pending: &mut SmallVec<(PlanNodeId, Option<(PlanNodeId, usize)>)>,
+    cte_offsets: &[usize],
+    cte_used: &mut [bool],
+    col_used: &mut [bool],
+    root: PlanNodeId,
+) -> Result<PlanNodeId, AllocError> {
+    let mut new_root = root;
+    pending.push((root, None))?;
     while let Some((mut id, from)) = pending.pop() {
         loop {
-            let node = at_mut!(plan.nodes, id as usize);
-            match node.op.prune(&mut needed) {
+            let node = at_mut!(nodes, id as usize);
+            match node.op.prune(needed) {
                 Pruned::Keep => break,
                 Pruned::Child(child) => id = *at!(node.children, child as usize),
             }
         }
+        if let Some(read) = at!(nodes, id as usize).op.as_read_cte() {
+            read.mark_used(cte_used, col_used, *at!(cte_offsets, read.cte as usize));
+        }
         match from {
-            None => plan.root = id,
+            None => new_root = id,
             Some((parent, slot)) => {
-                *at_mut!(at_mut!(plan.nodes, parent as usize).children, slot) = id;
+                *at_mut!(at_mut!(nodes, parent as usize).children, slot) = id;
             }
         }
-        // Last first, so children are pruned first to last, as Perfetto does.
-        for (slot, &child) in at!(plan.nodes, id as usize).children.iter().enumerate().rev() {
+        for (slot, &child) in at!(nodes, id as usize).children.iter().enumerate().rev() {
             pending.push((child, Some((id, slot))))?;
         }
     }
-    remove_unreachable_nodes(scoped, plan)?;
-    Ok(())
+    Ok(new_root)
 }
 
 /// Removes the nodes pruning or answering left unread, so nothing after it
@@ -136,13 +197,18 @@ fn remove_unreachable_nodes(
     scoped: &ScopedAllocator<'_>,
     plan: &mut LogicalPlan<'_>,
 ) -> Result<(), AllocError> {
-    // Each node's new id: the order a walk from the root finishes them, then
-    // the unreachable ones'.
+    // Each node's new id: the order a walk from each used CTE then the root
+    // finishes them, then the unreachable ones'.
     let count = plan.nodes.len();
     let new_ids = scoped.slice_fill(count, PlanNodeId::MAX)?;
-    // Nodes to visit, and, with `DONE`, to number once their children are.
     let pending = SmallVec::new_in(scoped, 2 * PLAN_NODES_MAX)?;
+    // Push root first so used CTEs (pushed in reverse after) are numbered first.
     pending.push(plan.root)?;
+    for cte in plan.ctes.iter().rev() {
+        if cte.used {
+            pending.push(cte.root)?;
+        }
+    }
     let mut kept = 0;
     while let Some(next) = pending.pop() {
         let id = next & !DONE;
@@ -170,6 +236,11 @@ fn remove_unreachable_nodes(
         }
     }
     plan.root = *at!(new_ids, plan.root as usize);
+    for cte in plan.ctes.iter_mut() {
+        if cte.used {
+            cte.root = *at!(new_ids, cte.root as usize);
+        }
+    }
     // Moves each node to its new id along the cycles of the order.
     for i in 0..plan.nodes.len() {
         while *at!(new_ids, i) as usize != i {
@@ -357,9 +428,7 @@ fn bypass(plan: &mut LogicalPlan<'_>, id: PlanNodeId, child: PlanNodeId) {
             }
         }
     }
-    if plan.root == id {
-        plan.root = child;
-    }
+    plan.replace_root(id, child);
 }
 
 /// Works out each node's estimate from its children's, from the scans up,
@@ -372,6 +441,7 @@ pub fn choose_by_estimates<'p>(
     let estimates = SmallVec::fixed_in(scoped, plan.nodes.len())?;
     let inputs = SmallVec::new_in(scoped, PLAN_NODES_MAX)?;
     let exprs = &plan.exprs;
+    let ctes = &plan.ctes;
     for node in plan.nodes.iter_mut() {
         inputs.retain(|_| false);
         for &child in node.children.iter() {
@@ -379,7 +449,12 @@ pub fn choose_by_estimates<'p>(
             inputs.push(*at!(estimates, child as usize))?;
         }
         node.op.choose(exprs, inputs);
-        estimates.push(node.op.estimate(exprs, inputs))?;
+        let estimate = if let Some(read) = node.op.as_read_cte() {
+            Estimate::of(at!(estimates, at!(ctes, read.cte as usize).root as usize).rows)
+        } else {
+            node.op.estimate(exprs, inputs)
+        };
+        estimates.push(estimate)?;
     }
     Ok(estimates)
 }
@@ -437,8 +512,8 @@ pub fn push_down_conditions(
 enum Load {
     /// Just below the node with this id, from its child in this slot.
     Below(PlanNodeId, usize),
-    /// Above the root, for the plan's output.
-    AtRoot,
+    /// Above the root (plan root or CTE root) with this id.
+    AtRoot(PlanNodeId),
     /// Nowhere: nothing reads it.
     Never,
 }
@@ -458,9 +533,12 @@ fn first_read(
     let (exprs, nodes) = (&plan.exprs, &plan.nodes);
     let data_type = at!(plan.columns, column as usize).data_type;
     let (mut at, mut above_parent) = (*at!(parents, maker), false);
+    #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
+    let mut top = maker as PlanNodeId;
     let (mut first, mut accepted) = (None, ANY_FORM);
     let mut passed_all = true;
     while let Some((parent, slot)) = at {
+        top = parent;
         let op = &at!(nodes, parent as usize).op;
         if *at!(reads, parent as usize * columns + column as usize) {
             accepted = accepted & op.accepts(exprs, column, data_type);
@@ -474,7 +552,7 @@ fn first_read(
     }
     if passed_all && *at!(reads, nodes.len() * columns + column as usize) {
         accepted = accepted & OUTPUT_FORMS;
-        first.get_or_insert((Load::AtRoot, above_parent));
+        first.get_or_insert((Load::AtRoot(top), above_parent));
     }
     match first {
         Some((load, above_parent)) => (load, above_parent, accepted),
@@ -512,6 +590,11 @@ pub fn choose_forms(
     for column in plan.output.iter() {
         *at_mut!(reads, nodes * columns + column.column.0 as usize) = true;
     }
+    for cte in plan.ctes.iter().filter(|c| c.used) {
+        for &col in cte.columns.iter().flatten() {
+            *at_mut!(reads, nodes * columns + col as usize) = true;
+        }
+    }
     // Each column made lazy: what made it, and where it's loaded.
     let lazy = SmallVec::new_in(scoped, SMALL_VEC_MAX)?;
     for maker in 0..nodes {
@@ -545,24 +628,26 @@ pub fn choose_forms(
         }
         let op = at!(plan.nodes, maker).op.materialize(env, loaded)?;
         // Just before what reads it, so inputs still come before their readers.
-        #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
         let id = match load {
             Load::Below(parent, slot) => {
                 insert_below(plan, parent, slot, op)?;
                 parent
             }
-            Load::AtRoot | Load::Never => {
-                let id = plan.nodes.len() as PlanNodeId;
-                let children = Children::from_slice(&[plan.root])?;
+            Load::AtRoot(root) => {
+                let id = root + 1;
+                let children = Children::from_slice(&[root])?;
                 insert_node(plan, id, PlanNode { op, children })?;
-                plan.root = id;
+                plan.replace_root(root, id);
                 id
             }
+            Load::Never => failed!(),
         };
         for (maker, load, ..) in lazy.iter_mut() {
             *maker += usize::from(*maker >= id as usize);
-            if let Load::Below(parent, _) = load {
-                *parent += PlanNodeId::from(*parent >= id);
+            match load {
+                Load::Below(parent, _) => *parent += PlanNodeId::from(*parent >= id),
+                Load::AtRoot(root) => *root += PlanNodeId::from(*root >= id),
+                Load::Never => {}
             }
         }
     }
@@ -603,6 +688,11 @@ fn insert_node<'c>(
         }
     }
     plan.root = moved(plan.root);
+    for cte in plan.ctes.iter_mut() {
+        if cte.used {
+            cte.root = moved(cte.root);
+        }
+    }
     Ok(())
 }
 

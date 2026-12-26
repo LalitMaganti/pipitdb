@@ -223,6 +223,11 @@ pub trait Op<'c> {
         None
     }
 
+    /// This, if it's a shared CTE reader.
+    fn as_read_cte(&self) -> Option<&crate::ops::ReadCteOp> {
+        None
+    }
+
     /// Whether it can leave columns it makes unread until rows are kept, as
     /// a scan of Parquet does: then dropping rows early saves reading them.
     /// By default, it can't.
@@ -323,6 +328,7 @@ impl<'c, T: Op<'c> + 'c> Functions<'c, T> {
         estimate: |op, exprs, inputs| op.estimate(exprs, inputs),
         choose: |mut op, exprs, inputs| op.choose(exprs, inputs),
         as_join: |op| ValueRef::get(op).as_join(),
+        as_read_cte: |op| ValueRef::get(op).as_read_cte(),
         defers: |op| op.defers(),
         as_filter: |op| ValueRef::get(op).as_filter(),
         give_bound: |mut op, exprs, slot, bounded| op.give_bound(exprs, slot, bounded),
@@ -419,6 +425,16 @@ pub(crate) fn has(columns: &BitSlice, column: ColumnId) -> bool {
     columns.words().get(column / 64).is_some_and(|word| word >> (column % 64) & 1 != 0)
 }
 
+/// A shared CTE subplan materialized once and read by one or more `ReadCteOp`s.
+pub struct SharedCte {
+    /// Root node of the CTE subplan.
+    pub root: PlanNodeId,
+    /// Output columns of the CTE, `None` once pruned because no reader uses them.
+    pub columns: SmallVec<Option<ColumnId>>,
+    /// Whether any `ReadCteOp` references this CTE (updated by `prune_columns`).
+    pub used: bool,
+}
+
 /// Borrows what it reads, such as a catalog's tables, for `'c`.
 pub struct LogicalPlan<'c> {
     /// The columns' names.
@@ -429,6 +445,8 @@ pub struct LogicalPlan<'c> {
     pub nodes: SmallVec<PlanNode<'c>>,
     /// The node whose rows are the plan's rows.
     pub root: PlanNodeId,
+    /// Shared CTE subplans materialized once and read by `ReadCteOp` leaves.
+    pub ctes: SmallVec<SharedCte>,
     /// The columns of the result, in order.
     pub output: SmallVec<Named>,
     /// The nodes of its expressions.
@@ -444,10 +462,23 @@ impl<'c> LogicalPlan<'c> {
             columns: SmallVec::new(env, SMALL_VEC_MAX)?,
             nodes: SmallVec::new(env, PLAN_NODES_MAX)?,
             root: 0,
+            ctes: SmallVec::new(env, PLAN_NODES_MAX)?,
             output: SmallVec::new(env, SMALL_VEC_MAX)?,
             exprs: Exprs::new(env)?,
             statement: Statement::default(),
         })
+    }
+
+    /// Replaces `old` with `new` wherever `old` is the plan root or a CTE root.
+    pub(crate) fn replace_root(&mut self, old: PlanNodeId, new: PlanNodeId) {
+        if self.root == old {
+            self.root = new;
+        }
+        for cte in self.ctes.iter_mut() {
+            if cte.root == old {
+                cte.root = new;
+            }
+        }
     }
 
     /// Adds `literal` to its literals, allocating from `env`, which

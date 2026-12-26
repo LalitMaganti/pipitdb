@@ -12,6 +12,7 @@ use crate::erase::BreakerId;
 use crate::error::Error;
 use crate::expression::{ExprOp, ExprStep, Exprs};
 use crate::names::{Name, Names};
+use crate::ops::SpoolSink;
 use crate::optimize::optimize;
 use crate::output_properties::{InputSort, OutputProperties, Planned, plan_nodes};
 use crate::pipeline::{Dependency, Execution, Pipeline, Served, SinkId, Sinks};
@@ -141,6 +142,8 @@ pub struct Lowering<'a, 'p, 'c> {
     depth: usize,
     /// The pipelines that end in sinks, by id.
     sinks: Sinks<'c>,
+    /// Lowered shared CTEs: `(sink_id, cte_col_index -> spool_position)` for each CTE.
+    cte_sinks: &'p mut [Option<(SinkId<SpoolSink>, &'p [u32])>],
 }
 
 /// Its methods are named by what they do. Building ones add to the
@@ -206,6 +209,17 @@ impl<'a, 'p, 'c> Lowering<'a, 'p, 'c> {
             Some(count) => self.add_breaker(TopK::new(keys, count, *publish)),
             None => self.add_breaker(Sort::new(keys)),
         }
+    }
+
+    /// Adds a static sink dependency to the pipeline being built.
+    pub(crate) fn add_dependency(&mut self, dep: Dependency) -> Result<(), AllocError> {
+        self.dependencies.push(dep)
+    }
+
+    /// Returns the lowered sink and column-position map for shared CTE `cte`.
+    pub(crate) fn cte_sink(&self, cte: u32) -> (SinkId<SpoolSink>, &[u32]) {
+        let Some((sink, map)) = *at!(self.cte_sinks, cte as usize) else { failed!() };
+        (sink, map)
     }
 
     /// Ends the pipeline so far in `breaker`, as a sink, and starts the next
@@ -380,6 +394,7 @@ pub fn lower<'p, 'c>(
     plan: &mut LogicalPlan<'c>,
     planned: &Planned<'p>,
 ) -> Result<PhysicalPlan<'c>, LowerError> {
+    let cte_sinks = scoped.slice_fill(plan.ctes.len(), None)?;
     let mut lowering = Lowering {
         scoped,
         plan: &*plan,
@@ -392,12 +407,33 @@ pub fn lower<'p, 'c>(
         expr_values: None,
         depth: 0,
         sinks: Sinks::new(env)?,
+        cte_sinks,
     };
     let values = plan.exprs.values();
     if !values.is_empty() {
         let mut buffer = Buffer::allocate(env, size_of_val(values))?;
         buffer.as_mut_slice::<i64>().copy_from_slice(values);
         lowering.expr_values = Some(buffer);
+    }
+    for (idx, cte) in plan.ctes.iter().enumerate() {
+        if !cte.used {
+            continue;
+        }
+        lowering.lower_node(cte.root)?;
+        let col_map = scoped.slice_fill(cte.columns.len(), 0_u32)?;
+        let used_cols = cte.columns.iter().filter(|c| c.is_some()).count();
+        let mut positions = SmallVec::fixed(env, used_cols)?;
+        for (i, &col) in cte.columns.iter().enumerate() {
+            if let Some(col) = col {
+                #[expect(clippy::cast_possible_truncation, reason = "within column count")]
+                let spool_pos = positions.len() as u32;
+                *at_mut!(col_map, i) = spool_pos;
+                positions.push(lowering.query_position(col))?;
+            }
+        }
+        let pipeline = lowering.end_pipeline()?;
+        let sink = lowering.add_sink(pipeline, SpoolSink::new(positions))?;
+        *at_mut!(lowering.cte_sinks, idx) = Some((sink, col_map));
     }
     lowering.lower_node(plan.root)?;
 

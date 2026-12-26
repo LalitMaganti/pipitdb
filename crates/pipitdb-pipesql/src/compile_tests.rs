@@ -392,12 +392,11 @@ fn reads_queries_with_names() {
     assert_eq!(error("WITH x (FROM t) FROM x").0, ErrorCode::ExpectedAs);
     let many: StdVec<_> = (0..65).map(|i| format!("q{i} AS (FROM t)")).collect();
     assert_eq!(error(&format!("WITH {} FROM q0", many.join(", "))).0, ErrorCode::ListTooLong);
-    // Each is read at most once, by the query or another named one, until
-    // one read twice can be built once for every read.
-    let joined = "FROM small |> JOIN small AS other ON small.b = other.b";
-    assert_eq!(error(&format!("{small} {joined}")), (ErrorCode::Unsupported, 57));
+    // A CTE read multiple times runs once and shares its rows across readers.
+    let joined = "FROM small |> JOIN small AS other ON small.b = other.b |> SELECT small.a";
+    assert_eq!(kept(&format!("{small} {joined}")), [1.0]);
     let shared = "WITH x AS (FROM t), y AS (FROM x |> WHERE a = 1), z AS (FROM x |> WHERE a = 2)";
-    assert_eq!(error(&format!("{shared} FROM y |> CROSS JOIN z")), (ErrorCode::Unsupported, 61));
+    assert_eq!(kept(&format!("{shared} FROM y |> CROSS JOIN z |> SELECT y.a + z.a AS s")), [3.0]);
 }
 
 #[test]

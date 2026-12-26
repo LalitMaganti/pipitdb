@@ -328,6 +328,14 @@ fn composes_sql_and_pipesql_at_query_boundaries() {
         ),
         nums(&[30, 40])
     );
+    // SQL CTE read twice via self-join
+    assert_eq!(
+        col0(
+            "WITH s AS (SELECT k, sum(v) AS sv FROM t GROUP BY k) \
+             SELECT a.sv + b.sv FROM s a JOIN s b ON a.k = b.k ORDER BY a.k"
+        ),
+        nums(&[60, 60, 80])
+    );
     // Cross-syntax IN subqueries
     assert_eq!(
         col0("FROM t |> WHERE k IN (SELECT k FROM u WHERE w = 100) |> ORDER BY v |> SELECT v"),
