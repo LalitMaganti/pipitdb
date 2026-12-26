@@ -346,4 +346,65 @@ fn reports_sql_errors() {
     assert_eq!(err("SELECT k FROM t UNION ALL SELECT k, w FROM u"), ErrorCode::ColumnCount);
     assert_eq!(err("SELECT missing FROM t"), ErrorCode::UnknownColumn);
     assert_eq!(err("SELECT k FROM t WHERE t.* = 1"), ErrorCode::UnknownColumn);
+    assert_eq!(
+        err(
+            "SELECT sum(v) OVER (ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s FROM t"
+        ),
+        ErrorCode::Unsupported
+    );
+    assert_eq!(err("SELECT k FROM t WHERE row_number() OVER () = 1"), ErrorCode::Unsupported);
+    assert_eq!(err("SELECT sum(row_number() OVER ()) OVER () AS s FROM t"), ErrorCode::Unsupported);
+}
+
+#[test]
+fn window_functions_sql_and_pipesql() {
+    // Ranking + running and whole-partition aggregates over partitioned rows.
+    let res = run_with(
+        &REGISTRY,
+        "SELECT k, v,
+                row_number() OVER (PARTITION BY k ORDER BY v) AS rn,
+                rank() OVER (ORDER BY k) AS rk,
+                dense_rank() OVER (ORDER BY k) AS drk,
+                sum(v) OVER (PARTITION BY k ORDER BY v) AS run_sum,
+                sum(v) OVER (PARTITION BY k) AS part_sum,
+                count(*) OVER (PARTITION BY k) AS part_cnt
+         FROM t ORDER BY k, v",
+    );
+    assert_eq!(res[0].1, nums(&[1, 1, 2, 3]));
+    assert_eq!(res[2].1, nums(&[1, 2, 1, 1]));
+    assert_eq!(res[3].1, nums(&[1, 1, 3, 4]));
+    assert_eq!(res[4].1, nums(&[1, 1, 2, 3]));
+    assert_eq!(res[5].1, nums(&[10, 30, 30, 40]));
+    assert_eq!(res[6].1, nums(&[30, 30, 30, 40]));
+    assert_eq!(res[7].1, nums(&[2, 2, 1, 1]));
+
+    // LAG / LEAD with constant-expression offset and default, plus expression over window.
+    let shifted = run_with(
+        &REGISTRY,
+        "SELECT lag(v, 1 + 0, -1) OVER (ORDER BY v) AS prev_v,
+                lead(v, 2, 0) OVER (ORDER BY v) AS next2_v,
+                v - min(v) OVER (PARTITION BY k) AS diff_min
+         FROM t ORDER BY v",
+    );
+    assert_eq!(shifted[0].1, nums(&[-1, 10, 20, 30]));
+    assert_eq!(shifted[1].1, nums(&[30, 40, 0, 0]));
+    assert_eq!(shifted[2].1, nums(&[0, 10, 0, 0]));
+
+    // Window function over GROUP BY aggregates.
+    let grouped = run_with(
+        &REGISTRY,
+        "SELECT k, sum(v) AS sv, sum(sum(v)) OVER (ORDER BY k) AS running
+         FROM t GROUP BY k ORDER BY k",
+    );
+    assert_eq!(grouped[0].1, nums(&[1, 2, 3]));
+    assert_eq!(grouped[1].1, nums(&[30, 30, 40]));
+    assert_eq!(grouped[2].1, nums(&[30, 60, 100]));
+
+    // PipeSQL EXTEND + SELECT with window functions.
+    assert_eq!(
+        col0(
+            "FROM t |> EXTEND sum(v) OVER (PARTITION BY k ORDER BY v) AS rs |> ORDER BY k, v |> SELECT rs"
+        ),
+        nums(&[10, 30, 30, 40])
+    );
 }

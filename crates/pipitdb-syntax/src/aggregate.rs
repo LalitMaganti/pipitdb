@@ -87,7 +87,21 @@ pub fn collect_post_agg(
         }
         return Ok(());
     }
-    if node.tag() == Tag::Call {
+    let mut start = 0;
+    if node.tag() == Tag::Over {
+        let call = compiler.child(node, 0);
+        for i in 1..call.child_count() {
+            collect_post_agg(
+                compiler,
+                compiler.child(call, i),
+                group_keys,
+                pre_ext,
+                grouping,
+                subs,
+            )?;
+        }
+        start = 1;
+    } else if node.tag() == Tag::Call {
         let called = compiler.child(node, 0).span();
         if let Some((function_name, bind)) = aggregate(compiler.bytes(called)) {
             if node.child_count() == 2 && has_aggregate(compiler, compiler.child(node, 1)) {
@@ -99,13 +113,49 @@ pub fn collect_post_agg(
             return Ok(());
         }
     }
-    for i in 0..child_count_of(node) {
+    for i in start..child_count_of(node) {
         if node.tag() == Tag::Named && i == 1 {
             continue;
         }
         collect_post_agg(compiler, compiler.child(node, i), group_keys, pre_ext, grouping, subs)?;
     }
     Ok(())
+}
+
+/// Binds an aggregate call (`count(*)`, `sum(DISTINCT x + 1)`, etc.), computing
+/// its argument into `pre_ext` if needed.
+#[inline(never)]
+pub fn bind_aggregate_call(
+    compiler: &mut Compiler<'_, '_>,
+    call: Node,
+    function_name: &'static str,
+    bind: BindAggregate,
+    allow_distinct: bool,
+    pre_ext: &mut Extension,
+) -> Result<(DynAggregate, Option<Column>, bool), Error> {
+    let span = compiler.span(call);
+    let unsupported = Error::unsupported(Unsupported::Aggregate, span);
+    if call.child_count() != 2 {
+        return Err(unsupported);
+    }
+    let mut argument = compiler.child(call, 1);
+    let distinct = argument.tag() == Tag::Unary && argument.operator() == Operator::Distinct;
+    if distinct {
+        if !allow_distinct {
+            return Err(unsupported);
+        }
+        argument = compiler.child(argument, 0);
+    }
+    let input = match argument.tag() {
+        Tag::Star if function_name == "count" && !distinct => None,
+        Tag::Star => return Err(unsupported),
+        _ => Some(compiler.compile_column(argument, pre_ext)?),
+    };
+    let input_type = input.map(|c| compiler.builder.column_type(c));
+    let Some(function) = bind(input_type) else {
+        return Err(compiler.at(KernelError::WrongType(TypeError::Aggregated), call));
+    };
+    Ok((function, input, distinct))
 }
 
 /// Compiles a single aggregate call (`count(*)`, `sum(DISTINCT x + 1)`, etc.)
@@ -119,33 +169,8 @@ pub fn compile_aggregate_call(
     pre_ext: &mut Extension,
     grouping: &mut Grouping,
 ) -> Result<Column, Error> {
-    let span = compiler.span(call);
-    let unsupported = Error::unsupported(Unsupported::Aggregate, span);
-    if call.child_count() != 2 {
-        return Err(unsupported);
-    }
-    let mut argument = compiler.child(call, 1);
-    let distinct = argument.tag() == Tag::Unary && argument.operator() == Operator::Distinct;
-    if distinct {
-        argument = compiler.child(argument, 0);
-    }
-    let input = match argument.tag() {
-        Tag::Star if function_name == "count" && !distinct => None,
-        Tag::Star => return Err(unsupported),
-        _ => {
-            let col = if matches!(argument.tag(), Tag::Name | Tag::Qualified) {
-                compiler.find_column(argument)?.column
-            } else {
-                let expr = compile_expr(compiler, argument)?;
-                compiler.builder.compute(pre_ext, expr)?
-            };
-            Some(col)
-        }
-    };
-    let input_type = input.map(|c| compiler.builder.column_type(c));
-    let Some(function) = bind(input_type) else {
-        return Err(compiler.at(KernelError::WrongType(TypeError::Aggregated), call));
-    };
+    let (function, input, distinct) =
+        bind_aggregate_call(compiler, call, function_name, bind, true, pre_ext)?;
     compiler
         .builder
         .aggregate(grouping, function, input, distinct)
@@ -162,13 +187,20 @@ pub fn count_aggregates(compiler: &Compiler<'_, '_>, node: Node) -> usize {
     if node.is_empty() || node.tag() == Tag::Query {
         return 0;
     }
-    if node.tag() == Tag::Call
+    let mut total = 0;
+    let mut start = 0;
+    if node.tag() == Tag::Over {
+        let call = compiler.child(node, 0);
+        for i in 1..call.child_count() {
+            total += count_aggregates(compiler, compiler.child(call, i));
+        }
+        start = 1;
+    } else if node.tag() == Tag::Call
         && aggregate(compiler.bytes(compiler.child(node, 0).span())).is_some()
     {
         return 1;
     }
-    let mut total = 0;
-    for i in 0..child_count_of(node) {
+    for i in start..child_count_of(node) {
         if node.tag() == Tag::Named && i == 1 {
             continue;
         }
@@ -197,10 +229,12 @@ pub fn nodes_equal(compiler: &Compiler<'_, '_>, a: Node, b: Node) -> bool {
 }
 
 /// Number of children of `node` (0 for leaves and opaque frontend/query nodes).
+#[inline(never)]
 pub fn child_count_of(node: Node) -> u32 {
     match node.tag() {
         Tag::Unary | Tag::SortKey => 1,
         Tag::Binary | Tag::Named | Tag::Qualified => 2,
+        Tag::Over => 3,
         Tag::Call | Tag::Case | Tag::List | Tag::With => node.child_count(),
         Tag::Name
         | Tag::Integer

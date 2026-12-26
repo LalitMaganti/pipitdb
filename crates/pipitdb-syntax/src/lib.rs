@@ -21,3 +21,4 @@ pub mod lexer;
 pub mod parser;
 pub mod registry;
 pub mod subquery;
+pub mod window;

@@ -11,6 +11,7 @@ use pipit_syntax::compile::{Compiler, Named, SetOp};
 use pipit_syntax::error::{Error, ErrorCode, Unsupported};
 use pipit_syntax::expression::compile_expr;
 use pipit_syntax::keywords::same_word;
+use pipit_syntax::window::compile_windows;
 
 use crate::parse::{SqlJoinKind, SqlSetOp};
 
@@ -133,6 +134,8 @@ fn compile_plain(
 ) -> Result<(), Error> {
     let distinct = !compiler.child(select, 0).is_empty();
     let select_list = compiler.child(select, 1);
+    let order_by = if trailing.is_empty() { Node::empty() } else { compiler.child(trailing, 0) };
+    compile_windows(compiler, &[select_list, order_by])?;
     let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     let mut extension = compiler.builder.extend(select_list.child_count() as usize)?;
     for i in 0..select_list.child_count() {
@@ -142,19 +145,21 @@ fn compile_plain(
     let rows = compiler.builder.extended(rows, extension)?;
     compiler.set_rows(rows);
     if distinct {
+        compiler.substitutions.retain(|_| false);
         compiler.apply_distinct(scope)?;
         compiler.scope = scope;
         compiler.clear_aliases();
         return compile_trailing(compiler, trailing);
     }
     if trailing.is_empty() {
+        compiler.substitutions.retain(|_| false);
         compiler.scope = scope;
         compiler.clear_aliases();
     } else {
-        let order_by = compiler.child(trailing, 0);
         if order_by.child_count() > 0 {
             compiler.apply_order_by(order_by, Some(scope))?;
         }
+        compiler.substitutions.retain(|_| false);
         compiler.scope = scope;
         compiler.clear_aliases();
         compile_limit_from_trailing(compiler, trailing)?;
@@ -212,6 +217,7 @@ fn compile_grouped(
         let rows = compiler.builder.filter(rows, cond).map_err(|e| compiler.at(e, having))?;
         compiler.set_rows(rows);
     }
+    compile_windows(compiler, &[select_list, order_by])?;
     let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     let mut post_ext = compiler.builder.extend(select_list.child_count() as usize)?;
     for i in 0..select_list.child_count() {

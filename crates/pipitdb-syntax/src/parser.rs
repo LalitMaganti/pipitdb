@@ -76,6 +76,8 @@ pub struct Parser<'a> {
     registry: Option<&'a Registry>,
     /// How many queries it's in, each within the last.
     queries: usize,
+    /// Whether any `OVER (...)` window expression was parsed.
+    has_window: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -84,7 +86,17 @@ impl<'a> Parser<'a> {
         let current = lexer.next_token()?;
         let nodes = Nodes::new(env)
             .map_err(|_| Error::new(ErrorCode::OutOfMemory, Span { start: 0, len: 1 }))?;
-        Ok(Parser { env, source, lexer, current, nodes, failed: None, registry: None, queries: 0 })
+        Ok(Parser {
+            env,
+            source,
+            lexer,
+            current,
+            nodes,
+            failed: None,
+            registry: None,
+            queries: 0,
+            has_window: false,
+        })
     }
 
     /// The token the parser is on.
@@ -162,7 +174,7 @@ impl<'a> Parser<'a> {
             return Err(error);
         }
         root?;
-        Ok(Ast::new(self.nodes))
+        Ok(Ast::new(self.nodes, self.has_window))
     }
 
     /// If the next block can't be had, later nodes overwrite the last block,
@@ -621,7 +633,10 @@ impl Parser<'_> {
                 if token.kind != TokenKind::RightParen {
                     return Err(Error::expected(TokenKind::RightParen, token.span));
                 }
-                let (call, power) = self.close_list(stack, Tag::Call, operand, false);
+                let (mut call, power) = self.close_list(stack, Tag::Call, operand, false);
+                if self.current().kind == TokenKind::Identifier && self.current().span.len == 4 {
+                    call = self.over(call)?;
+                }
                 Ok(Ended::Closed(call, power))
             }
             Pending::Unary(_)
@@ -660,7 +675,13 @@ impl Parser<'_> {
                     let name = leaf(token)?;
                     if self.current().kind == TokenKind::RightParen {
                         self.advance()?;
-                        Step::Operand(Node::list(Tag::Call, 1, self.write(&[name])))
+                        let mut call = Node::list(Tag::Call, 1, self.write(&[name]));
+                        if self.current().kind == TokenKind::Identifier
+                            && self.current().span.len == 4
+                        {
+                            call = self.over(call)?;
+                        }
+                        Step::Operand(call)
                     } else {
                         Step::Push(Pending::Call(name), 0)
                     }
@@ -830,6 +851,40 @@ impl Parser<'_> {
         })?;
         let query = self.query()?;
         Ok(Node::list(Tag::With, 2, self.write(&[named, query])))
+    }
+
+    /// Parses `OVER ([PARTITION BY expr, ...] [ORDER BY ordered, ...])` after
+    /// `call`, returning `call` unchanged if the current word isn't `OVER`.
+    #[inline(never)]
+    fn over(&mut self, call: Node) -> Result<Node, Error> {
+        if !self.at_word("over") {
+            return Ok(call);
+        }
+        self.has_window = true;
+        self.advance()?;
+        self.expect(TokenKind::LeftParen)?;
+        let empty = self.list(Tag::List, &[]);
+        let mut clauses = [empty, empty];
+        for (i, word) in ["partition", "order"].into_iter().enumerate() {
+            if self.at_word(word) {
+                self.advance()?;
+                if !self.at_word("by") {
+                    return Err(Error::new(ErrorCode::ExpectedWord, self.current().span));
+                }
+                self.advance()?;
+                *at_mut!(clauses, i) = self.items(Tag::List, TokenKind::Comma, &mut |p, _| {
+                    if i == 0 { p.expression() } else { p.ordered() }
+                })?;
+            }
+        }
+        if self.at_word("rows") || self.at_word("range") || self.at_word("groups") {
+            return Err(Error::unsupported(
+                crate::error::Unsupported::WindowFrame,
+                self.current().span,
+            ));
+        }
+        self.expect(TokenKind::RightParen)?;
+        Ok(Node::list(Tag::Over, 3, self.write(&[call, clauses[0], clauses[1]])))
     }
 
     /// Parses an `ORDER BY` key: `expr [ASC|DESC] [NULLS FIRST|LAST]`, as a

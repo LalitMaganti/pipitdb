@@ -130,6 +130,8 @@ pub enum Unsupported {
     /// value or with `IN` but of more than one column, or in a stage that
     /// takes none, such as `LIMIT`.
     Subquery = 13,
+    /// A window frame clause (`ROWS`, `RANGE`, or `GROUPS`) inside `OVER (...)`.
+    WindowFrame = 14,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
