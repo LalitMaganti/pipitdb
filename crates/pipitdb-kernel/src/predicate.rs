@@ -7,6 +7,7 @@
 //! keeps SQL's three-valued logic without building booleans. What isn't a
 //! test is computed, only once narrowing reaches it.
 
+use crate::algorithms::murmur_hash;
 use crate::allocator::AllocError;
 use crate::buffer::Buffer;
 use crate::column::DataType;
@@ -22,7 +23,6 @@ use crate::expression::{
 };
 use crate::filter::{self, Comparison, EntryTest};
 use crate::lower::LowerError;
-use crate::murmur_hash;
 use crate::output_properties::OutputProperties;
 use crate::plan::ColumnId;
 use crate::row_batch::RowBatch;

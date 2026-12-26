@@ -1,6 +1,7 @@
 //! `RowStore`: the rows a breaker holds on to, to hand back later in any
 //! order, as Perfetto's `core/exec/row_store` holds them.
 
+use crate::algorithms::ordered::float_key;
 use crate::allocator::AllocError;
 use crate::buffer::Buffer;
 use crate::column::{
@@ -12,7 +13,6 @@ use crate::containers::{Array, BitSlice, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
-use crate::ordered::float_key;
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::selection::{Kept, Selection};
 use core::ops::Range;

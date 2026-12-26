@@ -7,12 +7,12 @@ use core::cmp::Ordering;
 use crate::aggregate::{
     Accumulators, AggregateFunction, AggregateInfo, ColumnRead, GroupedValues, SummaryValue,
 };
+use crate::algorithms::ordered::{double, key_if, mask, ordered_if};
 use crate::column::{ColumnView, DataType, Form};
 use crate::containers::BitSlice;
 use crate::context::Context;
 use crate::error::Error;
 use crate::group_table::write_strings;
-use crate::ordered::{double, key_if, mask, ordered_if};
 use crate::string_pool::Id;
 
 // =============================================================================

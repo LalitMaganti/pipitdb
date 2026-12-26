@@ -5,6 +5,8 @@
 use crate::containers::{BitSlice, SmallVec, SpillVec};
 use core::ops::BitOr;
 
+use crate::algorithms::murmur_hash;
+use crate::algorithms::ordered::float_key;
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Primitive, Unwritten};
 use crate::column::{ColumnView, DataType, Forms, Validity};
@@ -15,9 +17,7 @@ use crate::error::{Error, TypeError};
 use crate::estimate::Estimate;
 use crate::filter::{Comparison, Entries, IN_SCAN_MAX, Listed};
 use crate::lower::{LowerError, Lowering};
-use crate::murmur_hash;
 use crate::optimize::{Needed, Pruned};
-use crate::ordered::float_key;
 use crate::output_properties::{Column, DeriveContext, OutputProperties};
 use crate::plan::{ColumnId, Op, PlanNode, Scope};
 use crate::predicate::{Set, literal};

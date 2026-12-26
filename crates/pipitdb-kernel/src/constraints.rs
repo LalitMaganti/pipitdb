@@ -829,7 +829,8 @@ fn emit_cmp(
     match col_step.data_type {
         DataType::Int64 => c.int_value = key,
         DataType::Float64 => {
-            c.double_value = f64::from_bits(crate::ordered::ordered(key).cast_unsigned());
+            c.double_value =
+                f64::from_bits(crate::algorithms::ordered::ordered(key).cast_unsigned());
         }
         DataType::String => {
             #[expect(clippy::cast_possible_truncation, reason = "StringPool Id is u32")]

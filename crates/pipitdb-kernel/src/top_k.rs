@@ -4,6 +4,7 @@
 
 use core::cmp::Ordering;
 
+use crate::algorithms::row_layout::{Encode, RowLayout, Word, decode, encode_nullable};
 use crate::column::{DataType, Values};
 use crate::condition::Bound;
 use crate::containers::SmallVec;
@@ -11,7 +12,6 @@ use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
-use crate::sort::row_layout::{Encode, RowLayout, Word, decode, encode_nullable};
 use crate::sort::sorted_rows::{KeyColumn, SortKey, SortedRows, lay_out_keys_from};
 use crate::step::Breaker;
 
