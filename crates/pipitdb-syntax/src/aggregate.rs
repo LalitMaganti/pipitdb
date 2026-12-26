@@ -110,6 +110,7 @@ pub fn collect_post_agg(
 
 /// Compiles a single aggregate call (`count(*)`, `sum(DISTINCT x + 1)`, etc.)
 /// into `pre_ext` and `grouping`.
+#[inline(never)]
 pub fn compile_aggregate_call(
     compiler: &mut Compiler<'_, '_>,
     call: Node,

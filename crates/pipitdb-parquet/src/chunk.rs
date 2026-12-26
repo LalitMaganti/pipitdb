@@ -60,7 +60,7 @@ const SCRATCH_BYTES: usize = BATCH_ROWS_MAX as usize * 4;
 
 /// Where reading is in a chunk. It's small and copied, so a lazy column can
 /// keep one and read its rows from it later, with `seek`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Position {
     /// Where the next page's header starts.
     next: u64,
@@ -91,7 +91,7 @@ pub struct Position {
 }
 
 /// Where a page's body is.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Body {
     /// Where it starts.
     at: u64,
@@ -127,21 +127,7 @@ impl<'s> ChunkReader<'s> {
         chunk: &Chunk,
     ) -> Result<ChunkReader<'s>, Error> {
         let data_type = column.data_type().ok_or(Error::Unsupported)?;
-        let position = Position {
-            next: chunk.start,
-            header: chunk.start,
-            rows: 0,
-            body: Body { at: 0, len: 0, size: 0 },
-            left: 0,
-            indexed: false,
-            rle_end: 0,
-            started: false,
-            deferred: 0,
-            levels: (0, 0),
-            level: Hybrid::default(),
-            value: 0,
-            index: Hybrid::default(),
-        };
+        let position = Position { next: chunk.start, header: chunk.start, ..Position::default() };
         let end = chunk.start.checked_add(chunk.len).ok_or(Error::Corrupt)?;
         let (page, dictionary_page, dictionary) = (None, None, None);
         Ok(ChunkReader {
@@ -323,37 +309,50 @@ impl<'s> ChunkReader<'s> {
         out.fill(bounds.map_or(0, |bounds| bounds.min));
         let mut out = out.finish();
         let values = out.as_mut_slice::<i64>();
-        // Each kept row's value: how many rows before it aren't null.
-        let (mut row, mut before) = (0, 0);
-        let mut value_of = |kept: usize| {
-            if let Some(bits) = bits {
-                before += (row..kept).filter(|&r| BitSlice::of(bits).get(r)).count();
+        // Precompute each kept row's non-null value index (`u32::MAX` if null)
+        // into `decoded`, so both dictionary and plain loops stay small.
+        let (mut row, mut before) = (0, 0_u32);
+        for (slot, &kept) in decoded.iter_mut().zip(kept) {
+            let kept = usize::from(kept);
+            *slot = if let Some(bits) = bits {
+                #[expect(clippy::cast_possible_truncation, reason = "within a batch")]
+                let added = (row..kept).filter(|&r| BitSlice::of(bits).get(r)).count() as u32;
+                before += added;
                 row = kept;
-                BitSlice::of(bits).get(kept).then_some(before)
+                if BitSlice::of(bits).get(kept) { before } else { u32::MAX }
             } else {
-                Some(kept)
-            }
-        };
+                #[expect(clippy::cast_possible_truncation, reason = "within a batch")]
+                {
+                    kept as u32
+                }
+            };
+        }
+        let kept_values = at!(decoded, ..kept.len());
         if let Some(dictionary) = dictionary {
             let Some(words) = &dictionary.words else { return Err(Error::Corrupt) };
             let entries = at!(words.as_slice::<i64>(), ..dictionary.count);
             let indices = position.hybrid_bytes(page)?;
             let (index, mut passed, mut one) = (&mut position.index, 0, [0]);
-            for &kept in kept {
-                let kept = usize::from(kept);
-                let Some(value) = value_of(kept) else { continue };
+            for (&kept, &value) in kept.iter().zip(kept_values) {
+                if value == u32::MAX {
+                    continue;
+                }
+                let value = value as usize;
                 index.skip(indices, value - passed).ok_or(Error::Corrupt)?;
                 index.take(indices, &mut one).ok_or(Error::Corrupt)?;
-                *at_mut!(values, kept) = *entries.get(one[0] as usize).ok_or(Error::Corrupt)?;
+                *at_mut!(values, usize::from(kept)) =
+                    *entries.get(one[0] as usize).ok_or(Error::Corrupt)?;
                 passed = value + 1;
             }
             index.skip(indices, valid - passed).ok_or(Error::Corrupt)?;
         } else {
             let (width, at) = (plain::width(self.column.physical), position.value);
-            for &kept in kept {
-                let kept = usize::from(kept);
-                let Some(value) = value_of(kept) else { continue };
-                *at_mut!(values, kept) = plain::word(self.column, page, at + value * width)?;
+            for (&kept, &value) in kept.iter().zip(kept_values) {
+                if value == u32::MAX {
+                    continue;
+                }
+                *at_mut!(values, usize::from(kept)) =
+                    plain::word(self.column, page, at + value as usize * width)?;
             }
             position.value = at + valid * width;
         }
@@ -433,15 +432,7 @@ impl<'s> ChunkReader<'s> {
                     let mut words = context.values::<i64>(rows)?;
                     let (column, at) = (self.column, position.value);
                     position.value = plain::words(column, page, at, valid, &mut words)?;
-                    words.fill(0);
-                    let mut out = words.finish();
-                    if let Some(bits) = bits {
-                        bits::spread(out.as_mut_slice::<i64>(), valid, bits, 0);
-                    }
-                    bounds::bounded(
-                        ColumnView::new(context, data_type, out, validity)?,
-                        self.bounds,
-                    )
+                    finish_fixed(context, data_type, words, valid, validity, self.bounds)?
                 }
             }
         };
@@ -505,12 +496,7 @@ impl<'s> ChunkReader<'s> {
             left,
             indexed,
             rle_end,
-            started: false,
-            deferred: 0,
-            levels: (0, 0),
-            level: Hybrid::default(),
-            value: 0,
-            index: Hybrid::default(),
+            ..Position::default()
         };
         Ok(())
     }
@@ -570,6 +556,7 @@ impl<'s> ChunkReader<'s> {
     }
 
     /// Decodes the chunk's dictionary (or `[0, 1]` for RLE boolean pages).
+    #[inline(never)]
     fn dictionary(&mut self, context: &mut Context) -> Result<(), Error> {
         let (owned, len, count) = if self.position.rle_end != 0 {
             (None, 1, 2)
@@ -701,6 +688,26 @@ fn reusable(context: &Context, buffer: Option<Buffer>, len: usize) -> Result<Unw
 }
 
 /// The scratch memory in `slot`, allocated the first time it's needed.
+/// Zero-fills remaining slots in `values`, spreads them by `validity` if any,
+/// and wraps the result with `bounds`.
+#[inline(never)]
+fn finish_fixed(
+    context: &mut Context,
+    data_type: DataType,
+    mut values: pipit_kernel::buffer::Unwritten<i64>,
+    valid: usize,
+    validity: Option<Buffer>,
+    bounds: Option<Bounds>,
+) -> Result<ColumnView, Error> {
+    values.fill(0);
+    let mut out = values.finish();
+    if let Some(bits) = &validity {
+        bits::spread(out.as_mut_slice::<i64>(), valid, bits.as_slice(), 0);
+    }
+    let column = ColumnView::new(context, data_type, out, validity)?;
+    Ok(bounds::bounded(column, bounds))
+}
+
 fn scratch<'b>(context: &Context, slot: &'b mut Option<Buffer>) -> Result<&'b mut Buffer, Error> {
     match slot {
         Some(scratch) => Ok(scratch),
@@ -815,13 +822,7 @@ impl Position {
                 }
                 run = self.index.next_run(bytes, at_mut!(decoded, ..valid - at));
             }
-            values.fill(0);
-            let mut out = values.finish();
-            if let Some(bits) = &validity {
-                bits::spread(out.as_mut_slice::<i64>(), valid, bits.as_slice(), 0);
-            }
-            let column = ColumnView::new(context, data_type, out, validity)?;
-            return Ok(bounds::bounded(column, dictionary.bounds));
+            return finish_fixed(context, data_type, values, valid, validity, dictionary.bounds);
         }
         let mut indices = context.indices::<u32>(rows)?;
         loop {

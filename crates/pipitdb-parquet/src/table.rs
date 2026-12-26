@@ -150,8 +150,9 @@ impl<'a> Rows<'a> {
         if rows == 0 {
             return Ok(false);
         }
-        let start = self.col;
-        for (reader, &(column, forms)) in self.readers.iter_mut().zip(columns).skip(start) {
+        for col in self.col..columns.len() {
+            let (column, forms) = *at!(columns, col);
+            let reader = at_mut!(self.readers, col);
             let view = if forms.contains(Forms::LAZY) {
                 let (header, row) = reader.place();
                 let row = u32::try_from(row).map_err(|_| Error::Corrupt)?;
@@ -565,13 +566,7 @@ impl Scannable for ParquetTable<'_> {
         }
         let found = at!(loader.reader_of, c).checked_sub(1).map(|at| at as usize);
         let at = match found {
-            Some(at) if at!(loader.readers, at).0 == key => {
-                if !at!(loader.readers, at).2 {
-                    at_mut!(loader.readers, at).1.page_left(context)?;
-                    at_mut!(loader.readers, at).2 = true;
-                }
-                at
-            }
+            Some(at) if at!(loader.readers, at).0 == key => at,
             _ => {
                 let file = self.files.get(handle.file as usize).ok_or(Error::Corrupt)?;
                 let group = handle.group as usize;
@@ -580,7 +575,7 @@ impl Scannable for ParquetTable<'_> {
                 }
                 let column = *at!(file.footer.columns(), c);
                 let chunk = file.footer.chunk(group, c);
-                let at = if let Some(at) = found {
+                if let Some(at) = found {
                     let (was, reader, ready) = at_mut!(loader.readers, at);
                     reader.restart(file.id, self.codecs, column, chunk)?;
                     *was = key;
@@ -593,15 +588,15 @@ impl Scannable for ParquetTable<'_> {
                     let count = loader.readers.len() as u32;
                     *at_mut!(loader.reader_of, c) = count;
                     loader.readers.len() - 1
-                };
-                // Past the dictionary page, if any, so data pages can be
-                // gone to.
-                at_mut!(loader.readers, at).1.page_left(context)?;
-                at_mut!(loader.readers, at).2 = true;
-                at
+                }
             }
         };
-        let reader = &mut at_mut!(loader.readers, at).1;
+        let (_, reader, ready) = at_mut!(loader.readers, at);
+        if !*ready {
+            // Past the dictionary page, if any, so data pages can be gone to.
+            reader.page_left(context)?;
+            *ready = true;
+        }
         reader.go_to(context, handle.header, handle.row as usize + start as usize)?;
         let rows = lazy.row_count() as usize;
         match selection.kept() {
