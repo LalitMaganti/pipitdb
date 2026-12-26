@@ -4,8 +4,8 @@
 use crate::allocator::AllocError;
 use crate::buffer::{HEADER_BYTES, Unwritten};
 use crate::containers::{Array, SmallVec};
+use crate::containers::{FlatHashMap, Key, prefetch};
 use crate::env::{Env, MemoryKind};
-use crate::flat_hash_map::{FlatHashMap, Key, prefetch};
 use crate::murmur_hash;
 use crate::row_batch::BATCH_ROWS_MAX;
 

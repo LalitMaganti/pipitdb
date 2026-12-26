@@ -9,10 +9,10 @@ use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
 use crate::allocator::AllocError;
+use crate::containers::RowIndices;
 use crate::containers::{BitSlice, SmallVec};
 use crate::env::{Env, MemoryKind};
 use crate::row_batch::BATCH_ROWS_MAX;
-use crate::row_indices::RowIndices;
 use crate::selection::Selection;
 
 pub const BUFFER_ALIGNMENT_BYTES: usize = 64;

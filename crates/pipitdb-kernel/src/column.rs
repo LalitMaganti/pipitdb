@@ -11,10 +11,10 @@ use crate::buffer::{
     Buffer, ColumnStorage, GatherBuffers, Primitive, Shared, StringPacker, StringWriter, Unwritten,
 };
 pub use crate::buffer::{Built, PlainStrings, Strings, strings_valid};
+use crate::containers::RowIndices;
 use crate::context::Context;
 use crate::env::MemoryKind;
 use crate::row_batch::BATCH_ROWS_MAX;
-use crate::row_indices::RowIndices;
 
 /// A set of the forms a column may come in: what a plan lets a producer
 /// make a column in, and what a consumer takes it in. Every producer can

@@ -9,8 +9,8 @@ use core::cmp::Ordering;
 
 use crate::allocator::AllocError;
 use crate::column::{ColumnView, DataType, Form, Forms, Strings};
+use crate::containers::{FlatHashMap, Key};
 use crate::env::Env;
-use crate::flat_hash_map::{FlatHashMap, Key};
 use crate::murmur_hash;
 pub use crate::ordered::{float_key, string_key};
 use crate::row_batch::BATCH_ROWS_MAX;

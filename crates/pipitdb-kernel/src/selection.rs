@@ -1,6 +1,6 @@
 //! `Selection`: which rows of a batch are kept.
 
-use crate::row_indices::RowIndices;
+use crate::containers::RowIndices;
 use crate::simd::Halves;
 
 /// The rows a batch keeps: the first of them, or a selection of them by

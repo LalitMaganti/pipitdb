@@ -11,6 +11,7 @@ use crate::allocator::AllocError;
 use crate::buffer::Buffer;
 use crate::column::DataType;
 use crate::column::{ColumnView, Form, Forms};
+use crate::containers::FlatHashMap;
 use crate::containers::SmallVec;
 use crate::context::Context;
 use crate::env::Env;
@@ -20,7 +21,6 @@ use crate::expression::{
     prepare, run, type_conjuncts,
 };
 use crate::filter::{self, Comparison, EntryTest};
-use crate::flat_hash_map::FlatHashMap;
 use crate::lower::LowerError;
 use crate::murmur_hash;
 use crate::output_properties::OutputProperties;
