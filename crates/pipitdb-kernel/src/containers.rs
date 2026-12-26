@@ -1379,6 +1379,13 @@ impl<'a, T: Primitive> Records<'a, T> {
         unsafe { core::slice::from_raw_parts_mut(self.at(i), self.width) }
     }
 
+    /// Copies record `from`'s values into record `to`.
+    pub(crate) fn copy_within(&mut self, from: usize, to: usize) {
+        check!(from < self.capacity && to < self.capacity);
+        // SAFETY: both records exist, checked above, and `copy` handles overlap.
+        unsafe { core::ptr::copy(self.at(from), self.at(to), self.width) }
+    }
+
     /// The first `width` values of the record of each of `numbers`.
     #[inline]
     pub(crate) fn each<'s>(
