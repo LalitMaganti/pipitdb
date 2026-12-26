@@ -600,7 +600,9 @@ impl Scannable for ParquetTable<'_> {
         reader.go_to(context, handle.header, handle.row as usize + start as usize)?;
         let rows = lazy.row_count() as usize;
         match selection.kept() {
-            Kept::Select(kept) if kept.len() < rows / KEPT_FEW => {
+            Kept::Select(kept)
+                if kept.len() < rows / KEPT_FEW && lazy.data_type() != DataType::String =>
+            {
                 reader.read_kept(context, rows, kept, forms)
             }
             _ => reader.read(context, rows, forms),

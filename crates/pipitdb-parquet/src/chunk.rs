@@ -417,10 +417,12 @@ impl<'s> ChunkReader<'s> {
                         }
                         Some(bits) => {
                             for row in 0..rows {
-                                if BitSlice::of(bits).get(row) {
-                                    at = strings.push(at).ok_or(Error::Corrupt)?;
-                                } else {
-                                    strings.push(len).ok_or(Error::Corrupt)?;
+                                let valid = BitSlice::of(bits).get(row);
+                                let next = strings
+                                    .push(if valid { at } else { len })
+                                    .ok_or(Error::Corrupt)?;
+                                if valid {
+                                    at = next;
                                 }
                             }
                         }
@@ -566,11 +568,13 @@ impl<'s> ChunkReader<'s> {
             (Some(body), len, count)
         };
         let count32 = u32::try_from(count).map_err(|_| Error::Unsupported)?;
-        // The values, then a null.
-        let mut nulls = context.bytes::<u8>(BitSlice::<u8>::words_for(count + 1))?;
-        nulls.fill(0xff);
-        BitSlice::of_mut(nulls.written_mut()).clear(count);
-        let nulls = nulls.finish();
+        let make_nulls = |context: &mut Context| -> Result<Buffer, Error> {
+            // The values, then a null.
+            let mut nulls = context.bytes::<u8>(BitSlice::<u8>::words_for(count + 1))?;
+            nulls.fill(0xff);
+            BitSlice::of_mut(nulls.written_mut()).clear(count);
+            Ok(nulls.finish())
+        };
         let (values, nullable, words, mut bounds) = match self.data_type {
             DataType::String => {
                 // Words into the page, then the empty string after it, for
@@ -585,6 +589,7 @@ impl<'s> ChunkReader<'s> {
                 }
                 strings.push(len).ok_or(Error::Corrupt)?;
                 let built = strings.finish(body.clone());
+                let nulls = make_nulls(context)?;
                 let values = ColumnView::built_strings(context, built.clone(), None)?;
                 let nullable = ColumnView::built_strings(context, built, Some(nulls))?;
                 (values, nullable, None, None)
@@ -598,10 +603,13 @@ impl<'s> ChunkReader<'s> {
                 let values = words.finish();
                 // The values' own least and greatest are their tightest bounds.
                 let entries = at!(values.as_slice::<i64>(), ..count);
-                let bounds = (self.data_type == DataType::Int64 && count > 0).then(|| Bounds {
-                    min: entries.iter().fold(i64::MAX, |min, &w| min.min(w)),
-                    max: entries.iter().fold(i64::MIN, |max, &w| max.max(w)),
+                let bounds = (self.data_type == DataType::Int64 && count > 0).then(|| {
+                    let (min, max) = entries
+                        .iter()
+                        .fold((i64::MAX, i64::MIN), |(lo, hi), &w| (lo.min(w), hi.max(w)));
+                    Bounds { min, max }
                 });
+                let nulls = make_nulls(context)?;
                 let all = ColumnView::new(context, self.data_type, values.clone(), None)?;
                 let nullable =
                     ColumnView::new(context, self.data_type, values.clone(), Some(nulls))?;
@@ -789,17 +797,21 @@ impl Position {
         let bytes = self.hybrid_bytes(page)?;
         let rows32 = u32::try_from(rows).map_err(|_| Error::Corrupt)?;
         let count = dictionary.count;
-        if valid == 0 {
-            let null = dictionary.nullable.slice(dictionary.nullable.row_count() - 1, 1);
-            return Ok(ColumnView::constant(context, &null, rows32)?);
-        }
-        let mut run = self.index.next_run(bytes, at_mut!(decoded, ..valid));
-        // One value for every row.
-        if let Some(Run::Repeat(i, n)) = run
-            && n == rows
-            && (i as usize) < count
-        {
-            return Ok(ColumnView::constant(context, &dictionary.values.slice(i, 1), rows32)?);
+        let mut run = None;
+        let constant = if valid == 0 {
+            Some((&dictionary.nullable, dictionary.nullable.row_count() - 1))
+        } else {
+            run = self.index.next_run(bytes, at_mut!(decoded, ..valid));
+            // One value for every row.
+            match run {
+                Some(Run::Repeat(i, n)) if n == rows && (i as usize) < count => {
+                    Some((&dictionary.values, i))
+                }
+                _ => None,
+            }
+        };
+        if let Some((dict, at)) = constant {
+            return Ok(ColumnView::constant(context, &dict.slice(at, 1), rows32)?);
         }
         let null = u32::try_from(count).map_err(|_| Error::Unsupported)?;
         let mut at = 0;
@@ -841,14 +853,13 @@ impl Position {
         }
         indices.fill(0);
         let mut indices = indices.finish();
-        let out = indices.as_mut_slice::<u32>();
-        Ok(match &validity {
-            None => ColumnView::dictionary(context, &dictionary.values, indices)?,
-            Some(bits) => {
-                bits::spread(out, valid, bits.as_slice(), null);
-                ColumnView::dictionary(context, &dictionary.nullable, indices)?
-            }
-        })
+        let dict = if let Some(bits) = &validity {
+            bits::spread(indices.as_mut_slice::<u32>(), valid, bits.as_slice(), null);
+            &dictionary.nullable
+        } else {
+            &dictionary.values
+        };
+        Ok(ColumnView::dictionary(context, dict, indices)?)
     }
 
     /// The next `rows` rows' validity, from their definition levels, or
