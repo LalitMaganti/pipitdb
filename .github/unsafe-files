@@ -5,7 +5,6 @@
 crates/pipitdb-kernel/src/allocator.rs
 crates/pipitdb-kernel/src/buffer.rs
 crates/pipitdb-kernel/src/containers.rs
-crates/pipitdb-kernel/src/env.rs
 
 # SIMD.
 crates/pipitdb-kernel/src/simd.rs

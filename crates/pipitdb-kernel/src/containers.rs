@@ -17,10 +17,9 @@ use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
-use crate::allocator::{AllocError, Allocator, layout};
-use crate::allocator::{DeferredDrop, ScopedAllocator, drop_value};
+use crate::allocator::{AllocError, DeferredDrop, ScopedAllocator, drop_value, layout};
 use crate::buffer::{BUFFER_ALIGNMENT_BYTES, Primitive};
-use crate::env::Env;
+use crate::env::{Env, MemoryKind};
 /// `len` values, zeroed when made, in one allocation of exactly their size,
 /// for data that must be contiguous, such as what a sort splits into slices.
 /// It never grows: data that grows goes in `Blocks`.
@@ -146,7 +145,8 @@ pub(crate) fn allocate_bytes(
     zeroed: bool,
 ) -> Result<NonNull<u8>, AllocError> {
     let layout = layout(bytes)?;
-    if zeroed { env.allocate_zeroed(layout) } else { env.allocate(layout) }
+    let alloc = env.allocator(MemoryKind::Base);
+    if zeroed { alloc.allocate_zeroed(layout) } else { alloc.allocate(layout) }
 }
 
 /// Frees `bytes` at `values`.
@@ -158,7 +158,7 @@ pub(crate) fn allocate_bytes(
 pub(crate) unsafe fn free_bytes(env: &Env, values: NonNull<u8>, bytes: usize) {
     let Ok(layout) = layout(bytes) else { failed!() };
     // SAFETY: as the caller promises.
-    unsafe { env.deallocate(values, layout) };
+    unsafe { env.allocator(MemoryKind::Base).deallocate(values, layout) };
 }
 
 /// The value lives in memory taken as an `Array`'s is, and remembers its
