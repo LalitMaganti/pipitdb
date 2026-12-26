@@ -505,18 +505,7 @@ impl Window {
         let total = state.rows.len();
         let first = state.emitted;
         let count = (total - first).min(BATCH_ROWS_MAX);
-        let mut row_nums = context.indices::<u32>(count as usize)?;
-        for i in 0..count {
-            row_nums.push(first + i);
-        }
-        let all = Selection::all(count);
-        state.rows.gather(
-            context,
-            output,
-            (row_nums.written(), &all),
-            first,
-            &mut |_, _| failed!(),
-        )?;
+        state.rows.gather_range(context, output, first, count)?;
         let mut partition =
             WindowPartition { rows: &mut state.rows, ties: &state.ties, first, count, total };
         let accumulators = (self.function.info().accumulator_words > 0)

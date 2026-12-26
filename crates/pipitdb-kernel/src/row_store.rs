@@ -143,8 +143,7 @@ impl RowStore {
     }
 
     fn source_row<'a>(&self, sources: &'a [GatherSource], row: u32) -> (&'a GatherSource, u32) {
-        let place =
-            if row < self.dense { row } else { *at!(self.places, (row - self.dense) as usize) };
+        let place = self.place(row);
         (at!(sources, (place >> ROW_BITS) as usize), place & ROW_MASK)
     }
 
@@ -293,8 +292,7 @@ impl RowStore {
 
     /// Which column dropped column `column` is, if it is.
     fn dropped(&self, column: usize) -> Option<usize> {
-        (column < 63 && self.dropped >> column & 1 != 0)
-            .then(|| (self.dropped & ((1 << column) - 1)).count_ones() as usize)
+        bit_rank(self.dropped, column)
     }
 
     /// Holds `batch` as it is, sharing its buffers.
@@ -401,20 +399,39 @@ impl CellValue<'_> {
 }
 
 impl RowStore {
+    /// Gathers the contiguous range `first..first + count` into `out` without
+    /// requiring the caller to materialize an index buffer.
+    pub(crate) fn gather_range(
+        &mut self,
+        context: &mut Context,
+        out: &mut RowBatch,
+        first: u32,
+        count: u32,
+    ) -> Result<u32, Error> {
+        check!(count <= BATCH_ROWS_MAX);
+        let mut rows = context.indices::<u32>(count as usize)?;
+        for i in 0..count {
+            rows.push(first + i);
+        }
+        let all = Selection::all(count);
+        self.gather(context, out, (rows.written(), &all), first, None)
+    }
+
     /// Fills `out` with up to a batch's worth of `rows`, in that order and
     /// repeats included, returning how many. Only the rows `kept` keeps are
     /// read and written, but a string not kept is empty. Rows held one
     /// after another in one batch are viewed where they are held; any
     /// others are copied into buffers from `context`. `at` is where `rows`
     /// start in the order `scatter` was given, if it was.
-    /// `given(context, column)` makes a dropped column's values.
+    /// `given(context, column)` makes a dropped column's values when any
+    /// column was dropped.
     pub(crate) fn gather(
         &mut self,
         context: &mut Context,
         out: &mut RowBatch,
         (rows, selection): (&[u32], &Selection),
         at: u32,
-        given: &mut dyn FnMut(&mut Context, u32) -> Result<ColumnView, Error>,
+        mut given: Option<Given<'_>>,
     ) -> Result<u32, Error> {
         let count = selection.rows();
         let rows = at!(rows, ..count as usize);
@@ -450,7 +467,10 @@ impl RowStore {
             let column = match self.copied(c, at, count) {
                 Some(column) => column,
                 #[expect(clippy::cast_possible_truncation, reason = "a column")]
-                None if self.dropped(c).is_some() => given(context, c as u32)?,
+                None if self.dropped(c).is_some() => {
+                    let Some(given) = given.as_deref_mut() else { failed!() };
+                    given(context, c as u32)?
+                }
                 None if run => self.held.source(batch as usize, c).view().slice(start, count),
                 None => {
                     let nullable = self.nullable >> c.min(63) & 1 != 0;
@@ -470,10 +490,7 @@ impl RowStore {
     /// given, if it copied the column.
     #[inline(never)]
     fn copied(&self, column: usize, at: u32, count: u32) -> Option<ColumnView> {
-        if column >= 63 || self.scattered >> column & 1 == 0 {
-            return None;
-        }
-        let k = (self.scattered & ((1 << column) - 1)).count_ones() as usize;
+        let k = bit_rank(self.scattered, column)?;
         check!(at.is_multiple_of(BATCH_ROWS_MAX));
         let batch = k * self.batches as usize + (at / BATCH_ROWS_MAX) as usize;
         Some(at!(self.copies, batch).slice(0, count))
@@ -937,6 +954,15 @@ fn gather_words<W: Iterator<Item = i64>>(
     Ok(values)
 }
 
+/// Callback supplying values for a dropped column during [`RowStore::gather`].
+pub(crate) type Given<'a> = &'a mut dyn FnMut(&mut Context, u32) -> Result<ColumnView, Error>;
+
+/// Rank (0-based popcount below `column`) if bit `column` is set in `mask`.
+fn bit_rank(mask: u64, column: usize) -> Option<usize> {
+    (column < 63 && mask >> column & 1 != 0)
+        .then(|| (mask & ((1 << column) - 1)).count_ones() as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::format;
@@ -1037,7 +1063,7 @@ mod tests {
                         &mut out,
                         (chunk, &Selection::all(rows_of(chunk))),
                         0,
-                        &mut |_, _| failed!()
+                        None
                     )
                     .unwrap() as usize,
                 chunk.len()
@@ -1054,13 +1080,7 @@ mod tests {
         let mut got = Vec::new();
         for chunk in backwards.chunks(BATCH_ROWS_MAX as usize) {
             store
-                .gather(
-                    &mut context,
-                    &mut out,
-                    (chunk, &Selection::all(rows_of(chunk))),
-                    0,
-                    &mut |_, _| failed!(),
-                )
+                .gather(&mut context, &mut out, (chunk, &Selection::all(rows_of(chunk))), 0, None)
                 .unwrap();
             got.extend(read(&out));
         }
@@ -1082,13 +1102,7 @@ mod tests {
         let rows = [last, 3, BATCH_ROWS_MAX, 0];
         let mut out = RowBatch::new();
         store
-            .gather(
-                &mut context,
-                &mut out,
-                (&rows, &Selection::all(rows_of(&rows))),
-                0,
-                &mut |_, _| failed!(),
-            )
+            .gather(&mut context, &mut out, (&rows, &Selection::all(rows_of(&rows))), 0, None)
             .unwrap();
         let int = |value: i64| (Some(value), format!("v{value}").into_bytes());
         let null = (None, Vec::new());
@@ -1109,7 +1123,7 @@ mod tests {
         let mut out = RowBatch::new();
         let mut kept = Selection::all(4);
         kept.retain(|row| row % 2 == 1);
-        store.gather(&mut context, &mut out, (&rows, &kept), 0, &mut |_, _| failed!()).unwrap();
+        store.gather(&mut context, &mut out, (&rows, &kept), 0, None).unwrap();
         // One batch held: its strings' bytes are shared.
         assert!(core::ptr::eq(
             out.column(1).string_values().get(1).as_ptr(),
@@ -1159,13 +1173,7 @@ mod tests {
         let mut out = RowBatch::new();
         let chunk = &rows[..BATCH_ROWS_MAX as usize];
         store
-            .gather(
-                &mut context,
-                &mut out,
-                (chunk, &Selection::all(rows_of(chunk))),
-                0,
-                &mut |_, _| failed!(),
-            )
+            .gather(&mut context, &mut out, (chunk, &Selection::all(rows_of(chunk))), 0, None)
             .unwrap();
         assert!(out.column(2).data_type() == DataType::Int64);
         assert!(out.column(3).data_type() == DataType::Float64);
@@ -1211,13 +1219,7 @@ mod tests {
             rows.chunks(BATCH_ROWS_MAX as usize).zip((0..).step_by(BATCH_ROWS_MAX as usize))
         {
             store
-                .gather(
-                    &mut context,
-                    &mut out,
-                    (chunk, &Selection::all(rows_of(chunk))),
-                    at,
-                    &mut |_, _| failed!(),
-                )
+                .gather(&mut context, &mut out, (chunk, &Selection::all(rows_of(chunk))), at, None)
                 .unwrap();
             for (r, &row) in chunk.iter().enumerate() {
                 assert_eq!(out.column(0).int64s()[r], value(row));
