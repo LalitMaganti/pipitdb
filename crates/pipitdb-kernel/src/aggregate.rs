@@ -520,7 +520,7 @@ impl<'c> Op<'c> for AggregateOp {
     ) -> Result<(), LowerError> {
         let env = lowering.env();
         if let Some(values) = &self.from_summary {
-            let values = SmallVec::fixed_from(env, values.iter().copied())?;
+            let values = SmallVec::from_slice(env, values)?;
             lowering.set_source(DynSource::new(env, Values { values })?);
             return Ok(());
         }

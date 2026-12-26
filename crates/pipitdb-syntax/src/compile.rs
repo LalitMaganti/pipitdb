@@ -189,7 +189,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// Copies `bytes` into an owned buffer that lives with the compiled query
     /// (for function bindings such as regex replacements).
     pub fn copy_bytes(&self, bytes: &[u8]) -> Result<SmallVec<u8>, AllocError> {
-        SmallVec::fixed_from(self.env, bytes.iter().copied())
+        SmallVec::from_slice(self.env, bytes)
     }
 
     /// Temporary planning allocations, freed when compilation finishes.
@@ -793,6 +793,6 @@ pub fn compile<'e>(
     compiler.compile_query(query)?;
     let rows = compiler.rows();
     let Compiler { builder, scope, .. } = compiler;
-    let output = SmallVec::fixed_from(env, scope.iter().copied())?;
+    let output = SmallVec::from_slice(env, scope)?;
     Ok(builder.finish(rows, output)?)
 }

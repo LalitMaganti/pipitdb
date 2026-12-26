@@ -206,6 +206,8 @@ impl TopK {
 
     /// Keeps only the first `count` rows held, in order, and makes the last
     /// of them the cutoff.
+    #[cold]
+    #[inline(never)]
     fn prune(&self, context: &mut Context, kept: &mut Kept) -> Result<(), Error> {
         let rows = &mut kept.rows;
         rows.sort(context)?;
@@ -220,7 +222,7 @@ impl TopK {
         first.flush(context)?;
         let last = self.count - 1;
         let env = context.env();
-        let keys = SmallVec::fixed_from(env, first.keys_of(last).iter().copied())?;
+        let keys = SmallVec::from_slice(env, first.keys_of(last))?;
         if let Some(slot) = self.publish {
             // Later rows must come no later than this one on the first key.
             let slot0 = first.layout().slot(0);

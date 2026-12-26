@@ -54,9 +54,13 @@ fn find_existing_order(rows: Rows) -> ExistingOrder {
 }
 
 /// The positions of the bytes which differ between any two rows.
-fn find_varying_bytes(env: &Env, rows: Rows) -> Result<SmallVec<u32>, AllocError> {
+fn find_varying_bytes(
+    scoped: &crate::scoped_allocator::ScopedAllocator<'_>,
+    env: &Env,
+    rows: Rows,
+) -> Result<SmallVec<u32>, AllocError> {
     let stride = rows.stride;
-    let mut differs = Array::<u8>::zeroed(env, stride)?;
+    let differs = scoped.slice_zeroed::<u8>(stride)?;
     let first = rows.get(0);
     for r in 1..rows.count {
         for (diff, (&byte, &first)) in differs.iter_mut().zip(rows.get(r).iter().zip(first)) {
@@ -277,7 +281,11 @@ impl SlotInWords {
 
 /// Stably sorts the rows laid out in `row_layout`. Frees them once sorting
 /// no longer needs them, before the memory the rest of the sort takes.
-pub(crate) fn sort_row_layout(env: &Env, row_layout: &mut RowBlocks) -> Result<Sorted, AllocError> {
+pub(crate) fn sort_row_layout(
+    scoped: &crate::scoped_allocator::ScopedAllocator<'_>,
+    env: &Env,
+    row_layout: &mut RowBlocks,
+) -> Result<Sorted, AllocError> {
     let count = row_layout.len();
     let rows = Rows { blocks: row_layout, stride: row_layout.stride(), count };
     // 1. Reuse the order the rows are already in, where it helps.
@@ -290,7 +298,7 @@ pub(crate) fn sort_row_layout(env: &Env, row_layout: &mut RowBlocks) -> Result<S
     // 2. Pack the varying bytes a word holds above each row's number, so
     // sorting them doesn't read rows through their offsets again and again,
     // and the words of rows with equal bytes are in order.
-    let varying = find_varying_bytes(env, rows)?;
+    let varying = find_varying_bytes(scoped, env, rows)?;
     let packing = Words::of(count);
     let first = at!(varying, ..varying.len().min(packing.key_bytes));
     // If every byte that orders the rows is in their words, the rows aren't
@@ -298,7 +306,7 @@ pub(crate) fn sort_row_layout(env: &Env, row_layout: &mut RowBlocks) -> Result<S
     let in_words = varying.len() <= packing.key_bytes;
     let mut fixed = None;
     if in_words {
-        fixed = Some(SmallVec::fixed_from(env, rows.get(0).iter().copied())?);
+        fixed = Some(SmallVec::from_slice(env, rows.get(0))?);
     }
     let mut words = Array::from_fn(env, count as usize, |i| {
         #[expect(clippy::cast_possible_truncation, reason = "below `count`")]
@@ -313,7 +321,7 @@ pub(crate) fn sort_row_layout(env: &Env, row_layout: &mut RowBlocks) -> Result<S
     if in_words {
         row_layout.free();
     }
-    let mut scratch = Scratch::new(env, count as usize)?;
+    let mut scratch = Scratch::new(scoped, count as usize)?;
     // 3. Sort.
     sort_words(&mut words, &mut scratch);
     // 4. If the words left out varying bytes, equal keys may still be
@@ -361,7 +369,8 @@ mod tests {
                 bytes.copy_from_slice(&rows[at..at + bytes.len()]);
             })
             .unwrap();
-        let sorted = sort_row_layout(env, &mut row_layout).unwrap();
+        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        let sorted = sort_row_layout(&scoped, env, &mut row_layout).unwrap();
         let indices: Vec<u32> = (0..count).map(|i| sorted.row(i)).collect();
         let mut expected: Vec<u32> = (0..count).collect();
         expected.sort_by(|&a, &b| row(a).cmp(row(b)));

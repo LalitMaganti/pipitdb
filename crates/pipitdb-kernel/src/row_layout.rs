@@ -47,7 +47,10 @@ pub(crate) struct RowLayout {
 }
 
 impl RowLayout {
-    pub(crate) fn new(env: &Env, columns: &[Column]) -> Result<RowLayout, AllocError> {
+    pub(crate) fn new(
+        env: &Env,
+        columns: impl ExactSizeIterator<Item = Column>,
+    ) -> Result<RowLayout, AllocError> {
         let mut slots = SmallVec::fixed(env, columns.len())?;
         let mut stride = 0_u32;
         for column in columns {
@@ -184,9 +187,11 @@ mod tests {
         let env = Env::current();
         let count = u32::try_from(ascending.len()).unwrap();
         for (descending, expected) in [(false, Ordering::Less), (true, Ordering::Greater)] {
-            let layout =
-                RowLayout::new(env, &[Column { data_type, descending, nulls_first: !descending }])
-                    .unwrap();
+            let layout = RowLayout::new(
+                env,
+                [Column { data_type, descending, nulls_first: !descending }].into_iter(),
+            )
+            .unwrap();
             let mut rows = alloc::vec![0; layout.stride() as usize * ascending.len()];
             RowLayout::write(layout.slot(0), count, |i| ascending[i as usize], &mut rows);
             let rows: Vec<_> = rows.chunks(layout.stride() as usize).collect();
@@ -215,7 +220,7 @@ mod tests {
             Column { data_type: Type::Float64, descending: false, nulls_first: true },
             Column { data_type: Type::Int64, descending: true, nulls_first: false },
         ];
-        let layout = RowLayout::new(env, &columns).unwrap();
+        let layout = RowLayout::new(env, columns.into_iter()).unwrap();
         assert_eq!(layout.slot(0).offset, 0);
         assert_eq!(layout.slot(1).offset, 9);
         assert_eq!(layout.slot(2).offset, 18);
@@ -230,7 +235,7 @@ mod tests {
         for descending in [false, true] {
             for nulls_first in [false, true] {
                 let column = Column { data_type: Type::Int64, descending, nulls_first };
-                let layout = RowLayout::new(env, &[column]).unwrap();
+                let layout = RowLayout::new(env, [column].into_iter()).unwrap();
                 let stride = layout.stride() as usize;
                 let get = |i: u32| values[i as usize].map(|bits| Word { bits, float: false });
                 let mut rows = alloc::vec![0; stride * values.len()];
