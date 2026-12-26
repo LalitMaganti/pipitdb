@@ -11,16 +11,15 @@ use crate::erase::{Copied, Opaque, WindowTable};
 use crate::error::Error;
 use crate::estimate::Estimate;
 use crate::expression::Exprs;
-use crate::group_table::{GroupTable, KEYS_MAX};
 use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{Arranged, DeriveContext, InputNeeds, OutputProperties};
 use crate::plan::{ColumnId, Op, PlanNode, Scope, SortKey};
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 pub use crate::row_store::GatheredRow;
-use crate::row_store::RowStore;
+use crate::row_store::{CellValue, RowStore};
 use crate::scalar::{BoundCount, CountSpec};
-use crate::selection::Selection;
+use crate::selection::{Kept, Selection};
 use crate::step::{DynOperator, Operator, Progress, Step};
 
 /// Facts about a window function that don't depend on the data.
@@ -244,18 +243,6 @@ impl<'c> Op<'c> for WindowOp {
             Some(spec) => Some(BoundCount::lower(lowering, spec)?),
             None => None,
         };
-        let pcount = self.partition_count as usize;
-        check!(pcount <= KEYS_MAX && self.keys.len() - pcount <= KEYS_MAX);
-        let (mut part_strings, mut order_strings) = (0u64, 0u64);
-        for (i, k) in self.keys.iter().enumerate() {
-            if lowering.query_rows().type_of(k.column) == DataType::String {
-                if i < pcount {
-                    part_strings |= 1 << i;
-                } else {
-                    order_strings |= 1 << (i - pcount);
-                }
-            }
-        }
         let keys =
             SmallVec::fixed_from(env, self.keys.iter().map(|k| lowering.query_position(k.column)))?;
         let mut inputs = [None; 2];
@@ -267,8 +254,6 @@ impl<'c> Op<'c> for WindowOp {
         let window = Window {
             keys,
             partition_count: self.partition_count,
-            part_strings,
-            order_strings,
             function: self.function,
             inputs,
             scalar,
@@ -280,8 +265,6 @@ impl<'c> Op<'c> for WindowOp {
 struct Window {
     keys: SmallVec<u32>,
     partition_count: u16,
-    part_strings: u64,
-    order_strings: u64,
     function: DynWindowFunction,
     inputs: [Option<u32>; 2],
     scalar: Option<BoundCount>,
@@ -299,13 +282,10 @@ impl Window {
 
 struct WindowState {
     rows: RowStore,
+    flat: RowBatch<'static>,
     part: RowBatch<'static>,
-    part_table: GroupTable,
-    part_ids: SmallVec<u32>,
-    ties_table: GroupTable,
     ties: SmallVec<u32>,
     states: Blocks<i64>,
-    group: u32,
     emitting: bool,
     resume: u32,
     emitted: u32,
@@ -315,7 +295,6 @@ struct WindowState {
 impl WindowState {
     fn clear_partition(&mut self) {
         self.rows.clear();
-        self.ties_table.clear();
         self.ties.truncate(0);
         self.states.clear();
         self.emitting = false;
@@ -323,20 +302,20 @@ impl WindowState {
         self.tie_count = 0;
     }
 
-    fn append_slice(
-        &mut self,
-        context: &mut Context,
-        input: &RowBatch,
-        from: u32,
-        count: u32,
-    ) -> Result<(), Error> {
+    fn flatten_input(&mut self, context: &mut Context, input: &RowBatch) -> Result<(), Error> {
         let env = context.env();
-        self.part.reset(input.row_count());
+        self.flat.reset(input.row_count());
         for c in 0..input.column_count() {
             let flat = input.column(c).in_forms(context, Forms::FLAT)?.into_owned();
-            self.part.push_column(env, flat)?;
+            self.flat.push_column(env, flat)?;
         }
-        self.part.selection_mut().clone_from(input.selection());
+        self.flat.selection_mut().clone_from(input.selection());
+        Ok(())
+    }
+
+    fn append_slice(&mut self, context: &mut Context, from: u32, count: u32) -> Result<(), Error> {
+        let env = context.env();
+        self.part.copy_from(env, &self.flat)?;
         self.part.selection_mut().keep_range(from, count);
         self.rows.append(context, &self.part)
     }
@@ -350,17 +329,12 @@ impl Operator for Window {
     fn new_state(&self, context: &mut Context) -> Result<WindowState, Error> {
         let env = context.env();
         let words = self.function.info().accumulator_words.max(1);
-        let pcols = self.partition_by().len().max(1);
-        let ocols = self.order_by().len().max(1);
         Ok(WindowState {
             rows: RowStore::new(env)?,
+            flat: RowBatch::new(),
             part: RowBatch::new(),
-            part_table: GroupTable::new(env, pcols, self.part_strings, u64::MAX, 0)?,
-            part_ids: SmallVec::new(env, SMALL_VEC_MAX)?,
-            ties_table: GroupTable::new(env, ocols, self.order_strings, u64::MAX, 0)?,
             ties: SmallVec::new(env, SMALL_VEC_MAX)?,
             states: Blocks::new(env, words)?,
-            group: 0,
             emitting: false,
             resume: 0,
             emitted: 0,
@@ -384,9 +358,12 @@ impl Operator for Window {
             return Ok(Progress::NeedInput);
         }
         let from = state.resume;
-        let to = self.partition_end(context, state, input, from, n)?;
+        if from == 0 {
+            state.flatten_input(context, input)?;
+        }
+        let to = self.partition_end(context, state, from, n)?;
         if to > from {
-            self.ingest_slice(context, state, input, from, to)?;
+            self.ingest_slice(context, state, from, to)?;
         }
         if to == n {
             state.resume = 0;
@@ -416,12 +393,20 @@ impl Operator for Window {
     }
 }
 
+/// Physical row index of the `i`-th selected row in `selection`.
+fn selected_row(selection: &Selection, i: u32) -> u32 {
+    match selection.kept() {
+        Kept::Prefix => i,
+        Kept::Select(kept) => u32::from(*at!(kept, i as usize)),
+        Kept::None => failed!(),
+    }
+}
+
 impl Window {
     fn partition_end(
         &self,
         context: &mut Context,
         state: &mut WindowState,
-        input: &RowBatch,
         from: u32,
         n: u32,
     ) -> Result<u32, Error> {
@@ -429,22 +414,30 @@ impl Window {
         if pcols.is_empty() {
             return Ok(n);
         }
-        if from == 0 {
-            if state.rows.len() == 0 {
-                state.part_table.clear();
+        let first_row = selected_row(state.flat.selection(), from);
+        if state.rows.len() > 0 {
+            state.rows.flush(context)?;
+            let last = state.rows.len() - 1;
+            if pcols.iter().any(|&c| {
+                state.rows.cell(c, last) != CellValue::from_batch(&state.flat, c, first_row)
+            }) {
+                return Ok(from);
             }
-            state.part_ids.truncate(0);
-            state.part_ids.extend_zeroed(n as usize)?;
-            state.part_table.find_or_create_batch(context, input, pcols, &mut state.part_ids)?;
         }
-        if state.rows.len() == 0 {
-            state.group = *at!(state.part_ids, from as usize);
+        let mut to = from + 1;
+        while to < n {
+            let row = selected_row(state.flat.selection(), to);
+            if pcols.iter().any(|&c| {
+                CellValue::from_batch(&state.flat, c, first_row)
+                    != CellValue::from_batch(&state.flat, c, row)
+            }) {
+                break;
+            }
+            to += 1;
         }
-        let tail = at!(state.part_ids, from as usize..n as usize);
-        let len = tail.iter().take_while(|&&g| g == state.group).count();
-        #[expect(clippy::cast_possible_truncation, reason = "within batch")]
-        Ok(from + len as u32)
+        Ok(to)
     }
+
     fn number_ties(
         &self,
         context: &mut Context,
@@ -452,22 +445,20 @@ impl Window {
         prev_len: u32,
         count: u32,
     ) -> Result<(), Error> {
-        state.ties.extend_zeroed(count as usize)?;
         let ocols = self.order_by();
         if ocols.is_empty() {
+            state.ties.extend_zeroed(count as usize)?;
             state.tie_count = 1;
             return Ok(());
         }
-        let range = prev_len as usize..(prev_len + count) as usize;
-        state.ties_table.find_or_create_batch(
-            context,
-            &state.part,
-            ocols,
-            at_mut!(state.ties, range),
-        )?;
-        #[expect(clippy::cast_possible_truncation, reason = "at most `total: u32`")]
-        {
-            state.tie_count = state.ties_table.len() as u32;
+        state.rows.flush(context)?;
+        for row in prev_len..prev_len + count {
+            if row == 0
+                || ocols.iter().any(|&c| state.rows.cell(c, row - 1) != state.rows.cell(c, row))
+            {
+                state.tie_count += 1;
+            }
+            state.ties.push(state.tie_count - 1)?;
         }
         Ok(())
     }
@@ -476,14 +467,13 @@ impl Window {
         &self,
         context: &mut Context,
         state: &mut WindowState,
-        input: &RowBatch,
         from: u32,
         to: u32,
     ) -> Result<(), Error> {
         let count = to - from;
         let prev_len = state.rows.len();
         let prev_ties = state.tie_count;
-        state.append_slice(context, input, from, count)?;
+        state.append_slice(context, from, count)?;
         let info = self.function.info();
         if info.needs_ties {
             self.number_ties(context, state, prev_len, count)?;

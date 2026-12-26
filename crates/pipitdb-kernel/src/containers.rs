@@ -1564,12 +1564,6 @@ impl HashedRecords {
         self.records.len()
     }
 
-    /// Drops all records and clears slots without freeing the backing memory.
-    pub(crate) fn clear(&mut self) {
-        self.slots.fill(0);
-        self.records.clear();
-    }
-
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.len()
     }
