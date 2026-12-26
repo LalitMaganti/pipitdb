@@ -113,6 +113,11 @@ pub struct Compiler<'q, 'c> {
 }
 
 impl<'q, 'c> Compiler<'q, 'c> {
+    /// Whether the parsed AST contains any `OVER (...)` window expression.
+    pub fn has_window(&self) -> bool {
+        self.ast.has_window()
+    }
+
     /// The rows the stages so far make, which the next stage reads.
     pub fn rows(&mut self) -> Relation {
         let Some(rows) = self.rows.take() else { failed!() };
@@ -438,18 +443,13 @@ impl<'q, 'c> Compiler<'q, 'c> {
                     return Err(Error::new(ErrorCode::UnknownColumn, self.span(value)));
                 };
                 named.column
-            } else if let Some(col) = self.substitute(value) {
-                col
             } else if let Some(out) = output_scope
                 && value.tag() == Tag::Name
                 && let Ok(found) = self.find_in(out, value)
             {
                 found.column
-            } else if matches!(value.tag(), Tag::Name | Tag::Qualified) {
-                self.find_column(value)?.column
             } else {
-                let expr = compile_expr(self, value)?;
-                self.builder.compute(&mut extension, expr)?
+                crate::window::column_of(self, value, &mut extension)?
             };
             let order = if key.descending() { Order::Descending } else { Order::Ascending };
             let nulls = if key.nulls_first() { Nulls::First } else { Nulls::Last };
@@ -468,23 +468,24 @@ impl<'q, 'c> Compiler<'q, 'c> {
         count_node: Node,
         offset_node: Option<Node>,
     ) -> Result<(), Error> {
-        let hidden = core::mem::replace(&mut self.scope_hidden, true);
-        let count = self.compile_limit_expr(count_node);
-        let offset = match (count, offset_node) {
-            (Ok(count), Some(n)) => self.compile_limit_expr(n).map(|o| (count, Some(o))),
-            (Ok(count), None) => Ok((count, None)),
-            (Err(e), _) => Err(e),
+        let count = self.compile_count_expr(count_node)?;
+        let offset = match offset_node {
+            Some(n) => Some(self.compile_count_expr(n)?),
+            None => None,
         };
-        self.scope_hidden = hidden;
-        let (count, offset) = offset?;
         let rows = self.rows();
         let rows = self.builder.limit(rows, count, offset)?;
         self.set_rows(rows);
         Ok(())
     }
 
-    fn compile_limit_expr(&mut self, node: Node) -> Result<Expr, Error> {
-        let expr = compile_expr(self, node)?;
+    /// Compiles an `Int64` count/offset expression with outer columns hidden.
+    #[inline(never)]
+    pub fn compile_count_expr(&mut self, node: Node) -> Result<Expr, Error> {
+        let hidden = core::mem::replace(&mut self.scope_hidden, true);
+        let result = compile_expr(self, node);
+        self.scope_hidden = hidden;
+        let expr = result?;
         if expr.data_type() != DataType::Int64 {
             return Err(Error::new(ErrorCode::ExpectedInteger, self.span(node)));
         }

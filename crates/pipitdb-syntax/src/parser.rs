@@ -76,6 +76,8 @@ pub struct Parser<'a> {
     registry: Option<&'a Registry>,
     /// How many queries it's in, each within the last.
     queries: usize,
+    /// Whether any `OVER (...)` window expression was parsed.
+    has_window: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -84,7 +86,17 @@ impl<'a> Parser<'a> {
         let current = lexer.next_token()?;
         let nodes = Nodes::new(env)
             .map_err(|_| Error::new(ErrorCode::OutOfMemory, Span { start: 0, len: 1 }))?;
-        Ok(Parser { env, source, lexer, current, nodes, failed: None, registry: None, queries: 0 })
+        Ok(Parser {
+            env,
+            source,
+            lexer,
+            current,
+            nodes,
+            failed: None,
+            registry: None,
+            queries: 0,
+            has_window: false,
+        })
     }
 
     /// The token the parser is on.
@@ -162,7 +174,7 @@ impl<'a> Parser<'a> {
             return Err(error);
         }
         root?;
-        Ok(Ast::new(self.nodes))
+        Ok(Ast::new(self.nodes, self.has_window))
     }
 
     /// If the next block can't be had, later nodes overwrite the last block,
@@ -351,6 +363,10 @@ impl Parser<'_> {
                 }
             };
             loop {
+                if operand.tag() == Tag::Call && self.at_word("over") {
+                    operand = self.over(operand)?;
+                    continue;
+                }
                 if let Some((operator, power)) = self.infix(self.current())
                     && power > min_power
                 {
@@ -830,6 +846,36 @@ impl Parser<'_> {
         })?;
         let query = self.query()?;
         Ok(Node::list(Tag::With, 2, self.write(&[named, query])))
+    }
+
+    /// Parses `OVER ([PARTITION BY expr, ...] [ORDER BY ordered, ...])` after `call`.
+    #[inline(never)]
+    fn over(&mut self, call: Node) -> Result<Node, Error> {
+        self.has_window = true;
+        self.advance()?;
+        self.expect(TokenKind::LeftParen)?;
+        let empty = self.list(Tag::List, &[]);
+        let mut clauses = [empty, empty];
+        for (i, word) in ["partition", "order"].into_iter().enumerate() {
+            if self.at_word(word) {
+                self.advance()?;
+                if !self.at_word("by") {
+                    return Err(Error::new(ErrorCode::ExpectedWord, self.current().span));
+                }
+                self.advance()?;
+                *at_mut!(clauses, i) = self.items(Tag::List, TokenKind::Comma, &mut |p, _| {
+                    if i == 0 { p.expression() } else { p.ordered() }
+                })?;
+            }
+        }
+        if self.at_word("rows") || self.at_word("range") || self.at_word("groups") {
+            return Err(Error::unsupported(
+                crate::error::Unsupported::WindowFrame,
+                self.current().span,
+            ));
+        }
+        self.expect(TokenKind::RightParen)?;
+        Ok(Node::list(Tag::Over, 3, self.write(&[call, clauses[0], clauses[1]])))
     }
 
     /// Parses an `ORDER BY` key: `expr [ASC|DESC] [NULLS FIRST|LAST]`, as a

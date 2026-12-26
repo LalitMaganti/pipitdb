@@ -1196,3 +1196,28 @@ fn set_ops_distinct() {
     );
     assert_eq!(error("FROM t |> UNION (FROM t)"), (ErrorCode::UnexpectedToken, 16));
 }
+
+#[test]
+fn windows_in_select_and_extend() {
+    let kept = |query: &str| {
+        let catalog = catalog();
+        let mut session = Session::new(pipit_testing::env());
+        let prepared = prepare(&session, &catalog, query.as_bytes());
+        let mut rows = prepared.run(&mut session).unwrap();
+        let mut out = StdVec::new();
+        while let Some(batch) = rows.next().unwrap() {
+            let col = batch.column(prepared.columns()[0].position);
+            for i in 0..batch.selection().len() {
+                out.push(col.int64s()[batch.selection().kept().row(i) as usize]);
+            }
+        }
+        out
+    };
+    assert_eq!(
+        kept(
+            "FROM t |> EXTEND row_number() OVER (ORDER BY a DESC) AS rn |> ORDER BY a |> SELECT rn"
+        ),
+        [2, 1],
+    );
+    assert_eq!(kept("FROM t |> SELECT sum(b) OVER (ORDER BY a) AS s |> ORDER BY s"), [10, 30],);
+}

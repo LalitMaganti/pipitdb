@@ -13,6 +13,7 @@ use crate::error::{Error, ErrorCode, Unsupported};
 use crate::expression::compile_expr;
 use crate::frontend::{Item, Point, Rule, Shared};
 use crate::keywords::same_word;
+use pipit_syntax::window::compile_windows;
 
 pub const FROM: Rule = Rule {
     keyword: "from",
@@ -363,11 +364,12 @@ fn compile_extend(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Er
 /// The column of each item of `stage`'s list, under its alias if it has
 /// one, after the scope's columns if `extend`, are the new scope.
 fn project(compiler: &mut Compiler<'_, '_>, stage: Node, extend: bool) -> Result<(), Error> {
+    let list = compiler.child(stage, 0);
+    compile_windows(compiler, &[list])?;
     let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     if extend {
         scope.extend_from_slice(compiler.scope)?;
     }
-    let list = compiler.child(stage, 0);
     let mut extension = compiler.builder.extend(list.child_count() as usize)?;
     for i in 0..list.child_count() {
         let item = compiler.child(list, i);
@@ -379,6 +381,7 @@ fn project(compiler: &mut Compiler<'_, '_>, stage: Node, extend: bool) -> Result
         let name = name_of(compiler, alias)?;
         scope.push(value_of(compiler, value, name, &mut extension)?)?;
     }
+    compiler.substitutions.retain(|_| false);
     let rows = compiler.rows();
     let rows = compiler.builder.extended(rows, extension)?;
     compiler.set_rows(rows);
