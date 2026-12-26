@@ -95,6 +95,17 @@ pub(crate) struct RowStore {
     found: Option<Array<u32>>,
 }
 
+/// Where one gathered cell comes from when gathering a single column.
+#[derive(Clone, Copy)]
+pub enum GatheredRow {
+    /// Row `row` of the primary column.
+    Primary(u32),
+    /// Row `row` of the fallback column.
+    Fallback(u32),
+    /// Null.
+    Null,
+}
+
 impl RowStore {
     pub(crate) fn new(env: &Env) -> Result<RowStore, AllocError> {
         Ok(RowStore {
@@ -113,6 +124,96 @@ impl RowStore {
             spares: SmallVec::new(env, SMALL_VEC_MAX)?,
             found: None,
         })
+    }
+
+    /// Drops all held rows without freeing the backing buffers.
+    pub(crate) fn clear(&mut self) {
+        self.held.sources.clear();
+        self.held.stride = 0;
+        self.held.batches = 0;
+        self.batches = 0;
+        self.width = 0;
+        self.dense = 0;
+        self.places.truncate(0);
+        self.packing.clear();
+        self.packed = 0;
+        self.nullable = 0;
+        self.copies.clear();
+    }
+
+    fn source_row<'a>(&self, sources: &'a [GatherSource], row: u32) -> (&'a GatherSource, u32) {
+        let place =
+            if row < self.dense { row } else { *at!(self.places, (row - self.dense) as usize) };
+        (at!(sources, (place >> ROW_BITS) as usize), place & ROW_MASK)
+    }
+
+    /// Gathers one column of `count` rows (at most `BATCH_ROWS_MAX`), reading
+    /// each row from `column`, `fallback`, or null as `pick(i)` says.
+    #[inline(never)]
+    pub(crate) fn gather_column(
+        &mut self,
+        context: &mut Context,
+        column: u32,
+        fallback: Option<u32>,
+        count: u32,
+        pick: &dyn Fn(u32) -> GatheredRow,
+    ) -> Result<ColumnView, Error> {
+        check!(count <= BATCH_ROWS_MAX);
+        self.flush(context)?;
+        let rows = count as usize;
+        let primary = self.held.column(column as usize);
+        let fb = fallback.map(|c| self.held.column(c as usize));
+        let data_type = self.held.source(0, column as usize).view().data_type();
+        let cell = |i: u32| match pick(i) {
+            GatheredRow::Primary(row) => Some(self.source_row(primary, row)),
+            GatheredRow::Fallback(row) => fb.map(|s| self.source_row(s, row)),
+            GatheredRow::Null => None,
+        };
+        let mut bits = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
+        bits.fill(0);
+        let mut nulls = false;
+        if data_type.has_bytes() {
+            let mut total = 4 + 4 * u64::from(count);
+            for i in 0..count {
+                if let Some((source, row)) = cell(i)
+                    && source.is_valid(row)
+                {
+                    BitSlice::of_mut(bits.written_mut()).set(i as usize);
+                    let s = source.string(source.word(row).cast_unsigned());
+                    total += s.len() as u64;
+                } else {
+                    nulls = true;
+                }
+            }
+            let Ok(total) = u32::try_from(total) else { return Err(Error::OutOfMemory) };
+            let mut every = RowIndices::new(count);
+            let all = Selection::all(count);
+            let kept = all.kept_rows(&mut every);
+            let strings = || {
+                (0..count).map(|i| match cell(i) {
+                    Some((source, row)) if source.is_valid(row) => {
+                        source.string(source.word(row).cast_unsigned())
+                    }
+                    _ => &[][..],
+                })
+            };
+            let validity = nulls.then(|| bits.finish());
+            return Ok(copied_strings(context, (rows, kept), (strings, total), validity)?);
+        }
+        let mut values = context.values::<i64>(rows)?;
+        for i in 0..count {
+            if let Some((source, row)) = cell(i)
+                && source.is_valid(row)
+            {
+                BitSlice::of_mut(bits.written_mut()).set(i as usize);
+                values.push(source.word(row));
+            } else {
+                nulls = true;
+                values.push(0);
+            }
+        }
+        let validity = nulls.then(|| bits.finish());
+        Ok(ColumnView::new(context, data_type, values.finish(), validity)?)
     }
 
     /// How many rows are held.

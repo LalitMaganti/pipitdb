@@ -656,17 +656,11 @@ impl HashAggregate {
         batch: &RowBatch,
         rows: usize,
     ) -> Result<(), Error> {
-        let mut keys = [batch.column(0); KEYS_MAX];
-        for (key, &column) in keys.iter_mut().zip(self.key_columns.iter()) {
-            *key = batch.column(column);
-            check!(key.is_in(AggregateOp::forms(key.data_type(), true)));
-        }
-        let keys = at!(keys, ..self.key_columns.len());
         if state.numbers.len() < rows {
             state.numbers.extend_zeroed(rows - state.numbers.len())?;
         }
         let numbers = at_mut!(state.numbers, ..rows);
-        state.groups.find_or_create(context, keys, batch.selection().indices(), numbers)
+        state.groups.find_or_create_batch(context, batch, &self.key_columns, numbers)
     }
 }
 

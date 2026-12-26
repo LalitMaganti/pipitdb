@@ -13,7 +13,7 @@ use crate::env::Env;
 use crate::error::Error;
 use crate::murmur_hash::{SEED, combine};
 use crate::ordered::canonical;
-use crate::row_batch::BATCH_ROWS_MAX;
+use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::string_pool::{CACHED_SLOTS, Id, NO_NUMBER};
 
 /// The most keys a grouping can have: one bit each says which are null.
@@ -109,6 +109,29 @@ impl GroupTable {
 
     pub(crate) fn len(&self) -> usize {
         self.table.len()
+    }
+
+    /// Drops all groups without freeing the backing buffers.
+    pub(crate) fn clear(&mut self) {
+        self.table.clear();
+        self.number_groups.truncate(0);
+    }
+
+    /// As [`GroupTable::find_or_create`], reading key columns `cols` from `batch`.
+    #[inline(never)]
+    pub(crate) fn find_or_create_batch(
+        &mut self,
+        context: &mut Context,
+        batch: &RowBatch,
+        cols: &[u32],
+        groups: &mut [u32],
+    ) -> Result<(), Error> {
+        check!(cols.len() == self.keys);
+        let mut views = [batch.column(0); KEYS_MAX];
+        for (view, &col) in views.iter_mut().zip(cols) {
+            *view = batch.column(col);
+        }
+        self.find_or_create(context, at!(views, ..cols.len()), batch.selection().indices(), groups)
     }
 
     /// Group `group`'s first payload word.
