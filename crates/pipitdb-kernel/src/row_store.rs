@@ -234,7 +234,7 @@ impl RowStore {
         for packing in self.packing.iter_mut() {
             batch.push_column(context.env(), packing.take(context)?)?;
         }
-        while self.packing.pop().is_some() {}
+        self.packing.clear();
         self.packed = 0;
         self.hold(&batch)
     }
@@ -682,11 +682,12 @@ impl Packing {
         let values = column.values();
         let words = if self.data_type.has_bytes() { &[][..] } else { values.words() };
         let Some(packed) = &mut self.packed else { failed!() };
+        let validity = self.validity.as_mut_slice::<u8>();
         for i in rows {
             let row = kept.row(i);
             let at = self.rows as usize;
             let valid = !values.is_null(row);
-            BitSlice::of_mut(self.validity.as_mut_slice::<u8>()).set_if(at, valid);
+            BitSlice::of_mut(validity).set_if(at, valid);
             self.nulls |= !valid;
             packed.push((values, words), row, valid)?;
             self.rows += 1;
@@ -781,12 +782,9 @@ fn gather_words<W: Iterator<Item = i64>>(
     let reused = spare
         .take()
         .filter(|spare| spare.is_unique() && spare.size_bytes() == rows * size_of::<i64>());
-    let mut values = if let Some(values) = reused {
-        values
-    } else {
-        let mut values = context.values::<i64>(rows)?;
-        values.fill_zeroed();
-        values.finish()
+    let mut values = match reused {
+        Some(values) => values,
+        None => zeroed(context, rows)?,
     };
     kept.scatter(at_mut!(values.as_mut_slice::<i64>(), ..rows), words());
     Ok(values)

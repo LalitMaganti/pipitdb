@@ -273,42 +273,40 @@ pub(crate) fn prepare(
     step: &ExprStep,
     computes: bool,
 ) -> Result<Prepared, AllocError> {
-    let mut prepared = Prepared { computes, ..Prepared::default() };
-    if computes {
-        prepared.constant = constant(context, step)?;
-    }
-    if step.op != ExprOp::In {
-        return Ok(prepared);
-    }
-    let env = context.env();
-    let len = step.c as usize;
-    if step.int_value != 0 {
-        // Each integer listed as the key of the double it equals.
-        let mut keys = Buffer::allocate(env, len * 8)?;
-        for (key, &value) in
-            keys.as_mut_slice::<i64>().iter_mut().zip(listed(program, prepared.keys.as_ref(), step))
-        {
-            #[expect(clippy::cast_precision_loss, reason = "as a comparison widens it")]
-            let double = value as f64;
-            *key = float_key(double);
+    let constant = if computes { constant(context, step)? } else { None };
+    let mut keys = None;
+    let mut set = None;
+    if step.op == ExprOp::In {
+        let env = context.env();
+        let len = step.c as usize;
+        if step.int_value != 0 {
+            // Each integer listed as the key of the double it equals.
+            let mut buf = Buffer::allocate(env, len * 8)?;
+            for (key, &value) in
+                buf.as_mut_slice::<i64>().iter_mut().zip(listed(program, None, step))
+            {
+                #[expect(clippy::cast_precision_loss, reason = "as a comparison widens it")]
+                let double = value as f64;
+                *key = float_key(double);
+            }
+            keys = Some(buf);
         }
-        prepared.keys = Some(keys);
-    }
-    if len > IN_SCAN_MAX {
-        let strings = at!(program.steps, step.a as usize).data_type == DataType::String;
-        let mut set = FlatHashMap::for_len(env, len)?;
-        // A value listed twice is put in twice, which is harmless.
-        for &value in listed(program, prepared.keys.as_ref(), step) {
-            let hash = if strings {
-                murmur_hash::bytes(literal(context.literals(), value))
-            } else {
-                murmur_hash::mix(value.cast_unsigned())
-            };
-            set.insert(env, Listed { hash, value }, ())?;
+        if len > IN_SCAN_MAX {
+            let strings = at!(program.steps, step.a as usize).data_type == DataType::String;
+            let mut map = FlatHashMap::for_len(env, len)?;
+            // A value listed twice is put in twice, which is harmless.
+            for &value in listed(program, keys.as_ref(), step) {
+                let hash = if strings {
+                    murmur_hash::bytes(literal(context.literals(), value))
+                } else {
+                    murmur_hash::mix(value.cast_unsigned())
+                };
+                map.insert(env, Listed { hash, value }, ())?;
+            }
+            set = Some(map);
         }
-        prepared.set = Some(set);
     }
-    Ok(prepared)
+    Ok(Prepared { computes, constant, keys, set, ..Prepared::default() })
 }
 
 /// The values of `step`'s `IN` list, one of `program`'s, or its `keys`.
@@ -637,18 +635,15 @@ fn compare_each<T: Copy>(x: &[T], y: &[T], o: &mut Unwritten<i64>, f: impl Fn(T,
 fn compare_strings(op: ExprOp, a: &ColumnView, b: &ColumnView, o: &mut Unwritten<i64>) {
     let Some(comparison) = op.comparison() else { failed!() };
     let (left, right) = (a.string_values(), b.string_values());
-    let (left_valid, right_valid) = (a.validity(), b.validity());
     let equal = matches!(comparison, Comparison::Equal | Comparison::NotEqual);
     o.extend((0..o.capacity()).map(|row| {
-        let valid = left_valid.is_none_or(|valid| valid.is_valid(row))
-            && right_valid.is_none_or(|valid| valid.is_valid(row));
         let (ours, theirs) = (left.get(row), right.get(row));
         let holds = if equal {
             (ours == theirs) == (comparison == Comparison::Equal)
         } else {
             comparison.holds(ours.cmp(theirs))
         };
-        i64::from(valid && holds)
+        i64::from(holds)
     }));
 }
 
@@ -744,8 +739,8 @@ fn pick<'r>(
 ) -> Result<ColumnView, AllocError> {
     let rows = otherwise.row_count() as usize;
     let strings = otherwise.data_type() == DataType::String;
-    let nullable =
-        otherwise.validity().is_some() || (0..branches).any(|k| branch(k).1.validity().is_some());
+    let otherwise_validity = otherwise.validity();
+    let mut nullable = otherwise_validity.is_some();
     // Each row's value, or for strings the branch it took, the `ELSE` last.
     let mut out = context.values::<i64>(rows)?;
     if strings {
@@ -758,11 +753,14 @@ fn pick<'r>(
     let mut present_out = [0_u64; BATCH_ROWS_MAX as usize / 64];
     let present_out = at_mut!(present_out, ..BitSlice::<u64>::words_for(rows));
     for (i, bits) in present_out.iter_mut().enumerate() {
-        *bits = word(otherwise.validity(), i * 64, (rows - i * 64).min(64));
+        *bits = word(otherwise_validity, i * 64, (rows - i * 64).min(64));
     }
     for k in (0..branches).rev() {
         let (condition, value) = branch(k);
-        let tested = condition.unwrap_or(value).validity();
+        let value_validity = value.validity();
+        nullable |= value_validity.is_some();
+        let tested = condition.map_or(value_validity, ColumnView::validity);
+        let cond_ints = condition.map(ColumnView::int64s);
         #[expect(clippy::cast_possible_wrap, reason = "a step's branches")]
         let x = if strings { &[k as i64][..] } else { value.values().words() };
         // 64 rows at a time: the bits of the rows it takes, then its values
@@ -770,12 +768,12 @@ fn pick<'r>(
         for ((i, o), bits) in out.written_mut().chunks_mut(64).enumerate().zip(&mut *present_out) {
             let (at, count) = (i * 64, o.len());
             let mut take = word(tested, at, count);
-            if let Some(condition) = condition {
-                let values = at!(condition.int64s(), at..at + count);
+            if let Some(cond) = cond_ints {
+                let values = at!(cond, at..at + count);
                 take &= values.iter().enumerate().fold(0, |b, (j, &c)| b | u64::from(c != 0) << j);
             }
             blend_bits(x, at, take, o);
-            *bits = take & word(value.validity(), at, count) | !take & *bits;
+            *bits = take & word(value_validity, at, count) | !take & *bits;
         }
     }
     let validity = if nullable { Some(pack_words(context, rows, present_out)?) } else { None };
@@ -1227,11 +1225,26 @@ impl Typer<'_> {
         }
     }
 
-    /// Appends a plain step with `op`, `data_type`, `a`, `b`. Out of line so
-    /// call sites pass four scalars instead of building a 48-byte `ExprStep`.
+    /// Appends a plain step with `op`, `data_type`, `a`, `b`, `c`. Out of line
+    /// so call sites pass scalars instead of building a 48-byte `ExprStep`.
     #[inline(never)]
+    fn emit_c(
+        &mut self,
+        op: ExprOp,
+        data_type: DataType,
+        a: u32,
+        b: u32,
+        c: u32,
+    ) -> Result<u32, Error> {
+        let mut s = step(op, data_type, a, b);
+        s.c = c;
+        self.add(s)
+    }
+
+    /// Appends a plain step with `op`, `data_type`, `a`, `b`.
+    #[inline]
     fn emit(&mut self, op: ExprOp, data_type: DataType, a: u32, b: u32) -> Result<u32, Error> {
-        self.add(step(op, data_type, a, b))
+        self.emit_c(op, data_type, a, b, 0)
     }
 
     /// Appends `step`, if building, and returns its register. Out of line:
@@ -1253,12 +1266,14 @@ impl Typer<'_> {
         match node.op {
             ExprOp::Column => {
                 let data_type = (self.type_of)(node.a);
-                let mut read = step(ExprOp::Column, data_type, node.a, 0);
-                if let Some((rows, _)) = &self.build {
-                    let Some(position) = rows.position_of(node.a) else { failed!() };
-                    read.a = position;
-                }
-                Ok((Some(data_type), self.add(read)?))
+                let col = match &self.build {
+                    Some((rows, _)) => {
+                        let Some(position) = rows.position_of(node.a) else { failed!() };
+                        position
+                    }
+                    None => node.a,
+                };
+                Ok((Some(data_type), self.emit(ExprOp::Column, data_type, col, 0)?))
             }
             ExprOp::Constant | ExprOp::Bound => Ok((Some(node.data_type), self.add(*node)?)),
             // Its `Case` types a `When`.
@@ -1271,7 +1286,7 @@ impl Typer<'_> {
                 let Some(src_type) = src_type else {
                     return Ok((
                         Some(target.data_type()),
-                        self.add(step(ExprOp::Null, target.data_type(), 0, 0))?,
+                        self.emit(ExprOp::Null, target.data_type(), 0, 0)?,
                     ));
                 };
                 if src_type == target.data_type() && target != crate::cast::CastTarget::Bool {
@@ -1280,7 +1295,7 @@ impl Typer<'_> {
                 let input = self.materialize(node.a, src_type)?;
                 Ok((
                     Some(target.data_type()),
-                    self.add(step(ExprOp::Cast, target.data_type(), input, node.b))?,
+                    self.emit(ExprOp::Cast, target.data_type(), input, node.b)?,
                 ))
             }
             ExprOp::ToDouble | ExprOp::Key => failed!(),
@@ -1292,10 +1307,10 @@ impl Typer<'_> {
                 match a_type {
                     // `NULL LIKE p` is NULL.
                     None => Ok((None, 0)),
-                    Some(DataType::String) => {
-                        let like = step(ExprOp::Like, DataType::Int64, a, node.b);
-                        Ok((Some(DataType::Int64), self.add(like)?))
-                    }
+                    Some(DataType::String) => Ok((
+                        Some(DataType::Int64),
+                        self.emit(ExprOp::Like, DataType::Int64, a, node.b)?,
+                    )),
                     Some(_) => Err(Error::WrongType(TypeError::Strings)),
                 }
             }
@@ -1409,12 +1424,13 @@ impl Typer<'_> {
         let otherwise = self.materialize(node.c, data_type)?;
         let mut first = None;
         for &(condition, value) in branches.iter() {
-            let when = self.add(step(ExprOp::When, data_type, condition, value))?;
+            let when = self.emit(ExprOp::When, data_type, condition, value)?;
             first.get_or_insert(when);
         }
-        let mut case = step(ExprOp::Case, data_type, first.unwrap_or(0), node.b);
-        case.c = otherwise;
-        Ok((Some(data_type), self.add(case)?))
+        Ok((
+            Some(data_type),
+            self.emit_c(ExprOp::Case, data_type, first.unwrap_or(0), node.b, otherwise)?,
+        ))
     }
 
     /// Types `node`, an `Argument`, which must be of the type its function
@@ -1436,11 +1452,12 @@ impl Typer<'_> {
         let mut first = None;
         for k in a..a + b {
             let (Some(data_type), register, _) = *at!(self.nodes, k) else { failed!() };
-            first.get_or_insert(self.add(step(ExprOp::Argument, data_type, register, 0))?);
+            first.get_or_insert(self.emit(ExprOp::Argument, data_type, register, 0)?);
         }
-        let mut call = step(ExprOp::Call, node.data_type, first.unwrap_or(0), node.b);
-        call.c = node.c;
-        Ok((Some(node.data_type), self.add(call)?))
+        Ok((
+            Some(node.data_type),
+            self.emit_c(ExprOp::Call, node.data_type, first.unwrap_or(0), node.b, node.c)?,
+        ))
     }
 
     /// The register holding node `i` as an Int64 condition: a double is true
@@ -1452,9 +1469,9 @@ impl Typer<'_> {
             return self.materialize(i, DataType::Int64);
         }
         // 0's key is 0.
-        let key = self.add(step(ExprOp::Key, DataType::Int64, register, 0))?;
-        let zero = self.add(step(ExprOp::Constant, DataType::Int64, 0, 0))?;
-        self.add(step(ExprOp::Ne, DataType::Int64, key, zero))
+        let key = self.emit(ExprOp::Key, DataType::Int64, register, 0)?;
+        let zero = self.emit(ExprOp::Constant, DataType::Int64, 0, 0)?;
+        self.emit(ExprOp::Ne, DataType::Int64, key, zero)
     }
 
     /// Types the comparison `node`, one of `nodes`, which is an Int64.
@@ -1592,38 +1609,50 @@ impl ExprStep {
     /// The nodes this reads, as `a`, `b` and `c` say by its op: the first
     /// of a run, and how many, or one.
     pub(crate) fn operands(&self) -> [(u32, u32); 2] {
-        let one = |node| (node, 1);
-        let none = (0, 0);
-        match self.op {
-            ExprOp::Column | ExprOp::Constant | ExprOp::Null | ExprOp::Bound => [none, none],
-            ExprOp::ToDouble
-            | ExprOp::Key
-            | ExprOp::Like
-            | ExprOp::IsNull
-            | ExprOp::IsNotNull
-            | ExprOp::Not
-            | ExprOp::In
-            | ExprOp::Argument
-            | ExprOp::Bounded => [one(self.a), none],
+        // 0 = none, 1 = unary(a), 2 = binary(a, b), 3 = when, 4 = case, 5 = call
+        const N: usize = OP_COUNT + cfg!(feature = "cast") as usize;
+        const fn table() -> [u8; N] {
+            let mut t = [0; N];
+            t[ExprOp::ToDouble as usize] = 1;
+            t[ExprOp::Key as usize] = 1;
+            t[ExprOp::Like as usize] = 1;
+            t[ExprOp::IsNull as usize] = 1;
+            t[ExprOp::IsNotNull as usize] = 1;
+            t[ExprOp::Not as usize] = 1;
+            t[ExprOp::In as usize] = 1;
+            t[ExprOp::Argument as usize] = 1;
+            t[ExprOp::Bounded as usize] = 1;
             #[cfg(feature = "cast")]
-            ExprOp::Cast => [one(self.a), none],
-            ExprOp::When if self.a == PRESENT => [one(self.b), none],
-            ExprOp::Add
-            | ExprOp::Sub
-            | ExprOp::Mul
-            | ExprOp::Div
-            | ExprOp::Mod
-            | ExprOp::Eq
-            | ExprOp::Ne
-            | ExprOp::Lt
-            | ExprOp::Le
-            | ExprOp::Gt
-            | ExprOp::Ge
-            | ExprOp::And
-            | ExprOp::Or
-            | ExprOp::When => [one(self.a), one(self.b)],
-            ExprOp::Case => [(self.a, self.b), one(self.c)],
-            ExprOp::Call => [(self.a, self.b), none],
+            {
+                t[ExprOp::Cast as usize] = 1;
+            }
+            t[ExprOp::Add as usize] = 2;
+            t[ExprOp::Sub as usize] = 2;
+            t[ExprOp::Mul as usize] = 2;
+            t[ExprOp::Div as usize] = 2;
+            t[ExprOp::Mod as usize] = 2;
+            t[ExprOp::Eq as usize] = 2;
+            t[ExprOp::Ne as usize] = 2;
+            t[ExprOp::Lt as usize] = 2;
+            t[ExprOp::Le as usize] = 2;
+            t[ExprOp::Gt as usize] = 2;
+            t[ExprOp::Ge as usize] = 2;
+            t[ExprOp::And as usize] = 2;
+            t[ExprOp::Or as usize] = 2;
+            t[ExprOp::When as usize] = 3;
+            t[ExprOp::Case as usize] = 4;
+            t[ExprOp::Call as usize] = 5;
+            t
+        }
+        static KINDS: [u8; N] = table();
+        let none = (0, 0);
+        match *at!(KINDS, self.op as usize) {
+            1 => [(self.a, 1), none],
+            3 if self.a == PRESENT => [(self.b, 1), none],
+            2 | 3 => [(self.a, 1), (self.b, 1)],
+            4 => [(self.a, self.b), (self.c, 1)],
+            5 => [(self.a, self.b), none],
+            _ => [none, none],
         }
     }
 }

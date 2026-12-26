@@ -86,12 +86,14 @@ impl Transform for Filter {
         // selections narrowing holds at once for it, at most. An `And` wanted
         // true, or an `Or` wanted false, narrows in place; the other way, it
         // holds one while its operands run, for the rows left.
-        let mut held =
-            SmallVec::fixed_from(env, core::iter::repeat_n(([0_u32; 2], 0_u8), steps.len()))?;
-        let found: &mut [([u32; 2], u8)] = &mut held;
+        let mut held = crate::containers::Array::<u32>::zeroed(env, steps.len() * 3)?;
+        let (found, _) = held.as_chunks_mut::<3>();
         for (i, step) in steps.iter().enumerate() {
-            let depth = |operand: u32| at!(found, operand as usize).0;
-            at_mut!(found, i).0 = match step.op {
+            let depth = |operand: u32| {
+                let f = *at!(found, operand as usize);
+                [f[0], f[1]]
+            };
+            let [d0, d1] = match step.op {
                 ExprOp::And | ExprOp::Or => {
                     let [a, b] = [depth(step.a), depth(step.b)];
                     let [wanted_true, wanted_false] = [a[0].max(b[0]), a[1].max(b[1])];
@@ -107,21 +109,25 @@ impl Transform for Filter {
                 }
                 _ => [0, 0],
             };
+            let slot = at_mut!(found, i);
+            (slot[0], slot[1]) = (d0, d1);
         }
-        let Some(&([depth, _], _)) = found.last() else { failed!() };
+        let Some(&[depth, _, _]) = found.last() else { failed!() };
         context.reserve_selections(depth as usize)?;
         let eager = mark_roles(steps, found);
         let mut prepared = SmallVec::fixed(env, steps.len())?;
-        for (i, (step, &(_, role))) in steps.iter().zip(found.iter()).enumerate() {
-            let mut made = prepare(context, &self.program, step, role & COMPUTED != 0)?;
+        let mut computes = false;
+        for (i, (step, &[_, _, role])) in steps.iter().zip(found.iter()).enumerate() {
+            let is_computed = role & u32::from(COMPUTED) != 0;
+            computes |= is_computed;
+            let mut made = prepare(context, &self.program, step, is_computed)?;
             #[expect(clippy::cast_possible_truncation, reason = "at most `4 * EXPR_NODES_MAX`")]
-            if role & NARROWED != 0 {
+            if role & u32::from(NARROWED) != 0 {
                 made.tests = tested(steps, i as u32);
             }
             prepared.push(made)?;
         }
         // Registers only if it computes any.
-        let computes = found.iter().any(|&(_, role)| role & COMPUTED != 0);
         let registers =
             SmallVec::fixed_from(env, (0..steps.len() * usize::from(computes)).map(|_| None))?;
         Ok(ComputeState { prepared, registers, eager })
@@ -153,21 +159,22 @@ impl Transform for Filter {
 
 /// Marks each step of `found` with its role, from the root, as its users
 /// come after it, and gives how many steps to compute before narrowing.
-fn mark_roles(steps: &[ExprStep], found: &mut [([u32; 2], u8)]) -> usize {
-    at_mut!(found, steps.len() - 1).1 = NARROWED;
+fn mark_roles(steps: &[ExprStep], found: &mut [[u32; 3]]) -> usize {
+    at_mut!(found, steps.len() - 1)[2] = u32::from(NARROWED);
     let mut eager = 0;
     for (i, step) in steps.iter().enumerate().rev() {
         #[expect(clippy::cast_possible_truncation, reason = "at most `4 * EXPR_NODES_MAX`")]
         let i = i as u32;
-        let mut mark = |found: &mut [([u32; 2], u8)], operand: u32, role: u8| {
-            let had = &mut at_mut!(found, operand as usize).1;
-            if role & *had & COMPUTED != 0 {
+        let mut mark = |found: &mut [[u32; 3]], operand: u32, role: u8| {
+            let had = &mut at_mut!(found, operand as usize)[2];
+            let role = u32::from(role);
+            if role & *had & u32::from(COMPUTED) != 0 {
                 eager = eager.max(operand as usize + 1);
             }
             *had |= role;
         };
         let logic = matches!(step.op, ExprOp::And | ExprOp::Or | ExprOp::Not);
-        if at!(found, i as usize).1 & NARROWED != 0 {
+        if at!(found, i as usize)[2] & u32::from(NARROWED) != 0 {
             let read = tested(steps, i).unwrap_or(i);
             if logic {
                 mark(found, step.a, NARROWED);
@@ -179,7 +186,7 @@ fn mark_roles(steps: &[ExprStep], found: &mut [([u32; 2], u8)]) -> usize {
                 mark(found, read, COMPUTED);
             }
         }
-        if at!(found, i as usize).1 & COMPUTED != 0 {
+        if at!(found, i as usize)[2] & u32::from(COMPUTED) != 0 {
             for (first, count) in step.operands() {
                 for operand in first..first + count {
                     mark(found, operand, COMPUTED);
@@ -411,21 +418,16 @@ fn in_strings(
     selection: &mut Selection,
 ) -> Result<(), AllocError> {
     let values = listed(program, None, step);
-    let string = move |id: i64| literal(literals, id);
-    let scanned = |cell: &[u8]| values.iter().any(|&packed| string(packed) == cell);
-    let found = |set: &Set, cell: &[u8]| {
-        let equal = |held: &filter::Listed| string(held.value) == cell;
-        set.find_by(murmur_hash::bytes(cell), equal).is_some()
+    let set = prepared.set.as_ref();
+    let holds = |cell: &[u8]| {
+        let found = match set {
+            Some(set) => set
+                .find_by(murmur_hash::bytes(cell), |held| literal(literals, held.value) == cell)
+                .is_some(),
+            None => values.iter().any(|&packed| literal(literals, packed) == cell),
+        };
+        found == want
     };
-    let looked_up;
-    let listed: &dyn Fn(&[u8]) -> bool = match &prepared.set {
-        Some(set) => {
-            looked_up = move |cell: &[u8]| found(set, cell);
-            &looked_up
-        }
-        None => &scanned,
-    };
-    let holds = |cell: &[u8]| listed(cell) == want;
     strings(env, &mut prepared.entries, column, want, &holds, selection)
 }
 
