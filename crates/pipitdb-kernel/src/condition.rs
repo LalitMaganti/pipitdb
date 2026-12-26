@@ -3,9 +3,10 @@
 
 use crate::column::ColumnView;
 use crate::column::{Bounds, DataType};
+use crate::constraints::{Summary, Values, summarize_one};
 use crate::context::Context;
 use crate::expression::{ExprOp, ExprStep};
-use crate::filter::{self, Range, float_key};
+use crate::filter::{self, Range};
 use crate::selection::Selection;
 
 /// The most conditions a scan has.
@@ -41,13 +42,20 @@ impl Condition {
         if step.op == ExprOp::Bounded {
             return Some(Condition::bounded(column, step.b));
         }
-        let (values, nulls) = kept(nodes, data_type, listed, root)?;
-        Some(Condition { column, values, nulls: nulls == Some(true), slot: None })
+        let mut summary = Summary::new();
+        summarize_one(nodes, listed, root, Some(data_type), &mut summary);
+        let dom = summary.single_domain()?;
+        let values = if data_type == DataType::String && !matches!(dom.values, Values::None) {
+            Values::ANY
+        } else {
+            dom.values
+        };
+        Some(Condition { column, values, nulls: dom.keeps_null, slot: None })
     }
 
     /// The condition `min <= column <= max` sets on `column`.
     pub fn between(column: u32, min: i64, max: i64) -> Condition {
-        let values = Values::Range(Range::between(min, max));
+        let values = Values::Range(Range::between(min, max), true);
         Condition { column, values, nulls: false, slot: None }
     }
 
@@ -57,7 +65,7 @@ impl Condition {
 
     /// The `Bound` a step publishes in `slot`, on `column`.
     pub fn bounded(column: u32, slot: u32) -> Condition {
-        let every = Values::Range(Range::between(i64::MIN, i64::MAX));
+        let every = Values::Range(Range::between(i64::MIN, i64::MAX), true);
         Condition { column, values: every, nulls: true, slot: Some(slot) }
     }
 
@@ -70,13 +78,9 @@ impl Condition {
     /// are within `bounds` and of which `nulls` are null, each if known,
     /// could be kept.
     pub fn may_keep(&self, bounds: Option<Bounds>, nulls: Option<u64>, rows: u64) -> bool {
-        let values = match bounds {
-            Some(bounds) => self.values.and(Values::Range(Range::between(bounds.min, bounds.max))),
-            None => self.values,
-        };
         let some_values = nulls.is_none_or(|nulls| nulls < rows);
         let some_nulls = nulls != Some(0);
-        (some_values && !matches!(values, Values::None)) || (some_nulls && self.nulls)
+        (some_values && self.values.intersects(bounds)) || (some_nulls && self.nulls)
     }
 }
 
@@ -153,177 +157,11 @@ impl Dynamic {
         rows: u64,
     ) -> bool {
         self.bound(context).is_none_or(|Bound { range, nulls: kept }| {
-            let values = Values::Range(range);
+            let values = Values::Range(range, true);
             let condition = Condition { column: self.column, values, nulls: kept, slot: None };
             condition.may_keep(bounds, nulls, rows)
         })
     }
-}
-
-/// Values: no integers, one wrapping range of them, as filters test, some
-/// within one, as an `IN` list's, or what one range doesn't say, such as
-/// two, or strings.
-#[derive(Clone, Copy)]
-enum Values {
-    None,
-    Range(Range),
-    Within(Range),
-    Ranges,
-}
-
-impl Values {
-    /// Those not in this.
-    fn not(self) -> Values {
-        match self {
-            Values::None => Values::Range(Range::between(i64::MIN, i64::MAX)),
-            Values::Range(range) if range.span == u64::MAX => Values::None,
-            // From past its end round to before its start.
-            Values::Range(Range { lo, span }) => Values::Range(Range {
-                lo: lo.wrapping_add_unsigned(span).wrapping_add(1),
-                span: u64::MAX - span - 1,
-            }),
-            // What isn't some of a range could be any.
-            Values::Within(_) | Values::Ranges => Values::Ranges,
-        }
-    }
-
-    /// Those in both.
-    fn and(self, other: Values) -> Values {
-        let within = |values| match values {
-            Values::Range(range) => Values::Within(range),
-            values => values,
-        };
-        match (self, other) {
-            (Values::Within(a), b) => return within(Values::Range(a).and(b)),
-            (a, Values::Within(b)) => return within(a.and(Values::Range(b))),
-            _ => {}
-        }
-        let (a, b) = match (self, other) {
-            (Values::None, _) | (_, Values::None) => return Values::None,
-            (Values::Ranges, _) | (_, Values::Ranges) => return Values::Ranges,
-            (Values::Range(a), Values::Range(b)) => (a, b),
-            (Values::Within(_), _) | (_, Values::Within(_)) => failed!(),
-        };
-        if b.span == u64::MAX {
-            return Values::Range(a);
-        }
-        // Counted from `a`'s start, `a` is `0..=a.span`, and `b` one or two
-        // pieces that don't wrap.
-        let start = b.lo.wrapping_sub(a.lo).cast_unsigned();
-        let pieces = match start.checked_add(b.span) {
-            Some(end) => [(start, end), (1, 0)],
-            None => [(start, u64::MAX), (0, start.wrapping_add(b.span))],
-        };
-        let mut out = Values::None;
-        for (lo, hi) in pieces {
-            let hi = hi.min(a.span);
-            if lo > hi {
-                continue;
-            }
-            if !matches!(out, Values::None) {
-                return Values::Ranges;
-            }
-            out = Values::Range(Range { lo: a.lo.wrapping_add_unsigned(lo), span: hi - lo });
-        }
-        out
-    }
-}
-
-/// What node `node` of a plan's `nodes`, of a column of type `data_type`,
-/// keeps: the values that aren't null it's true for, and what it is for a
-/// null, in SQL's three-valued logic, `None` for null: a double's by its
-/// `float_key`, as filters compare it. An `IN` list's values are in
-/// `listed`; it keeps no more than those from its least to its greatest.
-/// `None` if it can't tell, such as for what's computed.
-fn kept(
-    nodes: &[ExprStep],
-    data_type: DataType,
-    listed: &[i64],
-    node: u32,
-) -> Option<(Values, Option<bool>)> {
-    let kept = |node| kept(nodes, data_type, listed, node);
-    let step = at!(nodes, node as usize);
-    let op = |i: u32| at!(nodes, i as usize).op;
-    // Whether a filter compares a number of type `of` with the column.
-    let compared = |of| {
-        matches!(
-            (data_type, of),
-            (DataType::Int64, DataType::Int64)
-                | (DataType::Float64, DataType::Int64 | DataType::Float64)
-        )
-    };
-    Some(match step.op {
-        ExprOp::And => and(kept(step.a)?, kept(step.b)?),
-        // Not both false.
-        ExprOp::Or => not(and(not(kept(step.a)?), not(kept(step.b)?))),
-        ExprOp::Not => not(kept(step.a)?),
-        // No value that isn't null is null. Only a column's own nulls are
-        // known: `a / 0` is null where `a` isn't.
-        ExprOp::IsNull | ExprOp::IsNotNull if op(step.a) == ExprOp::Column => {
-            let null = (Values::None, Some(true));
-            if step.op == ExprOp::IsNull { null } else { not(null) }
-        }
-        ExprOp::In if op(step.a) == ExprOp::Column && compared(step.data_type) => {
-            let list = at!(listed, step.b as usize..(step.b + step.c) as usize);
-            // A list of doubles is of their keys already.
-            let doubles = step.data_type == DataType::Float64;
-            let (lo, hi) = list.iter().fold((i64::MAX, i64::MIN), |(lo, hi), &v| {
-                let v = if doubles { v } else { key(data_type, DataType::Int64, v, 0.0) };
-                (lo.min(v), hi.max(v))
-            });
-            let values =
-                if lo <= hi { Values::Within(Range::between(lo, hi)) } else { Values::None };
-            (values, None)
-        }
-        ExprOp::In | ExprOp::Like if op(step.a) == ExprOp::Column => (Values::Ranges, None),
-        _ => {
-            let comparison = step.op.comparison()?;
-            // A constant on the left is as one on the right the other way.
-            let (constant, comparison) = match (op(step.a), op(step.b)) {
-                (ExprOp::Column, ExprOp::Constant) => (step.b, comparison),
-                (ExprOp::Constant, ExprOp::Column) => (step.a, comparison.flipped()),
-                _ => return None,
-            };
-            let constant = at!(nodes, constant as usize);
-            if !compared(constant.data_type) {
-                return Some((Values::Ranges, None));
-            }
-            let key = key(data_type, constant.data_type, constant.int_value, constant.double_value);
-            let range = Range::of(comparison, key);
-            (range.map_or(Values::None, Values::Range), None)
-        }
-    })
-}
-
-/// What a filter compares a column of type `data_type` by, for a number of
-/// type `of`, `int` or `double`: its value, or a double's `float_key`.
-/// Integers met with a double are widened.
-fn key(data_type: DataType, of: DataType, int: i64, double: f64) -> i64 {
-    #[expect(clippy::cast_precision_loss, reason = "as filters widen it")]
-    match data_type {
-        DataType::Int64 => int,
-        _ => float_key(if of == DataType::Int64 { int as f64 } else { double }),
-    }
-}
-
-/// What `a AND b` keeps, given what each does.
-#[inline(never)]
-fn and(
-    (a, a_null): (Values, Option<bool>),
-    (b, b_null): (Values, Option<bool>),
-) -> (Values, Option<bool>) {
-    let null = match (a_null, b_null) {
-        (Some(false), _) | (_, Some(false)) => Some(false),
-        (Some(true), Some(true)) => Some(true),
-        _ => None,
-    };
-    (a.and(b), null)
-}
-
-/// What `NOT a` keeps, given what `a` does.
-#[inline(never)]
-fn not((values, null): (Values, Option<bool>)) -> (Values, Option<bool>) {
-    (values.not(), null.map(|null| !null))
 }
 
 #[cfg(test)]
@@ -333,7 +171,7 @@ mod tests {
     use super::*;
 
     use crate::env::Env;
-    use crate::filter::Comparison;
+    use crate::filter::{Comparison, float_key};
 
     /// A predicate on one column, to build and to evaluate by hand.
     #[derive(Clone)]
@@ -506,18 +344,18 @@ mod tests {
             assert_eq!(condition.nulls, reference(expr, None) == Some(true));
             let within = |v: i64| match condition.values {
                 Values::None => Some(false),
-                Values::Range(range) => Some(range.contains(v)),
-                Values::Within(_) | Values::Ranges => None,
+                Values::Range(range, true) => Some(range.contains(v)),
+                Values::Range(..) => None,
             };
             for v in values.clone() {
                 if let Some(within) = within(v) {
                     assert_eq!(within, reference(expr, Some(v)) == Some(true), "value {v}");
                 }
             }
-            said += usize::from(!matches!(condition.values, Values::Ranges));
+            said += usize::from(!condition.values.is_any());
         }
         // Every comparison, and most of what's made of them, is one range.
-        assert!(leaves.iter().all(|leaf| !matches!(condition_of(leaf).values, Values::Ranges)));
+        assert!(leaves.iter().all(|leaf| !condition_of(leaf).values.is_any()));
         assert!(said * 2 > first.len() + second.len());
     }
 

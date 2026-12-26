@@ -1101,6 +1101,7 @@ impl Exprs {
 
     /// Adds the expression of `nodes`, which read only each other, the last
     /// its root.
+    #[inline(never)]
     pub fn add(&mut self, nodes: &[ExprStep]) -> Result<Expr, AllocError> {
         check!(!nodes.is_empty() && nodes.len() <= EXPR_NODES_MAX);
         #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_EXPR_NODES_MAX`")]
