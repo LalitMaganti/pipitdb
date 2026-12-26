@@ -362,7 +362,12 @@ pub(crate) fn test(
         ExprOp::Bounded => {
             // Only planning makes it, a conjunct of its own.
             check!(want);
-            if let Some(bound) = context.bound(step.b)
+            if let Some(bs) = context.bitset(step.b)
+                && column.data_type() == DataType::Int64
+                && column.is_in(Forms::FLAT)
+            {
+                filter::retain_valid(column, selection, column.int64s(), |k| bs.contains(k));
+            } else if let Some(bound) = context.bound(step.b)
                 && bound.worth_testing(column.bounds())
             {
                 bound.keep(column, selection);

@@ -6,7 +6,7 @@ use crate::buffer::{Buffer, HEADER_BYTES, Primitive, Unwritten};
 use crate::bytes::{ByteRange, NeedBytes, PendingIo};
 use crate::column::DataType;
 use crate::condition::Bound;
-use crate::containers::SmallVec;
+use crate::containers::{Bitmap, SmallVec};
 use crate::env::{Env, MemoryKind};
 use crate::erase::{RunSinks, Sinks};
 use crate::error::{Error, TypeError};
@@ -71,6 +71,42 @@ pub struct Context<'a> {
     /// A sink index needed by a streaming side pipeline (`poll_stream`),
     /// picked up by `Execution::step` on `Error::Pending`.
     need_sink: Option<u32>,
+    /// Optional exact key bitsets published alongside dynamic bounds,
+    /// keyed by `slot`.
+    bitsets: Option<SmallVec<(u32, KeyBitset)>>,
+}
+
+/// An exact bitset of present `Int64` join keys over `[lo, lo + span]`.
+pub struct KeyBitset {
+    /// Smallest key in the set.
+    lo: i64,
+    /// Distance from `lo` to the largest key (`hi - lo`).
+    span: u64,
+    /// One bit per offset in `0..=span`.
+    bits: Bitmap,
+}
+
+impl KeyBitset {
+    /// Builds an exact bitset for `keys` spanning `[lo, hi]`.
+    pub fn from_keys(env: &Env, keys: &[i64], lo: i64, hi: i64) -> Result<KeyBitset, AllocError> {
+        let span = hi.wrapping_sub(lo).cast_unsigned();
+        #[expect(clippy::cast_possible_truncation, reason = "bounded by caller")]
+        let mut bits = Bitmap::new(env, span as usize + 1)?;
+        for &k in keys {
+            #[expect(clippy::cast_possible_truncation, reason = "bounded by span")]
+            bits.set(k.wrapping_sub(lo).cast_unsigned() as usize);
+        }
+        Ok(KeyBitset { lo, span, bits })
+    }
+
+    /// Whether `key` is present in the bitset.
+    #[inline]
+    pub fn contains(&self, key: i64) -> bool {
+        let off = key.wrapping_sub(self.lo).cast_unsigned();
+        #[expect(clippy::cast_possible_truncation, reason = "span fits in usize")]
+        let found = off <= self.span && self.bits.get(off as usize);
+        found
+    }
 }
 
 impl<'a> Context<'a> {
@@ -89,6 +125,7 @@ impl<'a> Context<'a> {
             sinks: None,
             pending_io: None,
             need_sink: None,
+            bitsets: None,
         }
     }
 
@@ -285,6 +322,20 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// Publishes an exact key bitset alongside the bound in `slot`.
+    pub fn set_bitset(&mut self, slot: u32, bitset: KeyBitset) -> Result<(), AllocError> {
+        let bitsets = match &mut self.bitsets {
+            Some(b) => b,
+            None => self.bitsets.insert(SmallVec::new(self.env, PARAMS_MAX)?),
+        };
+        bitsets.push((slot, bitset))
+    }
+
+    /// The exact key bitset published alongside the bound in `slot`, if any.
+    pub fn bitset(&self, slot: u32) -> Option<&KeyBitset> {
+        self.bitsets.as_deref()?.iter().rev().find(|(s, _)| *s == slot).map(|(_, b)| b)
+    }
+
     /// The run's string pool, so the ids of strings interned anywhere in it
     /// can be compared.
     pub fn string_pool(&mut self) -> Result<&mut StringPool, AllocError> {
@@ -409,5 +460,17 @@ mod tests {
         assert!(context.reserve_selections(2).is_ok() && context.reserve_selections(1).is_ok());
         assert_eq!(context.take_selections().map(|s| s.len()), Some(2));
         assert_eq!(context.reserve_selections(SCRATCH_SELECTIONS_MAX + 1), Err(AllocError));
+    }
+
+    #[test]
+    fn key_bitset_filters_sparse_keys() {
+        let env = Env::current();
+        let mut context = Context::new(env, None);
+        let bs = KeyBitset::from_keys(env, &[-10, 5, 1000], -10, 1000).unwrap();
+        context.set_bitset(4, bs).unwrap();
+        let stored = context.bitset(4).unwrap();
+        assert!(stored.contains(-10) && stored.contains(5) && stored.contains(1000));
+        assert!(!stored.contains(-11) && !stored.contains(0) && !stored.contains(1001));
+        assert!(context.bitset(0).is_none());
     }
 }

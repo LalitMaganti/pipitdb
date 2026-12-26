@@ -1061,7 +1061,25 @@ impl Sink for HashBuild {
             }
             Sequence::Held => {
                 let fold = |(lo, hi): (i64, i64), &key: &i64| (lo.min(key), hi.max(key));
-                bound = Some(built.keys.iter().fold((i64::MAX, i64::MIN), fold));
+                let (min, max) = built.keys.iter().fold((i64::MAX, i64::MIN), fold);
+                bound = Some((min, max));
+                if let Some(slot) = self.publish
+                    && !built.keys.is_empty()
+                {
+                    let span = max.wrapping_sub(min).cast_unsigned();
+                    // Publish an exact bitset when keys are sparse enough that
+                    // min/max alone would miss >75% of rejections and the
+                    // bitset fits in L1 cache (<= 32 KB).
+                    if span <= 262_144 && span > (built.keys.len() as u64) * 4 {
+                        let bs = crate::context::KeyBitset::from_keys(
+                            context.env(),
+                            &built.keys,
+                            min,
+                            max,
+                        )?;
+                        context.set_bitset(slot, bs)?;
+                    }
+                }
                 built.direct = Direct::of(context.env(), &built.keys)?;
                 if built.direct.is_none() {
                     Self::hash_held(context, built)?;
