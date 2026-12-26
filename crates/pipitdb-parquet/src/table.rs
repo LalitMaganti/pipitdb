@@ -285,7 +285,7 @@ impl<'a> ParquetTable<'a> {
         if !skipped && dynamic.is_empty() {
             return Ok(None);
         }
-        let columns = SmallVec::fixed_from(env, columns.iter().copied())?;
+        let columns = SmallVec::from_slice(env, columns)?;
         Ok(Some(make(Pruned { table: self, columns, groups, dynamic })?))
     }
 
@@ -316,7 +316,7 @@ impl<'a> ParquetTable<'a> {
         if files.is_empty() {
             return Err(Error::Unsupported);
         }
-        let specs = SmallVec::fixed_from(env, files.iter().copied())?;
+        let specs = SmallVec::from_slice(env, files)?;
         let opened = SmallVec::fixed(env, files.len())?;
         Ok(ParquetOpen {
             env,

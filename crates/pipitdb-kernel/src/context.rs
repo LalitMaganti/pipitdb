@@ -199,7 +199,7 @@ impl<'a> Context<'a> {
             }
             _ => Buffer::allocate(self.env, size)?,
         };
-        let plan = SmallVec::fixed_from(self.env, plan.iter().copied())?;
+        let plan = SmallVec::from_slice(self.env, plan)?;
         self.pending_io = Some(PendingIo { file, offset, buffer, len, plan, filled: false });
         Err(Error::Pending)
     }

@@ -5,7 +5,7 @@
 
 use crate::allocator::AllocError;
 use crate::column::{ColumnView, DataType, StringRef};
-use crate::containers::{Array, BitSlice, SmallVec};
+use crate::containers::{BitSlice, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
@@ -15,6 +15,7 @@ use crate::row_blocks::RowBlocks;
 use crate::row_layout::{self, RowLayout, Word};
 use crate::row_layout_sort::{SlotInWords, Sorted, sort_row_layout};
 use crate::row_store::RowStore;
+use crate::scoped_allocator::ScopedAllocator;
 use crate::selection::Selection;
 
 /// A column to sort by, its direction, and where nulls go.
@@ -165,19 +166,22 @@ impl SortedRows {
         if self.layout.is_none() {
             // Every key is laid out as nullable, as whether a column has nulls
             // can change from batch to batch.
-            let mut columns = SmallVec::fixed(env, keys.len())?;
             for key in keys {
-                let (column, data_type) = (key.column, data_type(key));
-                self.columns.push(KeyColumn { column, data_type })?;
-                let data_type = match data_type {
+                self.columns.push(KeyColumn { column: key.column, data_type: data_type(key) })?;
+            }
+            let columns = keys.iter().map(|key| {
+                let data_type = match data_type(key) {
                     DataType::Int64 => row_layout::Type::Int64,
                     DataType::Float64 => row_layout::Type::Float64,
                     DataType::String => row_layout::Type::Uint32,
                 };
-                let (descending, nulls_first) = (key.descending, key.nulls_first);
-                columns.push(row_layout::Column { data_type, descending, nulls_first })?;
-            }
-            self.layout = Some(RowLayout::new(env, &columns)?);
+                row_layout::Column {
+                    data_type,
+                    descending: key.descending,
+                    nulls_first: key.nulls_first,
+                }
+            });
+            self.layout = Some(RowLayout::new(env, columns)?);
         }
         if keys.iter().zip(self.columns.iter()).any(|(key, c)| data_type(key) != c.data_type) {
             return Err(Error::Unsupported);
@@ -228,10 +232,11 @@ impl SortedRows {
         self.order_len = self.rows.len();
         let (Some(layout), Some(keys)) = (&self.layout, &mut self.keys) else { return Ok(()) };
         self.rows.flush(context)?;
+        let scoped = ScopedAllocator::new(env);
         let stride = layout.stride() as usize;
         for (k, column) in self.columns.iter().enumerate() {
             let Some(column) = column.string() else { continue };
-            let ranks = rank_strings(env, &self.rows, column)?;
+            let ranks = rank_strings(&scoped, &self.rows, column)?;
             keys.for_each_block_mut(|first, bytes| {
                 let get =
                     |i: u32| Some(*at!(ranks, (first + i) as usize)).filter(|&r| r != NULL_RANK);
@@ -240,7 +245,7 @@ impl SortedRows {
                 RowLayout::write(layout.slot(k), count, get, bytes);
             });
         }
-        self.order = sort_row_layout(env, keys)?;
+        self.order = sort_row_layout(&scoped, env, keys)?;
         if self.decoded == 0 {
             keys.free();
         }
@@ -285,40 +290,42 @@ impl SortedRows {
             let in_words = order.slot_in_words(slot);
             let range = start as usize..end as usize;
             let mut values = context.values::<i64>(rows.len())?;
-            if let Some((words, in_words)) = &in_words
+            let validity = if let Some((words, in_words)) = &in_words
                 && in_words.decode_all(at!(words, range.clone()), &mut values)
             {
-                return Ok(ColumnView::new(context, data_type, values.finish(), None)?);
-            }
-            let Some(keys) = keys else { failed!() };
-            if in_words.is_none() && nullable >> column & 1 == 0 {
-                let value_at = usize::from(slot.offset) + 1;
-                values.extend(rows.iter().map(|&row| {
-                    let value = at!(keys.get(row), value_at..value_at + 8);
-                    row_layout::decode_value(slot, value)
-                }));
-                return Ok(ColumnView::new(context, data_type, values.finish(), None)?);
-            }
-            let mut validity = context.small::<u8>(BitSlice::<u8>::words_for(rows.len()))?;
-            validity.fill(0);
-            let bits = validity.written_mut();
-            let mut nulls = false;
-            // Each row's, in order.
-            let mut put = |r: usize, value: Option<i64>| {
-                values.push(value.unwrap_or(0));
-                BitSlice::of_mut(&mut *bits).set_if(r, value.is_some());
-                nulls |= value.is_none();
-            };
-            if let Some((words, in_words)) = &in_words {
-                for (r, &word) in (0..).zip(at!(words, range)) {
-                    put(r, in_words.decode(word));
-                }
+                None
             } else {
-                for (r, &row) in (0..).zip(rows) {
-                    put(r, row_layout::decode(slot, keys.get(row)));
+                let Some(keys) = keys else { failed!() };
+                if in_words.is_none() && nullable >> column & 1 == 0 {
+                    let value_at = usize::from(slot.offset) + 1;
+                    values.extend(rows.iter().map(|&row| {
+                        let value = at!(keys.get(row), value_at..value_at + 8);
+                        row_layout::decode_value(slot, value)
+                    }));
+                    None
+                } else {
+                    let mut validity =
+                        context.small::<u8>(BitSlice::<u8>::words_for(rows.len()))?;
+                    validity.fill(0);
+                    let bits = validity.written_mut();
+                    let mut nulls = false;
+                    let mut put = |r: usize, value: Option<i64>| {
+                        values.push(value.unwrap_or(0));
+                        BitSlice::of_mut(&mut *bits).set_if(r, value.is_some());
+                        nulls |= value.is_none();
+                    };
+                    if let Some((words, in_words)) = &in_words {
+                        for (r, &word) in (0..).zip(at!(words, range)) {
+                            put(r, in_words.decode(word));
+                        }
+                    } else {
+                        for (r, &row) in (0..).zip(rows) {
+                            put(r, row_layout::decode(slot, keys.get(row)));
+                        }
+                    }
+                    nulls.then(|| validity.finish())
                 }
-            }
-            let validity = nulls.then(|| validity.finish());
+            };
             Ok(ColumnView::new(context, data_type, values.finish(), validity)?)
         };
         #[expect(clippy::cast_possible_truncation, reason = "at most a batch's")]
@@ -397,16 +404,26 @@ const NULL_RANK: u32 = u32::MAX;
 
 /// Each held row's rank among the strings of `column`, a string column, of
 /// the rows held: equal strings rank equally. Null rows rank `NULL_RANK`.
-fn rank_strings(env: &Env, rows: &RowStore, column: u32) -> Result<Array<u32>, Error> {
+fn rank_strings<'p>(
+    scoped: &'p ScopedAllocator<'_>,
+    rows: &RowStore,
+    column: u32,
+) -> Result<&'p [u32], Error> {
+    let count = rows.len() as usize;
     // Each row's string, found once: sorting reads it again at every byte.
-    let found = SmallVec::fixed_from(env, (0..rows.len()).map(|row| rows.string_ref(column, row)))?;
+    let found = SmallVec::fixed_in(scoped, count)?;
+    found.extend_within((0..rows.len()).map(|row| rows.string_ref(column, row)));
     let string = |row: &u32| at!(found, *row as usize).map(StringRef::get);
-    #[expect(clippy::cast_possible_truncation, reason = "a row held")]
-    let mut order = Array::from_fn(env, rows.len() as usize, |row| row as u32)?;
-    let mut scratch = Array::<u32>::zeroed(env, rows.len() as usize)?;
-    msd_radix_sort(env, &mut order, &mut scratch, |row| string(row).unwrap_or_default())?;
+    let order = scoped.slice_zeroed::<u32>(count)?;
+    for (i, slot) in order.iter_mut().enumerate() {
+        #[expect(clippy::cast_possible_truncation, reason = "a row held")]
+        {
+            *slot = i as u32;
+        }
+    }
+    let ranks = scoped.slice_zeroed::<u32>(count)?;
+    msd_radix_sort(scoped, order, ranks, |row| string(row).unwrap_or_default())?;
     // The sort is done with its scratch, so the ranks go there.
-    let mut ranks = scratch;
     let (mut rank, mut last) = (0, None);
     for row in order.iter() {
         let string = string(row);

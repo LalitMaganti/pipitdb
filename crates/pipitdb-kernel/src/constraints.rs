@@ -272,7 +272,7 @@ pub(crate) fn simplify_filters(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<
             )?
         };
         if changed {
-            let conjuncts = SmallVec::fixed_from(env, at!(out.buf, ..out.len).iter().copied())?;
+            let conjuncts = SmallVec::from_slice(env, at!(out.buf, ..out.len))?;
             at_mut!(plan.nodes, id).op = DynOp::new(env, FilterOp { conjuncts })?;
         }
     }

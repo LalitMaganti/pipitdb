@@ -442,13 +442,24 @@ impl<T> SmallVec<T> {
         unsafe { values.drop_in_place() };
     }
 
+    /// A fixed `SmallVec` copied from `values` via `memcpy`.
+    #[inline]
+    pub fn from_slice(env: &Env, values: &[T]) -> Result<SmallVec<T>, AllocError>
+    where
+        T: Copy,
+    {
+        let mut vec = SmallVec::fixed(env, values.len())?;
+        vec.extend_from_slice(values)?;
+        Ok(vec)
+    }
+
     /// Keeps the first `len` values, forgetting the rest.
+    #[inline]
     pub fn truncate(&mut self, len: usize)
     where
         T: Copy,
     {
-        check!(len <= self.raw.len());
-        self.raw.set_len(len);
+        self.raw.truncate(len);
     }
 
     pub fn pop(&mut self) -> Option<T> {
@@ -572,6 +583,35 @@ impl RawVec {
     pub(crate) fn free(&mut self) {
         self.replace(Array::empty(self.memory.env()));
         self.len = 0;
+    }
+
+    /// Keeps the first `len` values without dropping the rest.
+    #[inline(never)]
+    fn truncate(&mut self, len: usize) {
+        check!(len <= self.len());
+        #[expect(clippy::cast_possible_truncation, reason = "at most `self.len`")]
+        {
+            self.len = len as u32;
+        }
+    }
+
+    /// Drops every element using `drop_elem` and frees the backing allocation.
+    ///
+    /// # Safety
+    ///
+    /// `item` must be `size_of::<T>()` and `drop_elem` must be `drop_value::<T>`
+    /// for the `SmallVec<T>` owning this `RawVec`.
+    #[inline(never)]
+    unsafe fn drop_elements(&mut self, item: usize, drop_elem: unsafe fn(NonNull<()>)) {
+        let base = self.memory.as_non_null();
+        let len = self.len();
+        self.len = 0;
+        for i in 0..len {
+            // SAFETY: element `i` was initialized and is dropped once.
+            unsafe { drop_elem(base.add(i * item).cast()) };
+        }
+        // SAFETY: backing memory is freed once after elements are dropped.
+        unsafe { ManuallyDrop::drop(&mut self.memory) };
     }
 
     /// Makes room for `additional` more values of `item` bytes.
@@ -729,12 +769,12 @@ impl<T> DeferredDrop for SmallVec<T> {
 impl<T> Drop for SmallVec<T> {
     #[inline(never)]
     fn drop(&mut self) {
-        let values = core::ptr::slice_from_raw_parts_mut(self.slot(0).as_ptr(), self.raw.len());
-        // SAFETY: the first `len` values were written by `push`, and are
-        // dropped once, then their memory is freed.
-        unsafe {
-            values.drop_in_place();
-            ManuallyDrop::drop(&mut self.raw.memory);
+        if const { core::mem::needs_drop::<T>() } {
+            // SAFETY: `size_of::<T>()` and `drop_value::<T>` match `self`.
+            unsafe { self.raw.drop_elements(size_of::<T>(), drop_value::<T>) };
+        } else {
+            // SAFETY: elements need no drop; memory is freed once.
+            unsafe { ManuallyDrop::drop(&mut self.raw.memory) };
         }
     }
 }
@@ -920,6 +960,7 @@ impl Spilled {
     ///
     /// `values` must point to `count` values of `item` bytes.
     #[cold]
+    #[inline(never)]
     unsafe fn spill(
         into: &mut Option<Spilled>,
         env: &Env,
@@ -1015,7 +1056,7 @@ impl<'e, T: Copy, const N: usize> SpillVec<'e, T, N> {
     /// then on. `Spilled::spill` does the work, for every type.
     #[cold]
     fn spill(&mut self) -> Result<(), AllocError> {
-        let values = (NonNull::from(self.held()).cast::<u8>(), self.len as usize);
+        let values = (NonNull::from(&self.inline).cast::<u8>(), self.len as usize);
         // SAFETY: the first `len` values are written, and are `Copy`.
         unsafe { Spilled::spill(&mut self.spilled, self.env, (size_of::<T>(), self.max), values) }
     }

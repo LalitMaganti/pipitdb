@@ -99,7 +99,7 @@ impl<'a> CsvTable<'a> {
         if files.is_empty() {
             return Err(Error::Empty);
         }
-        let specs = SmallVec::fixed_from(env, files.iter().copied())?;
+        let specs = SmallVec::from_slice(env, files)?;
         let samples = SmallVec::fixed(env, files.len())?;
         Ok(CsvOpen { env, specs, options, samples, index: 0, filled: false })
     }

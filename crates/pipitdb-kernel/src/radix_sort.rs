@@ -2,8 +2,8 @@
 //! whole blocks at a time, and sorting strings by their bytes.
 
 use crate::allocator::AllocError;
-use crate::containers::{Array, SmallVec};
-use crate::env::Env;
+use crate::containers::SmallVec;
+use crate::scoped_allocator::ScopedAllocator;
 
 /// How many bits one partition splits on.
 const DIGIT_BITS: u32 = 8;
@@ -26,14 +26,17 @@ const SMALL: usize = 4096;
 /// also copies through; the block being carried to its bucket; and by block
 /// of the input, whether it's been moved. Partitioning is done before
 /// the buckets are sorted, so one is enough for every level.
-pub(crate) struct Scratch(Array<u64>);
+pub(crate) struct Scratch<'p>(&'p mut [u64]);
 
-impl Scratch {
+impl<'p> Scratch<'p> {
     /// For sorting up to `count` words.
-    pub(crate) fn new(env: &Env, count: usize) -> Result<Scratch, AllocError> {
+    pub(crate) fn new(
+        scoped: &'p ScopedAllocator<'_>,
+        count: usize,
+    ) -> Result<Scratch<'p>, AllocError> {
         let len =
             if count <= SMALL { count } else { BUCKETS * 2 * BLOCK + BLOCK + count / BLOCK + 2 };
-        Ok(Scratch(Array::zeroed(env, len)?))
+        Ok(Scratch(scoped.slice_zeroed(len)?))
     }
 }
 
@@ -176,12 +179,12 @@ fn partition(words: &mut [u64], shift: u32, scratch: &mut [u64]) -> [usize; BUCK
 /// many: each level partitions on the highest bits that differ among them,
 /// so a level always makes progress and few words are ever left to
 /// insertion sort.
-pub(crate) fn sort_words(words: &mut [u64], scratch: &mut Scratch) {
+pub(crate) fn sort_words(words: &mut [u64], scratch: &mut Scratch<'_>) {
     if words.len() <= SMALL {
-        sort_small(words, &mut scratch.0);
+        sort_small(words, scratch.0);
         return;
     }
-    let start = partition(words, top_digit(words), &mut scratch.0);
+    let start = partition(words, top_digit(words), scratch.0);
     let mut rest = words;
     for b in 0..BUCKETS {
         let (bucket, tail) = rest.split_at_mut(*at!(start, b + 1) - *at!(start, b));
@@ -210,7 +213,7 @@ struct Bucket {
 /// next, from a stack rather than by recursion. Equal keys end up in any
 /// order. `scratch` must be at least as long.
 pub(crate) fn msd_radix_sort<'k, T: Copy>(
-    env: &Env,
+    scoped: &ScopedAllocator<'_>,
     elements: &mut [T],
     scratch: &mut [T],
     key: impl Fn(&T) -> &'k [u8],
@@ -221,7 +224,7 @@ pub(crate) fn msd_radix_sort<'k, T: Copy>(
     let suffix = |element: &T, depth: usize| key(element).get(depth..).unwrap_or_default();
     // The byte of `key` at `depth`, plus one, or 0 for keys that short.
     let digit = |e: &T, depth| suffix(e, depth).first().map_or(0, |&b| usize::from(b) + 1);
-    let mut stack = SmallVec::new(env, 1 << 24)?;
+    let stack = SmallVec::new_in(scoped, 1 << 24)?;
     stack.push(Bucket { start: 0, end: elements.len(), depth: 0 })?;
     while let Some(bucket) = stack.pop() {
         let (depth, items) = (bucket.depth, at_mut!(elements, bucket.start..bucket.end));
@@ -274,10 +277,11 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::*;
+    use crate::env::Env;
 
     #[test]
     fn sorts_words_of_any_spread() {
-        let env = Env::current();
+        let scoped = ScopedAllocator::new(Env::current());
         for (count, mask) in
             [(100_000_u64, u64::MAX), (50_000, 0xFF << 24), (9000, 0), (10, u64::MAX)]
         {
@@ -292,7 +296,7 @@ mod tests {
                 .collect();
             let mut expected = words.clone();
             expected.sort_unstable();
-            let mut scratch = Scratch::new(env, words.len()).unwrap();
+            let mut scratch = Scratch::new(&scoped, words.len()).unwrap();
             sort_words(&mut words, &mut scratch);
             assert_eq!(words, expected);
         }
@@ -300,7 +304,7 @@ mod tests {
 
     #[test]
     fn sorts_strings_by_their_bytes() {
-        let env = Env::current();
+        let scoped = ScopedAllocator::new(Env::current());
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
         let strings: Vec<Vec<u8>> = (0..2000)
             .map(|_| {
@@ -314,7 +318,8 @@ mod tests {
             .collect();
         let mut order: Vec<u32> = (0..2000).collect();
         let mut scratch = order.clone();
-        msd_radix_sort(env, &mut order, &mut scratch, |&i| strings[i as usize].as_slice()).unwrap();
+        msd_radix_sort(&scoped, &mut order, &mut scratch, |&i| strings[i as usize].as_slice())
+            .unwrap();
         let sorted: Vec<&Vec<u8>> = order.iter().map(|&i| &strings[i as usize]).collect();
         let mut expected: Vec<&Vec<u8>> = strings.iter().collect();
         expected.sort();
