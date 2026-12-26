@@ -4,7 +4,7 @@
 use pipit_kernel::column::DataType;
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::env::Env;
-use pipit_kernel::filter::float_key;
+use pipit_kernel::filter::{float_key, string_key};
 use pipit_kernel::names::{Name, Names};
 use pipit_kernel::scannable::Unreadable;
 
@@ -430,14 +430,13 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
                 nulls = unsigned(stats[4].int());
                 let nan = stats[7].int() != Some(0);
                 exact = stats[5].int() != Some(0) && stats[6].int() != Some(0);
-                let integer = |value: Value<'_>| integer(value.bytes()?, column);
-                let double = |value: Value<'_>| double(value.bytes()?, column);
                 let signed = column.logical == Logical::Plain;
-                let top = |max| if nan { i64::MAX } else { max };
-                max = integer(stats[0]).or_else(|| double(stats[0]).map(top));
-                max = max.or_else(|| integer(stats[2]).filter(|_| signed));
-                min = integer(stats[1]).or_else(|| double(stats[1]));
-                min = min.or_else(|| integer(stats[3]).filter(|_| signed));
+                max = stats[0].bytes().and_then(|b| stat_key(b, column, nan)).or_else(|| {
+                    stats[2].bytes().filter(|_| signed).and_then(|b| integer(b, column))
+                });
+                min = stats[1].bytes().and_then(|b| stat_key(b, column, false)).or_else(|| {
+                    stats[3].bytes().filter(|_| signed).and_then(|b| integer(b, column))
+                });
                 continue;
             }
             _ => {
@@ -461,17 +460,21 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
     })
 }
 
-/// A statistic of `column`, a double column, as its `float_key`, unless it's
-/// NaN, which Parquet's spec says to ignore.
+/// Converts a Parquet `min_value` or `max_value` statistic to its `i64` key.
 #[inline(never)]
-fn double(bytes: &[u8], column: Column) -> Option<i64> {
-    column.data_type().filter(|&data_type| data_type == DataType::Float64)?;
-    let value = match column.physical {
-        Physical::Double => f64::from_le_bytes(bytes.try_into().ok()?),
-        Physical::Float => f64::from(f32::from_le_bytes(bytes.try_into().ok()?)),
-        _ => return None,
-    };
-    (!value.is_nan()).then(|| float_key(value))
+fn stat_key(bytes: &[u8], column: Column, nan_max: bool) -> Option<i64> {
+    match column.data_type()? {
+        DataType::Int64 => integer(bytes, column),
+        DataType::Float64 => {
+            let value = match column.physical {
+                Physical::Double => f64::from_le_bytes(bytes.try_into().ok()?),
+                Physical::Float => f64::from(f32::from_le_bytes(bytes.try_into().ok()?)),
+                _ => return None,
+            };
+            (!value.is_nan()).then(|| if nan_max { i64::MAX } else { float_key(value) })
+        }
+        DataType::String => Some(string_key(bytes)),
+    }
 }
 
 /// A statistic of `column`, an integer column it can read, as its value.
@@ -538,10 +541,11 @@ mod tests {
             [(Some(0), Some(2047)), (Some(2048), Some(4095)), (Some(4096), Some(4999))]
         );
         // A double's are its keys, with no upper bound as it doesn't count
-        // NaNs, and strings' aren't kept.
+        // NaNs; a string's are its 8-byte prefix keys.
         let half = (file.chunk(0, 1).min, file.chunk(0, 1).max);
         assert_eq!(half, (Some(float_key(0.0)), Some(i64::MAX)));
-        assert_eq!(file.chunk(0, 2).max, None);
+        let name = (file.chunk(0, 2).min, file.chunk(0, 2).max);
+        assert!(name.0.is_some() && name.0 <= name.1);
         assert_eq!((file.chunk(0, 0).start, file.chunk(1, 0).start), (4, 54277));
     }
 

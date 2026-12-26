@@ -1191,4 +1191,84 @@ mod tests {
         assert!(reads > 0 && saw_plan);
         assert_eq!(out, [(4998, b"row4998".to_vec()), (4999, b"row4999".to_vec())]);
     }
+
+    #[test]
+    fn prunes_row_groups_by_string_statistics() {
+        use pipit_kernel::ops::{Filter, Scan};
+        use pipit_kernel::query::{Binary, Builder, Named};
+        use pipit_kernel::scannable::DynScannable;
+        use pipit_kernel::session::{Session, Step as RunStep};
+
+        let env = pipit_testing::env();
+        let table = open_slices(env, &[SMALL]).unwrap();
+        let dyn_table = DynScannable::new(env, table).unwrap();
+
+        let run = |build_cond: &dyn Fn(&mut Builder<'_>, pipit_kernel::query::Column)| {
+            let mut b = Builder::new(env).unwrap();
+            let (rel, cols) = b.scan(&dyn_table).unwrap();
+            let cols: Vec<_> = cols.iter().collect();
+            build_cond(&mut b, cols[2]);
+            let cond = b.expr().unwrap();
+            let rel = b.filter(rel, cond).unwrap();
+            let mut out_cols = SmallVec::fixed(env, 1).unwrap();
+            let id_name = b.names_mut().add("id").unwrap();
+            out_cols.push(Named { name: id_name, column: cols[0] }).unwrap();
+            let query = b.finish(rel, out_cols).unwrap();
+
+            let mut session = Session::new(env);
+            let prepared = session.prepare(query).unwrap();
+            let mut rows = prepared.run(&mut session).unwrap();
+            let (mut reads, mut count) = (0usize, 0usize);
+            loop {
+                match rows.step().unwrap() {
+                    RunStep::NeedBytes(mut req) => {
+                        reads += 1;
+                        let start = usize::try_from(req.offset()).unwrap();
+                        let dst = req.dst();
+                        dst.copy_from_slice(&SMALL[start..start + dst.len()]);
+                        req.complete();
+                    }
+                    RunStep::Batch(batch) => count += batch.selection().len() as usize,
+                    RunStep::Done => break,
+                }
+            }
+            (reads, count)
+        };
+
+        // `name = 'zzz'` is above every row group's max -> 0 reads, 0 rows.
+        assert_eq!(
+            run(&|b, col| {
+                let lhs = b.column_value(col).unwrap();
+                let rhs = b.string(b"zzz").unwrap();
+                let _ = b.binary(Binary::Equal, lhs, rhs).unwrap();
+            }),
+            (0, 0)
+        );
+        // `name LIKE 'zzz%'` -> 0 reads, 0 rows.
+        assert_eq!(
+            run(&|b, col| {
+                let lhs = b.column_value(col).unwrap();
+                let _ = b.like(lhs, b"zzz%").unwrap();
+            }),
+            (0, 0)
+        );
+        // `name IN ('aaa', 'bbb')` is below every row group's min (`row...`) -> 0 reads, 0 rows.
+        assert_eq!(
+            run(&|b, col| {
+                let lhs = b.column_value(col).unwrap();
+                let mut list = b.in_list(lhs);
+                b.list_string(&mut list, b"aaa").unwrap();
+                b.list_string(&mut list, b"bbb").unwrap();
+                let _ = b.listed(list).unwrap();
+            }),
+            (0, 0)
+        );
+        // `name = 'row4999'` matches in the last row group -> finds 1 row.
+        let (reads, count) = run(&|b, col| {
+            let lhs = b.column_value(col).unwrap();
+            let rhs = b.string(b"row4999").unwrap();
+            let _ = b.binary(Binary::Equal, lhs, rhs).unwrap();
+        });
+        assert!(reads > 0 && count == 1);
+    }
 }

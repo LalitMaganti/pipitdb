@@ -278,7 +278,9 @@ fn give_to_scan(
         if node.op.takes_condition(column) {
             let mut conjuncts = SmallVec::fixed(env, 1)?;
             conjuncts.push(condition)?;
-            node.op.take_condition(&plan.exprs, env, column, conjuncts)?;
+            let literals = plan.statement.literals();
+            let node = at_mut!(plan.nodes, id as usize);
+            node.op.take_condition(&plan.exprs, literals, env, column, conjuncts)?;
             if !node.op.defers() {
                 return Ok(false);
             }
@@ -419,8 +421,9 @@ pub fn push_down_conditions(
                 let given = parent_op.give_condition(&plan.exprs, env, column)?;
                 let Given::Passed(condition) = given else { break };
                 if let Some(condition) = condition {
+                    let literals = plan.statement.literals();
                     let maker = &mut at_mut!(plan.nodes, maker).op;
-                    maker.take_condition(&plan.exprs, env, column, condition)?;
+                    maker.take_condition(&plan.exprs, literals, env, column, condition)?;
                 }
                 at = *at!(parents, parent as usize);
             }
@@ -724,6 +727,7 @@ mod tests {
         fn take_condition(
             &mut self,
             _: &Exprs,
+            _: Option<&crate::string_pool::StringPool>,
             _: &Env,
             _: ColumnId,
             _: Conjuncts,

@@ -27,6 +27,23 @@ pub fn float_key(value: f64) -> i64 {
     ordered(canonical(value.to_bits().cast_signed()))
 }
 
+/// Monotonic 8-byte prefix key of `bytes` in unsigned lexicographic order,
+/// padded with `pad`: `a <= b` implies `string_key(a) <= string_key(b)`.
+#[inline(never)]
+pub(crate) fn string_key_padded(bytes: &[u8], pad: u8) -> i64 {
+    let mut buf = [pad; 8];
+    for (dst, &src) in buf.iter_mut().zip(bytes) {
+        *dst = src;
+    }
+    (u64::from_be_bytes(buf) ^ (1_u64 << 63)).cast_signed()
+}
+
+/// Monotonic 8-byte prefix key of `bytes` in unsigned lexicographic order.
+#[inline]
+pub fn string_key(bytes: &[u8]) -> i64 {
+    string_key_padded(bytes, 0)
+}
+
 /// As `ordered` if `float`, and `bits` as they are if not. Takes whether
 /// they're a double's as a flag, so a loop over one type compiles to one
 /// without the other's work.

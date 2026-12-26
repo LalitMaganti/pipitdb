@@ -7,7 +7,9 @@ use crate::constraints::{Summary, Values, summarize_one};
 use crate::context::Context;
 use crate::expression::{ExprOp, ExprStep};
 use crate::filter::{self, Range};
+use crate::ordered::string_key_padded;
 use crate::selection::Selection;
+use crate::string_pool::{Id, StringPool};
 
 /// The most conditions a scan has.
 pub const CONDITIONS_MAX: usize = 1 << 16;
@@ -30,13 +32,14 @@ pub struct Condition {
 impl Condition {
     /// The condition node `root` of a plan's `nodes`, which reads only that
     /// column, of type `data_type`, sets on `column`, its `IN` lists of
-    /// `listed`: none if it can't tell what that keeps.
+    /// `listed` and string `literals`: none if it can't tell what that keeps.
     pub(crate) fn new(
         column: u32,
         data_type: DataType,
         nodes: &[ExprStep],
         root: u32,
         listed: &[i64],
+        literals: Option<&StringPool>,
     ) -> Option<Condition> {
         let step = at!(nodes, root as usize);
         if step.op == ExprOp::Bounded {
@@ -46,7 +49,9 @@ impl Condition {
         summarize_one(nodes, listed, root, Some(data_type), &mut summary);
         let dom = summary.single_domain()?;
         let values = if data_type == DataType::String && !matches!(dom.values, Values::None) {
-            Values::ANY
+            literals
+                .and_then(|pool| string_values(nodes, listed, pool, root))
+                .unwrap_or(Values::ANY)
         } else {
             dom.values
         };
@@ -82,6 +87,75 @@ impl Condition {
         let some_nulls = nulls != Some(0);
         (some_values && self.values.intersects(bounds)) || (some_nulls && self.nulls)
     }
+}
+
+/// Bounding `string_key` range for a single-column string predicate (`=`, `<`,
+/// `<=`, `>`, `>=`, `IN`, or prefix `LIKE`).
+#[inline(never)]
+fn string_values(
+    nodes: &[ExprStep],
+    listed: &[i64],
+    literals: &StringPool,
+    root: u32,
+) -> Option<Values> {
+    #[inline(never)]
+    fn pool_get(literals: &StringPool, raw: u32) -> Option<&[u8]> {
+        literals.get(Id::raw(raw))
+    }
+
+    let step = nodes.get(root as usize)?;
+    let (mut lo, mut hi) = (i64::MIN, i64::MAX);
+    match step.op {
+        ExprOp::Eq | ExprOp::Lt | ExprOp::Le | ExprOp::Gt | ExprOp::Ge => {
+            let a = nodes.get(step.a as usize)?;
+            let b = nodes.get(step.b as usize)?;
+            let (const_node, swapped) = if a.op == ExprOp::Column {
+                (b, false)
+            } else if b.op == ExprOp::Column {
+                (a, true)
+            } else {
+                return None;
+            };
+            if const_node.op != ExprOp::Constant || const_node.data_type != DataType::String {
+                return None;
+            }
+            let k = string_key_padded(pool_get(literals, const_node.a)?, 0);
+            let less = matches!(step.op, ExprOp::Lt | ExprOp::Le);
+            let greater = matches!(step.op, ExprOp::Gt | ExprOp::Ge);
+            if step.op == ExprOp::Eq || (!swapped && greater) || (swapped && less) {
+                lo = k;
+            }
+            if step.op == ExprOp::Eq || (!swapped && less) || (swapped && greater) {
+                hi = k;
+            }
+        }
+        ExprOp::In if nodes.get(step.a as usize)?.op == ExprOp::Column => {
+            let slice = listed.get(step.b as usize..step.b as usize + step.c as usize)?;
+            if slice.is_empty() {
+                return Some(Values::None);
+            }
+            (lo, hi) = (i64::MAX, i64::MIN);
+            for &raw in slice {
+                #[expect(clippy::cast_possible_truncation, reason = "StringPool Id is u32")]
+                let k = string_key_padded(pool_get(literals, raw.cast_unsigned() as u32)?, 0);
+                lo = lo.min(k);
+                hi = hi.max(k);
+            }
+        }
+        ExprOp::Like if nodes.get(step.a as usize)?.op == ExprOp::Column => {
+            let pattern = pool_get(literals, step.b)?;
+            let prefix_len =
+                pattern.iter().position(|&b| b == b'%' || b == b'_').unwrap_or(pattern.len());
+            if prefix_len == 0 {
+                return None;
+            }
+            let prefix = pattern.get(..prefix_len)?;
+            lo = string_key_padded(prefix, 0);
+            hi = if prefix_len == pattern.len() { lo } else { string_key_padded(prefix, 0xff) };
+        }
+        _ => return None,
+    }
+    Some(Values::Range(Range::between(lo, hi), false))
 }
 
 /// What a step publishes, as a run goes on, that the rows of a column of a
@@ -241,7 +315,7 @@ mod tests {
     fn condition_of(expr: &Expr) -> Condition {
         let mut nodes = StdVec::new();
         let root = build(expr, &mut nodes);
-        Condition::new(0, DataType::Int64, &nodes, root, &[]).unwrap()
+        Condition::new(0, DataType::Int64, &nodes, root, &[], None).unwrap()
     }
 
     /// An `IN` list of integers keeps no more than its least to its greatest,
@@ -257,7 +331,7 @@ mod tests {
                 nodes.push(ExprStep::new(ExprOp::Not, 1, 0, 0));
             }
             let root = u32::try_from(nodes.len() - 1).unwrap();
-            Condition::new(0, DataType::Int64, &nodes, root, &listed).unwrap()
+            Condition::new(0, DataType::Int64, &nodes, root, &listed, None).unwrap()
         };
         let keeps = |condition: &Condition, min, max| {
             condition.may_keep(Some(Bounds { min, max }), None, 10)
@@ -279,7 +353,7 @@ mod tests {
             step(ExprOp::Div, 0, 1, 0),
             step(ExprOp::IsNull, 2, 0, 0),
         ];
-        assert!(Condition::new(0, DataType::Int64, &divided, 3, &[]).is_none());
+        assert!(Condition::new(0, DataType::Int64, &divided, 3, &[], None).is_none());
     }
 
     /// A double is kept by its key, as filters compare it, where -0 is 0 and
@@ -292,17 +366,57 @@ mod tests {
             ExprStep::new(ExprOp::Constant, 0, 0, 2),
             ExprStep::new(ExprOp::Gt, 0, 1, 0),
         ];
-        let above_2 = Condition::new(0, DataType::Float64, &greater, 2, &[]).unwrap();
+        let above_2 = Condition::new(0, DataType::Float64, &greater, 2, &[], None).unwrap();
         assert!(!above_2.may_keep(keys(-1.0, 2.0), None, 10));
         assert!(above_2.may_keep(keys(f64::NAN, f64::NAN), None, 10));
         let mut in_list = ExprStep::new(ExprOp::In, 0, 0, 0);
         (in_list.c, in_list.data_type) = (2, DataType::Float64);
         let nodes = [ExprStep::new(ExprOp::Column, 0, 0, 0), in_list];
         let listed = [float_key(0.5), float_key(-0.0)];
-        let listed = Condition::new(0, DataType::Float64, &nodes, 1, &listed).unwrap();
+        let listed = Condition::new(0, DataType::Float64, &nodes, 1, &listed, None).unwrap();
         assert!(listed.may_keep(keys(0.0, 0.0), None, 10));
         assert!(!listed.may_keep(keys(1.0, f64::NAN), None, 10));
         assert!(!listed.may_keep(keys(-1.0, -0.5), None, 10));
+    }
+
+    #[test]
+    fn keeps_strings_by_their_keys() {
+        let env = crate::env::Env::current();
+        let mut pool = StringPool::new(env).unwrap();
+        let apple = pool.intern_string(env, Some(b"apple")).unwrap();
+        let mango = pool.intern_string(env, Some(b"mango")).unwrap();
+        let zebra = pool.intern_string(env, Some(b"zebra")).unwrap();
+        let pre = pool.intern_string(env, Some(b"man%")).unwrap();
+        let keys = |min: &[u8], max: &[u8]| {
+            Some(Bounds { min: string_key_padded(min, 0), max: string_key_padded(max, 0) })
+        };
+
+        let mut c_mango = ExprStep::new(ExprOp::Constant, mango.raw_id(), 0, 0);
+        c_mango.data_type = DataType::String;
+        let eq =
+            [ExprStep::new(ExprOp::Column, 0, 0, 0), c_mango, ExprStep::new(ExprOp::Eq, 0, 1, 0)];
+        let eq_c = Condition::new(0, DataType::String, &eq, 2, &[], Some(&pool)).unwrap();
+        assert!(eq_c.may_keep(keys(b"a", b"z"), None, 10));
+        assert!(!eq_c.may_keep(keys(b"a", b"lime"), None, 10));
+        assert!(!eq_c.may_keep(keys(b"orange", b"z"), None, 10));
+
+        let mut in_step = ExprStep::new(ExprOp::In, 0, 0, 0);
+        (in_step.c, in_step.data_type) = (2, DataType::String);
+        let in_nodes = [ExprStep::new(ExprOp::Column, 0, 0, 0), in_step];
+        let listed = [i64::from(apple.raw_id()), i64::from(mango.raw_id())];
+        let in_c = Condition::new(0, DataType::String, &in_nodes, 1, &listed, Some(&pool)).unwrap();
+        assert!(in_c.may_keep(keys(b"banana", b"cherry"), None, 10));
+        assert!(!in_c.may_keep(keys(b"orange", b"z"), None, 10));
+
+        let like_nodes = [
+            ExprStep::new(ExprOp::Column, 0, 0, 0),
+            ExprStep::new(ExprOp::Like, 0, pre.raw_id(), 0),
+        ];
+        let like_c = Condition::new(0, DataType::String, &like_nodes, 1, &[], Some(&pool)).unwrap();
+        assert!(like_c.may_keep(keys(b"man", b"many"), None, 10));
+        assert!(!like_c.may_keep(keys(b"a", b"mam"), None, 10));
+        assert!(!like_c.may_keep(keys(b"mao", b"z"), None, 10));
+        let _ = zebra;
     }
 
     #[test]

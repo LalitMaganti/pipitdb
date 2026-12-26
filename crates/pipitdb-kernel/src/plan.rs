@@ -156,11 +156,12 @@ pub trait Op<'c> {
     fn take_condition(
         &mut self,
         exprs: &Exprs,
+        literals: Option<&crate::string_pool::StringPool>,
         env: &Env,
         column: ColumnId,
         condition: Conjuncts,
     ) -> Result<(), AllocError> {
-        let _ = (exprs, env, column, condition);
+        let _ = (exprs, literals, env, column, condition);
         failed!()
     }
 
@@ -311,8 +312,8 @@ impl<'c, T: Op<'c> + 'c> Functions<'c, T> {
         allow: |mut op, column, allowed| op.allow(column, allowed),
         give_condition: |mut op, exprs, env, column| op.give_condition(exprs, env, column),
         takes_condition: |op, column| op.takes_condition(column),
-        take_condition: |mut op, exprs, env, column, condition| {
-            op.take_condition(exprs, env, column, condition)
+        take_condition: |mut op, exprs, literals, env, column, condition| {
+            op.take_condition(exprs, literals, env, column, condition)
         },
         materialize: |op, env, columns| op.materialize(env, columns),
         summary: |op, column| op.summary(column),
@@ -433,7 +434,7 @@ pub struct LogicalPlan<'c> {
     /// The nodes of its expressions.
     pub exprs: Exprs,
     /// What its runs read through their context, such as its literals.
-    statement: Statement,
+    pub(crate) statement: Statement,
 }
 
 impl<'c> LogicalPlan<'c> {
@@ -632,6 +633,7 @@ impl<'c> Op<'c> for ScanOp<'c> {
     fn take_condition(
         &mut self,
         exprs: &Exprs,
+        literals: Option<&crate::string_pool::StringPool>,
         env: &Env,
         column: ColumnId,
         condition: Conjuncts,
@@ -644,7 +646,7 @@ impl<'c> Op<'c> for ScanOp<'c> {
             let nodes = exprs.nodes(conjunct);
             let listed = exprs.values();
             let Some(condition) =
-                Condition::new(scanned.column, data_type, nodes, conjunct.root, listed)
+                Condition::new(scanned.column, data_type, nodes, conjunct.root, listed, literals)
             else {
                 continue;
             };
