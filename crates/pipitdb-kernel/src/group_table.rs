@@ -285,7 +285,7 @@ impl GroupTable {
         hash_rows(&mut hashes, keys, nulls);
         let hashes = hashes.written_mut();
         match (keys, nulls) {
-            (&[a], None) => self.find_values(hashes, [a], groups),
+            (&[a], None) => self.find_single_value(hashes, a, groups),
             _ => self.find_hashed(hashes, keys, nulls, groups),
         }
     }
@@ -364,13 +364,12 @@ impl GroupTable {
         Ok(())
     }
 
-    /// As `find_or_create`, for `N` keys with no nulls, given each row's
-    /// hash: compares the key values directly. `N` is a constant, so the
-    /// loop compares them in registers.
-    fn find_values<const N: usize>(
+    /// As `find_or_create`, for a single key with no nulls, given each row's
+    /// hash: compares the key value directly in registers.
+    fn find_single_value(
         &mut self,
         hashes: &[u64],
-        keys: [&[i64]; N],
+        keys: &[i64],
         groups: &mut [u32],
     ) -> Result<(), Error> {
         let first = self.first;
@@ -378,18 +377,17 @@ impl GroupTable {
         let nulls = if first == 0 { 0 } else { -1 };
         let count = groups.len();
         let hashes = at!(hashes, ..count);
-        let keys = keys.map(|keys| at!(keys, ..count));
+        let keys = at!(keys, ..count);
         // `prefetch` does nothing on other targets, so they don't look ahead.
         let ahead = cfg!(target_arch = "x86_64") && self.table.slot_count() > CACHED_SLOTS;
         // A stored group is its null bits, zero here, if it has them, then its
         // key: only those are compared and written.
-        let shape = (first + N, self.frozen, ahead);
-        let key = |row: usize| keys.map(|keys| *at!(keys, row));
-        let equal = |key: &[i64; N], stored: &[i64]| {
-            *at!(stored, 0) & nulls == 0 && at!(stored, first..first + N) == key
-        };
-        let add = |key: &[i64; N], _, record: &mut [i64]| {
-            at_mut!(record, first..first + N).copy_from_slice(key);
+        let shape = (first + 1, self.frozen, ahead);
+        let key = |row: usize| *at!(keys, row);
+        let equal =
+            |&key: &i64, stored: &[i64]| *at!(stored, 0) & nulls == 0 && *at!(stored, first) == key;
+        let add = |&key: &i64, _, record: &mut [i64]| {
+            *at_mut!(record, first) = key;
         };
         self.table.find_or_add(hashes, groups, shape, key, equal, add)?;
         Ok(())

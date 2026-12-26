@@ -300,13 +300,6 @@ impl<'p> OutputProperties<'p> {
     }
 }
 
-/// A column to hold a type.
-#[derive(Clone, Copy)]
-pub struct Type {
-    pub column: ColumnId,
-    pub data_type: DataType,
-}
-
 /// Grouped by `keys[..grouped]` and sorted by `keys[grouped..]` within each group.
 #[derive(Clone, Copy)]
 pub struct Arranged<'a> {
@@ -317,17 +310,15 @@ pub struct Arranged<'a> {
     pub publish: Option<u32>,
 }
 
-/// What a node needs of the rows of one of its inputs. All of it is
-/// optional, and it is met in the order of these fields.
+/// What a node needs of the rows of one of its inputs.
 #[derive(Clone, Copy)]
 pub struct InputNeeds<'a> {
     pub arranged: Option<Arranged<'a>>,
-    pub types_then: &'a [Type],
 }
 
 impl InputNeeds<'_> {
     /// Nothing.
-    pub const NONE: InputNeeds<'static> = InputNeeds { arranged: None, types_then: &[] };
+    pub const NONE: InputNeeds<'static> = InputNeeds { arranged: None };
 }
 
 /// A sort an input's rows go through before a node reads them, to meet its
@@ -439,20 +430,6 @@ impl<'p> InputPlanner<'p, '_> {
     fn meet(&mut self, planned: &mut Planned<'p>, needs: &InputNeeds) -> Result<(), LowerError> {
         if let Some(arranged) = needs.arranged {
             self.arrange(planned, arranged.grouped, arranged.keys, arranged.publish)?;
-        }
-        self.types(needs.types_then)
-    }
-
-    fn types(&self, types: &[Type]) -> Result<(), LowerError> {
-        for need in types {
-            self.require_type(need.column, need.data_type)?;
-        }
-        Ok(())
-    }
-
-    fn require_type(&self, column: ColumnId, data_type: DataType) -> Result<(), LowerError> {
-        if self.out.rows.type_of(column) != data_type {
-            return Err(LowerError::WrongType(column));
         }
         Ok(())
     }
