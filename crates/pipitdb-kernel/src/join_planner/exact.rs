@@ -10,7 +10,7 @@ use super::graph::{LIST_MAX, QueryGraph, RELATIONS_MAX};
 use super::tree::{JoinNode, JoinTree};
 use crate::containers::SmallVec;
 use crate::error::Error;
-use crate::plan_env::QueryPlanEnv;
+use crate::scoped_allocator::ScopedAllocator;
 
 /// The most units it plans: a set of them is the bits of a `u64`.
 const UNITS_MAX: usize = RELATIONS_MAX;
@@ -74,7 +74,7 @@ struct Exact<'p, 'g, 'q, 'e, 'l> {
 /// and exact search would visit fewer than `VISITS_MAX` sets and pairs, and
 /// it has a valid tree.
 pub(super) fn plan<'p, 'g>(
-    plan_env: &'p QueryPlanEnv<'_>,
+    scoped: &'p ScopedAllocator<'_>,
     graph: &'g QueryGraph<'_>,
     estimator: &mut Estimator<'g>,
 ) -> Result<Option<JoinTree<'p>>, Error> {
@@ -83,7 +83,7 @@ pub(super) fn plan<'p, 'g>(
         return Ok(None);
     }
     // Every relation is below 64.
-    let links = SmallVec::new_in(plan_env, LIST_MAX)?;
+    let links = SmallVec::new_in(scoped, LIST_MAX)?;
     #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX` and `LIST_MAX`")]
     for (edge, found) in (0..graph.edges.len() as u32).zip(graph.edges.iter()) {
         links.push(Link { left: found.left as u8, right: found.right as u8, edge })?;
@@ -102,10 +102,10 @@ pub(super) fn plan<'p, 'g>(
     // the search visits but the relations is made by a pair it counted.
     let small = (count <= SMALL_MAX).then(|| 1 << count);
     let Some(sets) = small.or_else(|| Some(exact.count(count)? + count)) else { return Ok(None) };
-    exact.table(plan_env, at!(rows, ..count), sets)?;
+    exact.table(scoped, at!(rows, ..count), sets)?;
     // It visits no more than were counted, or than `SMALL_MAX` relations have.
     exact.enumerate(count, true);
-    exact.tree(plan_env, count)
+    exact.tree(scoped, count)
 }
 
 /// The cheapest valid tree of a few units, of `rows` rows, joined by
@@ -115,7 +115,7 @@ pub(super) fn plan<'p, 'g>(
 /// is greatest as bits. The units in `single` are one relation of at most
 /// one row. `can_run` says which joins of units can run.
 pub(super) fn solve<'p, 'g>(
-    plan_env: &'p QueryPlanEnv<'_>,
+    scoped: &'p ScopedAllocator<'_>,
     graph: &'g QueryGraph<'_>,
     estimator: &mut Estimator<'g>,
     links: &[Link],
@@ -125,7 +125,7 @@ pub(super) fn solve<'p, 'g>(
     let units = rows.len();
     let mut exact = Exact::new(graph, estimator, links, units, single);
     exact.dense = true;
-    exact.table(plan_env, rows, 1 << units)?;
+    exact.table(scoped, rows, 1 << units)?;
     // Each split of a set is tried once: the left side holds its lowest
     // unit. Its sides' trees are done, as they're smaller sets.
     for set in 3..=exact.full {
@@ -139,7 +139,7 @@ pub(super) fn solve<'p, 'g>(
             }
         }
     }
-    exact.tree(plan_env, units)
+    exact.tree(scoped, units)
 }
 
 impl<'p, 'g, 'q, 'e, 'l> Exact<'p, 'g, 'q, 'e, 'l> {
@@ -166,14 +166,14 @@ impl<'p, 'g, 'q, 'e, 'l> Exact<'p, 'g, 'q, 'e, 'l> {
     /// Makes room for `sets` sets, and a tree of each unit of `rows` rows.
     fn table(
         &mut self,
-        plan_env: &'p QueryPlanEnv<'_>,
+        scoped: &'p ScopedAllocator<'_>,
         rows: &[f64],
         sets: usize,
     ) -> Result<(), Error> {
         // Half full at most, so that a set is found in a few probes, or with
         // a slot for each set.
         let len = if self.dense { sets } else { (2 * sets).next_power_of_two() };
-        self.plans = plan_env.slice_fill(len, EMPTY)?;
+        self.plans = scoped.slice_fill(len, EMPTY)?;
         for (i, &rows) in rows.iter().enumerate() {
             let (set, slot) = (1 << i, self.slot(1 << i));
             *at_mut!(self.plans, slot) = Plan { set, cost: 0.0, rows, split: 0 };
@@ -184,13 +184,13 @@ impl<'p, 'g, 'q, 'e, 'l> Exact<'p, 'g, 'q, 'e, 'l> {
     /// The cheapest tree of all `units` units, if they have one.
     fn tree<'t>(
         &self,
-        plan_env: &'t QueryPlanEnv<'_>,
+        scoped: &'t ScopedAllocator<'_>,
         units: usize,
     ) -> Result<Option<JoinTree<'t>>, Error> {
         if self.get(self.full).is_none() {
             return Ok(None);
         }
-        let mut tree = JoinTree::new(plan_env, units)?;
+        let mut tree = JoinTree::new(scoped, units)?;
         self.build(&mut tree, self.full);
         Ok(Some(tree))
     }
@@ -385,11 +385,11 @@ mod tests {
     /// A graph of relations of `rows`, each a pair of rows and the most rows,
     /// and inner joins between pairs of relations on domains of `edges`.
     fn graph<'p>(
-        plan_env: &'p QueryPlanEnv<'_>,
+        scoped: &'p ScopedAllocator<'_>,
         rows: &[(u64, u64)],
         edges: &[(u32, u32, u64)],
     ) -> QueryGraph<'p> {
-        let graph = QueryGraph::new(plan_env).unwrap();
+        let graph = QueryGraph::new(scoped).unwrap();
         for &(rows, max_rows) in rows {
             graph.relations.push(Relation { rows, max_rows }).unwrap();
         }
@@ -403,16 +403,16 @@ mod tests {
     #[test]
     fn one_row_relations_join_anything() {
         // Two joined relations, and one of a row with no edge to them.
-        let plan_env = QueryPlanEnv::new(Env::current());
-        let graph = graph(&plan_env, &[(100, 100), (10, 10), (1, 1)], &[(0, 1, 10)]);
+        let scoped = ScopedAllocator::new(Env::current());
+        let graph = graph(&scoped, &[(100, 100), (10, 10), (1, 1)], &[(0, 1, 10)]);
         {
             let mut estimator = Estimator::new(&graph, &mut []);
-            let tree = plan(&plan_env, &graph, &mut estimator).unwrap();
+            let tree = plan(&scoped, &graph, &mut estimator).unwrap();
             assert_eq!(tree.map(|tree| tree.nodes.len()), Some(5));
         }
         // Without its bound of a row, it needs a cross product.
         at_mut!(graph.relations, 2).max_rows = 2;
         let mut estimator = Estimator::new(&graph, &mut []);
-        assert!(plan(&plan_env, &graph, &mut estimator).unwrap().is_none());
+        assert!(plan(&scoped, &graph, &mut estimator).unwrap().is_none());
     }
 }

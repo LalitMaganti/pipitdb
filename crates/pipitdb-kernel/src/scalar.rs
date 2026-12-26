@@ -51,14 +51,17 @@ impl<'c> Op<'c> for BindScalarOp {
         inputs.first().copied()
     }
 
-    fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
-        Ok(c.input(0).try_clone(c.env())?)
+    fn derive<'p>(
+        &self,
+        c: &mut DeriveContext<'p, '_, 'c>,
+    ) -> Result<OutputProperties<'p>, LowerError> {
+        Ok(c.input(0).try_clone(c.scoped())?)
     }
 
     fn lower(
         &self,
         node: &PlanNode<'c>,
-        lowering: &mut Lowering<'_, 'c>,
+        lowering: &mut Lowering<'_, '_, 'c>,
     ) -> Result<(), LowerError> {
         check!(node.children.len() == 2);
         let (side, side_rows) = lowering.lower_side(node, 1)?;

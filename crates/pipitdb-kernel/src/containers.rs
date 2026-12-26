@@ -20,7 +20,7 @@ use core::ptr::NonNull;
 use crate::allocator::{AllocError, Allocator, layout};
 use crate::buffer::{BUFFER_ALIGNMENT_BYTES, Primitive};
 use crate::env::Env;
-use crate::plan_env::{DeferredDrop, QueryPlanEnv, drop_value};
+use crate::scoped_allocator::{DeferredDrop, ScopedAllocator, drop_value};
 /// `len` values, zeroed when made, in one allocation of exactly their size,
 /// for data that must be contiguous, such as what a sort splits into slices.
 /// It never grows: data that grows goes in `Blocks`.
@@ -305,36 +305,31 @@ impl<T> SmallVec<T> {
         SmallVec::empty(env, len, len)
     }
 
-    /// An empty `SmallVec` owned by `plan_env`, growing up to `max` values.
+    /// An empty `SmallVec` owned by `scoped`, growing up to `max` values.
     #[inline]
     #[expect(clippy::mut_from_ref, reason = "allocates fresh non-aliasing storage")]
     pub fn new_in<'p>(
-        plan_env: &'p QueryPlanEnv<'_>,
+        scoped: &'p ScopedAllocator<'_>,
         max: usize,
     ) -> Result<&'p mut SmallVec<T>, AllocError> {
         const { assert!(size_of::<T>() > 0 && align_of::<T>() <= BUFFER_ALIGNMENT_BYTES) };
         let raw =
-            RawVec::new_in(plan_env, size_of::<T>(), 0, max, <SmallVec<T> as DeferredDrop>::DROP)?;
+            RawVec::new_in(scoped, size_of::<T>(), 0, max, <SmallVec<T> as DeferredDrop>::DROP)?;
         // SAFETY: `SmallVec<T>` is `#[repr(transparent)]` over `RawVec`.
         Ok(unsafe { &mut *raw.cast::<SmallVec<T>>().as_ptr() })
     }
 
-    /// An empty `SmallVec` owned by `plan_env`, with room for `len` values,
+    /// An empty `SmallVec` owned by `scoped`, with room for `len` values,
     /// rounded up, that never grows.
     #[inline]
     #[expect(clippy::mut_from_ref, reason = "allocates fresh non-aliasing storage")]
     pub fn fixed_in<'p>(
-        plan_env: &'p QueryPlanEnv<'_>,
+        scoped: &'p ScopedAllocator<'_>,
         len: usize,
     ) -> Result<&'p mut SmallVec<T>, AllocError> {
         const { assert!(size_of::<T>() > 0 && align_of::<T>() <= BUFFER_ALIGNMENT_BYTES) };
-        let raw = RawVec::new_in(
-            plan_env,
-            size_of::<T>(),
-            len,
-            len,
-            <SmallVec<T> as DeferredDrop>::DROP,
-        )?;
+        let raw =
+            RawVec::new_in(scoped, size_of::<T>(), len, len, <SmallVec<T> as DeferredDrop>::DROP)?;
         // SAFETY: `SmallVec<T>` is `#[repr(transparent)]` over `RawVec`.
         Ok(unsafe { &mut *raw.cast::<SmallVec<T>>().as_ptr() })
     }
@@ -508,17 +503,17 @@ impl RawVec {
         Ok(RawVec { memory: ManuallyDrop::new(memory), len: 0, max })
     }
 
-    /// Allocates a `RawVec` in `plan_env` and links its destructor.
+    /// Allocates a `RawVec` in `scoped` and links its destructor.
     #[inline(never)]
     fn new_in(
-        plan_env: &QueryPlanEnv<'_>,
+        scoped: &ScopedAllocator<'_>,
         item: usize,
         capacity: usize,
         max: usize,
         drop: unsafe fn(NonNull<()>),
     ) -> Result<NonNull<RawVec>, AllocError> {
-        let mut raw = RawVec::new(plan_env.env_for_container(), item, capacity, max)?;
-        let Ok(slot) = plan_env.alloc_node(size_of::<RawVec>(), false, Some(drop)) else {
+        let mut raw = RawVec::new(scoped.env_for_container(), item, capacity, max)?;
+        let Ok(slot) = scoped.alloc_node(size_of::<RawVec>(), false, Some(drop)) else {
             raw.free();
             return Err(AllocError);
         };
@@ -1835,6 +1830,12 @@ impl RankBitmap {
     #[inline]
     pub fn get(&self, at: usize) -> bool {
         self.bits.get(at)
+    }
+
+    /// The underlying bitmap words.
+    #[inline]
+    pub fn words(&self) -> &[u64] {
+        self.bits.words()
     }
 
     /// How many bits are set.

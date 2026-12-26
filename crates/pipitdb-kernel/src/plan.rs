@@ -247,13 +247,19 @@ pub trait Op<'c> {
     }
 
     /// What is known of this node's output, given its inputs' needs are met.
-    fn derive(&self, derive: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError>;
+    fn derive<'p>(
+        &self,
+        derive: &mut DeriveContext<'p, '_, 'c>,
+    ) -> Result<OutputProperties<'p>, LowerError>;
 
     /// Adds what runs `node`, which holds this, to `lowering`: first its
     /// inputs, through `Lowering::lower_input`, then the source or steps that
     /// make what `derive` said. It decides nothing about row order.
-    fn lower(&self, node: &PlanNode<'c>, lowering: &mut Lowering<'_, 'c>)
-    -> Result<(), LowerError>;
+    fn lower(
+        &self,
+        node: &PlanNode<'c>,
+        lowering: &mut Lowering<'_, '_, 'c>,
+    ) -> Result<(), LowerError>;
 }
 
 /// The filters split off an op's condition, one for each input of the op
@@ -693,8 +699,11 @@ impl<'c> Op<'c> for ScanOp<'c> {
     /// Its columns, in order, and each order the scannable says its rows
     /// are in, as far as the columns it sorts by are read: a sort by one
     /// that isn't says nothing of the order by those after it.
-    fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
-        let mut out = OutputProperties::none(c.env());
+    fn derive<'p>(
+        &self,
+        c: &mut DeriveContext<'p, '_, 'c>,
+    ) -> Result<OutputProperties<'p>, LowerError> {
+        let mut out = OutputProperties::none(c.scoped())?;
         for column in self.columns.iter() {
             out.push_column(c.column_of(column.binding))?;
         }
@@ -717,7 +726,11 @@ impl<'c> Op<'c> for ScanOp<'c> {
         Ok(out)
     }
 
-    fn lower(&self, _: &PlanNode<'c>, lowering: &mut Lowering<'_, 'c>) -> Result<(), LowerError> {
+    fn lower(
+        &self,
+        _: &PlanNode<'c>,
+        lowering: &mut Lowering<'_, '_, 'c>,
+    ) -> Result<(), LowerError> {
         let read = self.columns.iter().map(|column| (column.column, column.forms));
         let conditions = self.conditions.as_deref().unwrap_or(&[]);
         let source = self.scannable.scan(lowering.env(), read, conditions)?;
@@ -744,14 +757,17 @@ impl<'c> Op<'c> for MaterializeOp<'c> {
     fn reads(&self, _: &mut Needed) {}
 
     /// Its input's: it loads columns where they are.
-    fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
-        Ok(c.input(0).try_clone(c.env())?)
+    fn derive<'p>(
+        &self,
+        c: &mut DeriveContext<'p, '_, 'c>,
+    ) -> Result<OutputProperties<'p>, LowerError> {
+        Ok(c.input(0).try_clone(c.scoped())?)
     }
 
     fn lower(
         &self,
         node: &PlanNode<'c>,
-        lowering: &mut Lowering<'_, 'c>,
+        lowering: &mut Lowering<'_, '_, 'c>,
     ) -> Result<(), LowerError> {
         check!(node.children.len() == 1);
         lowering.lower_input(node, 0)?;
@@ -929,8 +945,11 @@ impl<'c> Op<'c> for FilterOp {
     }
 
     /// Its input's, less some rows.
-    fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
-        let mut out = c.input(0).try_clone(c.env())?;
+    fn derive<'p>(
+        &self,
+        c: &mut DeriveContext<'p, '_, 'c>,
+    ) -> Result<OutputProperties<'p>, LowerError> {
+        let mut out = c.input(0).try_clone(c.scoped())?;
         out.drop_rows();
         Ok(out)
     }
@@ -939,13 +958,13 @@ impl<'c> Op<'c> for FilterOp {
     fn lower(
         &self,
         node: &PlanNode<'c>,
-        lowering: &mut Lowering<'_, 'c>,
+        lowering: &mut Lowering<'_, '_, 'c>,
     ) -> Result<(), LowerError> {
         check!(node.children.len() == 1);
         lowering.lower_input(node, 0)?;
         let (env, exprs, values) = (lowering.env(), lowering.exprs(), lowering.expr_values());
         let rows = lowering.query_rows();
-        let filter = Filter::new(env, exprs, values.as_ref(), rows, &self.conjuncts)?;
+        let filter = Filter::new(env, exprs, values, rows, &self.conjuncts)?;
         lowering.depends_on_expr(filter.steps(), false)?;
         lowering.add_operator(Step::Transform(DynTransform::new(env, filter)?))
     }

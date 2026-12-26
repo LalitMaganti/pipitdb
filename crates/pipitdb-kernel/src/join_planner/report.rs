@@ -55,8 +55,8 @@ struct Outcome {
 fn run(planner: Enumerator, graph: &QueryGraph<'_>) -> Result<Outcome, String> {
     let env = Env::new(Memory::new(Heap, usize::MAX)).map_err(fail)?;
     let costed = {
-        let plan_env = crate::plan_env::QueryPlanEnv::new(&env);
-        let tree = planner(&plan_env, graph).map_err(fail)?;
+        let scoped = crate::scoped_allocator::ScopedAllocator::new(&env);
+        let tree = planner(&scoped, graph).map_err(fail)?;
         cost(graph, &tree)?
     };
     let peak = env.peak();
@@ -65,10 +65,10 @@ fn run(planner: Enumerator, graph: &QueryGraph<'_>) -> Result<Outcome, String> {
     let started = Instant::now();
     while times.len() < 3 || (started.elapsed() < TIMING && times.len() < 101) {
         let start = Instant::now();
-        let plan_env = crate::plan_env::QueryPlanEnv::new(Env::current());
-        let _tree = planner(&plan_env, graph).map_err(fail)?;
+        let scoped = crate::scoped_allocator::ScopedAllocator::new(Env::current());
+        let _tree = planner(&scoped, graph).map_err(fail)?;
         times.push(start.elapsed());
-        drop(plan_env);
+        drop(scoped);
         if times.len() == 1 && started.elapsed() > TIMING * 5 {
             break;
         }
@@ -182,7 +182,7 @@ fn report() -> Result<(), String> {
         let (Some(shape), Some(size @ 2..), 2) = (shape, size, parts.len()) else {
             return Err(format!("no graph {graph}"));
         };
-        let graph_env = crate::plan_env::QueryPlanEnv::new(Env::current());
+        let graph_env = crate::scoped_allocator::ScopedAllocator::new(Env::current());
         print_graph(graph, &generate(&graph_env, shape, size)?);
         return Ok(());
     }
@@ -207,12 +207,12 @@ fn report() -> Result<(), String> {
     for &shape in &options.shapes {
         for &size in &options.sizes {
             let name = name(shape, size);
-            let graph_env = crate::plan_env::QueryPlanEnv::new(Env::current());
+            let graph_env = crate::scoped_allocator::ScopedAllocator::new(Env::current());
             let graph = generate(&graph_env, shape, size)?;
             let mut reference = None;
             if size <= options.exhaustive {
-                let plan_env = crate::plan_env::QueryPlanEnv::new(Env::current());
-                let (tree, optimum) = exhaustive(&plan_env, &graph)?;
+                let scoped = crate::scoped_allocator::ScopedAllocator::new(Env::current());
+                let (tree, optimum) = exhaustive(&scoped, &graph)?;
                 let costed = cost(&graph, &tree)?;
                 if (costed.cost - optimum).abs() > optimum * 1e-9 || costed.valid.is_err() {
                     return Err(format!(

@@ -13,11 +13,11 @@ use crate::join_planner::estimate::ROWS_MAX;
 use crate::join_planner::{
     BUILD_COST, EquivalenceSet, Estimator, JoinEdge, JoinNode, JoinTree, QueryGraph, Relation,
 };
-use crate::plan_env::QueryPlanEnv;
+use crate::scoped_allocator::ScopedAllocator;
 
-/// Picks a valid join tree for a graph, with memory from a `QueryPlanEnv`.
+/// Picks a valid join tree for a graph, with memory from a `ScopedAllocator`.
 pub type Enumerator =
-    for<'p> fn(&'p QueryPlanEnv<'_>, &QueryGraph<'_>) -> Result<JoinTree<'p>, Error>;
+    for<'p> fn(&'p ScopedAllocator<'_>, &QueryGraph<'_>) -> Result<JoinTree<'p>, Error>;
 
 /// The most relations the exhaustive search takes, as its time is 3^n.
 pub const EXHAUSTIVE_MAX: usize = 20;
@@ -123,7 +123,7 @@ pub fn name(shape: Shape, count: usize) -> String {
 /// maybe more.
 #[expect(clippy::too_many_lines, reason = "one generator for every shape")]
 pub fn generate<'p>(
-    plan_env: &'p QueryPlanEnv<'_>,
+    scoped: &'p ScopedAllocator<'_>,
     shape: Shape,
     count: usize,
 ) -> Result<QueryGraph<'p>, String> {
@@ -229,7 +229,7 @@ pub fn generate<'p>(
         equivalences.push(u32::try_from(domains.len() - 1).unwrap_or(u32::MAX));
     }
 
-    let graph = QueryGraph::new(plan_env).map_err(fail)?;
+    let graph = QueryGraph::new(scoped).map_err(fail)?;
     for relation in relations {
         graph.relations.push(relation).map_err(fail)?;
     }
@@ -406,13 +406,13 @@ pub fn cost(graph: &QueryGraph<'_>, tree: &JoinTree<'_>) -> Result<Costed, Strin
 /// The relations joined left-deep in the order they're written: the
 /// baseline plans are measured against.
 pub fn as_written<'p>(
-    plan_env: &'p QueryPlanEnv<'_>,
+    scoped: &'p ScopedAllocator<'_>,
     graph: &QueryGraph<'_>,
 ) -> Result<JoinTree<'p>, Error> {
     let count = graph.relations.len();
     let mut stamps = vec![0; Estimator::stamps(graph.equivalences.len())];
     let mut estimator = Estimator::new(graph, &mut stamps);
-    let mut tree = JoinTree::new(plan_env, count)?;
+    let mut tree = JoinTree::new(scoped, count)?;
     let (mut joined, mut root, mut rows) = (0_u64, 0, 0.0);
     #[expect(clippy::cast_possible_truncation, reason = "at most `u32::MAX`")]
     for relation in 0..count as u32 {
@@ -433,17 +433,17 @@ pub fn as_written<'p>(
 
 /// The planner's tree for `graph`, or the written order where it keeps that.
 pub fn plan<'p>(
-    plan_env: &'p QueryPlanEnv<'_>,
+    scoped: &'p ScopedAllocator<'_>,
     graph: &QueryGraph<'_>,
 ) -> Result<JoinTree<'p>, Error> {
-    crate::join_planner::plan(plan_env, graph)?.map_or_else(|| as_written(plan_env, graph), Ok)
+    crate::join_planner::plan(scoped, graph)?.map_or_else(|| as_written(scoped, graph), Ok)
 }
 
 /// The cheapest valid tree of `graph`, of at most `EXHAUSTIVE_MAX`
 /// relations, by dynamic programming over every subset of its relations,
 /// and its cost. Each subset keeps the rows of its cheapest tree.
 pub fn exhaustive<'p>(
-    plan_env: &'p QueryPlanEnv<'_>,
+    scoped: &'p ScopedAllocator<'_>,
     graph: &QueryGraph<'_>,
 ) -> Result<(JoinTree<'p>, f64), String> {
     let count = graph.relations.len();
@@ -505,7 +505,7 @@ pub fn exhaustive<'p>(
     if best[all].is_infinite() {
         return Err("no valid tree".into());
     }
-    let mut tree = JoinTree::new(plan_env, count).map_err(fail)?;
+    let mut tree = JoinTree::new(scoped, count).map_err(fail)?;
     build(&mut tree, &split, &rows, all)?;
     Ok((tree, best[all]))
 }
@@ -528,8 +528,8 @@ mod tests {
 
     /// A fact of 1000 rows, joined to a dimension of 10 on its key, which
     /// also joins another dimension of 100.
-    fn star<'p>(plan_env: &'p QueryPlanEnv<'_>) -> QueryGraph<'p> {
-        let graph = QueryGraph::new(plan_env).unwrap();
+    fn star<'p>(scoped: &'p ScopedAllocator<'_>) -> QueryGraph<'p> {
+        let graph = QueryGraph::new(scoped).unwrap();
         for rows in [1000, 10, 100] {
             graph.relations.push(Relation { rows, max_rows: rows }).unwrap();
         }
@@ -544,10 +544,10 @@ mod tests {
 
     /// A tree joining `first` and `second`, then that to `third`.
     fn left_deep<'p>(
-        plan_env: &'p QueryPlanEnv<'_>,
+        scoped: &'p ScopedAllocator<'_>,
         [first, second, third]: [u32; 3],
     ) -> JoinTree<'p> {
-        let mut tree = JoinTree::new(plan_env, 3).unwrap();
+        let mut tree = JoinTree::new(scoped, 3).unwrap();
         let (a, b) =
             (tree.add(JoinNode::Relation(first), 0.0), tree.add(JoinNode::Relation(second), 0.0));
         let joined = tree.add(JoinNode::Join { left: a, right: b }, 0.0);
@@ -558,35 +558,35 @@ mod tests {
 
     #[test]
     fn costs_and_checks_trees() {
-        let plan_env = QueryPlanEnv::new(Env::current());
-        let graph = star(&plan_env);
-        let written = as_written(&plan_env, &graph).unwrap();
+        let scoped = ScopedAllocator::new(Env::current());
+        let graph = star(&scoped);
+        let written = as_written(&scoped, &graph).unwrap();
         // 1000 * 10 / 10, then 1000 * 100 / 100, each building its smaller
         // side's 10, then 100, rows at `BUILD_COST` each.
         let cost_of = 2000.0 + BUILD_COST * 110.0;
         assert_eq!(cost(&graph, &written).unwrap(), Costed { cost: cost_of, valid: Ok(()) });
         assert_eq!(
-            cost(&graph, &left_deep(&plan_env, [0, 2, 1])).unwrap().valid,
+            cost(&graph, &left_deep(&scoped, [0, 2, 1])).unwrap().valid,
             Err(Invalid::CrossProduct)
         );
     }
 
     #[test]
     fn exhaustive_search_finds_valid_trees() {
-        let plan_env = QueryPlanEnv::new(Env::current());
-        let graph = star(&plan_env);
-        let (tree, optimum) = exhaustive(&plan_env, &graph).unwrap();
+        let scoped = ScopedAllocator::new(Env::current());
+        let graph = star(&scoped);
+        let (tree, optimum) = exhaustive(&scoped, &graph).unwrap();
         assert_eq!(cost(&graph, &tree).unwrap(), Costed { cost: optimum, valid: Ok(()) });
     }
 
     #[test]
     fn small_graphs_are_planned_optimally() {
-        let plan_env = QueryPlanEnv::new(Env::current());
+        let scoped = ScopedAllocator::new(Env::current());
         for shape in SHAPES {
             for count in [2, 3, 7, 10] {
-                let graph = generate(&plan_env, shape, count).unwrap();
-                let planned = cost(&graph, &plan(&plan_env, &graph).unwrap()).unwrap();
-                let (_, optimum) = exhaustive(&plan_env, &graph).unwrap();
+                let graph = generate(&scoped, shape, count).unwrap();
+                let planned = cost(&graph, &plan(&scoped, &graph).unwrap()).unwrap();
+                let (_, optimum) = exhaustive(&scoped, &graph).unwrap();
                 assert!(planned.valid.is_ok() && planned.cost <= optimum * (1.0 + 1e-9));
             }
         }
@@ -594,12 +594,12 @@ mod tests {
 
     #[test]
     fn larger_graphs_get_valid_plans() {
-        let plan_env = QueryPlanEnv::new(Env::current());
+        let scoped = ScopedAllocator::new(Env::current());
         for shape in SHAPES {
             for count in [20, 64] {
-                let graph = generate(&plan_env, shape, count).unwrap();
-                let planned = cost(&graph, &plan(&plan_env, &graph).unwrap()).unwrap();
-                let written = cost(&graph, &as_written(&plan_env, &graph).unwrap()).unwrap();
+                let graph = generate(&scoped, shape, count).unwrap();
+                let planned = cost(&graph, &plan(&scoped, &graph).unwrap()).unwrap();
+                let written = cost(&graph, &as_written(&scoped, &graph).unwrap()).unwrap();
                 assert!(planned.valid.is_ok() && planned.cost <= written.cost);
             }
         }
@@ -607,18 +607,18 @@ mod tests {
 
     #[test]
     fn disconnected_graphs_take_cross_products() {
-        let plan_env = QueryPlanEnv::new(Env::current());
+        let scoped = ScopedAllocator::new(Env::current());
         for count in [5, 63] {
-            let graph = generate(&plan_env, Shape::Chain, count).unwrap();
+            let graph = generate(&scoped, Shape::Chain, count).unwrap();
             graph.relations.push(Relation { rows: 3, max_rows: 3 }).unwrap();
-            assert!(cost(&graph, &plan(&plan_env, &graph).unwrap()).unwrap().valid.is_ok());
+            assert!(cost(&graph, &plan(&scoped, &graph).unwrap()).unwrap().valid.is_ok());
         }
     }
 
     /// A fact of 1000 rows with dimensions of 10 and 20 on its keys, and a
     /// relation of one row: joined to the fact if `connected`, or to nothing.
-    fn one_row_star<'p>(plan_env: &'p QueryPlanEnv<'_>, connected: bool) -> QueryGraph<'p> {
-        let graph = QueryGraph::new(plan_env).unwrap();
+    fn one_row_star<'p>(scoped: &'p ScopedAllocator<'_>, connected: bool) -> QueryGraph<'p> {
+        let graph = QueryGraph::new(scoped).unwrap();
         for (rows, max_rows) in [(1000, 1000), (10, 10), (20, 20), (1, 1)] {
             graph.relations.push(Relation { rows, max_rows }).unwrap();
         }
@@ -634,11 +634,11 @@ mod tests {
 
     #[test]
     fn one_row_relations_cross_join_anywhere() {
-        let plan_env = QueryPlanEnv::new(Env::current());
+        let scoped = ScopedAllocator::new(Env::current());
         for connected in [true, false] {
-            let graph = one_row_star(&plan_env, connected);
+            let graph = one_row_star(&scoped, connected);
             // The one-row relation joins a dimension, with no edge between.
-            let mut tree = JoinTree::new(&plan_env, 4).unwrap();
+            let mut tree = JoinTree::new(&scoped, 4).unwrap();
             let (dimension, one) =
                 (tree.add(JoinNode::Relation(1), 10.0), tree.add(JoinNode::Relation(3), 1.0));
             let crossed = tree.add(JoinNode::Join { left: dimension, right: one }, 10.0);
@@ -647,11 +647,11 @@ mod tests {
             let other = tree.add(JoinNode::Relation(2), 20.0);
             tree.add(JoinNode::Join { left: joined, right: other }, 0.0);
             assert!(cost(&graph, &tree).unwrap().valid.is_ok());
-            let (tree, optimum) = exhaustive(&plan_env, &graph).unwrap();
+            let (tree, optimum) = exhaustive(&scoped, &graph).unwrap();
             assert_eq!(cost(&graph, &tree).unwrap(), Costed { cost: optimum, valid: Ok(()) });
             // A disconnected graph may take any cross product, which exact
             // search doesn't try, so only its validity is checked.
-            let planned = cost(&graph, &plan(&plan_env, &graph).unwrap()).unwrap();
+            let planned = cost(&graph, &plan(&scoped, &graph).unwrap()).unwrap();
             assert!(planned.valid.is_ok());
             assert!(!connected || planned.cost <= optimum * (1.0 + 1e-9));
         }

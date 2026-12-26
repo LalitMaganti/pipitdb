@@ -19,7 +19,7 @@ pub(crate) use region::plan_regions;
 pub use tree::{JoinNode, JoinTree};
 
 use crate::error::Error;
-use crate::plan_env::QueryPlanEnv;
+use crate::scoped_allocator::ScopedAllocator;
 
 /// The most work greedy ordering and windows do, in edges read. The slowest
 /// plan, of 64 relations, finishes in milliseconds; a soft target.
@@ -36,19 +36,19 @@ pub const BUILD_COST: f64 = 10.0;
 /// else greedily, improved by windows. `None` keeps the plan as written: for
 /// fewer than two or more than 64 relations.
 pub fn plan<'p>(
-    plan_env: &'p QueryPlanEnv<'_>,
+    scoped: &'p ScopedAllocator<'_>,
     graph: &QueryGraph<'_>,
 ) -> Result<Option<JoinTree<'p>>, Error> {
     if graph.relations.len() < 2 || graph.relations.len() > graph::RELATIONS_MAX {
         return Ok(None);
     }
-    let stamps = plan_env.slice_zeroed(Estimator::stamps(graph.equivalences.len()))?;
+    let stamps = scoped.slice_zeroed(Estimator::stamps(graph.equivalences.len()))?;
     let mut estimator = Estimator::new(graph, stamps);
-    if let Some(tree) = exact::plan(plan_env, graph, &mut estimator)? {
+    if let Some(tree) = exact::plan(scoped, graph, &mut estimator)? {
         return Ok(Some(tree));
     }
     let mut work = WORK_MAX;
-    let mut tree = greedy::plan(plan_env, graph, &mut estimator, &mut work)?;
-    windows::improve(plan_env, graph, &mut estimator, &mut tree, &mut work)?;
+    let mut tree = greedy::plan(scoped, graph, &mut estimator, &mut work)?;
+    windows::improve(scoped, graph, &mut estimator, &mut tree, &mut work)?;
     Ok(Some(tree))
 }

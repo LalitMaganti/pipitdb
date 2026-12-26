@@ -3,7 +3,7 @@
 
 use crate::allocator::AllocError;
 use crate::containers::SmallVec;
-use crate::plan_env::QueryPlanEnv;
+use crate::scoped_allocator::ScopedAllocator;
 
 /// The most relations a query graph holds, a bit each of a `u64`.
 pub(super) const RELATIONS_MAX: usize = 64;
@@ -55,11 +55,11 @@ pub struct QueryGraph<'p> {
 
 impl<'p> QueryGraph<'p> {
     /// An empty graph.
-    pub fn new(plan_env: &'p QueryPlanEnv<'_>) -> Result<QueryGraph<'p>, AllocError> {
+    pub fn new(scoped: &'p ScopedAllocator<'_>) -> Result<QueryGraph<'p>, AllocError> {
         Ok(QueryGraph {
-            relations: SmallVec::new_in(plan_env, RELATIONS_MAX)?,
-            edges: SmallVec::new_in(plan_env, LIST_MAX)?,
-            equivalences: SmallVec::new_in(plan_env, LIST_MAX)?,
+            relations: SmallVec::new_in(scoped, RELATIONS_MAX)?,
+            edges: SmallVec::new_in(scoped, LIST_MAX)?,
+            equivalences: SmallVec::new_in(scoped, LIST_MAX)?,
         })
     }
 }

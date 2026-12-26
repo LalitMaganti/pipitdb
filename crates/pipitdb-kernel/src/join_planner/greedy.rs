@@ -7,7 +7,7 @@ use super::graph::QueryGraph;
 use super::tree::{JoinNode, JoinTree};
 use crate::containers::SmallVec;
 use crate::error::Error;
-use crate::plan_env::QueryPlanEnv;
+use crate::scoped_allocator::ScopedAllocator;
 
 /// No node or tree.
 const NONE: u32 = u32::MAX;
@@ -46,7 +46,7 @@ struct Greedy<'p, 'g, 'q, 'e> {
 /// Plans `graph` greedily, drawing on `work`: once it's spent, the first
 /// pair is joined.
 pub(super) fn plan<'p, 'g>(
-    plan_env: &'p QueryPlanEnv<'_>,
+    scoped: &'p ScopedAllocator<'_>,
     graph: &'g QueryGraph<'_>,
     estimator: &mut Estimator<'g>,
     work: &mut usize,
@@ -55,8 +55,8 @@ pub(super) fn plan<'p, 'g>(
     let mut greedy = Greedy {
         graph,
         estimator,
-        nodes: SmallVec::fixed_in(plan_env, 2 * count - 1)?,
-        sets: plan_env.slice_zeroed(2 * count - 1)?,
+        nodes: SmallVec::fixed_in(scoped, 2 * count - 1)?,
+        sets: scoped.slice_zeroed(2 * count - 1)?,
     };
     #[expect(clippy::cast_possible_truncation, reason = "at most `2 * RELATIONS_MAX`")]
     for node in 0..2 * count as u32 - 1 {
@@ -68,7 +68,7 @@ pub(super) fn plan<'p, 'g>(
         *at_mut!(greedy.sets, relation) = 1_u64 << relation;
     }
     greedy.join_all(work);
-    let mut tree = JoinTree::new(plan_env, count)?;
+    let mut tree = JoinTree::new(scoped, count)?;
     #[expect(clippy::cast_possible_truncation, reason = "at most `2 * RELATIONS_MAX`")]
     for (index, node) in (0..greedy.nodes.len() as u32).zip(greedy.nodes.iter()) {
         match node.right {
@@ -238,11 +238,11 @@ mod tests {
     /// A graph of relations of `rows`, each a pair of rows and the most rows,
     /// and inner joins between pairs of relations on domains of `edges`.
     fn graph<'p>(
-        plan_env: &'p QueryPlanEnv<'_>,
+        scoped: &'p ScopedAllocator<'_>,
         rows: &[(u64, u64)],
         edges: &[(u32, u32, u64)],
     ) -> QueryGraph<'p> {
-        let graph = QueryGraph::new(plan_env).unwrap();
+        let graph = QueryGraph::new(scoped).unwrap();
         for &(rows, max_rows) in rows {
             graph.relations.push(Relation { rows, max_rows }).unwrap();
         }
@@ -254,25 +254,25 @@ mod tests {
     }
 
     /// The first join greedy ordering makes in `graph`.
-    fn first_join(plan_env: &QueryPlanEnv<'_>, graph: &QueryGraph<'_>) -> JoinNode {
+    fn first_join(scoped: &ScopedAllocator<'_>, graph: &QueryGraph<'_>) -> JoinNode {
         let mut estimator = Estimator::new(graph, &mut []);
         let mut work = 1 << 20;
-        let tree = plan(plan_env, graph, &mut estimator, &mut work).unwrap();
+        let tree = plan(scoped, graph, &mut estimator, &mut work).unwrap();
         at!(tree.nodes, graph.relations.len()).kind
     }
 
     #[test]
     fn cross_products_join_the_smallest_trees() {
-        let plan_env = QueryPlanEnv::new(Env::current());
-        let graph = graph(&plan_env, &[(100, 100), (5, 5), (7, 7)], &[]);
-        assert_eq!(first_join(&plan_env, &graph), JoinNode::Join { left: 1, right: 2 });
+        let scoped = ScopedAllocator::new(Env::current());
+        let graph = graph(&scoped, &[(100, 100), (5, 5), (7, 7)], &[]);
+        assert_eq!(first_join(&scoped, &graph), JoinNode::Join { left: 1, right: 2 });
     }
 
     #[test]
     fn one_row_relations_join_the_smallest_tree() {
-        let plan_env = QueryPlanEnv::new(Env::current());
+        let scoped = ScopedAllocator::new(Env::current());
         // The edge's join makes 1000 rows, and the one-row relation's 10.
-        let graph = graph(&plan_env, &[(1000, 1000), (10, 10), (1, 1)], &[(0, 1, 10)]);
-        assert_eq!(first_join(&plan_env, &graph), JoinNode::Join { left: 2, right: 1 });
+        let graph = graph(&scoped, &[(1000, 1000), (10, 10), (1, 1)], &[(0, 1, 10)]);
+        assert_eq!(first_join(&scoped, &graph), JoinNode::Join { left: 2, right: 1 });
     }
 }

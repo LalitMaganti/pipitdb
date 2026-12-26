@@ -1186,7 +1186,7 @@ struct Typer<'t> {
     /// Each column's type.
     type_of: &'t dyn Fn(ColumnId) -> DataType,
     /// The rows the program reads, and its steps so far, if building one.
-    build: Option<(&'t OutputProperties, &'t mut SmallVec<ExprStep>)>,
+    build: Option<(&'t OutputProperties<'t>, &'t mut SmallVec<ExprStep>)>,
     /// By node, its type, the register holding it, and whether the root
     /// reads it. A bare NULL has no type of its own: it takes the type of
     /// whatever it meets.
@@ -1555,7 +1555,7 @@ pub fn expr_can_be_null(nodes: &[ExprStep], nullable_of: &dyn Fn(ColumnId) -> bo
 fn type_nodes(
     env: &Env,
     type_of: &dyn Fn(ColumnId) -> DataType,
-    build: Option<(&OutputProperties, &mut SmallVec<ExprStep>)>,
+    build: Option<(&OutputProperties<'_>, &mut SmallVec<ExprStep>)>,
     nodes: &[ExprStep],
     condition: bool,
 ) -> Result<(DataType, u32), Error> {
@@ -1680,7 +1680,7 @@ pub fn mark_expr_columns(expr: Expr, needed: &mut Needed<'_>) {
 /// `condition`, its result is an integer: a double is true unless it's 0.
 pub fn type_expr(
     env: &Env,
-    rows: &OutputProperties,
+    rows: &OutputProperties<'_>,
     nodes: &[ExprStep],
     values: Option<Buffer>,
     condition: bool,
@@ -1701,7 +1701,7 @@ pub fn type_expr(
 /// narrows by them in order.
 pub fn type_conjuncts(
     env: &Env,
-    rows: &OutputProperties,
+    rows: &OutputProperties<'_>,
     exprs: &Exprs,
     conjuncts: &[Expr],
     values: Option<Buffer>,
@@ -1791,11 +1791,14 @@ impl<'c> Op<'c> for ComputeOp {
 
     /// Its input's, with each item's column after them, of the type it was
     /// built with.
-    fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
+    fn derive<'p>(
+        &self,
+        c: &mut DeriveContext<'p, '_, 'c>,
+    ) -> Result<OutputProperties<'p>, LowerError> {
         let mut out = if c.input_count() == 0 {
-            OutputProperties::none(c.env())
+            OutputProperties::none(c.scoped())?
         } else {
-            c.input(0).try_clone(c.env())?
+            c.input(0).try_clone(c.scoped())?
         };
         let exprs = c.exprs();
         for item in self.items.iter() {
@@ -1810,7 +1813,7 @@ impl<'c> Op<'c> for ComputeOp {
     fn lower(
         &self,
         node: &PlanNode<'c>,
-        lowering: &mut Lowering<'_, 'c>,
+        lowering: &mut Lowering<'_, '_, 'c>,
     ) -> Result<(), LowerError> {
         let env = lowering.env();
         if node.children.is_empty() {
@@ -1823,7 +1826,7 @@ impl<'c> Op<'c> for ComputeOp {
         let mut programs = SmallVec::fixed(env, self.items.len())?;
         for item in self.items.iter() {
             let (nodes, values) = (lowering.exprs().nodes(item.expr), lowering.expr_values());
-            let program = type_expr(env, lowering.query_rows(), nodes, values, false)
+            let program = type_expr(env, lowering.query_rows(), nodes, values.cloned(), false)
                 .map_err(|error| lower_error(error, item.output))?;
             lowering.depends_on_expr(&program.steps, false)?;
             programs.push(program)?;

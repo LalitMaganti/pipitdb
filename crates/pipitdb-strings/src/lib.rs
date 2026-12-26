@@ -138,7 +138,7 @@ fn concat_call(
         return Ok(compiler.builder.string(b"")?);
     }
     let function = compiler.function(Concat)?;
-    let typed = SmallVec::fixed_in(compiler.plan_env(), values.len())?;
+    let typed = SmallVec::fixed_in(compiler.scoped(), values.len())?;
     for &value in values {
         typed.push((value, DataType::String))?;
     }

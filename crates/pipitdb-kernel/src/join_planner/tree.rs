@@ -3,7 +3,7 @@
 
 use crate::allocator::AllocError;
 use crate::containers::SmallVec;
-use crate::plan_env::QueryPlanEnv;
+use crate::scoped_allocator::ScopedAllocator;
 
 /// A node of a join tree.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -30,10 +30,10 @@ pub struct JoinTree<'p> {
 impl<'p> JoinTree<'p> {
     /// An empty tree with room for a join of `relations` relations.
     pub fn new(
-        plan_env: &'p QueryPlanEnv<'_>,
+        scoped: &'p ScopedAllocator<'_>,
         relations: usize,
     ) -> Result<JoinTree<'p>, AllocError> {
-        Ok(JoinTree { nodes: SmallVec::fixed_in(plan_env, (2 * relations).saturating_sub(1))? })
+        Ok(JoinTree { nodes: SmallVec::fixed_in(scoped, (2 * relations).saturating_sub(1))? })
     }
 
     /// Adds a node to a tree that has room for it, and returns it.
@@ -59,8 +59,8 @@ mod tests {
 
     #[test]
     fn trees_number_their_nodes() {
-        let plan_env = QueryPlanEnv::new(Env::current());
-        let mut tree = JoinTree::new(&plan_env, 2).unwrap();
+        let scoped = ScopedAllocator::new(Env::current());
+        let mut tree = JoinTree::new(&scoped, 2).unwrap();
         let (a, b) = (tree.add(JoinNode::Relation(1), 10.0), tree.add(JoinNode::Relation(0), 20.0));
         assert_eq!(tree.add(JoinNode::Join { left: a, right: b }, 5.0), 2);
         assert_eq!(at!(tree.nodes, 2).kind, JoinNode::Join { left: 0, right: 1 });

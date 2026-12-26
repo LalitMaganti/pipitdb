@@ -133,7 +133,7 @@ fn compile_plain(
 ) -> Result<(), Error> {
     let distinct = !compiler.child(select, 0).is_empty();
     let select_list = compiler.child(select, 1);
-    let scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     let mut extension = compiler.builder.extend(select_list.child_count() as usize)?;
     for i in 0..select_list.child_count() {
         project_item(compiler, compiler.child(select_list, i), scope, &mut extension)?;
@@ -180,7 +180,7 @@ fn compile_grouped(
         + if order_by.is_empty() { 0 } else { count_aggregates(compiler, order_by) };
     let mut grouping = compiler.builder.group(key_count, agg_count)?;
     let mut pre_ext = compiler.builder.extend(key_count + agg_count)?;
-    let group_keys = SmallVec::<GroupKey>::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    let group_keys = SmallVec::<GroupKey>::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
 
     for i in 0..group_by.child_count() {
         let key_node = resolve_group_key(compiler, compiler.child(group_by, i), select_list)?;
@@ -189,7 +189,7 @@ fn compile_grouped(
         group_keys.push(GroupKey { node: key_node, input_column: input_col, column: col })?;
     }
 
-    let subs = SmallVec::<(Node, Column)>::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    let subs = SmallVec::<(Node, Column)>::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     collect_post_agg(compiler, select_list, group_keys, &mut pre_ext, &mut grouping, subs)?;
     if !having.is_empty() {
         collect_post_agg(compiler, having, group_keys, &mut pre_ext, &mut grouping, subs)?;
@@ -202,7 +202,7 @@ fn compile_grouped(
     let rows = compiler.builder.extended(rows, pre_ext)?;
     let rows = compiler.builder.grouped(rows, grouping)?;
     compiler.set_rows(rows);
-    compiler.scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    compiler.scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     compiler.clear_aliases();
 
     compiler.substitutions = subs;
@@ -212,7 +212,7 @@ fn compile_grouped(
         let rows = compiler.builder.filter(rows, cond).map_err(|e| compiler.at(e, having))?;
         compiler.set_rows(rows);
     }
-    let scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     let mut post_ext = compiler.builder.extend(select_list.child_count() as usize)?;
     for i in 0..select_list.child_count() {
         project_grouped_item(compiler, compiler.child(select_list, i), scope, &mut post_ext)?;
@@ -406,7 +406,7 @@ fn compile_right_branch<'q, 'c>(
         return compiler.compile_subquery(branch);
     }
     let rows = compiler.rows();
-    let fresh = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    let fresh = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     let scope = core::mem::replace(&mut compiler.scope, fresh);
     let result = compile_sql(compiler, branch);
     let right_scope = core::mem::replace(&mut compiler.scope, scope);

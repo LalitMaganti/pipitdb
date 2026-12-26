@@ -39,7 +39,7 @@ fn choose(
     // At least two, as `compile_arguments` checked.
     let Some((otherwise, tested)) = values.split_last() else { pipit_kernel::failed!() };
     let step = 1 + usize::from(conditions);
-    let branches = SmallVec::fixed_in(compiler.plan_env(), tested.len() / step)?;
+    let branches = SmallVec::fixed_in(compiler.scoped(), tested.len() / step)?;
     for i in (0..tested.len()).step_by(step) {
         let condition = conditions.then(|| *at!(tested, i));
         branches.push((condition, *at!(tested, i + step - 1)))?;

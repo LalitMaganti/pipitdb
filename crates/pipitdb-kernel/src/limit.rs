@@ -55,8 +55,11 @@ impl<'c> Op<'c> for LimitOp {
 
     /// Its input's, less some rows. The sort just before, if any, only needs
     /// to output the rows read here, if a `TopK` can count them.
-    fn derive(&self, c: &mut DeriveContext<'_, 'c>) -> Result<OutputProperties, LowerError> {
-        let mut out = c.input(0).try_clone(c.env())?;
+    fn derive<'p>(
+        &self,
+        c: &mut DeriveContext<'p, '_, 'c>,
+    ) -> Result<OutputProperties<'p>, LowerError> {
+        let mut out = c.input(0).try_clone(c.scoped())?;
         if let (LimitSpec::Literal(count), LimitSpec::Literal(offset)) = (self.count, self.offset) {
             let read = count.checked_add(offset).and_then(|read| u32::try_from(read).ok());
             if let (Some(sort), Some(read)) = (out.open_sort, read) {
@@ -71,7 +74,7 @@ impl<'c> Op<'c> for LimitOp {
     fn lower(
         &self,
         node: &PlanNode<'c>,
-        lowering: &mut Lowering<'_, 'c>,
+        lowering: &mut Lowering<'_, '_, 'c>,
     ) -> Result<(), LowerError> {
         check!(node.children.len() == 1);
         lowering.lower_input(node, 0)?;
