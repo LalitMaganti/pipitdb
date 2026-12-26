@@ -914,42 +914,16 @@ impl<'c> Op<'c> for FilterOp {
     fn estimate(&self, exprs: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         let mut out = *inputs.first()?;
         out.demote_ids();
+        let mut summary = crate::constraints::Summary::new();
         for &conjunct in self.conjuncts.iter() {
-            let nodes = exprs.nodes(conjunct);
-            let node = at!(nodes, conjunct.root as usize);
-            let column = |i: u32| nodes.get(i as usize).filter(|n| n.op == ExprOp::Column);
-            let constant = |i: u32| nodes.get(i as usize).is_some_and(|n| n.op == ExprOp::Constant);
-            let integer = |i: u32| {
-                let node = nodes.get(i as usize)?;
-                (node.op == ExprOp::Constant && node.data_type == DataType::Int64)
-                    .then_some(node.int_value)
-            };
-            // A column compared with an integer, the comparison read with the
-            // column on its left.
-            let compared = match (column(node.a), column(node.b), node.op.comparison()) {
-                (Some(c), None, Some(op)) => integer(node.b).map(|v| (c.a, op, v)),
-                (None, Some(c), Some(op)) => integer(node.a).map(|v| (c.a, op.flipped(), v)),
-                _ => None,
-            };
-            if let Some((c, op, v)) = compared
-                && out.span(c).is_some()
-                && let Some((min, max)) = op.range(v)
-            {
-                out.keep_within(c, min, max);
-                continue;
-            }
-            match node.op {
-                ExprOp::Eq => match (column(node.a), column(node.b)) {
-                    (Some(c), None) if constant(node.b) => out.keep_equal(c.a),
-                    (None, Some(c)) if constant(node.a) => out.keep_equal(c.a),
-                    _ => out.keep_some(),
-                },
-                ExprOp::In => match column(node.a) {
-                    Some(c) => out.keep_in(c.a, u64::from(node.c)),
-                    None => out.keep_some(),
-                },
-                _ => out.keep_some(),
-            }
+            crate::constraints::summarize_one(
+                exprs.nodes(conjunct),
+                exprs.values(),
+                conjunct.root,
+                None,
+                &mut summary,
+            );
+            crate::constraints::apply_estimate(&summary, &mut out);
         }
         Some(out)
     }

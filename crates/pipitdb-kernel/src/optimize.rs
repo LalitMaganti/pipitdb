@@ -19,6 +19,7 @@ use crate::statement::PARAMS_MAX;
 pub fn optimize(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
     prune_columns(env, plan)?;
     answer_from_summaries(env, plan)?;
+    crate::constraints::simplify_filters(env, plan)?;
     place_filters(env, plan)?;
     push_down_conditions(env, plan)?;
     // Runs after pushdown, which can make scans skip rows, and before
