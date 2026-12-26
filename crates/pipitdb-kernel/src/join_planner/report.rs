@@ -24,17 +24,16 @@ use std::vec::Vec;
 use std::{format, println};
 
 use super::harness::{
-    EXHAUSTIVE_MAX, Enumerator, SHAPES, SetOps, Shape, as_written, cost, exhaustive, generate,
-    name, plan,
+    EXHAUSTIVE_MAX, Enumerator, SHAPES, Shape, as_written, cost, exhaustive, generate, name, plan,
 };
 use crate::allocator::Heap;
 use crate::env::{Env, Memory};
-use crate::join_planner::{QueryGraph, RelationSet};
+use crate::join_planner::QueryGraph;
 
 /// The planners competing, by name. Add one here.
 const PLANNERS: &[(&str, Enumerator)] = &[("as_written", as_written), ("plan", plan)];
 
-const SIZES: [usize; 7] = [5, 10, 15, 20, 50, 100, 500];
+const SIZES: [usize; 5] = [5, 10, 15, 20, 50];
 
 /// How long to spend timing one planner on one graph.
 const TIMING: Duration = Duration::from_millis(200);
@@ -102,19 +101,9 @@ fn print_graph(name: &str, graph: &QueryGraph<'_>) {
     for (i, relation) in graph.relations.iter().enumerate() {
         println!("  r{i}: {} of at most {} rows", relation.rows, relation.max_rows);
     }
-    let relations = |set: &RelationSet<'_>| -> Vec<u32> {
-        (0..u32::try_from(graph.relations.len()).unwrap_or(u32::MAX))
-            .filter(|&r| set.contains(r))
-            .collect()
-    };
     for edge in graph.edges.iter() {
         let domain = graph.equivalences.get(edge.equivalence as usize).map_or(0, |e| e.domain);
-        println!(
-            "  {:?} {:?} on e{} (domain {domain})",
-            relations(&edge.left),
-            relations(&edge.right),
-            edge.equivalence
-        );
+        println!("  r{} r{} on e{} (domain {domain})", edge.left, edge.right, edge.equivalence);
     }
 }
 

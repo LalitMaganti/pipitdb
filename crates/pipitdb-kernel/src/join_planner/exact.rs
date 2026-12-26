@@ -6,14 +6,14 @@
 
 use super::BUILD_COST;
 use super::estimate::Estimator;
-use super::graph::{LIST_MAX, QueryGraph};
+use super::graph::{LIST_MAX, QueryGraph, RELATIONS_MAX};
 use super::tree::{JoinNode, JoinTree};
 use crate::containers::SmallVec;
 use crate::error::Error;
 use crate::plan_env::QueryPlanEnv;
 
 /// The most units it plans: a set of them is the bits of a `u64`.
-const UNITS_MAX: usize = 64;
+const UNITS_MAX: usize = RELATIONS_MAX;
 
 /// The most connected sets of relations, and pairs of them, it visits.
 const VISITS_MAX: usize = 1 << 11;
@@ -22,11 +22,13 @@ const VISITS_MAX: usize = 1 << 11;
 /// clique's 2^n sets and 3^n / 2 pairs are few.
 const SMALL_MAX: usize = 10;
 
-/// An edge between sets of units: relations, or a window's subtrees.
+/// An edge between two units: relations, or a window's subtrees.
 #[derive(Clone, Copy)]
 pub(super) struct Link {
-    /// The units of its left side, then of its right, as bits.
-    pub(super) sides: [u64; 2],
+    /// Its left unit, by index.
+    pub(super) left: u8,
+    /// Its right unit, by index.
+    pub(super) right: u8,
     /// Its index in the graph.
     pub(super) edge: u32,
 }
@@ -53,8 +55,6 @@ struct Exact<'p, 'g, 'q, 'e, 'l> {
     estimator: &'e mut Estimator<'g>,
     /// The edges between the units.
     links: &'l [Link],
-    /// Whether an edge has a side of more than one unit.
-    hyper: bool,
     /// The units that are one relation of at most one row, which may be
     /// joined to anything.
     single: u64,
@@ -82,11 +82,11 @@ pub(super) fn plan<'p, 'g>(
     if count > UNITS_MAX {
         return Ok(None);
     }
-    // Every relation is below 64, so in the first word.
+    // Every relation is below 64.
     let links = SmallVec::new_in(plan_env, LIST_MAX)?;
-    #[expect(clippy::cast_possible_truncation, reason = "at most `LIST_MAX`")]
+    #[expect(clippy::cast_possible_truncation, reason = "at most `RELATIONS_MAX` and `LIST_MAX`")]
     for (edge, found) in (0..graph.edges.len() as u32).zip(graph.edges.iter()) {
-        links.push(Link { sides: [found.left.word(0), found.right.word(0)], edge })?;
+        links.push(Link { left: found.left as u8, right: found.right as u8, edge })?;
     }
     let mut rows = [0.0; UNITS_MAX];
     for (rows, relation) in rows.iter_mut().zip(graph.relations.iter()) {
@@ -152,30 +152,15 @@ impl<'p, 'g, 'q, 'e, 'l> Exact<'p, 'g, 'q, 'e, 'l> {
         units: usize,
         single: u64,
     ) -> Exact<'p, 'g, 'q, 'e, 'l> {
-        let (mut adjacent, mut hyper) = ([0; UNITS_MAX], false);
+        let mut adjacent = [0; UNITS_MAX];
         for link in links {
-            let [left, right] = link.sides;
-            if left.is_power_of_two() && right.is_power_of_two() {
-                *at_mut!(adjacent, left.trailing_zeros() as usize) |= right;
-                *at_mut!(adjacent, right.trailing_zeros() as usize) |= left;
-            } else {
-                hyper = true;
-            }
+            let (left, right) = (link.left as usize, link.right as usize);
+            *at_mut!(adjacent, left) |= 1 << right;
+            *at_mut!(adjacent, right) |= 1 << left;
         }
         let full = u64::MAX >> (UNITS_MAX - units);
         let (visits, dense) = (0, false);
-        Exact {
-            graph,
-            estimator,
-            links,
-            hyper,
-            single,
-            full,
-            visits,
-            dense,
-            plans: &mut [],
-            adjacent,
-        }
+        Exact { graph, estimator, links, single, full, visits, dense, plans: &mut [], adjacent }
     }
 
     /// Makes room for `sets` sets, and a tree of each unit of `rows` rows.
@@ -232,24 +217,13 @@ impl<'p, 'g, 'q, 'e, 'l> Exact<'p, 'g, 'q, 'e, 'l> {
         }
     }
 
-    /// The units an edge joins to all of `set`, outside `set` and
-    /// `excluded`: for a side of more than one unit, its lowest.
+    /// The units an edge joins to `set`, outside `set` and `excluded`.
     #[inline(never)]
     fn neighbors(&self, set: u64, excluded: u64) -> u64 {
         let outside = self.full & !(set | excluded);
         // A unit of one row is beside every unit, and every unit beside it.
         let single = if set & self.single != 0 { outside } else { self.single };
-        let mut near = (self.adjacent(set) | single) & outside;
-        for link in self.links.iter().filter(|_| self.hyper) {
-            let [left, right] = link.sides;
-            if left & !set == 0 && right & !outside == 0 {
-                near |= right.isolate_lowest_one();
-            }
-            if right & !set == 0 && left & !outside == 0 {
-                near |= left.isolate_lowest_one();
-            }
-        }
-        near
+        (self.adjacent(set) | single) & outside
     }
 
     /// The units an edge of one unit a side joins to some of `set`.
@@ -362,53 +336,31 @@ impl<'p, 'g, 'q, 'e, 'l> Exact<'p, 'g, 'q, 'e, 'l> {
     #[inline(never)]
     fn pair(&mut self, l: Plan, r: Plan) {
         let (left, right) = (l.set, r.set);
+        let lone = self.lone(left) || self.lone(right);
+        if self.adjacent(left) & right == 0 && !lone {
+            return;
+        }
         let set = left | right;
         let i = self.slot(set);
         let found = *at!(self.plans, i);
         // A set's rows are estimated from its first valid split.
         let fresh = found.set != set;
-        // Without hyperedges, every edge between the sides applies.
-        let lone = self.lone(left) || self.lone(right);
-        let valid = if fresh || self.hyper {
-            self.joins([set, left, right], fresh.then_some([l.rows, r.rows]), lone)
+        let rows = if fresh {
+            self.estimator.start(l.rows, r.rows);
+            for link in self.links {
+                let (from, to) = (1_u64 << link.left, 1_u64 << link.right);
+                if from & left != 0 && to & right != 0 || from & right != 0 && to & left != 0 {
+                    self.estimator.apply(*at!(self.graph.edges, link.edge as usize));
+                }
+            }
+            self.estimator.finish()
         } else {
-            self.adjacent(left) & right != 0 || lone
+            found.rows
         };
-        if !valid {
-            return;
-        }
-        let rows = if fresh { self.estimator.finish() } else { found.rows };
         let cost = l.cost + r.cost + rows.max(1.0) + BUILD_COST * l.rows.min(r.rows);
         if fresh || cost < found.cost {
             *at_mut!(self.plans, i) = Plan { set, cost, rows, split: left };
         }
-    }
-
-    /// Whether units `left` and `right`, which together are `set`, can be
-    /// joined: a link joins them, and every one that they bring together
-    /// applies, as stage 4 of `docs/join-planner.md` has it. If given `rows`,
-    /// it starts the estimator on the join of sides of those rows, and
-    /// applies the links.
-    fn joins(&mut self, [set, left, right]: [u64; 3], rows: Option<[f64; 2]>, lone: bool) -> bool {
-        if let Some([left, right]) = rows {
-            self.estimator.start(left, right);
-        }
-        let mut any = lone;
-        for link in self.links {
-            let [l, r] = link.sides;
-            let both = l | r;
-            if both & !set != 0 || both & !left == 0 || both & !right == 0 {
-                continue;
-            }
-            if !(l & !left == 0 && r & !right == 0 || l & !right == 0 && r & !left == 0) {
-                return false;
-            }
-            if rows.is_some() {
-                self.estimator.apply(at!(self.graph.edges, link.edge as usize));
-            }
-            any = true;
-        }
-        any
     }
 
     /// Adds the cheapest tree of `set` to `tree`, and returns its root.
@@ -428,7 +380,7 @@ impl<'p, 'g, 'q, 'e, 'l> Exact<'p, 'g, 'q, 'e, 'l> {
 mod tests {
     use super::*;
     use crate::env::Env;
-    use crate::join_planner::{EquivalenceSet, JoinEdge, Relation, RelationSet};
+    use crate::join_planner::{EquivalenceSet, JoinEdge, Relation};
 
     /// A graph of relations of `rows`, each a pair of rows and the most rows,
     /// and inner joins between pairs of relations on domains of `edges`.
@@ -443,10 +395,6 @@ mod tests {
         }
         for (equivalence, &(left, right, domain)) in (0..).zip(edges) {
             graph.equivalences.push(EquivalenceSet { domain }).unwrap();
-            let (mut left_set, mut right_set) = (RelationSet::new(), RelationSet::new());
-            left_set.insert(plan_env, left).unwrap();
-            right_set.insert(plan_env, right).unwrap();
-            let (left, right) = (left_set, right_set);
             graph.edges.push(JoinEdge { left, right, equivalence }).unwrap();
         }
         graph

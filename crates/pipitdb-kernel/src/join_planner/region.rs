@@ -12,14 +12,11 @@ use crate::plan::{ColumnId, DynOp, FilterOp, LogicalPlan, PlanNodeId};
 use crate::plan_env::QueryPlanEnv;
 use crate::scannable::Key;
 
-use super::{EquivalenceSet, JoinEdge, JoinNode, JoinTree, QueryGraph, Relation, RelationSet};
+use super::graph::RELATIONS_MAX;
+use super::{EquivalenceSet, JoinEdge, JoinNode, JoinTree, QueryGraph, Relation};
 
 /// No relation, or no node.
 const NONE: u32 = u32::MAX;
-
-/// The most relations a region the planner reorders has, a bit each of a
-/// word. A bigger one keeps the order it's written in.
-const RELATIONS_MAX: usize = 64;
 
 /// The most nodes a region's join tree has: a leaf for each relation, and a
 /// join for each but one.
@@ -316,10 +313,7 @@ fn graph<'p>(
         }
     }
     for equality in equalities {
-        let (mut left, mut right) = (RelationSet::new(), RelationSet::new());
-        let ([a, b], [column, _]) = (equality.relations, equality.columns);
-        left.insert(plan_env, a)?;
-        right.insert(plan_env, b)?;
+        let ([left, right], [column, _]) = (equality.relations, equality.columns);
         let equivalence = *at!(set_of, column as usize);
         graph.edges.push(JoinEdge { left, right, equivalence })?;
     }

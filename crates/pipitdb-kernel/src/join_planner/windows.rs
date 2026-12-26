@@ -6,7 +6,7 @@ use super::estimate::Estimator;
 use super::exact::{self, Link};
 use super::graph::{LIST_MAX, QueryGraph};
 use super::tree::{JoinNode, JoinTree, Node};
-use crate::containers::{BitSlice, SmallVec};
+use crate::containers::SmallVec;
 use crate::error::Error;
 use crate::plan_env::QueryPlanEnv;
 
@@ -23,9 +23,7 @@ struct Windows<'p, 'g, 'q, 'e, 't> {
     estimator: &'e mut Estimator<'g>,
     /// The plan.
     tree: &'t mut JoinTree<'p>,
-    /// How many words a set of relations takes.
-    words: usize,
-    /// Each node's relations, `words` words a node.
+    /// Each node's relations, as bits.
     sets: &'p mut [u64],
     /// For each relation of the window, the subtree it's in.
     label: &'p mut [u8],
@@ -43,33 +41,27 @@ pub(super) fn improve<'p, 'g>(
     work: &mut usize,
 ) -> Result<(), Error> {
     let count = graph.relations.len();
-    let words = BitSlice::<u64>::words_for(count);
-    let sets = plan_env.slice_zeroed(tree.nodes.len() * words)?;
+    let sets = plan_env.slice_zeroed(tree.nodes.len())?;
     for (node, found) in tree.nodes.iter().enumerate() {
-        match found.kind {
-            JoinNode::Relation(relation) => {
-                let relation = relation as usize;
-                BitSlice::of_mut(at_mut!(sets, node * words..)).set(relation);
-            }
+        *at_mut!(sets, node) = match found.kind {
+            JoinNode::Relation(relation) => 1_u64 << relation,
             JoinNode::Join { left, right } => {
-                #[expect(clippy::cast_possible_truncation, reason = "at most `2 * LIST_MAX`")]
-                super::graph::union(sets, words, node as u32, [left, right]);
+                *at!(sets, left as usize) | *at!(sets, right as usize)
             }
-        }
+        };
     }
     let mut windows = Windows {
         plan_env,
         graph,
         estimator,
         tree,
-        words,
         sets,
         label: plan_env.slice_zeroed(count)?,
         links: SmallVec::new_in(plan_env, LIST_MAX)?,
     };
     // Joins come after their children, so each window's subtrees have
     // already been improved.
-    #[expect(clippy::cast_possible_truncation, reason = "at most `2 * LIST_MAX`")]
+    #[expect(clippy::cast_possible_truncation, reason = "at most `2 * RELATIONS_MAX`")]
     for root in count as u32..2 * count as u32 - 1 {
         if *work == 0 {
             break;
@@ -80,11 +72,6 @@ pub(super) fn improve<'p, 'g>(
 }
 
 impl Windows<'_, '_, '_, '_, '_> {
-    /// The relations of node `node`.
-    fn set(&self, node: u32) -> &[u64] {
-        at!(self.sets, node as usize * self.words..(node as usize + 1) * self.words)
-    }
-
     /// The children of node `node`, if it's a join.
     fn children(&self, node: u32) -> Option<(u32, u32)> {
         match at!(self.tree.nodes, node as usize).kind {
@@ -170,34 +157,24 @@ impl Windows<'_, '_, '_, '_, '_> {
     fn links(&mut self, root: u32, units: &[u32], work: &mut usize) -> Result<(), Error> {
         #[expect(clippy::cast_possible_truncation, reason = "at most `WINDOW`")]
         for (i, &unit) in units.iter().enumerate() {
-            for w in 0..self.words {
-                let mut bits = *at!(self.sets, unit as usize * self.words + w);
-                while bits != 0 {
-                    *at_mut!(self.label, w * 64 + bits.trailing_zeros() as usize) = i as u8;
-                    bits &= bits - 1;
-                }
+            let mut bits = *at!(self.sets, unit as usize);
+            while bits != 0 {
+                *at_mut!(self.label, bits.trailing_zeros() as usize) = i as u8;
+                bits &= bits - 1;
             }
         }
-        *work = work.saturating_sub((4 + self.words) * self.graph.edges.len());
+        *work = work.saturating_sub(5 * self.graph.edges.len());
         self.links.clear();
+        let root_set = *at!(self.sets, root as usize);
         #[expect(clippy::cast_possible_truncation, reason = "at most `LIST_MAX`")]
-        'edges: for (edge, found) in (0..self.graph.edges.len() as u32).zip(self.graph.edges.iter())
-        {
-            let mut units = [0_u64; 2];
-            for (relations, side) in [&found.left, &found.right].into_iter().zip(&mut units) {
-                if !relations.meets(self.set(root)).1 {
-                    continue 'edges;
-                }
-                for w in 0..relations.words() {
-                    let mut bits = relations.word(w);
-                    while bits != 0 {
-                        *side |= 1 << at!(self.label, w * 64 + bits.trailing_zeros() as usize);
-                        bits &= bits - 1;
-                    }
-                }
+        for (edge, found) in (0..self.graph.edges.len() as u32).zip(self.graph.edges.iter()) {
+            if ((1_u64 << found.left) | (1_u64 << found.right)) & !root_set != 0 {
+                continue;
             }
-            if !(at!(units, 0) | at!(units, 1)).is_power_of_two() {
-                self.links.push(Link { sides: units, edge })?;
+            let left = *at!(self.label, found.left as usize);
+            let right = *at!(self.label, found.right as usize);
+            if left != right {
+                self.links.push(Link { left, right, edge })?;
             }
         }
         Ok(())
@@ -207,16 +184,15 @@ impl Windows<'_, '_, '_, '_, '_> {
     fn join(&mut self, slot: u32, [left, right]: [u32; 2], rows: f64) {
         let kind = JoinNode::Join { left, right };
         *at_mut!(self.tree.nodes, slot as usize) = Node { kind, rows };
-        super::graph::union(self.sets, self.words, slot, [left, right]);
+        *at_mut!(self.sets, slot as usize) =
+            *at!(self.sets, left as usize) | *at!(self.sets, right as usize);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::env::Env;
-    use crate::join_planner::{
-        EquivalenceSet, JoinEdge, JoinNode, QueryGraph, Relation, RelationSet, plan,
-    };
+    use crate::join_planner::{EquivalenceSet, JoinEdge, JoinNode, QueryGraph, Relation, plan};
 
     /// A graph of relations of `rows`, each a pair of rows and the most rows,
     /// and inner joins between pairs of relations on domains of `edges`.
@@ -231,10 +207,6 @@ mod tests {
         }
         for (equivalence, &(left, right, domain)) in (0..).zip(edges) {
             graph.equivalences.push(EquivalenceSet { domain }).unwrap();
-            let (mut left_set, mut right_set) = (RelationSet::new(), RelationSet::new());
-            left_set.insert(plan_env, left).unwrap();
-            right_set.insert(plan_env, right).unwrap();
-            let (left, right) = (left_set, right_set);
             graph.edges.push(JoinEdge { left, right, equivalence }).unwrap();
         }
         graph
@@ -242,16 +214,21 @@ mod tests {
 
     #[test]
     fn windows_keep_one_row_relations() {
-        // A chain too big for exact search, and a relation of a row with no
+        // A clique too big for exact search, and a relation of a row with no
         // edge to it.
         let mut rows: alloc::vec::Vec<(u64, u64)> =
-            (0..70).map(|i| (10 + i * 7 % 100, 10 + i * 7 % 100)).collect();
+            (0..15).map(|i| (10 + i * 7 % 100, 10 + i * 7 % 100)).collect();
         rows.push((1, 1));
-        let edges: alloc::vec::Vec<(u32, u32, u64)> = (1..70).map(|i| (i - 1, i, 10)).collect();
+        let mut edges = alloc::vec::Vec::new();
+        for i in 0..15_u32 {
+            for j in i + 1..15 {
+                edges.push((i, j, 10));
+            }
+        }
         let plan_env = crate::plan_env::QueryPlanEnv::new(Env::current());
         let graph = graph(&plan_env, &rows, &edges);
         let tree = plan(&plan_env, &graph).unwrap().unwrap();
-        let mut seen = [false; 71];
+        let mut seen = [false; 16];
         for node in tree.nodes.iter() {
             if let JoinNode::Relation(relation) = node.kind {
                 assert!(!core::mem::replace(at_mut!(seen, relation as usize), true));
