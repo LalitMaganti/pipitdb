@@ -1692,7 +1692,7 @@ impl HashedRecords {
 #[inline]
 fn fetch_ahead(slots: &[u64], records: &Records<i64>, hashes: &[u64], row: usize) {
     if let Some(&next) = hashes.get(row + SLOT_AHEAD) {
-        crate::flat_hash_map::prefetch(slots.as_ptr().wrapping_add(slot_of(next, slots.len())));
+        flat_hash_map::prefetch(slots.as_ptr().wrapping_add(slot_of(next, slots.len())));
     }
     if let Some(&next) = hashes.get(row + RECORD_AHEAD) {
         // SAFETY: below the slots' count, as `slot_of` makes it.
@@ -1701,7 +1701,7 @@ fn fetch_ahead(slots: &[u64], records: &Records<i64>, hashes: &[u64], row: usize
         let number = (slot & !salt(slot)) as usize;
         if number != 0 {
             // SAFETY: every slot names a record.
-            crate::flat_hash_map::prefetch(unsafe { records.at(number - 1) }.cast_const());
+            flat_hash_map::prefetch(unsafe { records.at(number - 1) }.cast_const());
         }
     }
 }
@@ -2358,6 +2358,1069 @@ mod tests {
             }
             assert!(!bitmap.get(4));
             assert_eq!(bitmap.rank(100), 3);
+        }
+    }
+}
+
+pub(crate) use flat_hash_map::{FlatHashMap, Key, prefetch};
+pub(crate) use row_indices::RowIndices;
+
+/// Swiss-table hash map.
+mod flat_hash_map {
+    use core::alloc::Layout;
+    use core::marker::PhantomData;
+    use core::mem;
+    use core::ptr::NonNull;
+
+    use crate::allocator::AllocError;
+    use crate::buffer::BUFFER_ALIGNMENT_BYTES;
+    use crate::containers::Array;
+    use crate::env::Env;
+    use crate::murmur_hash;
+
+    /// A key: compared, and hashed as Perfetto's `MurmurHash` hashes it.
+    pub trait Key: Copy + Eq {
+        fn hash(&self) -> u64;
+    }
+
+    impl Key for i64 {
+        #[inline]
+        fn hash(&self) -> u64 {
+            murmur_hash::mix(self.cast_unsigned())
+        }
+    }
+
+    impl Key for &[u8] {
+        #[inline]
+        fn hash(&self) -> u64 {
+            murmur_hash::bytes(self)
+        }
+    }
+
+    /// The control byte of a free slot.
+    const FREE_SLOT: u8 = 0x80;
+
+    /// The control byte of a slot whose key was erased.
+    const TOMBSTONE: u8 = 0xFE;
+
+    /// How full a table gets before it grows, as a percentage.
+    const LOAD_LIMIT_PERCENT: usize = 75;
+
+    /// The fewest slots a table has.
+    const CAPACITY_MIN: usize = 128;
+
+    /// How many control bytes are copied after the last.
+    const CLONES: usize = group::SIZE - 1;
+
+    /// Which slot a probe starts at, before masking.
+    #[inline]
+    fn h1(hash: u64) -> usize {
+        (hash >> 7) as usize
+    }
+
+    /// What a used slot's control byte is.
+    #[inline]
+    fn h2(hash: u64) -> u8 {
+        (hash & 0x7f) as u8
+    }
+
+    /// Positions in a group: each set bit of the mask, `STRIDE` bits apart.
+    struct Matches(group::Mask);
+
+    impl Iterator for Matches {
+        type Item = usize;
+
+        #[inline]
+        fn next(&mut self) -> Option<usize> {
+            if self.0 == 0 {
+                return None;
+            }
+            let at = self.0.trailing_zeros() as usize / group::STRIDE;
+            self.0 &= self.0 - 1;
+            Some(at)
+        }
+    }
+
+    /// A group of 16 control bytes, compared with SSE, as Perfetto's x64 builds
+    /// do.
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    mod group {
+        use core::arch::x86_64::{
+            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+            _mm_sign_epi8,
+        };
+
+        use super::Matches;
+
+        pub(super) const SIZE: usize = 16;
+        pub(super) const STRIDE: usize = 1;
+        pub(super) type Mask = u16;
+
+        pub(super) struct Group(__m128i);
+
+        impl Group {
+            /// # Safety
+            ///
+            /// `ctrl` must have `SIZE` bytes from `at`.
+            #[inline]
+            pub(super) unsafe fn load(ctrl: &[u8], at: usize) -> Group {
+                #[expect(clippy::cast_ptr_alignment, reason = "an unaligned load")]
+                // SAFETY: as the caller promises, and the build has SSE2.
+                Group(unsafe { _mm_loadu_si128(ctrl.as_ptr().add(at).cast::<__m128i>()) })
+            }
+
+            /// The bytes that are `h2`.
+            #[inline]
+            pub(super) fn matching(&self, h2: u8) -> Matches {
+                // SAFETY: the build has SSE2.
+                mask(unsafe { _mm_cmpeq_epi8(self.0, _mm_set1_epi8(h2.cast_signed())) })
+            }
+
+            /// The bytes of free slots: the only bytes `sign` leaves negative.
+            #[inline]
+            pub(super) fn free(&self) -> Matches {
+                // SAFETY: the build has SSSE3.
+                mask(unsafe { _mm_sign_epi8(self.0, self.0) })
+            }
+
+            /// The bytes of free slots and tombstones: those with their top bit
+            /// set.
+            #[inline]
+            pub(super) fn free_or_tombstone(&self) -> Matches {
+                mask(self.0)
+            }
+        }
+
+        #[inline]
+        fn mask(bytes: __m128i) -> Matches {
+            // SAFETY: the build has SSE2.
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "16 bits")]
+            Matches(unsafe { _mm_movemask_epi8(bytes) } as u16)
+        }
+    }
+
+    /// A group of 8 control bytes, compared in a word, as Perfetto's builds
+    /// without SSE do.
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
+    mod group {
+        use super::Matches;
+
+        pub(super) const SIZE: usize = 8;
+        pub(super) const STRIDE: usize = 8;
+        pub(super) type Mask = u64;
+
+        const LSBS: u64 = 0x0101_0101_0101_0101;
+        const MSBS: u64 = 0x8080_8080_8080_8080;
+
+        /// The bytes, little-endian.
+        pub(super) struct Group(u64);
+
+        impl Group {
+            /// # Safety
+            ///
+            /// `ctrl` must have `SIZE` bytes from `at`.
+            #[inline]
+            pub(super) unsafe fn load(ctrl: &[u8], at: usize) -> Group {
+                // SAFETY: as the caller promises.
+                let word = unsafe { ctrl.as_ptr().add(at).cast::<u64>().read_unaligned() };
+                Group(u64::from_le(word))
+            }
+
+            /// The bytes that may be `h2`: maybe more, but never fewer.
+            #[inline]
+            pub(super) fn matching(&self, h2: u8) -> Matches {
+                let x = self.0 ^ (LSBS * u64::from(h2));
+                Matches(x.wrapping_sub(LSBS) & !x & MSBS)
+            }
+
+            /// The bytes of free slots: of those with their top bit set, the ones
+            /// whose bit 1 is clear.
+            #[inline]
+            pub(super) fn free(&self) -> Matches {
+                Matches(self.0 & !(self.0 << 6) & MSBS)
+            }
+
+            /// The bytes of free slots and tombstones: of those with their top
+            /// bit set, the ones whose bit 0 is clear.
+            #[inline]
+            pub(super) fn free_or_tombstone(&self) -> Matches {
+                Matches(self.0 & !(self.0 << 7) & MSBS)
+            }
+        }
+    }
+
+    use group::Group;
+
+    /// Asks for the cache line at `at` to be loaded, where the target can.
+    #[inline]
+    pub(crate) fn prefetch<T>(at: *const T) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: a prefetch never faults, wherever it points.
+        unsafe {
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(at.cast());
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = at;
+    }
+
+    /// What doesn't depend on a map's key and value types, compiled once for
+    /// every map, as Perfetto's `FlatHashMapV2Base` is: its memory, its counts,
+    /// and finding free slots.
+    struct Base {
+        /// A control byte for each slot, then copies of the first `CLONES`, then
+        /// the slots: owned here, and reached through `ctrl` and `slots`.
+        #[expect(dead_code, reason = "owns the memory")]
+        storage: Array<u8>,
+        /// Where the control bytes start in `storage`, kept as Perfetto keeps
+        /// `ctrl_`, so lookups needn't find them.
+        ctrl: NonNull<u8>,
+        /// Where the slots start in `storage`.
+        slots: NonNull<u8>,
+        /// How many slots there are: a power of two.
+        capacity: usize,
+        /// How many keys there are.
+        len: usize,
+        /// How many more free slots can be filled before it grows.
+        growth_left: usize,
+        /// Whether any slot is a tombstone.
+        has_tombstones: bool,
+    }
+
+    impl Base {
+        /// An empty table of `capacity` slots, a power of two, or of 128 if more,
+        /// each laid out as `slot`. Out of line, as is all of `Base` that isn't
+        /// on a lookup's path, as Perfetto's is in `flat_hash_map.cc`.
+        #[inline(never)]
+        fn new(env: &Env, capacity: usize, slot: Layout) -> Result<Base, AllocError> {
+            check!(capacity.is_power_of_two() && slot.align() <= BUFFER_ALIGNMENT_BYTES);
+            let capacity = capacity.max(CAPACITY_MIN);
+            let slots_at = (capacity + CLONES).next_multiple_of(slot.align());
+            let bytes =
+                slot.size().checked_mul(capacity).and_then(|size| size.checked_add(slots_at));
+            // SAFETY: the control bytes are written below, and a slot only once
+            // a key is put in it, before it's read.
+            let storage = unsafe { Array::<u8>::uninit(env, bytes.ok_or(AllocError)?)? };
+            let ctrl = storage.as_non_null();
+            // SAFETY: within the storage.
+            let slots = unsafe { ctrl.add(slots_at) };
+            let mut base = Base {
+                storage,
+                ctrl,
+                slots,
+                capacity,
+                len: 0,
+                growth_left: 0,
+                has_tombstones: false,
+            };
+            base.reset();
+            Ok(base)
+        }
+
+        /// Empties it, keeping its memory.
+        #[inline(never)]
+        fn reset(&mut self) {
+            let capacity = self.capacity;
+            // SAFETY: the control bytes are within the storage.
+            unsafe { self.ctrl.write_bytes(FREE_SLOT, capacity + CLONES) };
+            self.len = 0;
+            self.growth_left = capacity * LOAD_LIMIT_PERCENT / 100;
+            self.has_tombstones = false;
+        }
+
+        /// The control bytes, with the copies after the last.
+        #[inline]
+        fn ctrl(&self) -> &[u8] {
+            // SAFETY: the control bytes are written when it's made.
+            unsafe { core::slice::from_raw_parts(self.ctrl.as_ptr(), self.capacity + CLONES) }
+        }
+
+        /// Where slot `at` is, laid out as `T`.
+        #[inline]
+        fn slot<T>(&self, at: usize) -> *mut T {
+            // SAFETY: slots are within the storage, and `at` is masked by callers.
+            unsafe { self.slots.as_ptr().cast::<T>().add(at) }
+        }
+
+        /// The first free slot or tombstone the probe for `hash` reaches.
+        #[inline(never)]
+        fn first_free_or_tombstone(&self, hash: u64) -> usize {
+            self.first_free_or_tombstone_inline(hash)
+        }
+
+        #[inline]
+        fn first_free_or_tombstone_inline(&self, hash: u64) -> usize {
+            let mask = self.capacity - 1;
+            let mut offset = h1(hash) & mask;
+            let mut probe = 0;
+            loop {
+                // SAFETY: as in `FlatHashMap::find_slot`.
+                let group = unsafe { Group::load(self.ctrl(), offset) };
+                if let Some(i) = group.free_or_tombstone().next() {
+                    return (offset + i) & mask;
+                }
+                probe += group::SIZE;
+                offset = (offset + probe) & mask;
+            }
+        }
+
+        /// Sets slot `at`'s control byte, and its copy, if it has one.
+        #[inline]
+        fn set_ctrl(&mut self, at: usize, ctrl: u8) {
+            check!(at < self.capacity);
+            // SAFETY: a slot's control byte, and its copy, within the storage.
+            unsafe {
+                self.ctrl.add(at).write(ctrl);
+                if at < CLONES {
+                    self.ctrl.add(self.capacity + at).write(ctrl);
+                }
+            }
+        }
+
+        /// Replaces this with an empty table of twice the slots, laid out as
+        /// `slot`, and returns the old one, whose keys the caller moves over.
+        #[inline(never)]
+        fn grow(&mut self, env: &Env, slot: Layout) -> Result<Base, AllocError> {
+            let grown = Base::new(env, self.capacity * 2, slot)?;
+            Ok(mem::replace(self, grown))
+        }
+
+        /// Counts the `len` keys moved over by `grow`.
+        fn finish_grow(&mut self, len: usize) {
+            check!(self.growth_left >= len);
+            self.len = len;
+            self.growth_left -= len;
+        }
+    }
+
+    /// Whether a control byte is a used slot's.
+    #[inline]
+    fn is_used(ctrl: u8) -> bool {
+        ctrl != FREE_SLOT && ctrl != TOMBSTONE
+    }
+
+    /// Keys and values are copied in and out, never dropped.
+    pub struct FlatHashMap<K, V> {
+        base: Base,
+        slots: PhantomData<(K, V)>,
+    }
+
+    impl<K: Key, V: Copy> FlatHashMap<K, V> {
+        /// How a slot is laid out.
+        const SLOT: Layout = Layout::new::<(K, V)>();
+
+        /// An empty map of `capacity` slots, a power of two, or 128 if more.
+        pub fn new(env: &Env, capacity: usize) -> Result<Self, AllocError> {
+            Ok(FlatHashMap { base: Base::new(env, capacity, Self::SLOT)?, slots: PhantomData })
+        }
+
+        /// An empty map with room for `len` keys before it grows.
+        pub fn for_len(env: &Env, len: usize) -> Result<Self, AllocError> {
+            FlatHashMap::new(env, (len * 100 / LOAD_LIMIT_PERCENT + 1).next_power_of_two())
+        }
+
+        pub fn len(&self) -> usize {
+            self.base.len
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.base.len == 0
+        }
+
+        /// How many slots it has.
+        pub fn capacity(&self) -> usize {
+            self.base.capacity
+        }
+
+        /// The value of `key`, if it has it. Out of line, as Perfetto's is, so
+        /// each call site is a call: it's compiled once for each map type.
+        #[inline(never)]
+        pub fn find(&self, key: K) -> Option<&V> {
+            let at = self.find_slot::<false>(key.hash(), |&held| held == key).ok()?;
+            Some(&self.slot(at).1)
+        }
+
+        /// The value of the key hashed as `hash` that `equal` is true for, if it
+        /// has one: for finding keys by what they stand for, as Perfetto's maps
+        /// do with a transparent hasher.
+        #[inline(never)]
+        pub fn find_by(&self, hash: u64, equal: impl Fn(&K) -> bool) -> Option<&V> {
+            let at = self.find_slot::<false>(hash, equal).ok()?;
+            Some(&self.slot(at).1)
+        }
+
+        /// Starts loading where the probe for `hash` begins, so a lookup of it
+        /// soon after finds that in cache.
+        #[inline]
+        pub fn prefetch(&self, hash: u64) {
+            let at = h1(hash) & (self.capacity() - 1);
+            prefetch(self.base.ctrl().as_ptr().wrapping_add(at));
+            prefetch(self.base.slot::<(K, V)>(at));
+        }
+
+        /// As `find_by`, the key found.
+        #[inline]
+        pub fn find_key_by(&self, hash: u64, equal: impl Fn(&K) -> bool) -> Option<&K> {
+            let at = self.find_slot::<false>(hash, equal).ok()?;
+            Some(&self.slot(at).0)
+        }
+
+        /// Adds `key` with `value`, unless it has it. Returns its value, and
+        /// whether it was added. Grows, allocating from `env`, if full.
+        #[inline]
+        pub fn insert(
+            &mut self,
+            env: &Env,
+            key: K,
+            value: V,
+        ) -> Result<(&mut V, bool), AllocError> {
+            let (at, added) = self.find_or_prepare_insert(env, key)?;
+            let slot = self.base.slot::<(K, V)>(at);
+            if added {
+                // SAFETY: a slot of this map, claimed for `key`.
+                unsafe { slot.write((key, value)) };
+            }
+            // SAFETY: the slot holds a key and value, and the map is borrowed
+            // mutably for as long as the value is.
+            Ok((unsafe { &mut (*slot).1 }, added))
+        }
+
+        /// As `insert`, for a key found by `equal` among those hashed as `hash`,
+        /// as `find_by` finds it: adds `key`, hashed as `hash`, and `value` if
+        /// there's none. Returns the key and value, and whether they were added.
+        #[inline]
+        pub fn insert_by(
+            &mut self,
+            env: &Env,
+            hash: u64,
+            equal: impl Fn(&K) -> bool,
+            key: K,
+            value: V,
+        ) -> Result<(&mut (K, V), bool), AllocError> {
+            check!(key.hash() == hash);
+            let (at, added) = self.find_or_prepare_insert_by(env, hash, equal)?;
+            let slot = self.base.slot::<(K, V)>(at);
+            if added {
+                // SAFETY: a slot of this map, claimed for `key`.
+                unsafe { slot.write((key, value)) };
+            }
+            // SAFETY: the slot holds a key and value, and the map is borrowed
+            // mutably for as long as they are.
+            Ok((unsafe { &mut *slot }, added))
+        }
+
+        /// Removes `key`, returning whether it had it.
+        #[inline(never)]
+        pub fn erase(&mut self, key: K) -> bool {
+            let Ok(at) = self.find_slot::<false>(key.hash(), |&held| held == key) else {
+                return false;
+            };
+            self.base.set_ctrl(at, TOMBSTONE);
+            self.base.len -= 1;
+            self.base.has_tombstones = true;
+            true
+        }
+
+        /// Removes every key, keeping the memory.
+        pub fn clear(&mut self) {
+            self.base.reset();
+        }
+
+        /// Its keys and values, in no order.
+        pub fn iter(&self) -> impl Iterator<Item = &(K, V)> {
+            let used = (0..self.capacity()).filter(|&at| is_used(*at!(self.base.ctrl(), at)));
+            used.map(|at| self.slot(at))
+        }
+
+        /// Slot `at`, which holds a key.
+        #[inline]
+        fn slot(&self, at: usize) -> &(K, V) {
+            // SAFETY: a used slot holds a key and value.
+            unsafe { &*self.base.slot::<(K, V)>(at) }
+        }
+
+        /// The slot holding the key hashed as `hash` that `equal` is true for,
+        /// or else, if `FOR_INSERT`, the first free slot its probe reaches.
+        /// Tombstones are passed over.
+        #[inline]
+        fn find_slot<const FOR_INSERT: bool>(
+            &self,
+            hash: u64,
+            equal: impl Fn(&K) -> bool,
+        ) -> Result<usize, usize> {
+            let ctrl = self.base.ctrl();
+            let mask = self.capacity() - 1;
+            let mut offset = h1(hash) & mask;
+            let mut probe = 0;
+            prefetch(ctrl.as_ptr().wrapping_add(offset));
+            loop {
+                prefetch(self.base.slot::<(K, V)>(offset));
+                // SAFETY: `offset` is a slot, and the control bytes have a group
+                // from each, with the copies after the last.
+                let group = unsafe { Group::load(ctrl, offset) };
+                // Every byte that matches is a used slot's: a free slot's and a
+                // tombstone's have their top bit set, and `h2`'s doesn't.
+                for i in group.matching(h2(hash)) {
+                    let at = (offset + i) & mask;
+                    if equal(&self.slot(at).0) {
+                        return Ok(at);
+                    }
+                }
+                if let Some(i) = group.free().next() {
+                    return Err(if FOR_INSERT { (offset + i) & mask } else { 0 });
+                }
+                // The load limit leaves free slots, which ends every probe.
+                probe += group::SIZE;
+                offset = (offset + probe) & mask;
+            }
+        }
+
+        /// The slot holding `key`, and false, or else a slot claimed for it, and
+        /// true. Out of line, as Perfetto's is: compiled once for each map type.
+        #[inline(never)]
+        fn find_or_prepare_insert(
+            &mut self,
+            env: &Env,
+            key: K,
+        ) -> Result<(usize, bool), AllocError> {
+            self.find_or_prepare_insert_by(env, key.hash(), |&held| held == key)
+        }
+
+        /// As `find_or_prepare_insert`, for the key hashed as `hash` that `equal`
+        /// is true for.
+        #[inline]
+        fn find_or_prepare_insert_by(
+            &mut self,
+            env: &Env,
+            hash: u64,
+            equal: impl Fn(&K) -> bool,
+        ) -> Result<(usize, bool), AllocError> {
+            let mut at = match self.find_slot::<true>(hash, equal) {
+                Ok(at) => return Ok((at, false)),
+                Err(at) => at,
+            };
+            if self.base.growth_left == 0 {
+                self.grow_and_rehash(env)?;
+                at = self.base.first_free_or_tombstone(hash);
+            }
+            let mut free = true;
+            if self.base.has_tombstones {
+                at = self.base.first_free_or_tombstone(hash);
+                free = *at!(self.base.ctrl(), at) != TOMBSTONE;
+            }
+            self.base.set_ctrl(at, h2(hash));
+            self.base.len += 1;
+            if free {
+                self.base.growth_left -= 1;
+            }
+            Ok((at, true))
+        }
+
+        /// Moves the keys to a table twice the size, which has no tombstones.
+        /// Allocating it is shared by every map, in `Base::grow`: only moving the
+        /// keys over is compiled for each map type.
+        #[inline(never)]
+        fn grow_and_rehash(&mut self, env: &Env) -> Result<(), AllocError> {
+            let old = self.base.grow(env, Self::SLOT)?;
+            for at in 0..old.capacity {
+                if is_used(*at!(old.ctrl(), at)) {
+                    // SAFETY: a used slot holds a key and value.
+                    let slot = unsafe { old.slot::<(K, V)>(at).read() };
+                    let hash = slot.0.hash();
+                    let to = self.base.first_free_or_tombstone_inline(hash);
+                    // SAFETY: a free slot of this map.
+                    unsafe { self.base.slot::<(K, V)>(to).write(slot) };
+                    self.base.set_ctrl(to, h2(hash));
+                }
+            }
+            self.base.finish_grow(old.len);
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use alloc::vec::Vec;
+
+        use super::*;
+        use crate::allocator::Heap;
+
+        /// A key whose hash is its top half, so keys can share one.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        struct Halves(u64);
+
+        impl Key for Halves {
+            fn hash(&self) -> u64 {
+                self.0 >> 32
+            }
+        }
+
+        #[test]
+        fn inserts_keys_that_share_a_hash_by_what_equal_says() {
+            let env = Env::current();
+            let mut map = FlatHashMap::<Halves, u32>::new(env, 1).unwrap();
+            for (i, key) in (0_u32..).zip([7 << 32 | 1, 7 << 32 | 2, 7 << 32 | 1, 9 << 32]) {
+                let (key, hash) = (Halves(key), key >> 32);
+                let ((_, value), added) =
+                    map.insert_by(env, hash, |held| *held == key, key, i).unwrap();
+                assert_eq!((*value, added), if i == 2 { (0, false) } else { (i, true) });
+            }
+            assert_eq!(map.len(), 3);
+            assert_eq!(map.find_by(7, |held| held.0 == 7 << 32 | 2), Some(&1));
+        }
+
+        #[test]
+        fn finds_what_it_holds_as_it_grows() {
+            let env = Env::current();
+            let mut map = FlatHashMap::<i64, i64>::new(env, 1).unwrap();
+            // Enough to grow several times, with keys whose low bits are the same.
+            for key in (-500..500).map(|i| i * 1024) {
+                assert_eq!(map.insert(env, key, key + 1).unwrap(), (&mut (key + 1), true));
+            }
+            assert_eq!(map.insert(env, 0, 7).unwrap(), (&mut 1, false));
+            assert_eq!(map.len(), 1000);
+            assert!((-500..500).all(|i| map.find(i * 1024) == Some(&(i * 1024 + 1))));
+            assert!((1..1000).all(|i| map.find(i).is_none()));
+            assert_eq!(map.find_by(Key::hash(&1024), |&key| key == 1024), Some(&1025));
+            assert!(map.find_by(Key::hash(&1024), |&key| key == 2048).is_none());
+            assert_eq!(map.iter().map(|&(key, _)| key).sum::<i64>(), -500 * 1024);
+        }
+
+        #[test]
+        fn reuses_the_slots_of_erased_keys() {
+            let env = Env::current();
+            let mut map = FlatHashMap::<i64, ()>::new(env, 128).unwrap();
+            // Many times what fits, but never more than a few at once. As in
+            // Perfetto's, erasing doesn't give back room to grow into: tombstones
+            // are filled again only where a probe reaches them first.
+            for key in 0..10_000 {
+                map.insert(env, key, ()).unwrap();
+                if key >= 8 {
+                    assert!(map.erase(key - 8));
+                }
+            }
+            assert!(!map.erase(0));
+            assert_eq!(map.len(), 8);
+            assert!((9992..10_000).all(|key| map.find(key).is_some()));
+            assert!(map.find(9991).is_none());
+            map.clear();
+            assert!(map.is_empty() && map.find(9999).is_none());
+        }
+
+        #[test]
+        fn keys_strings_by_their_bytes() {
+            let env = Env::current();
+            let owned = b"ab".to_vec();
+            let mut map = FlatHashMap::<&[u8], ()>::for_len(env, 4).unwrap();
+            for key in [&b""[..], &b"a"[..], &b"ab"[..], &owned[..]] {
+                map.insert(env, key, ()).unwrap();
+            }
+            assert_eq!(map.len(), 3);
+            assert!(map.find(b"ab").is_some() && map.find(b"").is_some());
+            assert!(map.find(b"b").is_none());
+        }
+
+        #[test]
+        fn fails_to_grow_past_its_allocator() {
+            let limited = Env::new(crate::env::Memory::new(Heap, 4096)).unwrap();
+            let mut map = FlatHashMap::<i64, ()>::new(&limited, 128).unwrap();
+            assert!((0..1000).any(|key| map.insert(&limited, key, ()).is_err()));
+            // What it held before is still there.
+            let held: Vec<i64> = map.iter().map(|&(key, ())| key).collect();
+            assert!(!held.is_empty() && held.iter().all(|&key| map.find(key).is_some()));
+        }
+    }
+}
+
+/// Validated batch row indices.
+mod row_indices {
+    use core::mem::MaybeUninit;
+
+    use crate::containers::BitSlice;
+    use crate::row_batch::BATCH_ROWS_MAX;
+    use crate::simd::Halves;
+
+    /// For each 4 bits, the rows of four they keep, for the first four of
+    /// eight, then for the last, and how many. One table, so a loop holds one
+    /// address for both.
+    struct Positions {
+        /// The positions of those set, from the lowest, then zeros, each in 16
+        /// bits; for the last four, 4 more. Adding the eight's first row to each
+        /// lane at once gives the rows.
+        rows: [u64; 32],
+        /// How many are set: a load, where `count_ones` can cost an instruction
+        /// more to break a dependency.
+        counts: [u8; 32],
+    }
+
+    static POSITIONS: Positions = positions();
+
+    const fn positions() -> Positions {
+        let mut table = Positions { rows: [0; 32], counts: [0; 32] };
+        let mut bits = 0;
+        while bits < 16 {
+            let (mut bit, mut set) = (0, 0_u8);
+            while bit < 4 {
+                if bits >> bit & 1 == 1 {
+                    table.rows[bits] |= bit << (16 * set);
+                    set += 1;
+                }
+                bit += 1;
+            }
+            table.rows[16 + bits] = table.rows[bits] + 0x0004_0004_0004_0004;
+            table.counts[bits] = set;
+            table.counts[16 + bits] = set;
+            bits += 1;
+        }
+        table
+    }
+
+    /// Up to a batch of row indices, each below `bound`, of which the first `len`
+    /// are written.
+    pub(crate) struct RowIndices {
+        len: u32,
+        bound: u32,
+        indices: [MaybeUninit<u16>; BATCH_ROWS_MAX as usize],
+    }
+
+    impl RowIndices {
+        /// None written, each to be below `bound`.
+        pub(crate) fn new(bound: u32) -> RowIndices {
+            check!(bound <= BATCH_ROWS_MAX);
+            let indices = [MaybeUninit::uninit(); BATCH_ROWS_MAX as usize];
+            RowIndices { len: 0, bound, indices }
+        }
+
+        /// Back to none, each to be below `bound`.
+        pub(crate) fn reset(&mut self, bound: u32) {
+            check!(bound <= BATCH_ROWS_MAX);
+            self.len = 0;
+            self.bound = bound;
+        }
+
+        /// What every index is below: at most a batch, as only `new` and
+        /// `reset`, which check it, and `copy_from` set it.
+        pub(crate) fn bound(&self) -> u32 {
+            // SAFETY: as above.
+            unsafe { core::hint::assert_unchecked(self.bound <= BATCH_ROWS_MAX) };
+            self.bound
+        }
+
+        pub(crate) fn as_slice(&self) -> &[u16] {
+            // SAFETY: `len` is at most the indices' length, and the first `len`
+            // are written: each change to it keeps both.
+            unsafe { core::slice::from_raw_parts(self.indices.as_ptr().cast(), self.len as usize) }
+        }
+
+        /// Keeps the first `len` indices.
+        pub(crate) fn truncate(&mut self, len: u32) {
+            self.len = self.len.min(len);
+        }
+
+        /// Keeps, in order, the rows `keep` says to of the first `len`, which
+        /// are the rows `0..len` if `prefix`, else the first `len` indices;
+        /// they become the indices, and returns how many.
+        #[expect(clippy::cast_possible_truncation, reason = "rows are below `BATCH_ROWS_MAX`")]
+        #[inline]
+        pub(crate) fn retain(
+            &mut self,
+            prefix: bool,
+            len: u32,
+            mut keep: impl FnMut(u16) -> bool,
+        ) -> u32 {
+            check!(len <= if prefix { self.bound() } else { self.len() });
+            let len = len as usize;
+            let indices = self.indices.as_mut_ptr().cast::<u16>();
+            let mut kept = 0;
+            // `kept` never passes `i`, which is below `len`, at most a batch, so
+            // every index is in bounds; unless `prefix` the first `len` are
+            // written, and each row is below `bound`.
+            for i in 0..len {
+                // SAFETY: see above.
+                let row = if prefix { i as u16 } else { unsafe { indices.add(i).read() } };
+                // SAFETY: see above.
+                unsafe { indices.add(kept).write(row) };
+                kept += usize::from(keep(row));
+            }
+            // SAFETY: each row kept was written, from the first, and at most
+            // one row was kept for each read, below `len`.
+            unsafe { self.kept(kept) };
+            kept as u32
+        }
+
+        /// As `retain`, giving `keep` each row's value of `cells`, which must
+        /// cover `bound`, read without checking each row.
+        #[inline]
+        pub(crate) fn retain_cells<T: Copy>(
+            &mut self,
+            prefix: bool,
+            len: u32,
+            cells: &[T],
+            mut keep: impl FnMut(T) -> bool,
+        ) -> u32 {
+            check!(cells.len() >= self.bound() as usize);
+            // SAFETY: every row is below `bound`, which `cells` covers.
+            self.retain(prefix, len, |row| keep(unsafe { *cells.get_unchecked(usize::from(row)) }))
+        }
+
+        /// As `retain`, keeping the rows whose bit of `bits` is set at their
+        /// value of `cells`, which must cover `bound`, and each of whose values
+        /// below `bound` must have a bit: read without checking each row.
+        #[inline]
+        pub(crate) fn retain_bits_at(
+            &mut self,
+            prefix: bool,
+            len: u32,
+            cells: &[u32],
+            bits: &[u64],
+        ) -> u32 {
+            let cells = at!(cells, ..self.bound() as usize);
+            let max = cells.iter().fold(0, |max, &cell| max.max(cell));
+            check!(cells.is_empty() || (max as usize) < bits.len() * 64);
+            let bits = BitSlice::of(bits);
+            self.retain(prefix, len, |row| {
+                // SAFETY: every row is below `bound`, which `cells` covers, and
+                // every value of `cells` has a bit, checked above.
+                unsafe { bits.get_unchecked(*cells.get_unchecked(usize::from(row)) as usize) }
+            })
+        }
+
+        /// As `retain`, giving `keep` each row's bit of `bits` from bit
+        /// `start`, which must cover `bound`, read without checking each row.
+        #[inline]
+        pub(crate) fn retain_bits(
+            &mut self,
+            prefix: bool,
+            len: u32,
+            (bits, start): (&[u8], u32),
+            mut keep: impl FnMut(bool) -> bool,
+        ) -> u32 {
+            check!(bits.len() * 8 >= (start + self.bound()) as usize);
+            let bits = BitSlice::of(bits);
+            self.retain(prefix, len, |row| {
+                // SAFETY: every row is below `bound`, whose bits `bits` covers.
+                keep(unsafe { bits.get_unchecked((start + u32::from(row)) as usize) })
+            })
+        }
+
+        /// Keeps of the rows `0..len` those `eights` says to of each whole
+        /// eight, as `Halves`, and those `one(row)` says to after the last
+        /// eight; writes them from the first, and returns how many. Each eight's
+        /// rows are written together, at a cost that doesn't depend on how many
+        /// are kept.
+        #[expect(clippy::cast_possible_truncation, reason = "rows are below `BATCH_ROWS_MAX`")]
+        #[expect(clippy::inline_always, reason = "its loop compiles 12% better in its caller")]
+        #[inline(always)]
+        pub(crate) fn keep_eights(
+            &mut self,
+            len: u32,
+            eights: impl IntoIterator<Item = Halves>,
+            one: impl Fn(usize) -> bool,
+        ) -> u32 {
+            check!(len <= self.bound());
+            let len = len as usize;
+            let indices = self.indices.as_mut_ptr().cast::<u16>();
+            let mut kept = 0;
+            let full = len - len % 8;
+            let mut done = 0;
+            for (eight, (low, high)) in (0..full / 8).zip(eights) {
+                let at = eight * 8;
+                // The eight's first row in each 16-bit lane: rows are below 2^11
+                // and positions below 8, so no lane carries into the next.
+                let first = at as u64 * 0x0001_0001_0001_0001;
+                let mut write = |half: usize, bits: u8| {
+                    let entry = half + usize::from(bits);
+                    let rows = at!(POSITIONS.rows, entry) + first;
+                    // SAFETY: `kept` is at most `at`, or `at + 4` for the last
+                    // four, so the four are below `at + 8`, at most `len`, and
+                    // each row is below `at + 8`, so below `bound`.
+                    unsafe { indices.add(kept).cast::<u64>().write_unaligned(rows.to_le()) };
+                    kept += usize::from(*at!(POSITIONS.counts, entry));
+                };
+                write(0, low);
+                write(16, high);
+                done += 1;
+            }
+            check!(done == full / 8);
+            for row in full..len {
+                // SAFETY: as above.
+                unsafe { indices.add(kept).write(row as u16) };
+                kept += usize::from(one(row));
+            }
+            // SAFETY: each row kept was written, from the first, and at most
+            // one row was kept for each read, below `len`.
+            unsafe { self.kept(kept) };
+            kept as u32
+        }
+
+        /// Keeps the rows below `len` whose bits in `marked` are set, finding
+        /// each from the last; writes them from the first, and returns how
+        /// many.
+        #[expect(clippy::cast_possible_truncation, reason = "rows are below `BATCH_ROWS_MAX`")]
+        pub(crate) fn keep_marked(&mut self, len: u32, marked: &[u8]) -> u32 {
+            check!(len <= self.bound());
+            let indices = self.indices.as_mut_ptr().cast::<u16>();
+            let mut kept = 0;
+            for (i, &word) in marked.as_chunks::<8>().0.iter().enumerate() {
+                let mut word = u64::from_le_bytes(word);
+                while word != 0 {
+                    let row = i * 64 + word.trailing_zeros() as usize;
+                    if row >= len as usize {
+                        break;
+                    }
+                    // SAFETY: rows are kept in order, each at most `row`, below
+                    // `len`, so `kept` is below `len` too, and the row below
+                    // `bound`.
+                    unsafe { indices.add(kept).write(row as u16) };
+                    kept += 1;
+                    word &= word - 1;
+                }
+            }
+            // SAFETY: each row kept was written, from the first, and at most
+            // one row was kept for each read, below `len`.
+            unsafe { self.kept(kept) };
+            kept as u32
+        }
+
+        /// Keeps `count` of the rows, from the `first`: the rows from `first` if
+        /// `prefix`, else the indices from the `first`. Writes them from the
+        /// first.
+        #[expect(clippy::cast_possible_truncation, reason = "rows are below `BATCH_ROWS_MAX`")]
+        pub(crate) fn keep_range(&mut self, prefix: bool, first: u32, count: u32) {
+            check!(first + count <= if prefix { self.bound() } else { self.len() });
+            let indices = self.indices.as_mut_ptr().cast::<u16>();
+            for i in 0..count as usize {
+                let at = first as usize + i;
+                // SAFETY: `at` and `i` are below the checked end, within the
+                // indices, and unless `prefix` written. Each is written at or
+                // before where it's read, and each row is below `bound`.
+                unsafe {
+                    let row = if prefix { at as u16 } else { indices.add(at).read() };
+                    indices.add(i).write(row);
+                }
+            }
+            // SAFETY: the first `count` were just written.
+            unsafe { self.kept(count as usize) };
+        }
+
+        /// Writes from the first the rows of both these, `mine` of them, and
+        /// `added`'s, `theirs`: each the rows `0..len` if a prefix, else the
+        /// first `len` indices. Both are in increasing order, and so is what's
+        /// written; returns how many.
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            clippy::cast_sign_loss,
+            reason = "at most `BATCH_ROWS_MAX` rows"
+        )]
+        pub(crate) fn union(
+            &mut self,
+            (mine, my_prefix): (u32, bool),
+            added: &RowIndices,
+            (theirs, their_prefix): (u32, bool),
+        ) -> u32 {
+            check!(added.bound == self.bound);
+            check!(mine <= if my_prefix { self.bound() } else { self.len() });
+            check!(theirs <= if their_prefix { added.bound() } else { added.len() });
+            let (mine, theirs) = (mine as usize, theirs as usize);
+            let indices = self.indices.as_mut_ptr().cast::<u16>();
+            let added_at = added.indices.as_ptr().cast::<u16>();
+            // The `i`th row of each, a prefix's its position, or -1 before row 0.
+            let at = |indices: *const u16, prefix: bool, i: usize| match i.checked_sub(1) {
+                None => -1,
+                Some(i) if prefix => i as i32,
+                // SAFETY: `i` is below the `len` checked above, and unless a
+                // prefix, the first `len` indices were written.
+                Some(i) => i32::from(unsafe { indices.add(i).read() }),
+            };
+            let mine_at = |i| at(indices, my_prefix, i);
+            let theirs_at = |j| at(added_at, their_prefix, j);
+            let (mut i, mut j, mut shared) = (mine, theirs, 0);
+            while i > 0 && j > 0 {
+                let (a, b) = (mine_at(i), theirs_at(j));
+                shared += usize::from(a == b);
+                i -= usize::from(a >= b);
+                j -= usize::from(b >= a);
+            }
+            let total = mine + theirs - shared;
+            check!(total <= self.bound() as usize);
+            // From the back, so no index is overwritten before it's read.
+            let (mut i, mut j) = (mine, theirs);
+            for out in (0..total).rev() {
+                let (a, b) = (mine_at(i), theirs_at(j));
+                let row = a.max(b);
+                i -= usize::from(a == row);
+                j -= usize::from(b == row);
+                // SAFETY: `out` is below `total`, within the indices, and `row` is
+                // one of either's, so not -1, and below `bound`.
+                unsafe { indices.add(out).write(row as u16) };
+            }
+            // SAFETY: the first `total` were just written, below `bound`.
+            unsafe { self.kept(total) };
+            total as u32
+        }
+
+        /// Becomes the rows `0..len`, each below `bound`.
+        #[expect(clippy::cast_possible_truncation, reason = "rows are below `BATCH_ROWS_MAX`")]
+        pub(crate) fn write_first(&mut self, bound: u32, len: u32) {
+            check!(len <= bound);
+            self.reset(bound);
+            let len = len as usize;
+            for (row, slot) in at_mut!(self.indices, ..len).iter_mut().enumerate() {
+                slot.write(row as u16);
+            }
+            // SAFETY: the first `len` were just written, each below `len`, at
+            // most `bound`.
+            unsafe { self.kept(len) };
+        }
+
+        /// Each index, and its value of `cells`, which must cover `bound`, read
+        /// without checking each.
+        #[inline]
+        pub(crate) fn cells<'a, T: Copy>(
+            &'a self,
+            cells: &'a [T],
+        ) -> impl Iterator<Item = (u16, T)> + use<'a, T> {
+            check!(cells.len() >= self.bound() as usize);
+            self.as_slice().iter().map(move |&row| {
+                // SAFETY: every index is below `bound`, which `cells` covers.
+                (row, unsafe { *cells.get_unchecked(usize::from(row)) })
+            })
+        }
+
+        /// Writes each of `values`, one an index, to that index of `out`, which
+        /// must cover `bound`, without checking each.
+        #[inline]
+        pub(crate) fn scatter<T>(&self, out: &mut [T], values: impl Iterator<Item = T>) {
+            check!(out.len() >= self.bound() as usize);
+            for (&row, value) in self.as_slice().iter().zip(values) {
+                // SAFETY: every index is below `bound`, which `out` covers.
+                *unsafe { out.get_unchecked_mut(usize::from(row)) } = value;
+            }
+        }
+
+        /// Becomes a copy of `other`.
+        pub(crate) fn copy_from(&mut self, other: &RowIndices) {
+            let rows = other.as_slice();
+            at_mut!(self.indices, ..rows.len()).write_copy_of_slice(rows);
+            (self.len, self.bound) = (other.len, other.bound);
+        }
+
+        /// How many indices there are: at most a batch.
+        fn len(&self) -> u32 {
+            // SAFETY: as `as_slice` says.
+            unsafe { core::hint::assert_unchecked(self.len <= BATCH_ROWS_MAX) };
+            self.len
+        }
+
+        /// Makes the first `kept` indices the indices.
+        ///
+        /// # Safety
+        ///
+        /// They must be written, and below `bound`, so `kept` is at most it.
+        unsafe fn kept(&mut self, kept: usize) {
+            #[expect(clippy::cast_possible_truncation, reason = "at most a batch")]
+            let kept = kept as u32;
+            self.len = kept;
         }
     }
 }

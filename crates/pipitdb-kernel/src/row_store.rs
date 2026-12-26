@@ -7,12 +7,12 @@ use crate::column::{
     ColumnView, DataType, Form, GatherSource, Packed, StringRef, copied_strings, shared_strings,
     zeroed,
 };
+use crate::containers::RowIndices;
 use crate::containers::{Array, BitSlice, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
-use crate::row_indices::RowIndices;
 use crate::selection::{Kept, Selection};
 use core::ops::Range;
 
