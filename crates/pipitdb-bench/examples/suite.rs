@@ -33,12 +33,13 @@ use pipitdb::io::Source;
 use pipitdb::io::file::FileSource;
 use pipitdb::io::http::{HttpSource, Transport, Ureq};
 
-static REGISTRY: Registry = Registry::new(&[
+static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
     pipit_pipesql::stages::RELATIONAL,
     pipit_pipesql::stages::AGGREGATION,
     pipit_pipesql::stages::JOINS,
-])
-.with_functions(&[
+]);
+
+static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[
     pipit_pipesql::choices::CHOICES,
     pipit_strings::STRING_FUNCTIONS,
     pipit_strings::REGEX_FUNCTIONS,

@@ -7,7 +7,7 @@ use crate::ast::{Ast, DATA_MAX, Node, Nodes, Operator, Tag};
 use crate::error::{Error, ErrorCode, Span};
 use crate::keywords::same_word;
 use crate::lexer::{Lexer, Token, TokenKind};
-use crate::registry::{ITEMS_MAX, Item, Point, Registry, Shared};
+use crate::registry::Registry;
 use pipit_kernel::containers::SpillVec;
 use pipit_kernel::env::Env;
 use pipit_kernel::settings::build_setting;
@@ -59,7 +59,7 @@ pub fn parse_expression(env: &Env, source: &[u8]) -> Result<Ast, Error> {
     parser.finish(root)
 }
 
-pub(crate) struct Parser<'a> {
+pub struct Parser<'a> {
     /// What the tree's blocks, and lists too long for the stack, come from.
     env: &'a Env,
     /// The query's text.
@@ -88,43 +88,48 @@ impl<'a> Parser<'a> {
     }
 
     /// The token the parser is on.
-    pub(crate) fn current(&self) -> Token {
+    pub fn current(&self) -> Token {
         self.current
     }
 
     /// Moves to the next token and returns the one it was on.
-    pub(crate) fn advance(&mut self) -> Result<Token, Error> {
+    pub fn advance(&mut self) -> Result<Token, Error> {
         let token = self.current;
         self.current = self.lexer.next_token()?;
         Ok(token)
     }
 
     /// Moves past the current token if it is `kind`, and fails otherwise.
-    pub(crate) fn expect(&mut self, kind: TokenKind) -> Result<Token, Error> {
+    pub fn expect(&mut self, kind: TokenKind) -> Result<Token, Error> {
         if self.current.kind != kind {
             return Err(Error::expected(kind, self.current.span));
         }
         self.advance()
     }
 
-    pub(crate) fn bytes(&self, span: Span) -> &'a [u8] {
+    pub fn bytes(&self, span: Span) -> &'a [u8] {
         let start = span.start as usize;
         at!(self.source, start..start + span.len as usize)
     }
 
-    pub(crate) fn text(&self, token: Token) -> &'a [u8] {
+    pub fn text(&self, token: Token) -> &'a [u8] {
         self.bytes(token.span)
+    }
+
+    /// Where the token before `current` ended in `source`.
+    pub fn previous_end(&self) -> u32 {
+        self.lexer.previous_end()
     }
 
     /// Writes `children` to the tree, next to each other, and returns their
     /// parent, which is not in the tree yet.
-    pub(crate) fn operation(&mut self, tag: Tag, operator: Operator, children: &[Node]) -> Node {
+    pub fn operation(&mut self, tag: Tag, operator: Operator, children: &[Node]) -> Node {
         Node::operation(tag, operator, self.write(children))
     }
 
     /// Writes `nodes` to the tree, next to each other, and returns the index
     /// of the first.
-    pub(crate) fn write(&mut self, nodes: &[Node]) -> u32 {
+    pub fn write(&mut self, nodes: &[Node]) -> u32 {
         let first = self.nodes.len();
         for &node in nodes {
             self.push(node);
@@ -132,7 +137,7 @@ impl<'a> Parser<'a> {
         first
     }
 
-    pub(crate) fn node_count(&self) -> u32 {
+    pub fn node_count(&self) -> u32 {
         self.nodes.len()
     }
 
@@ -329,7 +334,7 @@ impl<'e> Stack<'e> {
 impl Parser<'_> {
     /// Parses an expression, stopping at the first token that can't continue
     /// it. Returns its root, which is not in the tree yet.
-    pub(crate) fn expression(&mut self) -> Result<Node, Error> {
+    pub fn expression(&mut self) -> Result<Node, Error> {
         let mut stack = Stack::new(self.env);
         let mut min_power = 0;
         'operand: loop {
@@ -447,7 +452,7 @@ impl Parser<'_> {
     fn in_list(&mut self, operand: Node) -> Result<Node, Error> {
         self.advance()?;
         self.expect(TokenKind::LeftParen)?;
-        if self.at_word("from") {
+        if self.starts_subquery() {
             let query = self.query()?;
             self.expect(TokenKind::RightParen)?;
             return Ok(self.operation(Tag::Binary, Operator::In, &[operand, query]));
@@ -650,8 +655,8 @@ impl Parser<'_> {
             }
             TokenKind::Quoted => Step::Operand(self.qualified(token)?),
             TokenKind::Minus => Step::Push(Pending::Unary(Operator::Negate), NEGATE),
-            // `(FROM ...)`: a query, whose one value is the operand's.
-            TokenKind::LeftParen if self.at_word("from") => {
+            // `(FROM ...)` or `(SELECT ...)`: a query, whose one value is the operand's.
+            TokenKind::LeftParen if self.starts_subquery() => {
                 let query = self.query()?;
                 self.expect(TokenKind::RightParen)?;
                 Step::Operand(query)
@@ -757,7 +762,7 @@ const fn packed(text: &[u8]) -> u64 {
     word
 }
 
-fn leaf(token: Token) -> Result<Node, Error> {
+pub fn leaf(token: Token) -> Result<Node, Error> {
     if token.span.len > DATA_MAX {
         return Err(Error::new(ErrorCode::TokenTooLong, token.span));
     }
@@ -771,27 +776,36 @@ fn leaf(token: Token) -> Result<Node, Error> {
     Ok(Node::leaf(tag, token.span))
 }
 
-// Queries: a source, then stages after `|>`. Each stage is found by its
-// keyword in a `Registry`, and its rule's items are parsed in order.
+// Queries: dispatched to whichever registered `Frontend` claims the leading
+// token, and composed at query boundaries (`WITH` and subqueries).
 
 impl Parser<'_> {
-    /// Parses a query, returning its root, which is not in the tree yet.
-    pub(crate) fn query(&mut self) -> Result<Node, Error> {
+    /// Whether the current token starts a subquery inside parentheses: an
+    /// identifier claimed by any registered `Frontend`.
+    fn starts_subquery(&self) -> bool {
+        self.current().kind == TokenKind::Identifier
+            && self.registry.is_some_and(|r| r.frontend_for(self).is_some())
+    }
+
+    /// Parses a query using whichever registered `Frontend` claims the
+    /// current token, returning a `Tag::Query` node (not yet in the tree).
+    pub fn query(&mut self) -> Result<Node, Error> {
         let Some(registry) = self.registry else { pipit_kernel::failed!() };
         if self.queries == QUERIES_NESTED_MAX {
             return Err(Error::new(ErrorCode::NestingTooDeep, self.current().span));
         }
+        let Some(id) = registry.frontend_for(self) else {
+            return Err(Error::new(ErrorCode::ExpectedSource, self.current().span));
+        };
         self.queries += 1;
-        let query = self.items(Tag::Query, TokenKind::Pipe, &mut |parser, first| {
-            let point = if first { Point::Source } else { Point::Stage };
-            parser.stage(registry, point)
-        });
+        let body = registry.frontend(id).parse(self);
         self.queries -= 1;
-        query
+        let body = body?;
+        Ok(Node::query(id, self.write(&[body])))
     }
 
     /// A query in parentheses.
-    fn subquery(&mut self) -> Result<Node, Error> {
+    pub fn subquery(&mut self) -> Result<Node, Error> {
         self.expect(TokenKind::LeftParen)?;
         let query = self.query()?;
         self.expect(TokenKind::RightParen)?;
@@ -803,7 +817,7 @@ impl Parser<'_> {
     fn with(&mut self) -> Result<Node, Error> {
         self.advance()?;
         let named = self.items(Tag::List, TokenKind::Comma, &mut |parser, _| {
-            let name = parser.shared(Shared::Name)?;
+            let name = Node::leaf(Tag::Name, parser.name()?.span);
             if !parser.at_word("as") {
                 return Err(Error::new(ErrorCode::ExpectedAs, parser.current().span));
             }
@@ -815,199 +829,55 @@ impl Parser<'_> {
         Ok(Node::list(Tag::With, 2, self.write(&[named, query])))
     }
 
-    fn stage(&mut self, registry: &Registry, point: Point) -> Result<Node, Error> {
-        let keyword = self.advance()?;
-        let id = match keyword.kind {
-            TokenKind::Identifier => registry.find(self.text(keyword)),
-            _ => None,
-        };
-        let Some(id) = id else {
-            let code = match point {
-                Point::Source => ErrorCode::ExpectedSource,
-                Point::Stage => ErrorCode::UnknownStage,
-            };
-            return Err(Error::new(code, keyword.span));
-        };
-        let rule = registry.rule(id);
-        if rule.point != point {
-            let code = match point {
-                Point::Source => ErrorCode::ExpectedSource,
-                Point::Stage => ErrorCode::UnexpectedSource,
-            };
-            return Err(Error::new(code, keyword.span));
+    /// Parses an `ORDER BY` key: `expr [ASC|DESC] [NULLS FIRST|LAST]`, as a
+    /// `SortKey`.
+    pub fn ordered(&mut self) -> Result<Node, Error> {
+        let expression = self.expression()?;
+        let descending = self.at_word("desc");
+        if descending || self.at_word("asc") {
+            self.advance()?;
         }
-        let mut children = [Node::empty(); ITEMS_MAX];
-        for (i, item) in rule.items.iter().enumerate() {
-            *at_mut!(children, i) = match *item {
-                Item::One(shared) => self.shared(shared)?,
-                Item::ListUnless(word, _) if self.at_word(word) => self.list(Tag::List, &[]),
-                Item::List(shared) | Item::ListUnless(_, shared) => self.list_of(shared)?,
-                Item::Clause(words, shared) => self.clause(words, shared, false)?,
-                Item::After(words, shared) => self.clause(words, shared, true)?,
-                Item::Parenthesized(words, shared) => self.parenthesized(words, shared)?,
-                Item::Optional(word) => {
-                    if self.at_word(word) {
-                        self.advance()?;
-                    }
-                    self.list(Tag::List, &[])
-                }
-            };
-        }
-        let first_child = self.write(at!(children, ..rule.items.len()));
-        Ok(Node::stage(id, first_child))
-    }
-
-    fn shared(&mut self, shared: Shared) -> Result<Node, Error> {
-        match shared {
-            Shared::Name => {
-                let token = self.name()?;
-                Ok(Node::leaf(Tag::Name, token.span))
-            }
-            Shared::Column => {
-                let token = self.name()?;
-                self.qualified(token)
-            }
-            Shared::Source => {
-                let source = if self.current().kind == TokenKind::LeftParen {
-                    self.subquery()?
-                } else {
-                    self.shared(Shared::Name)?
-                };
-                if !self.at_word("as") {
-                    return Ok(source);
-                }
+        let nulls_first = if self.at_word("nulls") {
+            self.advance()?;
+            if self.at_word("first") {
                 self.advance()?;
-                let alias = self.shared(Shared::Name)?;
-                Ok(Node::list(Tag::Named, 2, self.write(&[source, alias])))
+                true
+            } else if self.at_word("last") {
+                self.advance()?;
+                false
+            } else {
+                return Err(Error::new(ErrorCode::ExpectedWord, self.current().span));
             }
-            Shared::Expr => self.expression(),
-            Shared::Aliased | Shared::Written | Shared::Renamed | Shared::Assigned => {
-                self.named(shared)
-            }
-            Shared::Ordered => {
-                let expression = self.expression()?;
-                let descending = self.at_word("desc");
-                if descending || self.at_word("asc") {
-                    self.advance()?;
-                }
-                let nulls_first = if self.at_word("nulls") {
-                    self.advance()?;
-                    if self.at_word("first") {
-                        self.advance()?;
-                        true
-                    } else if self.at_word("last") {
-                        self.advance()?;
-                        false
-                    } else {
-                        return Err(Error::new(ErrorCode::ExpectedWord, self.current().span));
-                    }
-                } else {
-                    !descending
-                };
-                Ok(Node::sort_key(descending, nulls_first, self.write(&[expression])))
-            }
-        }
-    }
-
-    /// An expression and its name, as `shared` has them, as a `Named`; or
-    /// an expression alone, if `Aliased` has no `AS`.
-    fn named(&mut self, shared: Shared) -> Result<Node, Error> {
-        let (expression, name) = if shared == Shared::Assigned {
-            let name = self.shared(Shared::Column)?;
-            self.expect(TokenKind::Equal)?;
-            (self.expression()?, name)
         } else {
-            let aliased = matches!(shared, Shared::Aliased | Shared::Written);
-            let current = self.current();
-            let start = current.span.start - u32::from(current.kind == TokenKind::Quoted);
-            let expression = self.shared(if aliased { Shared::Expr } else { Shared::Column })?;
-            if !self.at_word("as") {
-                if shared == Shared::Written
-                    && !matches!(expression.tag(), Tag::Name | Tag::Qualified)
-                {
-                    let end = self.lexer.previous_end();
-                    let written = at!(self.source, start as usize..end as usize);
-                    // A string or comment in it can hold any bytes.
-                    if core::str::from_utf8(written).is_ok() {
-                        let span = Span { start, len: end - start };
-                        let name = leaf(Token { kind: TokenKind::Identifier, span })?;
-                        return Ok(Node::list(Tag::Named, 2, self.write(&[expression, name])));
-                    }
-                }
-                if aliased {
-                    return Ok(expression);
-                }
-                return Err(Error::new(ErrorCode::ExpectedAs, self.current().span));
-            }
-            self.advance()?;
-            (expression, self.shared(Shared::Name)?)
+            !descending
         };
-        Ok(Node::list(Tag::Named, 2, self.write(&[expression, name])))
+        Ok(Node::sort_key(descending, nulls_first, self.write(&[expression])))
     }
 
-    /// One or more `shared`, separated by commas.
-    fn list_of(&mut self, shared: Shared) -> Result<Node, Error> {
-        self.items(Tag::List, TokenKind::Comma, &mut |parser, _| parser.shared(shared))
-    }
-
-    /// `words`, then one or more `shared`. If the first word isn't next, an
-    /// empty list, or an error if `required`.
-    fn clause(&mut self, words: &[&str], shared: Shared, required: bool) -> Result<Node, Error> {
-        let Some((first, rest)) = words.split_first() else { pipit_kernel::failed!() };
-        if !self.at_word(first) {
-            if required {
-                return Err(Error::new(ErrorCode::ExpectedWord, self.current().span));
-            }
-            return Ok(self.list(Tag::List, &[]));
-        }
-        self.advance()?;
-        for word in rest {
-            if !self.at_word(word) {
-                return Err(Error::new(ErrorCode::ExpectedWord, self.current().span));
-            }
-            self.advance()?;
-        }
-        self.list_of(shared)
-    }
-
-    /// As `clause`, not required, with the list in parentheses.
-    fn parenthesized(&mut self, words: &[&str], shared: Shared) -> Result<Node, Error> {
-        let Some(first) = words.first() else { pipit_kernel::failed!() };
-        if !self.at_word(first) {
-            return Ok(self.list(Tag::List, &[]));
-        }
-        for word in words {
-            if !self.at_word(word) {
-                return Err(Error::new(ErrorCode::ExpectedWord, self.current().span));
-            }
-            self.advance()?;
-        }
-        self.expect(TokenKind::LeftParen)?;
-        let list = self.list_of(shared)?;
-        self.expect(TokenKind::RightParen)?;
-        Ok(list)
-    }
-
-    /// Whether the current token is `word`, ignoring case.
-    fn at_word(&self, word: &str) -> bool {
+    /// Whether the current token is `word`, ignoring ASCII case.
+    pub fn at_word(&self, word: &str) -> bool {
         let current = self.current();
         current.kind == TokenKind::Identifier && same_word(self.text(current), word.as_bytes())
     }
 
-    /// The name `first`, or `first.x`, column `x` of alias `first`, as a
-    /// `Qualified`.
-    fn qualified(&mut self, first: Token) -> Result<Node, Error> {
+    /// The name `first`, or `first.x` (or `first.*`), column `x` of alias
+    /// `first`, as a `Qualified`.
+    pub fn qualified(&mut self, first: Token) -> Result<Node, Error> {
         let name = leaf(first)?;
         if self.current().kind != TokenKind::Dot {
             return Ok(name);
         }
         self.advance()?;
-        let column = leaf(self.name()?)?;
+        let column = if self.current().kind == TokenKind::Star {
+            leaf(self.advance()?)?
+        } else {
+            leaf(self.name()?)?
+        };
         Ok(Node::list(Tag::Qualified, 2, self.write(&[name, column])))
     }
 
     /// A name, written plainly or in double quotes.
-    fn name(&mut self) -> Result<Token, Error> {
+    pub fn name(&mut self) -> Result<Token, Error> {
         if self.current().kind == TokenKind::Quoted {
             return self.advance();
         }
@@ -1016,7 +886,7 @@ impl Parser<'_> {
 
     /// Items `item` parses, whether each is the first, separated by
     /// `separator`, as a `tag` node.
-    fn items(
+    pub fn items(
         &mut self,
         tag: Tag,
         separator: TokenKind,
@@ -1037,7 +907,7 @@ impl Parser<'_> {
     }
 
     /// Writes `children` to the tree, and returns a `tag` node holding them.
-    fn list(&mut self, tag: Tag, children: &[Node]) -> Node {
+    pub fn list(&mut self, tag: Tag, children: &[Node]) -> Node {
         let first_child = self.write(children);
         Node::list(tag, self.node_count() - first_child, first_child)
     }
@@ -1153,22 +1023,6 @@ mod tests {
             "(Or (Not (And (GreaterEqual a (Negate 1)) (LessEqual a 1))) b)"
         );
         assert_eq!(error("a BETWEEN 1 OR 2"), (ErrorCode::ExpectedWord, 12));
-    }
-
-    #[test]
-    fn parses_lists_and_queries_longer_than_a_batch_is_wide() {
-        static REGISTRY: Registry = Registry::new(&[crate::stages::RELATIONAL]);
-        let items: alloc::vec::Vec<String> = (0..1000).map(|i| format!("c{i}")).collect();
-        // Each stage's list is gathered above the query's stages so far.
-        let wheres = "|> SELECT a, b ".repeat(100);
-        let source = format!("FROM t {wheres}|> SELECT {}", items.join(", "));
-        let ast = parse_query(pipit_testing::env(), &REGISTRY, source.as_bytes()).unwrap();
-        let query = ast.node(ast.root());
-        assert_eq!(query.child_count(), 102);
-        let last = ast.node(query.first_child() + 101);
-        assert_eq!(ast.node(last.first_child()).child_count(), 1000);
-        let second = ast.node(query.first_child() + 1);
-        assert_eq!(ast.node(second.first_child()).child_count(), 2);
     }
 
     #[test]

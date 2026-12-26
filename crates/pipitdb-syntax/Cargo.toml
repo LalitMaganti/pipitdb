@@ -1,0 +1,28 @@
+[package]
+name = "pipitdb-syntax"
+description = "Shared query syntax primitives for pipitdb: lexing, expressions, AST, registry, and compiler."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pipit_syntax"
+
+[dependencies]
+pipitdb-diagnostics = { path = "../pipitdb-diagnostics", optional = true }
+pipitdb-kernel = { path = "../pipitdb-kernel" }
+
+[dev-dependencies]
+pipitdb-kernel = { path = "../pipitdb-kernel", features = ["explain"] }
+pipitdb-testing = { path = "../pipitdb-testing" }
+
+[features]
+# `CAST(x AS type)` conversions between integer, double, string, and boolean.
+cast = ["pipitdb-kernel/cast"]
+# Error messages for compact query errors.
+diagnostics = ["dep:pipitdb-diagnostics"]
+
+[lints]
+workspace = true

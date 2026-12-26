@@ -21,11 +21,13 @@ pub fn env() -> &'static Env {
 
 pub mod real;
 
-static REGISTRY: Registry = Registry::new(&[
+static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
     pipit_pipesql::stages::RELATIONAL,
     pipit_pipesql::stages::AGGREGATION,
     pipit_pipesql::stages::JOINS,
 ]);
+
+static REGISTRY: Registry = Registry::new(&[&PIPESQL]);
 
 /// Queries shaped like real ones, repeated `count` times.
 pub fn typical_queries(count: usize) -> String {

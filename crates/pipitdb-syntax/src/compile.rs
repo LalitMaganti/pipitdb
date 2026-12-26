@@ -1,0 +1,770 @@
+//! `compile`: PipeSQL text to a `LogicalPlan`, finding tables in a `Catalog`.
+//! Each stage's rule compiles it, so a stage an extension adds compiles
+//! the same way.
+
+use pipit_kernel::column::DataType;
+use pipit_kernel::containers::{Array, SmallVec, SpillVec};
+use pipit_kernel::names::Name;
+use pipit_kernel::ops::aggregates::{Max, Min};
+use pipit_kernel::ops::{
+    Aggregate, Compute, DynAggregate, Filter, Join, JoinKind, Joining, Limit, Nulls, Order, Scan,
+    Sort, Union,
+};
+pub use pipit_kernel::query::Named;
+use pipit_kernel::query::{Binary, Builder, Column, Expr, Query, Relation};
+use pipit_kernel::query::{PLAN_NODES_MAX, SMALL_VEC_MAX};
+use pipit_kernel::scannable::{Catalog, DynScannable};
+
+use crate::ast::{Ast, Node, Tag};
+use crate::error::{Error, ErrorCode, Span, Unsupported};
+use crate::expression::{compile_expr, finish_expr};
+use crate::keywords::{hash, same_word};
+use crate::parser::{QUERIES_NESTED_MAX, parse_query};
+use crate::registry::Registry;
+use pipit_kernel::env::Env;
+
+/// Which set operation combines two relations.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SetOp {
+    /// Concatenates rows from both sides without deduplication.
+    UnionAll,
+    /// Keeps distinct rows present on both sides.
+    Intersect,
+    /// Keeps distinct rows present only on the left side.
+    Except,
+}
+
+/// What a query reads rows from, compiled: its rows, and its columns, by
+/// name.
+pub struct Scanned<'c> {
+    pub rows: Relation,
+    pub columns: SmallVec<Named>,
+    pub table: Option<&'c DynScannable<'c>>,
+}
+
+/// A table alias, as `GoogleSQL`'s: a name for the columns a table had when
+/// it was named, so `t.x` is that `x` whatever stages since have done to
+/// the scope. Its columns are `alias_columns[start..end]`.
+#[derive(Clone, Copy)]
+struct TableAlias<'c> {
+    name: Name,
+    start: u32,
+    end: u32,
+    table: Option<&'c DynScannable<'c>>,
+}
+
+/// The most aliases in scope at once, one for each table joined: as many
+/// as a plan has nodes.
+const ALIASES_MAX: usize = PLAN_NODES_MAX;
+
+/// How many aliases are held in place, as most queries have no more.
+const ALIASES_INLINE: usize = 8;
+
+/// A plan being compiled from a query, which each stage's rule adds to.
+pub struct Compiler<'q, 'c> {
+    /// The query's text, which the tree's spans are into.
+    source: &'q [u8],
+    /// The query, parsed.
+    ast: &'q Ast,
+    /// The tables `FROM` can name.
+    catalog: &'c dyn Catalog,
+    /// The stages' rules and the functions calls can name.
+    registry: &'q Registry,
+    /// What the plan's memory comes from.
+    env: &'q Env,
+    /// What builds the query.
+    pub builder: Builder<'c>,
+    /// The rows the stages so far make, once `FROM` has made some.
+    rows: Option<Relation>,
+    /// The columns the stages so far make, by name.
+    pub scope: SmallVec<Named>,
+    /// The aliases `t.x` can name columns by.
+    aliases: SpillVec<'q, TableAlias<'c>, ALIASES_INLINE>,
+    /// The columns of `aliases`, each alias's after the one before's.
+    alias_columns: SmallVec<Named>,
+    /// The first of `aliases` the query being compiled has: those before are
+    /// the queries' it's within, which it can't name.
+    aliases_start: usize,
+    /// When true, `find_column` rejects all column references (used by
+    /// [`Compiler::without_columns`]).
+    scope_hidden: bool,
+    /// The queries `WITH` names, as a `List` of `Named`s, if any.
+    named: Option<Node>,
+    /// How many of `named` a name can be: those before the one being
+    /// compiled, so none reads itself.
+    named_visible: u32,
+    /// A bit for each of the first 64 of `named` that's been read. A query
+    /// can name no more than that.
+    named_read: u64,
+    /// How many queries are being compiled, each within the last.
+    depth: usize,
+    /// How deep the expression a subquery being compiled is in nests: its
+    /// own expressions nest from there, so all of them take no more stack
+    /// than one expression can.
+    pub(crate) expr_depth: usize,
+    /// AST nodes mapped directly to pre-computed columns (such as aggregates
+    /// and group keys during post-aggregate compilation).
+    pub substitutions: SmallVec<(Node, Column)>,
+}
+
+impl<'q, 'c> Compiler<'q, 'c> {
+    /// The rows the stages so far make, which the next stage reads.
+    pub fn rows(&mut self) -> Relation {
+        let Some(rows) = self.rows.take() else { failed!() };
+        rows
+    }
+
+    /// Whether the stages so far make rows the next stage hasn't taken.
+    pub fn has_rows(&self) -> bool {
+        self.rows.is_some()
+    }
+
+    /// Makes `rows` those the stages so far make.
+    pub fn set_rows(&mut self, rows: Relation) {
+        self.rows = Some(rows);
+    }
+
+    pub fn node(&self, index: u32) -> Node {
+        self.ast.node(index)
+    }
+
+    /// How many nodes the query's tree has.
+    pub fn node_count(&self) -> u32 {
+        self.ast.node_count()
+    }
+
+    /// Child `i` of `node`.
+    #[inline(never)]
+    pub fn child(&self, node: Node, i: u32) -> Node {
+        self.ast.node(node.first_child() + i)
+    }
+
+    /// The text of a name, such as a table's or a column's: ASCII, or UTF-8
+    /// in double quotes or written as an item, as the parser checks.
+    pub fn text(&self, span: Span) -> &'q str {
+        let Ok(text) = core::str::from_utf8(self.bytes(span)) else { failed!() };
+        text
+    }
+
+    /// The bytes of `span`, such as a string literal's, which can hold any.
+    pub fn bytes(&self, span: Span) -> &'q [u8] {
+        let start = span.start as usize;
+        at!(self.source, start..start + span.len as usize)
+    }
+
+    /// Adds the name `span` to the query's names.
+    pub fn add_name(&mut self, span: Span) -> Result<Name, Error> {
+        let text = self.text(span);
+        Ok(self.builder.names_mut().add(text)?)
+    }
+
+    pub fn catalog(&self) -> &'c dyn Catalog {
+        self.catalog
+    }
+
+    /// The bytes of `node`, if it's a string literal: as a function's
+    /// binding reads a pattern.
+    pub fn string_literal(&self, node: Node) -> Result<Option<SmallVec<u8>>, Error> {
+        if node.tag() != Tag::String {
+            return Ok(None);
+        }
+        Ok(Some(crate::expression::unquoted(self, node)?))
+    }
+
+    /// The stages and functions queries can use.
+    pub fn registry(&self) -> &'q Registry {
+        self.registry
+    }
+
+    /// What to make plan nodes with.
+    pub fn env(&self) -> &'q Env {
+        self.env
+    }
+
+    /// Whether two of `columns` have one name, ignoring case: a relation's
+    /// columns must each have their own, as in Perfetto. Each is put in a
+    /// table by its hash, so only names of one slot are compared.
+    #[inline(never)]
+    fn repeats_a_name(&self, columns: &[Named]) -> Result<bool, Error> {
+        let names = self.builder.names();
+        let mask = (columns.len() * 2).next_power_of_two() - 1;
+        // Each slot holds one more than a column's index, or 0 if empty.
+        let mut slots = Array::<u32>::zeroed(self.env, mask + 1)?;
+        for (i, column) in (1..).zip(columns) {
+            let word = names.get(column.name).as_bytes();
+            let mut slot = hash(word) as usize;
+            loop {
+                let held = at_mut!(slots, slot & mask);
+                if *held == 0 {
+                    *held = i;
+                    break;
+                }
+                if same_word(names.get(at!(columns, *held as usize - 1).name).as_bytes(), word) {
+                    return Ok(true);
+                }
+                slot += 1;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Runs `f` with the current columns and table aliases hidden, so any
+    /// column reference fails with `UnknownColumn` while uncorrelated scalar
+    /// subqueries can still join onto the current rows.
+    pub fn without_columns<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let hidden = core::mem::replace(&mut self.scope_hidden, true);
+        let result = f(self);
+        self.scope_hidden = hidden;
+        result
+    }
+
+    /// The columns of table alias `name`, ignoring case, for `t.x` and `t.*`.
+    pub fn alias_columns(&self, name: Node, span: Span) -> Result<&[Named], Error> {
+        let wanted = name.span();
+        let mut found = at!(self.aliases, self.aliases_start..)
+            .iter()
+            .filter(|a| same_word(self.builder.names().get(a.name).as_bytes(), self.bytes(wanted)));
+        let Some(alias) = found.next() else {
+            return Err(Error::new(ErrorCode::UnknownColumn, span));
+        };
+        if found.next().is_some() {
+            return Err(Error::new(ErrorCode::AmbiguousColumn, span));
+        }
+        Ok(at!(self.alias_columns, alias.start as usize..alias.end as usize))
+    }
+
+    /// The column in scope that `name`, a `Name` node, names, ignoring ASCII
+    /// case, as SQL does. Two columns may share a name, as after `SELECT a,
+    /// a`, but then the name can't be used, as in Perfetto.
+    #[inline(never)]
+    pub fn find_column(&self, name: Node) -> Result<Named, Error> {
+        if self.scope_hidden {
+            return Err(Error::new(ErrorCode::UnknownColumn, self.name_span(name)));
+        }
+        if name.tag() != Tag::Qualified {
+            return self.find_named(&self.scope, self.bytes(name.span()), name.span());
+        }
+        let span = self.name_span(name);
+        let column = self.child(name, 1);
+        if column.tag() == Tag::Star {
+            return Err(Error::new(ErrorCode::UnknownColumn, span));
+        }
+        let columns = self.alias_columns(self.child(name, 0), span)?;
+        self.find_named(columns, self.bytes(column.span()), span)
+    }
+
+    /// The pre-computed column substituted for `node`, if any.
+    pub fn substitute(&self, node: Node) -> Option<Column> {
+        self.substitutions.iter().find(|&&(n, _)| n == node).map(|&(_, col)| col)
+    }
+
+    /// Deduplicates the current rows by grouping on `columns`.
+    pub fn apply_distinct(&mut self, columns: &[Named]) -> Result<(), Error> {
+        let mut grouping = self.builder.group(columns.len(), 0)?;
+        for named in columns {
+            self.builder.group_by(&mut grouping, named.column)?;
+        }
+        let rows = self.rows();
+        let rows = self.builder.grouped(rows, grouping)?;
+        self.set_rows(rows);
+        Ok(())
+    }
+
+    /// Deduplicates the current rows by grouping on every column in scope.
+    pub fn apply_distinct_scope(&mut self) -> Result<(), Error> {
+        let mut grouping = self.builder.group(self.scope.len(), 0)?;
+        for named in self.scope.iter() {
+            self.builder.group_by(&mut grouping, named.column)?;
+        }
+        let rows = self.rows();
+        let rows = self.builder.grouped(rows, grouping)?;
+        self.set_rows(rows);
+        Ok(())
+    }
+
+    /// Combines the current rows and `right` with `kind` (`UNION ALL`,
+    /// `UNION DISTINCT`, `INTERSECT`, or `EXCEPT`), keeping the left side's
+    /// column names.
+    pub fn apply_set_op(
+        &mut self,
+        right: Scanned<'_>,
+        kind: SetOp,
+        span_node: Node,
+    ) -> Result<(), Error> {
+        let n = self.scope.len();
+        if n != right.columns.len() {
+            return Err(Error::new(ErrorCode::ColumnCount, self.span(span_node)));
+        }
+        let tagged = matches!(kind, SetOp::Intersect | SetOp::Except);
+        let stride = n + usize::from(tagged);
+        let mut cols = SmallVec::new(self.env, SMALL_VEC_MAX)?;
+        let (mut left_rows, mut right_rows) = (self.rows(), right.rows);
+        for named in self.scope.iter() {
+            cols.push(named.column)?;
+        }
+        if tagged {
+            let (rel, col) = self.tag_column(left_rows, 1)?;
+            left_rows = rel;
+            cols.push(col)?;
+        }
+        for named in right.columns.iter() {
+            cols.push(named.column)?;
+        }
+        if tagged {
+            let (rel, col) = self.tag_column(right_rows, 0)?;
+            right_rows = rel;
+            cols.push(col)?;
+        }
+        let Some((left_cols, right_cols)) = cols.split_at_mut_checked(stride) else {
+            pipit_kernel::failed!()
+        };
+        let mut rows = self
+            .builder
+            .union_all(left_rows, left_cols, right_rows, right_cols)
+            .map_err(|e| self.at(e, span_node))?;
+        if tagged {
+            rows = self.filter_tagged(
+                rows,
+                at!(left_cols, ..n),
+                *at!(left_cols, n),
+                kind == SetOp::Intersect,
+            )?;
+        }
+        self.set_rows(rows);
+        self.clear_aliases();
+        for (named, &column) in self.scope.iter_mut().zip(at!(left_cols, ..n)) {
+            named.column = column;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn tag_column(&mut self, relation: Relation, tag: i64) -> Result<(Relation, Column), Error> {
+        self.builder.int(tag)?;
+        let expr = self.builder.expr()?;
+        let mut ext = self.builder.extend(1)?;
+        let col = self.builder.compute(&mut ext, expr)?;
+        Ok((self.builder.extended(relation, ext)?, col))
+    }
+
+    fn filter_tagged(
+        &mut self,
+        rows: Relation,
+        keys: &[Column],
+        tag: Column,
+        intersect: bool,
+    ) -> Result<Relation, Error> {
+        let mut grouping = self.builder.group(keys.len(), 1 + usize::from(intersect))?;
+        for &k in keys {
+            self.builder.group_by(&mut grouping, k)?;
+        }
+        let lo = self.builder.aggregate(
+            &mut grouping,
+            DynAggregate::from(Min::new(DataType::Int64)),
+            Some(tag),
+            false,
+        )?;
+        let hi = if intersect {
+            Some(self.builder.aggregate(
+                &mut grouping,
+                DynAggregate::from(Max::new(DataType::Int64)),
+                Some(tag),
+                false,
+            )?)
+        } else {
+            None
+        };
+        let rows = self.builder.grouped(rows, grouping)?;
+        let lo_val = self.builder.column_value(lo)?;
+        if let Some(hi) = hi {
+            let hi_val = self.builder.column_value(hi)?;
+            self.builder.binary(Binary::NotEqual, lo_val, hi_val)?;
+        } else {
+            let one = self.builder.int(1)?;
+            self.builder.binary(Binary::Equal, lo_val, one)?;
+        }
+        let cond = self.builder.expr()?;
+        Ok(self.builder.filter(rows, cond)?)
+    }
+
+    /// Compiles `ORDER BY` over `list` of `Tag::SortKey` nodes. When
+    /// `output_scope` is `Some`, 1-based ordinals and bare output aliases
+    /// resolve against it before falling back to `self.scope`.
+    pub fn apply_order_by(
+        &mut self,
+        list: Node,
+        output_scope: Option<&[Named]>,
+    ) -> Result<(), Error> {
+        let count = list.child_count() as usize;
+        let mut sorting = self.builder.sort(count)?;
+        let mut extension = self.builder.extend(count)?;
+        for i in 0..list.child_count() {
+            let key = self.child(list, i);
+            let value = self.child(key, 0);
+            let column = if value.tag() == Tag::Integer {
+                let ord_scope = output_scope.unwrap_or(&self.scope);
+                let pos = self.integer(value)?;
+                let Some(named) = pos
+                    .checked_sub(1)
+                    .and_then(|idx| usize::try_from(idx).ok())
+                    .and_then(|idx| ord_scope.get(idx))
+                else {
+                    return Err(Error::new(ErrorCode::UnknownColumn, self.span(value)));
+                };
+                named.column
+            } else if let Some(col) = self.substitute(value) {
+                col
+            } else if let Some(out) = output_scope
+                && value.tag() == Tag::Name
+                && let Ok(found) = self.find_in(out, value)
+            {
+                found.column
+            } else if matches!(value.tag(), Tag::Name | Tag::Qualified) {
+                self.find_column(value)?.column
+            } else {
+                let expr = compile_expr(self, value)?;
+                self.builder.compute(&mut extension, expr)?
+            };
+            let order = if key.descending() { Order::Descending } else { Order::Ascending };
+            let nulls = if key.nulls_first() { Nulls::First } else { Nulls::Last };
+            sorting.by_nulls(column, order, nulls)?;
+        }
+        let rows = self.rows();
+        let rows = self.builder.extended(rows, extension)?;
+        let rows = self.builder.sorted(rows, sorting)?;
+        self.set_rows(rows);
+        Ok(())
+    }
+
+    /// Compiles `LIMIT count [OFFSET offset]` with outer columns hidden.
+    pub fn apply_limit(
+        &mut self,
+        count_node: Node,
+        offset_node: Option<Node>,
+    ) -> Result<(), Error> {
+        let hidden = core::mem::replace(&mut self.scope_hidden, true);
+        let count = self.compile_limit_expr(count_node);
+        let offset = match (count, offset_node) {
+            (Ok(count), Some(n)) => self.compile_limit_expr(n).map(|o| (count, Some(o))),
+            (Ok(count), None) => Ok((count, None)),
+            (Err(e), _) => Err(e),
+        };
+        self.scope_hidden = hidden;
+        let (count, offset) = offset?;
+        let rows = self.rows();
+        let rows = self.builder.limit(rows, count, offset)?;
+        self.set_rows(rows);
+        Ok(())
+    }
+
+    fn compile_limit_expr(&mut self, node: Node) -> Result<Expr, Error> {
+        let expr = compile_expr(self, node)?;
+        if expr.data_type() != DataType::Int64 {
+            return Err(Error::new(ErrorCode::ExpectedInteger, self.span(node)));
+        }
+        Ok(expr)
+    }
+
+    /// Compiles `JOIN ... USING (k1, ...)` against `build`, updating
+    /// `self.scope` to put joined keys first (from `build` when `right_outer`).
+    pub fn compile_using(
+        &mut self,
+        build: &[Named],
+        using: Node,
+        right_outer: bool,
+    ) -> Result<Expr, Error> {
+        let env = self.env;
+        let mut scope = SmallVec::new(env, SMALL_VEC_MAX)?;
+        let mut joined_left = SmallVec::new(env, SMALL_VEC_MAX)?;
+        let mut joined_right = SmallVec::new(env, SMALL_VEC_MAX)?;
+        let mut before = None;
+        for i in 0..using.child_count() {
+            let name = self.child(using, i);
+            let text = self.bytes(self.name_span(name));
+            if (0..i).any(|j| same_word(self.bytes(self.name_span(self.child(using, j))), text)) {
+                return Err(Error::new(ErrorCode::ListedTwice, self.name_span(name)));
+            }
+            let (left, right) = (self.find_column(name)?, self.find_in(build, name)?);
+            let a = self.builder.column_value(left.column)?;
+            let b = self.builder.column_value(right.column)?;
+            let mut equal = self.builder.binary(Binary::Equal, a, b)?;
+            if let Some(prev) = before {
+                equal = self.builder.binary(Binary::And, prev, equal)?;
+            }
+            before = Some(equal);
+            scope.push(if right_outer { right } else { left })?;
+            joined_left.push(left)?;
+            joined_right.push(right.column)?;
+        }
+        for column in self.scope.iter() {
+            if !joined_left.iter().any(|j| j == column) {
+                scope.push(*column)?;
+            }
+        }
+        for column in build {
+            if !joined_right.contains(&column.column) {
+                scope.push(*column)?;
+            }
+        }
+        let expr = finish_expr(self, using)?;
+        self.scope = scope;
+        Ok(expr)
+    }
+
+    /// Where `name`, a `Name` or a `Qualified`, is written, from its alias
+    /// to its column.
+    pub fn name_span(&self, name: Node) -> Span {
+        if name.tag() != Tag::Qualified {
+            return name.span();
+        }
+        let (alias, column) = (self.child(name, 0).span(), self.child(name, 1).span());
+        Span { start: alias.start, len: column.start + column.len - alias.start }
+    }
+
+    /// The one column of `columns` that `name` names, ignoring case.
+    pub fn find_in(&self, columns: &[Named], name: Node) -> Result<Named, Error> {
+        self.find_named(columns, self.bytes(name.span()), name.span())
+    }
+
+    /// The one column of `columns` named `text`, ignoring case, for `span`.
+    fn find_named(&self, columns: &[Named], text: &[u8], span: Span) -> Result<Named, Error> {
+        let named =
+            |column: &&Named| same_word(self.builder.names().get(column.name).as_bytes(), text);
+        let mut found = columns.iter().filter(named);
+        let Some(&column) = found.next() else {
+            return Err(self.unknown_column(text, span));
+        };
+        if found.next().is_some() {
+            return Err(Error::new(ErrorCode::AmbiguousColumn, span));
+        }
+        Ok(column)
+    }
+
+    /// `UnreadableColumn` if a table in scope skipped a column named `text`,
+    /// or `UnknownColumn` otherwise.
+    #[cold]
+    #[inline(never)]
+    pub fn unknown_column(&self, text: &[u8], span: Span) -> Error {
+        for alias in self.aliases.get(self.aliases_start..).unwrap_or(&[]) {
+            let Some(table) = alias.table else { continue };
+            let mut i = 0;
+            while let Some((name, kind)) = table.unreadable_column(i) {
+                if same_word(name.as_bytes(), text) {
+                    return Error { code: ErrorCode::UnreadableColumn, detail: kind as u16, span };
+                }
+                i += 1;
+            }
+        }
+        Error::new(ErrorCode::UnknownColumn, span)
+    }
+
+    /// The relation `source` reads: a query in parentheses, compiled; or a
+    /// name, of a query `WITH` named, compiled where it's read, or else of a
+    /// table in the catalog, scanned. Every source of rows is compiled
+    /// through this, as Perfetto's pipe sources are.
+    #[inline]
+    pub fn compile_relation(&mut self, source: Node) -> Result<Scanned<'c>, Error> {
+        if source.tag() == Tag::Query {
+            return self.compile_subquery(source);
+        }
+        let span = source.span();
+        if let Some((at, query)) = self.named_query(span) {
+            if self.named_read >> at & 1 != 0 {
+                return Err(Error::unsupported(Unsupported::ReadTwice, span));
+            }
+            self.named_read |= 1 << at;
+            // It reads only the queries named before it.
+            let visible = core::mem::replace(&mut self.named_visible, at);
+            let relation = self.compile_subquery(query);
+            self.named_visible = visible;
+            return relation;
+        }
+        let Some(table) = self.catalog.find(self.text(span)) else {
+            return Err(Error::new(ErrorCode::UnknownTable, span));
+        };
+        let (relation, made) = self.builder.scan(table)?;
+        let mut columns = SmallVec::new(self.env, SMALL_VEC_MAX)?;
+        for (i, column) in (0..).zip(made.iter()) {
+            columns.push(Named {
+                name: self.builder.names_mut().add(table.column_name(i))?,
+                column,
+            })?;
+        }
+        if self.repeats_a_name(&columns)? {
+            return Err(Error::new(ErrorCode::DuplicateColumn, span));
+        }
+        Ok(Scanned { rows: relation, columns, table: Some(table) })
+    }
+
+    /// The query `WITH` named as `span`'s text, ignoring case, if one before
+    /// the one being compiled is: its place among them, and its `Query`.
+    fn named_query(&self, span: Span) -> Option<(u32, Node)> {
+        let named = self.named?;
+        let text = self.bytes(span);
+        (0..self.named_visible).find_map(|at| {
+            let named = self.child(named, at);
+            let [query, name] = [0, 1].map(|i| self.child(named, i));
+            same_word(self.bytes(name.span()), text).then_some((at, query))
+        })
+    }
+
+    /// The query `query`, a `Query`, compiled into the plan in a scope of its
+    /// own, as Perfetto's `CompileSubpipeline` does: its root and its columns.
+    #[inline(never)]
+    pub fn compile_subquery(&mut self, query: Node) -> Result<Scanned<'c>, Error> {
+        if self.depth == QUERIES_NESTED_MAX {
+            return Err(Error::new(ErrorCode::NestingTooDeep, self.span(query)));
+        }
+        let rows = self.rows.take();
+        let scope = core::mem::replace(&mut self.scope, SmallVec::new(self.env, SMALL_VEC_MAX)?);
+        // Its aliases go after the ones in scope, which it can't see, and
+        // are dropped once it's compiled.
+        let start = core::mem::replace(&mut self.aliases_start, self.aliases.len());
+        let hidden = core::mem::replace(&mut self.scope_hidden, false);
+        let subs =
+            core::mem::replace(&mut self.substitutions, SmallVec::new(self.env, SMALL_VEC_MAX)?);
+        self.depth += 1;
+        let compiled = self.compile_query(query);
+        self.depth -= 1;
+        self.substitutions = subs;
+        self.scope_hidden = hidden;
+        self.clear_aliases();
+        self.aliases_start = start;
+        let columns = core::mem::replace(&mut self.scope, scope);
+        let made = core::mem::replace(&mut self.rows, rows);
+        compiled?;
+        if self.repeats_a_name(&columns)? {
+            return Err(Error::new(ErrorCode::DuplicateColumn, self.span(query)));
+        }
+        let Some(made) = made else { failed!() };
+        Ok(Scanned { rows: made, columns, table: None })
+    }
+
+    /// Compiles `query`, a `Tag::Query`, using the `Frontend` that parsed it.
+    fn compile_query(&mut self, query: Node) -> Result<(), Error> {
+        self.registry.frontend(query.frontend()).compile(self, self.child(query, 0))
+    }
+
+    /// Starts a join by `kind` of the rows so far, of every column they
+    /// have, named or not, such as a subquery's value or a sort key, with
+    /// `rows`, whose columns are `columns`.
+    #[inline(never)]
+    pub fn join_rows(
+        &mut self,
+        kind: JoinKind,
+        rows: Relation,
+        columns: &[Named],
+    ) -> Result<Joining, Error> {
+        let so_far = self.rows();
+        let carried = self.builder.columns(&so_far)?;
+        let build = (rows, columns.iter().map(|named| named.column));
+        Ok(self.builder.join(kind, (so_far, carried.iter().copied()), build)?)
+    }
+
+    /// Adds the alias `name`, a name, for `columns` (and `table`, if scanned).
+    pub fn add_alias(
+        &mut self,
+        name: Node,
+        columns: &[Named],
+        table: Option<&'c DynScannable<'c>>,
+    ) -> Result<(), Error> {
+        let name = self.add_name(name.span())?;
+        #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
+        let start = self.alias_columns.len() as u32;
+        self.alias_columns.extend_from_slice(columns)?;
+        #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
+        let end = self.alias_columns.len() as u32;
+        Ok(self.aliases.push(TableAlias { name, start, end, table })?)
+    }
+
+    /// Drops every alias of the query being compiled, as a stage that makes a
+    /// new scope does.
+    pub fn clear_aliases(&mut self) {
+        let columns = self
+            .aliases
+            .get(self.aliases_start)
+            .map_or(self.alias_columns.len(), |a| a.start as usize);
+        self.aliases.truncate(self.aliases_start);
+        self.alias_columns.truncate(columns);
+    }
+
+    /// The value of `node`, an `Integer`.
+    pub fn integer(&self, node: Node) -> Result<u64, Error> {
+        check!(node.tag() == Tag::Integer);
+        // The lexer's integers are digits, so the only error is size.
+        let mut value = 0_u64;
+        for &digit in self.bytes(node.span()) {
+            let next = value.checked_mul(10).and_then(|v| v.checked_add(u64::from(digit - b'0')));
+            let Some(next) = next else {
+                return Err(Error::new(ErrorCode::NumberTooLarge, node.span()));
+            };
+            value = next;
+        }
+        Ok(value)
+    }
+
+    /// The kernel's `error`, about `node`.
+    #[inline(never)]
+    pub fn at(&self, error: pipit_kernel::error::Error, node: Node) -> Error {
+        Error::from(error).at(self.span(node))
+    }
+
+    /// Where `node` starts, for errors about it: its leftmost leaf, past an
+    /// empty one, as a `CASE` without a subject has.
+    pub fn span(&self, mut node: Node) -> Span {
+        while !node.is_leaf() {
+            let empty = self.child(node, 0).is_empty();
+            node = self.child(node, u32::from(empty));
+        }
+        node.span()
+    }
+}
+
+/// Parses `source` with the stages in `registry`, and compiles it into a
+/// query with memory from `env`, finding tables in `catalog`. The query's
+/// result is the last stage's columns.
+pub fn compile<'e>(
+    env: &'e Env,
+    registry: &Registry,
+    catalog: &'e dyn Catalog,
+    source: &[u8],
+) -> Result<Query<'e>, Error> {
+    let ast = parse_query(env, registry, source)?;
+    let root = ast.node(ast.root());
+    let (named, query) = match root.tag() {
+        Tag::With => (Some(ast.node(root.first_child())), ast.node(root.first_child() + 1)),
+        _ => (None, root),
+    };
+    // One bit each for whether it's been read.
+    if let Some(named) = named.filter(|named| named.child_count() > 64) {
+        let past = ast.node(named.first_child() + 64);
+        return Err(Error::new(ErrorCode::ListTooLong, ast.node(past.first_child() + 1).span()));
+    }
+    let mut compiler = Compiler {
+        source,
+        ast: &ast,
+        catalog,
+        registry,
+        builder: Builder::new(env)?,
+        rows: None,
+        scope: SmallVec::new(env, SMALL_VEC_MAX)?,
+        aliases: SpillVec::new(env, ALIASES_MAX),
+        alias_columns: SmallVec::new(env, SMALL_VEC_MAX)?,
+        aliases_start: 0,
+        scope_hidden: false,
+        named,
+        named_visible: named.map_or(0, Node::child_count),
+        named_read: 0,
+        depth: 0,
+        expr_depth: 0,
+        substitutions: SmallVec::new(env, SMALL_VEC_MAX)?,
+        env,
+    };
+    compiler.compile_query(query)?;
+    let rows = compiler.rows();
+    let Compiler { builder, scope, .. } = compiler;
+    Ok(builder.finish(rows, scope)?)
+}

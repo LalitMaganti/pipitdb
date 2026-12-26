@@ -56,18 +56,26 @@ impl<const SLOTS: usize> KeywordTable<SLOTS> {
     /// The value for `word`. `is_word` checks that a value found is for
     /// `word`, as different words can share a hash.
     pub fn get(&self, word: &[u8], is_word: impl Fn(u16) -> bool) -> Option<u16> {
-        let hash = hash(word);
-        for probe in 0..PROBES_MAX {
-            let found = self.slots[(hash as usize).wrapping_add(probe) % SLOTS];
-            if found.value == EMPTY {
-                return None;
-            }
-            if found.hash == hash && is_word(found.value) {
-                return Some(found.value);
-            }
-        }
-        None
+        lookup_slot(&self.slots, word).filter(|&value| is_word(value))
     }
+}
+
+/// Looks up `word` in `slots` by hash; one out-of-line copy shared by every
+/// `KeywordTable<SLOTS>` and closure.
+#[inline(never)]
+fn lookup_slot(slots: &[Slot], word: &[u8]) -> Option<u16> {
+    let hash = hash(word);
+    let mask = slots.len() - 1;
+    for probe in 0..PROBES_MAX {
+        let found = *at!(slots, (hash as usize).wrapping_add(probe) & mask);
+        if found.value == EMPTY {
+            return None;
+        }
+        if found.hash == hash {
+            return Some(found.value);
+        }
+    }
+    None
 }
 
 impl<const SLOTS: usize> Default for KeywordTable<SLOTS> {

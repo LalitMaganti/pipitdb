@@ -46,10 +46,11 @@ pub enum Tag {
     /// What rows are sorted by: the expression at `first_child`, and whether
     /// it descends.
     SortKey,
-    /// A stage of a query: one child per item of its rule, from
-    /// `first_child`. Its rule is `rule()`, an id in the parser's registry.
-    Stage,
-    /// A query: `child_count` stages from `first_child`.
+    /// A frontend-defined node: a 16-bit `custom_kind()` and children from
+    /// `first_child`.
+    Custom,
+    /// A query parsed by a registered `Frontend`: its `frontend()` index and
+    /// its root node at `first_child`.
     Query,
     /// A query that names others first, with `WITH`: two children from
     /// `first_child`, a `List` of `Named`s, each a `Query` and its name, then
@@ -77,7 +78,7 @@ impl Tag {
             10 => Tag::List,
             11 => Tag::Named,
             12 => Tag::SortKey,
-            13 => Tag::Stage,
+            13 => Tag::Custom,
             14 => Tag::Query,
             15 => Tag::With,
             16 => Tag::Qualified,
@@ -233,7 +234,7 @@ const _: () = assert!(
 pub const DATA_MAX: u32 = (1 << 24) - 1;
 
 impl Node {
-    pub(crate) fn leaf(tag: Tag, span: Span) -> Node {
+    pub fn leaf(tag: Tag, span: Span) -> Node {
         check!(span.len <= DATA_MAX);
         let [a, b, c, _] = span.len.to_le_bytes();
         Node { tag: tag as u8, data: [a, b, c], payload: span.start }
@@ -241,7 +242,7 @@ impl Node {
 
     /// A placeholder, for array slots not yet filled, and what a `Case` has
     /// for an `ELSE` it hasn't: a name of no letters.
-    pub(crate) const fn empty() -> Node {
+    pub const fn empty() -> Node {
         Node { tag: 0, data: [0; 3], payload: 0 }
     }
 
@@ -250,18 +251,23 @@ impl Node {
         self.tag() == Tag::Name && self.span().len == 0
     }
 
-    pub(crate) fn stage(rule: u16, first_child: u32) -> Node {
-        let [a, b] = rule.to_le_bytes();
-        Node { tag: Tag::Stage as u8, data: [a, b, 0], payload: first_child }
+    pub fn custom(kind: u16, first_child: u32) -> Node {
+        let [a, b] = kind.to_le_bytes();
+        Node { tag: Tag::Custom as u8, data: [a, b, 0], payload: first_child }
     }
 
-    pub(crate) fn list(tag: Tag, child_count: u32, first_child: u32) -> Node {
+    pub fn query(frontend: u16, first_child: u32) -> Node {
+        let [a, b] = frontend.to_le_bytes();
+        Node { tag: Tag::Query as u8, data: [a, b, 0], payload: first_child }
+    }
+
+    pub fn list(tag: Tag, child_count: u32, first_child: u32) -> Node {
         check!(child_count <= DATA_MAX);
         let [a, b, c, _] = child_count.to_le_bytes();
         Node { tag: tag as u8, data: [a, b, c], payload: first_child }
     }
 
-    pub(crate) fn sort_key(descending: bool, nulls_first: bool, first_child: u32) -> Node {
+    pub fn sort_key(descending: bool, nulls_first: bool, first_child: u32) -> Node {
         Node {
             tag: Tag::SortKey as u8,
             data: [u8::from(descending), u8::from(nulls_first), 0],
@@ -269,7 +275,7 @@ impl Node {
         }
     }
 
-    pub(crate) fn operation(tag: Tag, operator: Operator, first_child: u32) -> Node {
+    pub fn operation(tag: Tag, operator: Operator, first_child: u32) -> Node {
         Node { tag: tag as u8, data: [operator as u8, 0, 0], payload: first_child }
     }
 
@@ -293,10 +299,9 @@ impl Node {
         self.payload
     }
 
-    /// For `Call`, `Case`, `List`, `Query` and `With`. A `Stage` has one
-    /// child per item of its rule.
+    /// For `Call`, `Case`, `List` and `With`.
     pub fn child_count(self) -> u32 {
-        check!(matches!(self.tag(), Tag::Call | Tag::Case | Tag::List | Tag::Query | Tag::With));
+        check!(matches!(self.tag(), Tag::Call | Tag::Case | Tag::List | Tag::With));
         self.data_u24()
     }
 
@@ -312,9 +317,16 @@ impl Node {
         self.data[1] != 0
     }
 
-    /// For `Stage`: its rule's id in the registry it was parsed with.
-    pub fn rule(self) -> u16 {
-        check!(self.tag() == Tag::Stage);
+    /// For `Custom`: its frontend-defined 16-bit kind.
+    pub fn custom_kind(self) -> u16 {
+        check!(self.tag() == Tag::Custom);
+        let [a, b, _] = self.data;
+        u16::from_le_bytes([a, b])
+    }
+
+    /// For `Query`: the index of the `Frontend` in the registry that parsed it.
+    pub fn frontend(self) -> u16 {
+        check!(self.tag() == Tag::Query);
         let [a, b, _] = self.data;
         u16::from_le_bytes([a, b])
     }

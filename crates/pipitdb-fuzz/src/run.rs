@@ -195,12 +195,13 @@ impl<T: Scannable> Scannable for Waiting<T> {
     }
 }
 
-static FUZZ_REGISTRY: Registry = Registry::new(&[
+static FUZZ_PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
     pipit_pipesql::stages::RELATIONAL,
     pipit_pipesql::stages::AGGREGATION,
     pipit_pipesql::stages::JOINS,
-])
-.with_functions(&[
+]);
+
+static FUZZ_REGISTRY: Registry = Registry::new(&[&FUZZ_PIPESQL]).with_functions(&[
     pipit_pipesql::choices::CHOICES,
     pipit_strings::STRING_FUNCTIONS,
     pipit_math::MATH_FUNCTIONS,

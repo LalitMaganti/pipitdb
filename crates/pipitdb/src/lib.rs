@@ -66,13 +66,14 @@ pub use io::Source;
 pub use io::http::Transport;
 pub use pipit_kernel::scannable::Scannable;
 
-/// Every stage and function PipeSQL has, and the string, date and math functions.
-static REGISTRY: Registry = Registry::new(&[
+static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
     pipit_pipesql::stages::RELATIONAL,
     pipit_pipesql::stages::AGGREGATION,
     pipit_pipesql::stages::JOINS,
-])
-.with_functions(&[
+]);
+
+/// Every stage and function PipeSQL has, and the string, date and math functions.
+static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[
     pipit_pipesql::choices::CHOICES,
     pipit_strings::STRING_FUNCTIONS,
     #[cfg(feature = "dates")]

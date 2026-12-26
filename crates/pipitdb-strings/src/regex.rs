@@ -212,7 +212,8 @@ mod tests {
 
     use super::*;
 
-    static REGISTRY: Registry = Registry::new(&[RELATIONAL]).with_functions(&[REGEX_FUNCTIONS]);
+    static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[RELATIONAL]);
+    static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[REGEX_FUNCTIONS]);
 
     const ROWS: [&str; 3] = ["https://www.example.com/a/b", "plain", "a1b22"];
 
