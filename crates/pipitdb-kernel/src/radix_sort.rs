@@ -123,8 +123,10 @@ fn partition(words: &mut [u64], shift: u32, scratch: &mut [u64]) -> [usize; BUCK
     #[expect(clippy::cast_possible_truncation, reason = "masked to a digit")]
     let digit = |word: u64| (word >> shift) as usize & (BUCKETS - 1);
     let n = words.len();
-    let (buffers, rest) = scratch.split_at_mut(BUCKETS * 2 * BLOCK);
-    let (carried, moved) = rest.split_at_mut(BLOCK);
+    let Some((buffers, rest)) = scratch.split_at_mut_checked(BUCKETS * 2 * BLOCK) else {
+        failed!()
+    };
+    let Some((carried, moved)) = rest.split_at_mut_checked(BLOCK) else { failed!() };
     let (filled, total, full) = fill_blocks(words, digit, buffers);
     // A bucket's slots are the blocks inside it: from `next`, the next to
     // fill, to `end`.
@@ -187,7 +189,10 @@ pub(crate) fn sort_words(words: &mut [u64], scratch: &mut Scratch<'_>) {
     let start = partition(words, top_digit(words), scratch.0);
     let mut rest = words;
     for b in 0..BUCKETS {
-        let (bucket, tail) = rest.split_at_mut(*at!(start, b + 1) - *at!(start, b));
+        let Some((bucket, tail)) = rest.split_at_mut_checked(*at!(start, b + 1) - *at!(start, b))
+        else {
+            failed!()
+        };
         rest = tail;
         if bucket.len() > 1 {
             sort_words(bucket, scratch);

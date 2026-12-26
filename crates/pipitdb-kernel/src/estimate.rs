@@ -65,8 +65,16 @@ impl Estimate {
     };
 
     /// `rows` rows, with nothing known about their columns.
+    #[inline(never)]
     pub fn of(rows: RowEstimate) -> Estimate {
-        Estimate { rows, ..Estimate::UNKNOWN }
+        Estimate {
+            rows,
+            selective_base: None,
+            keys: [(0, Key::None); KEYS_MAX],
+            key_count: 0,
+            bounds: [(0, Bounds { min: 0, max: 0 }); BOUNDS_MAX],
+            bounded_count: 0,
+        }
     }
 
     /// What kind of key `column` is known to be.

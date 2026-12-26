@@ -1785,7 +1785,10 @@ impl<'c> Op<'c> for ComputeOp {
 
     /// The same as its input's: it keeps every row, in order.
     fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
-        Some(inputs.first().map_or(Estimate::UNKNOWN, |input| input.after_filters()))
+        Some(inputs.first().map_or_else(
+            || Estimate::of(crate::estimate::RowEstimate::UNKNOWN),
+            |input| input.after_filters(),
+        ))
     }
 
     /// Drops the items whose columns aren't needed, and itself with the
