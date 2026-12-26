@@ -82,7 +82,7 @@ pub fn generate(bytes: &[u8], dir: &str) -> Case {
     let mut g = Generator { choices: &mut choices, scope, named: 0 };
     let (mut pipe, mut duck) = ("FROM t".to_string(), "t".to_string());
     for _ in 0..=g.choices.below(3) {
-        let (p, d) = match g.choices.below(4) {
+        let (p, d) = match g.choices.below(5) {
             0 => {
                 let condition = g.condition(2);
                 let sql = format!("SELECT * FROM {duck} WHERE {}", condition.duck);
@@ -90,6 +90,7 @@ pub fn generate(bytes: &[u8], dir: &str) -> Case {
             }
             1 => g.select(&duck),
             2 => g.aggregate(&duck),
+            3 => g.window(&duck),
             _ => g.set_op(&duck),
         };
         pipe = format!("{pipe} |> {p}");
@@ -486,5 +487,131 @@ impl Generator<'_, '_> {
             format!("AGGREGATE {}{by}", aggregates.join(", ")),
             format!("SELECT {} FROM {duck}{group}", sql.join(", ")),
         )
+    }
+
+    /// Window functions (`row_number`, `rank`, `dense_rank`, `lag`, `lead`,
+    /// `count`, `count(*)`, `sum`, `min`, `max`, `avg`) in `EXTEND` / `SELECT`.
+    fn window(&mut self, duck: &str) -> (String, String) {
+        let (mut pipe_items, mut duck_items, mut scope) = (Vec::new(), Vec::new(), Vec::new());
+        // Pass through existing columns so both engines keep deterministic rows.
+        for (name, ty) in &self.scope {
+            pipe_items.push(name.clone());
+            duck_items.push(name.clone());
+            scope.push((name.clone(), *ty));
+        }
+
+        // Build 0..=2 partition keys from current scope columns.
+        let mut part_cols = Vec::new();
+        for _ in 0..self.choices.below(3) {
+            if !self.scope.is_empty() {
+                let (col, _) = self.choices.pick(&self.scope).clone();
+                part_cols.push(col);
+            }
+        }
+        let partition_clause = if part_cols.is_empty() {
+            String::new()
+        } else {
+            format!("PARTITION BY {}", part_cols.join(", "))
+        };
+
+        // Build an ORDER BY clause (explicit NULLS FIRST/LAST so DuckDB and
+        // pipitdb match). When `full_order` is true, append all remaining scope
+        // columns as tie-breakers so row_number/lag/lead are deterministic.
+        let full_order = self.choices.below(2) == 0;
+        let mut order_keys = Vec::new();
+        let order_count = if full_order { self.scope.len() } else { self.choices.below(3) };
+        for i in 0..order_count {
+            if self.scope.is_empty() {
+                break;
+            }
+            let col = if full_order {
+                self.scope[i].0.clone()
+            } else {
+                self.choices.pick(&self.scope).0.clone()
+            };
+            let dir = *self.choices.pick(&["ASC", "DESC"]);
+            let nulls = *self.choices.pick(&["NULLS FIRST", "NULLS LAST"]);
+            order_keys.push(format!("{col} {dir} {nulls}"));
+        }
+        let order_clause = if order_keys.is_empty() {
+            String::new()
+        } else {
+            format!("ORDER BY {}", order_keys.join(", "))
+        };
+        let over = match (partition_clause.is_empty(), order_clause.is_empty()) {
+            (true, true) => String::from("OVER ()"),
+            (false, true) => format!("OVER ({partition_clause})"),
+            (true, false) => format!("OVER ({order_clause})"),
+            (false, false) => format!("OVER ({partition_clause} {order_clause})"),
+        };
+
+        for _ in 0..=self.choices.below(2) {
+            self.named += 1;
+            let name = format!("c{}", self.named);
+            let (pipe_expr, duck_expr, out_ty) = self.window_call(&over, full_order);
+            pipe_items.push(format!("{pipe_expr} AS {name}"));
+            duck_items.push(format!("{duck_expr} AS {name}"));
+            scope.push((name, out_ty));
+        }
+
+        self.scope = scope;
+        (
+            format!("SELECT {}", pipe_items.join(", ")),
+            format!("SELECT {} FROM {duck}", duck_items.join(", ")),
+        )
+    }
+
+    fn window_call(&mut self, over: &str, full_order: bool) -> (String, String, Ty) {
+        let kind = if full_order { self.choices.below(8) } else { self.choices.below(5) };
+        match kind {
+            0 => (format!("rank() {over}"), format!("rank() {over}"), Ty::Int),
+            1 => (format!("dense_rank() {over}"), format!("dense_rank() {over}"), Ty::Int),
+            2 => (format!("count(*) {over}"), format!("count(*) {over}"), Ty::Int),
+            3 => {
+                let (arg, _, ty) = self.item(0);
+                let (func, out) = match self.choices.below(4) {
+                    0 => ("count", Ty::Int),
+                    1 if ty == Ty::Int => ("sum", Ty::Int),
+                    _ => (*self.choices.pick(&["min", "max"]), ty),
+                };
+                let p = format!("{func}({}) {over}", arg.pipe);
+                let d = if func == "sum" {
+                    format!("CAST({func}({}) {over} AS BIGINT)", arg.duck)
+                } else {
+                    format!("{func}({}) {over}", arg.duck)
+                };
+                (p, d, out)
+            }
+            4 => {
+                let arg = self.value(Ty::Double, 0);
+                let func = *self.choices.pick(&["min", "max", "avg"]);
+                (
+                    format!("{func}({}) {over}", arg.pipe),
+                    format!("{func}({}) {over}", arg.duck),
+                    Ty::Double,
+                )
+            }
+            5 => (format!("row_number() {over}"), format!("row_number() {over}"), Ty::Int),
+            _ => {
+                let func = if kind == 6 { "lag" } else { "lead" };
+                let ty = *self.choices.pick(TYPES);
+                let val = self.value(ty, 0);
+                let off = *self.choices.pick(&[0, 1, 2, 5]);
+                if self.choices.below(2) == 0 {
+                    let def = self.value(ty, 0);
+                    (
+                        format!("{func}({}, {off}, {}) {over}", val.pipe, def.pipe),
+                        format!("{func}({}, {off}, {}) {over}", val.duck, def.duck),
+                        ty,
+                    )
+                } else {
+                    (
+                        format!("{func}({}, {off}) {over}", val.pipe),
+                        format!("{func}({}, {off}) {over}", val.duck),
+                        ty,
+                    )
+                }
+            }
+        }
     }
 }
