@@ -172,7 +172,10 @@ impl<'a> CsvTable<'a> {
 const SNIFF_BYTES: u64 = 1 << 20;
 
 /// Result of one [`CsvOpen::step`] call.
-#[expect(clippy::large_enum_variant, reason = "no_std open result returned once")]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(clippy::large_enum_variant, reason = "no_std open result returned once")
+)]
 pub enum OpenStep<'r, 'o> {
     /// Fill `dst()` with bytes from `(file(), offset())` and call `complete()`.
     NeedBytes(ReadRequest<'r>),

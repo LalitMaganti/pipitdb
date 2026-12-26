@@ -1,6 +1,10 @@
 #!/bin/sh
 # Sums section sizes rather than file size, which includes page padding.
 # .relro_padding is page padding too, as a section.
+#
+# Checks `kernel` (kernel alone) and `core` (kernel + PipeSQL + Parquet)
+# against budgets in `crates/pipitdb-bench/sizes`, and reports `full`
+# (every `no_std` feature).
 set -eu
 target=$1
 
@@ -16,23 +20,40 @@ case $target in
     ;;
   *) link= ;;
 esac
-# shellcheck disable=SC2086 # $link is flags, split on purpose.
-cargo rustc -q --release --target "$target" -p pipitdb-bench --example size --no-default-features --features size -- $link
-case $target in
-  wasm32-*)
-    file=size.opt.wasm
-    wasm-opt -Oz --all-features "target/$target/release/examples/size.wasm" -o "target/$target/release/examples/$file"
-    ;;
-  *) file=libsize.so ;;
-esac
 
 llvm_size=$(find "$(rustc --print sysroot)" -name llvm-size -type f | head -n 1)
-sections=$("$llvm_size" -A "target/$target/release/examples/$file")
-size=$(echo "$sections" | awk 'NR > 2 && $1 != "Total" && $1 != ".relro_padding" { s += $2 } END { print s }')
-budget=$(awk -v target="$target" '$1 == target { print $2 }' crates/pipitdb-bench/sizes)
 
-echo "$target: $size bytes (budget: $budget)"
-if [ "$size" -gt "$budget" ]; then
-  echo "$sections"
-  exit 1
-fi
+measure() {
+  tier=$1
+  example=$2
+  features=$3
+  check_budget=$4
+
+  # shellcheck disable=SC2086 # $link is flags, split on purpose.
+  cargo rustc -q --release --target "$target" -p pipitdb-bench --example "$example" --no-default-features --features "$features" -- $link
+  case $target in
+    wasm32-*)
+      file="$example.opt.wasm"
+      wasm-opt -Oz --all-features "target/$target/release/examples/$example.wasm" -o "target/$target/release/examples/$file"
+      ;;
+    *) file="lib$example.so" ;;
+  esac
+
+  sections=$("$llvm_size" -A "target/$target/release/examples/$file")
+  size=$(echo "$sections" | awk 'NR > 2 && $1 != "Total" && $1 != ".relro_padding" { s += $2 } END { print s }')
+
+  if [ "$check_budget" = yes ]; then
+    budget=$(awk -v target="$target" -v tier="$tier" '$1 == target && $2 == tier { print $3 }' crates/pipitdb-bench/sizes)
+    echo "$target ($tier): $size bytes (budget: $budget)"
+    if [ "$size" -gt "$budget" ]; then
+      echo "$sections"
+      exit 1
+    fi
+  else
+    echo "$target ($tier): $size bytes"
+  fi
+}
+
+measure kernel size_kernel size yes
+measure core size size yes
+measure full size size,full no

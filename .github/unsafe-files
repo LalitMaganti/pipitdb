@@ -29,4 +29,5 @@ crates/pipitdb-parquet/src/ffi.rs
 
 # Tests and tools.
 crates/pipitdb-bench/examples/size.rs
+crates/pipitdb-bench/examples/size_kernel.rs
 crates/pipitdb-testing/src/lib.rs
