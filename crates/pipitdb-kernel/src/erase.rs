@@ -47,6 +47,7 @@ use crate::error::Error;
 use crate::row_batch::RowBatch;
 use crate::scannable::{Key, Summary, Unreadable};
 use crate::step::{DynSource, DynTransform, Name, Progress};
+use crate::window::{WindowArgs, WindowInfo, WindowPartition};
 
 /// Drops the `S` at `state`.
 ///
@@ -165,31 +166,28 @@ impl<'a, Raw: 'a> Erased<'a, Raw> {
     }
 }
 
-/// The most bytes a `Copied` value can be.
-const COPIED_BYTES: usize = 24;
-
 /// A value of a type only its table knows, as `Erased` holds, but small and
 /// `Copy`, so held in place, and copied with it.
-pub struct Copied<'a, Raw: 'a> {
-    value: MaybeUninit<[u64; COPIED_BYTES / 8]>,
+pub struct Copied<'a, Raw: 'a, const WORDS: usize = 3> {
+    value: MaybeUninit<[u64; WORDS]>,
     table: &'a Raw,
 }
 
-impl<Raw> Clone for Copied<'_, Raw> {
+impl<Raw, const WORDS: usize> Clone for Copied<'_, Raw, WORDS> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<Raw> Copy for Copied<'_, Raw> {}
+impl<Raw, const WORDS: usize> Copy for Copied<'_, Raw, WORDS> {}
 
-impl<'a, Raw: 'a> Copied<'a, Raw> {
+impl<'a, Raw: 'a, const WORDS: usize> Copied<'a, Raw, WORDS> {
     pub fn with_table<T: Copy + 'a, Of: TableOf<T, Raw = Raw>>(
         value: T,
         table: &'a Of,
-    ) -> Copied<'a, Raw> {
-        const { assert!(size_of::<T>() <= COPIED_BYTES && align_of::<T>() <= 8) };
-        let mut bytes = MaybeUninit::<[u64; COPIED_BYTES / 8]>::uninit();
+    ) -> Copied<'a, Raw, WORDS> {
+        const { assert!(size_of::<T>() <= WORDS * 8 && align_of::<T>() <= 8) };
+        let mut bytes = MaybeUninit::<[u64; WORDS]>::uninit();
         // SAFETY: the bytes have room for a `T`, and are aligned for one.
         unsafe { bytes.as_mut_ptr().cast::<T>().write(value) };
         // SAFETY: as `TableOf` promises, the same table for `Opaque`.
@@ -266,9 +264,29 @@ tables! {
             groups: &[u32],
         ) -> Result<ColumnView, Error>,
     }
+
+    /// A `WindowFunction` type's functions.
+    pub struct WindowTable {
+        info: fn(value: ValueRef<V>) -> WindowInfo,
+        update: fn(
+            value: ValueRef<V>,
+            context: &mut Context,
+            batch: &mut RowBatch<'_>,
+            inputs: &[u32],
+            ties: &[u32],
+            prev_ties: u32,
+            accumulators: Accumulators<'_>,
+        ) -> Result<(), Error>,
+        emit: fn(
+            value: ValueRef<V>,
+            context: &mut Context,
+            partition: &mut WindowPartition<'_>,
+            args: WindowArgs<'_>,
+        ) -> Result<ColumnView, Error>,
+    }
 }
 
-impl Copied<'_, AggregateTable<Opaque>> {
+impl<const WORDS: usize> Copied<'_, AggregateTable<Opaque>, WORDS> {
     #[inline]
     pub fn info(&self) -> AggregateInfo {
         (self.table.info)(self.value())
@@ -292,6 +310,36 @@ impl Copied<'_, AggregateTable<Opaque>> {
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
         (self.table.finalize)(self.value(), context, accumulators, groups)
+    }
+}
+
+impl<const WORDS: usize> Copied<'_, WindowTable<Opaque>, WORDS> {
+    #[inline]
+    pub fn info(&self) -> WindowInfo {
+        (self.table.info)(self.value())
+    }
+
+    #[inline]
+    pub(crate) fn update(
+        &self,
+        context: &mut Context,
+        batch: &mut RowBatch<'_>,
+        inputs: &[u32],
+        ties: &[u32],
+        prev_ties: u32,
+        accumulators: Accumulators<'_>,
+    ) -> Result<(), Error> {
+        (self.table.update)(self.value(), context, batch, inputs, ties, prev_ties, accumulators)
+    }
+
+    #[inline]
+    pub(crate) fn emit(
+        &self,
+        context: &mut Context,
+        partition: &mut WindowPartition<'_>,
+        args: WindowArgs<'_>,
+    ) -> Result<ColumnView, Error> {
+        (self.table.emit)(self.value(), context, partition, args)
     }
 }
 

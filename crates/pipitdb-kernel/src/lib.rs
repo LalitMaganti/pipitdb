@@ -70,3 +70,4 @@ pub mod table;
 pub(crate) mod top_k;
 pub(crate) mod union;
 pub(crate) mod values;
+pub mod window;

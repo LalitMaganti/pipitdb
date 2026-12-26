@@ -1206,6 +1206,19 @@ impl RawBlocks {
         }
         Ok(())
     }
+
+    fn clear(&mut self) {
+        let mut remaining = self.len * self.record_bytes;
+        for block in self.arrays.iter_mut() {
+            if remaining == 0 {
+                break;
+            }
+            let n = remaining.min(block.len());
+            at_mut!(block, ..n).fill(0);
+            remaining -= n;
+        }
+        self.len = 0;
+    }
 }
 
 impl<T: Primitive> Blocks<T> {
@@ -1241,6 +1254,21 @@ impl<T: Primitive> Blocks<T> {
         // SAFETY: pointers to bytes and to `T`s are alike, and every block
         // is aligned for any `Primitive`.
         unsafe { core::slice::from_raw_parts(starts.as_ptr().cast(), starts.len()) }
+    }
+
+    /// Drops all records without freeing the backing blocks, re-zeroing
+    /// the used portion so future records start zeroed.
+    pub(crate) fn clear(&mut self) {
+        self.raw.clear();
+    }
+
+    /// Extends to at least `len` records, zeroed.
+    pub(crate) fn extend_zeroed(&mut self, env: &Env, len: usize) -> Result<(), AllocError> {
+        if len > self.raw.len {
+            self.reserve(env, len)?;
+            self.raw.len = len;
+        }
+        Ok(())
     }
 
     /// How many records there's room for.
@@ -1527,6 +1555,12 @@ impl HashedRecords {
 
     pub(crate) fn len(&self) -> usize {
         self.records.len()
+    }
+
+    /// Drops all records and clears slots without freeing the backing memory.
+    pub(crate) fn clear(&mut self) {
+        self.slots.fill(0);
+        self.records.clear();
     }
 
     pub(crate) fn slot_count(&self) -> usize {
