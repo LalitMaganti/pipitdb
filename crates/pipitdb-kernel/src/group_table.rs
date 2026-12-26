@@ -190,6 +190,21 @@ impl GroupTable {
             return self.find_rows(context, keys, nulls, groups);
         }
         let starts = at!(starts.written(), ..runs);
+        self.find_compacted_runs(context, keys, nulls, starts, groups)
+    }
+
+    /// Gathers each run's first row, finds its group, and fills each run's
+    /// slots in `groups`.
+    #[inline(never)]
+    fn find_compacted_runs(
+        &mut self,
+        context: &mut Context,
+        keys: &[&[i64]],
+        nulls: Option<&[u64]>,
+        starts: &[u32],
+        groups: &mut [u32],
+    ) -> Result<(), Error> {
+        let (count, runs) = (groups.len(), starts.len());
         let mut firsts = [const { None }; KEYS_MAX];
         for (first, keys) in firsts.iter_mut().zip(keys) {
             let mut words = context.values::<i64>(runs)?;
@@ -248,7 +263,6 @@ impl GroupTable {
         let hashes = hashes.written_mut();
         match (keys, nulls) {
             (&[a], None) => self.find_values(hashes, [a], groups),
-            (&[a, b], None) => self.find_values(hashes, [a, b], groups),
             _ => self.find_hashed(hashes, keys, nulls, groups),
         }
     }

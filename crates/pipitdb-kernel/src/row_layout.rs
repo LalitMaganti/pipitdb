@@ -23,7 +23,6 @@ pub(crate) enum Type {
 #[derive(Clone, Copy)]
 pub(crate) struct Column {
     pub(crate) data_type: Type,
-    pub(crate) nullable: bool,
     pub(crate) descending: bool,
     pub(crate) nulls_first: bool,
 }
@@ -35,14 +34,13 @@ pub(crate) struct Column {
 pub(crate) struct Slot {
     pub(crate) offset: u16,
     pub(crate) stride: u16,
-    pub(crate) nullable: bool,
     pub(crate) descending: bool,
     pub(crate) nulls_first: bool,
 }
 
-/// A slot for each column, one after another in each row. A nullable slot
-/// starts with 0xFF if the row has a value and 0 if not, inverted when nulls
-/// sort last; a descending slot's value bits are inverted.
+/// A slot for each column, one after another in each row. Each slot starts
+/// with 0xFF if the row has a value and 0 if not, inverted when nulls sort
+/// last; a descending slot's value bits are inverted.
 pub(crate) struct RowLayout {
     slots: SmallVec<Slot>,
     stride: u32,
@@ -54,10 +52,9 @@ impl RowLayout {
         let mut stride = 0_u32;
         for column in columns {
             let Ok(offset) = u16::try_from(stride) else { return Err(AllocError) };
-            let (nullable, descending, nulls_first) =
-                (column.nullable, column.descending, column.nulls_first);
-            slots.push(Slot { offset, stride: 0, nullable, descending, nulls_first })?;
-            stride += u32::from(nullable) + value_size(column.data_type);
+            let (descending, nulls_first) = (column.descending, column.nulls_first);
+            slots.push(Slot { offset, stride: 0, descending, nulls_first })?;
+            stride += 1 + value_size(column.data_type);
         }
         let Ok(slot_stride) = u16::try_from(stride) else { return Err(AllocError) };
         for slot in slots.iter_mut() {
@@ -85,25 +82,18 @@ impl RowLayout {
     ) {
         let (offset, stride) = (usize::from(slot.offset), usize::from(slot.stride));
         check!(count as usize * stride <= rows.len());
-        let invert = if slot.descending { u64::MAX } else { 0 };
         for i in 0..count {
             let to = at_mut!(rows, i as usize * stride + offset..);
-            if slot.nullable {
-                let (flag, bits) = encode_nullable(slot, get(i));
-                *at_mut!(to, 0) = flag;
-                let bits = bits.to_be_bytes();
-                at_mut!(to, 1..=T::SIZE).copy_from_slice(at!(bits, 8 - T::SIZE..));
-            } else {
-                let Some(value) = get(i) else { failed!() };
-                let bits = (value.encode() ^ invert).to_be_bytes();
-                at_mut!(to, ..T::SIZE).copy_from_slice(at!(bits, 8 - T::SIZE..));
-            }
+            let (flag, bits) = encode_nullable(slot, get(i));
+            *at_mut!(to, 0) = flag;
+            let bits = bits.to_be_bytes();
+            at_mut!(to, 1..=T::SIZE).copy_from_slice(at!(bits, 8 - T::SIZE..));
         }
     }
 }
 
-/// The flag and value bits `write` lays out in `slot`, a nullable slot, for
-/// `value`: as a pair, they order as the bytes do.
+/// The flag and value bits `write` lays out in `slot` for `value`: as a
+/// pair, they order as the bytes do.
 pub(crate) fn encode_nullable<T: Encode>(slot: Slot, value: Option<T>) -> (u8, u64) {
     let invert = if slot.descending { u64::MAX } else { 0 };
     let flag_invert = if slot.nulls_first { 0 } else { u8::MAX };
@@ -114,16 +104,12 @@ pub(crate) fn encode_nullable<T: Encode>(slot: Slot, value: Option<T>) -> (u8, u
 /// The integer `write` laid out in `slot` of `row`; `None` if it has none.
 /// A double's isn't decoded: its key is of its canonical value.
 pub(crate) fn decode(slot: Slot, row: &[u8]) -> Option<i64> {
-    let mut at = usize::from(slot.offset);
-    if slot.nullable {
-        let flag_invert = if slot.nulls_first { 0 } else { u8::MAX };
-        let present = *at!(row, at) ^ flag_invert != 0;
-        if !present {
-            return None;
-        }
-        at += 1;
+    let at = usize::from(slot.offset);
+    let flag_invert = if slot.nulls_first { 0 } else { u8::MAX };
+    if *at!(row, at) ^ flag_invert == 0 {
+        return None;
     }
-    Some(decode_value(slot, at!(row, at..at + 8)))
+    Some(decode_value(slot, at!(row, at + 1..at + 9)))
 }
 
 /// The word `write` laid out in `slot` of a row from its value's `bytes`,
@@ -194,15 +180,13 @@ mod tests {
 
     use super::*;
 
-    fn expect_ordered<T: Encode>(data_type: Type, ascending: &[Option<T>], nullable: bool) {
+    fn expect_ordered<T: Encode>(data_type: Type, ascending: &[Option<T>]) {
         let env = Env::current();
         let count = u32::try_from(ascending.len()).unwrap();
         for (descending, expected) in [(false, Ordering::Less), (true, Ordering::Greater)] {
-            let layout = RowLayout::new(
-                env,
-                &[Column { data_type, nullable, descending, nulls_first: !descending }],
-            )
-            .unwrap();
+            let layout =
+                RowLayout::new(env, &[Column { data_type, descending, nulls_first: !descending }])
+                    .unwrap();
             let mut rows = alloc::vec![0; layout.stride() as usize * ascending.len()];
             RowLayout::write(layout.slot(0), count, |i| ascending[i as usize], &mut rows);
             let rows: Vec<_> = rows.chunks(layout.stride() as usize).collect();
@@ -215,38 +199,28 @@ mod tests {
     #[test]
     fn bytes_sort_as_values() {
         let ints = [i64::MIN, -(1 << 40), -1, 0, 1, 1 << 40, i64::MAX];
-        expect_ordered(Type::Int64, &ints.map(Some), false);
+        expect_ordered(Type::Int64, &ints.map(Some));
         let floats = [f64::NEG_INFINITY, -1e300, -1.5, -0.0, 1e-300, 1.5, 1e300, f64::INFINITY];
-        expect_ordered(Type::Float64, &floats.map(Some), false);
-        expect_ordered(Type::Uint32, &[0, 1, 255, 256, u32::MAX].map(Some), true);
+        expect_ordered(Type::Float64, &floats.map(Some));
+        expect_ordered(Type::Uint32, &[0, 1, 255, 256, u32::MAX].map(Some));
         // Nulls sort first.
-        expect_ordered(Type::Int64, &[None, Some(i64::MIN), Some(0)], true);
+        expect_ordered(Type::Int64, &[None, Some(i64::MIN), Some(0)]);
     }
 
     #[test]
     fn slots_sit_one_after_another() {
         let env = Env::current();
         let columns = [
-            Column {
-                data_type: Type::Int64,
-                nullable: false,
-                descending: false,
-                nulls_first: true,
-            },
-            Column {
-                data_type: Type::Float64,
-                nullable: true,
-                descending: false,
-                nulls_first: true,
-            },
-            Column { data_type: Type::Int64, nullable: true, descending: true, nulls_first: false },
+            Column { data_type: Type::Int64, descending: false, nulls_first: true },
+            Column { data_type: Type::Float64, descending: false, nulls_first: true },
+            Column { data_type: Type::Int64, descending: true, nulls_first: false },
         ];
         let layout = RowLayout::new(env, &columns).unwrap();
         assert_eq!(layout.slot(0).offset, 0);
-        assert_eq!(layout.slot(1).offset, 8);
-        assert_eq!(layout.slot(2).offset, 17);
-        assert_eq!(layout.stride(), 26);
-        assert_eq!(layout.slot(1).stride, 26);
+        assert_eq!(layout.slot(1).offset, 9);
+        assert_eq!(layout.slot(2).offset, 18);
+        assert_eq!(layout.stride(), 27);
+        assert_eq!(layout.slot(1).stride, 27);
     }
 
     #[test]
@@ -255,8 +229,7 @@ mod tests {
         let values = [Some(-3), None, Some(0), Some(i64::MAX), Some(i64::MIN)];
         for descending in [false, true] {
             for nulls_first in [false, true] {
-                let column =
-                    Column { data_type: Type::Int64, nullable: true, descending, nulls_first };
+                let column = Column { data_type: Type::Int64, descending, nulls_first };
                 let layout = RowLayout::new(env, &[column]).unwrap();
                 let stride = layout.stride() as usize;
                 let get = |i: u32| values[i as usize].map(|bits| Word { bits, float: false });

@@ -298,7 +298,7 @@ impl Store {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn get(&self, id: Id) -> Option<&[u8]> {
         if id.is_null() {
             return None;
@@ -311,7 +311,6 @@ impl Store {
 
     /// The string whose id is `id`, one in a block. Its size is checked to
     /// be in the block with one comparison, `offset + 4 <= len`.
-    #[inline]
     fn block_string(&self, id: Id) -> &[u8] {
         let block = at!(self.blocks, id.block_index() as usize).written();
         let offset = id.block_offset() as usize;
