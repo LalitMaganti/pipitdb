@@ -565,6 +565,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pipitdb-sql"
+version = "0.0.0"
+dependencies = [
+ "pipitdb-kernel",
+ "pipitdb-pipesql",
+ "pipitdb-syntax",
+ "pipitdb-testing",
+]
+
+[[package]]
 name = "pipitdb-strings"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,23 @@
+[package]
+name = "pipitdb-sql"
+description = "Plain SQL frontend for pipitdb, composable with PipeSQL."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pipit_sql"
+
+[dependencies]
+pipitdb-kernel = { path = "../pipitdb-kernel" }
+pipitdb-syntax = { path = "../pipitdb-syntax" }
+
+[dev-dependencies]
+pipitdb-kernel = { path = "../pipitdb-kernel", features = ["explain"] }
+pipitdb-pipesql = { path = "../pipitdb-pipesql" }
+pipitdb-testing = { path = "../pipitdb-testing" }
+
+[lints]
+workspace = true
