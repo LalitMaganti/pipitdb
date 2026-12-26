@@ -472,6 +472,7 @@ dependencies = [
  "pipitdb-math",
  "pipitdb-parquet",
  "pipitdb-pipesql",
+ "pipitdb-sql",
  "pipitdb-strings",
  "pipitdb-testing",
  "ureq",
@@ -490,6 +491,7 @@ dependencies = [
  "pipitdb-math",
  "pipitdb-parquet",
  "pipitdb-pipesql",
+ "pipitdb-sql",
  "pipitdb-strings",
  "pipitdb-testing",
 ]
@@ -527,6 +529,7 @@ dependencies = [
  "pipitdb-math",
  "pipitdb-parquet",
  "pipitdb-pipesql",
+ "pipitdb-sql",
  "pipitdb-strings",
 ]
 

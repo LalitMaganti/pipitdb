@@ -15,6 +15,7 @@ pipitdb-kernel = { path = "../pipitdb-kernel" }
 pipitdb-math = { path = "../pipitdb-math", optional = true }
 pipitdb-parquet = { path = "../pipitdb-parquet" }
 pipitdb-pipesql = { path = "../pipitdb-pipesql" }
+pipitdb-sql = { path = "../pipitdb-sql", optional = true }
 pipitdb-strings = { path = "../pipitdb-strings", optional = true }
 pipitdb-testing = { path = "../pipitdb-testing" }
 pipitdb-csv = { path = "../pipitdb-csv", optional = true }
@@ -26,7 +27,7 @@ gungraun = "0.20"
 pipitdb = { path = "../pipitdb", default-features = false, features = ["file", "https"] }
 
 [features]
-default = ["check-lines", "strings", "dates", "math", "regex-full", "snappy-cpp"]
+default = ["check-lines", "strings", "dates", "math", "regex-full", "snappy-cpp", "sql"]
 # Failed checks say their line, as in every build of ours but the size
 # example, which measures what an embedder ships.
 check-lines = ["pipitdb-kernel/check-lines"]
@@ -45,6 +46,8 @@ snappy-cpp = ["pipitdb-parquet/snappy-cpp"]
 size = []
 # Lets the size example read CSV files too, to measure what that adds.
 csv = ["dep:pipitdb-csv"]
+# Plain SQL (`SELECT ... FROM ...`), composable with PipeSQL.
+sql = ["dep:pipitdb-sql"]
 
 # A library that uses the kernel, whose size CI checks against `sizes`.
 [[example]]
@@ -54,7 +57,7 @@ required-features = ["size"]
 
 [[example]]
 name = "suite"
-required-features = ["regex-full", "snappy-cpp", "dates", "math"]
+required-features = ["regex-full", "snappy-cpp", "dates", "math", "sql"]
 
 [[bench]]
 name = "wall_clock"

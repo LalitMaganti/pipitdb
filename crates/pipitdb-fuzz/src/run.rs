@@ -201,11 +201,12 @@ static FUZZ_PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
     pipit_pipesql::stages::JOINS,
 ]);
 
-static FUZZ_REGISTRY: Registry = Registry::new(&[&FUZZ_PIPESQL]).with_functions(&[
-    pipit_pipesql::choices::CHOICES,
-    pipit_strings::STRING_FUNCTIONS,
-    pipit_math::MATH_FUNCTIONS,
-]);
+static FUZZ_REGISTRY: Registry =
+    Registry::new(&[&FUZZ_PIPESQL, &pipit_sql::SQL]).with_functions(&[
+        pipit_pipesql::choices::CHOICES,
+        pipit_strings::STRING_FUNCTIONS,
+        pipit_math::MATH_FUNCTIONS,
+    ]);
 
 struct OneTable<'e>(DynScannable<'e>);
 

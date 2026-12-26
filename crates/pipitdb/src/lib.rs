@@ -72,8 +72,14 @@ static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
     pipit_pipesql::stages::JOINS,
 ]);
 
-/// Every stage and function PipeSQL has, and the string, date and math functions.
-static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[
+/// Every stage and function PipeSQL has, plain SQL if enabled, and the
+/// string, date and math functions.
+static REGISTRY: Registry = Registry::new(&[
+    &PIPESQL,
+    #[cfg(feature = "sql")]
+    &pipit_sql::SQL,
+])
+.with_functions(&[
     pipit_pipesql::choices::CHOICES,
     pipit_strings::STRING_FUNCTIONS,
     #[cfg(feature = "dates")]
@@ -995,5 +1001,37 @@ mod tests {
             ]
         );
         assert_eq!(all.rows, [[Value::Int64(3), Value::Int64(6)]]);
+    }
+
+    #[test]
+    #[cfg(all(feature = "std", feature = "sql"))]
+    fn runs_plain_sql_and_composed_queries() {
+        let mut db = Database::new();
+        let env = pipit_testing::env();
+        let id = ColumnView::sequence(&mut Context::new(env, None), 1, 4).unwrap();
+        let table = Table::new(env, &[("id", DataType::Int64)], &[&[id]]).unwrap();
+        db.add_table("nums", table).unwrap();
+
+        let sql = db
+            .query("SELECT id, id * 10 AS ten FROM nums WHERE id >= 2 ORDER BY id DESC LIMIT 2")
+            .unwrap();
+        assert_eq!(
+            sql.rows,
+            [[Value::Int64(4), Value::Int64(40)], [Value::Int64(3), Value::Int64(30)]]
+        );
+
+        let composed = db
+            .query(
+                "FROM (SELECT id FROM nums WHERE id >= 2) |> EXTEND id + 100 AS big |> ORDER BY big",
+            )
+            .unwrap();
+        assert_eq!(
+            composed.rows,
+            [
+                [Value::Int64(2), Value::Int64(102)],
+                [Value::Int64(3), Value::Int64(103)],
+                [Value::Int64(4), Value::Int64(104)],
+            ]
+        );
     }
 }
