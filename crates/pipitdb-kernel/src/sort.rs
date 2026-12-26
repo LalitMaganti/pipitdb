@@ -396,135 +396,6 @@ mod order_by {
     }
 }
 
-/// `RowBlocks`: rows of a fixed number of bytes, appended in blocks the
-/// size of a batch's column of values, so a block let go of serves the next
-/// column buffer taken, and rows that are done with can be let go of a
-/// block at a time.
-mod row_blocks {
-    use crate::buffer::Buffer;
-    use crate::containers::SmallVec;
-    use crate::context::Context;
-    use crate::error::Error;
-    use crate::row_batch::BATCH_ROWS_MAX;
-
-    /// How many bytes a block holds.
-    const BLOCK_BYTES: usize = BATCH_ROWS_MAX as usize * 8;
-
-    pub(crate) struct RowBlocks {
-        /// How many bytes a row has.
-        stride: usize,
-        /// How many rows a block holds.
-        block_rows: u32,
-        /// `block_rows`' reciprocal, to divide by it with a multiply.
-        reciprocal: u64,
-        /// Each block, its rows below `len` written; `None` once let go of.
-        blocks: SmallVec<Option<Buffer>>,
-        /// The first block not let go of.
-        kept: usize,
-        /// How many rows there are.
-        len: u32,
-    }
-
-    impl RowBlocks {
-        pub(crate) fn new(context: &Context, stride: usize) -> Result<RowBlocks, Error> {
-            check!(stride > 0 && stride <= BLOCK_BYTES);
-            #[expect(clippy::cast_possible_truncation, reason = "at most `BLOCK_BYTES`")]
-            let block_rows = (BLOCK_BYTES / stride) as u32;
-            let reciprocal = u64::MAX / u64::from(block_rows) + 1;
-            let blocks = SmallVec::new(context.env(), 1 << 24)?;
-            Ok(RowBlocks { stride, block_rows, reciprocal, blocks, kept: 0, len: 0 })
-        }
-
-        pub(crate) fn len(&self) -> u32 {
-            self.len
-        }
-
-        pub(crate) fn stride(&self) -> usize {
-            self.stride
-        }
-
-        /// The block row `row` is in, and which of its rows it is.
-        #[inline]
-        fn locate(&self, row: u32) -> (usize, usize) {
-            #[expect(clippy::cast_possible_truncation, reason = "the high word")]
-            let block = ((u128::from(self.reciprocal) * u128::from(row)) >> 64) as u32;
-            (block as usize, ((row - block * self.block_rows) as usize) * self.stride)
-        }
-
-        /// The bytes of row `row`, which mustn't be let go of.
-        #[inline]
-        pub(crate) fn get(&self, row: u32) -> &[u8] {
-            check!(row < self.len);
-            let (block, at) = self.locate(row);
-            let Some(block) = at!(self.blocks, block) else { failed!() };
-            at!(block.as_slice::<u8>(), at..at + self.stride)
-        }
-
-        /// Appends `count` rows, which `write` writes into the bytes given, whole
-        /// rows one after another, each call's first its row's number.
-        pub(crate) fn extend(
-            &mut self,
-            context: &mut Context,
-            count: u32,
-            mut write: impl FnMut(u32, &mut [u8]),
-        ) -> Result<(), Error> {
-            let end = self.len.checked_add(count).ok_or(Error::OutOfMemory)?;
-            while self.len < end {
-                let (block, at) = self.locate(self.len);
-                if block == self.blocks.len() {
-                    // Zeroed, as `write` is given whole rows to write in place.
-                    let mut bytes = context.values::<u8>(BLOCK_BYTES)?;
-                    bytes.fill(0);
-                    self.blocks.push(Some(bytes.finish()))?;
-                }
-                let take =
-                    (self.block_rows as usize - at / self.stride).min((end - self.len) as usize);
-                let Some(buffer) = at_mut!(self.blocks, block) else { failed!() };
-                write(self.len, at_mut!(buffer.as_mut_slice::<u8>(), at..at + take * self.stride));
-                #[expect(clippy::cast_possible_truncation, reason = "at most a block's")]
-                let take = take as u32;
-                self.len += take;
-            }
-            Ok(())
-        }
-
-        /// Calls `write` with the rows of each block, and its first row's
-        /// number.
-        pub(crate) fn for_each_block_mut(&mut self, mut write: impl FnMut(u32, &mut [u8])) {
-            let mut first = 0;
-            for block in self.blocks.iter_mut() {
-                let rows = self.block_rows.min(self.len - first);
-                let Some(block) = block else { failed!() };
-                write(first, at_mut!(block.as_mut_slice::<u8>(), ..rows as usize * self.stride));
-                first += rows;
-            }
-        }
-
-        /// Lets go of the blocks whose rows are all below `row`, and if
-        /// `discard`, of their pages too, as they won't be reused soon.
-        pub(crate) fn let_go_below(&mut self, row: u32, discard: bool) {
-            let (block, _) = self.locate(row.min(self.len));
-            for block in at_mut!(self.blocks, self.kept.min(block)..block) {
-                match block.take() {
-                    Some(block) if discard => block.discard(),
-                    _ => {}
-                }
-            }
-            self.kept = self.kept.max(block);
-        }
-
-        /// Lets go of every block.
-        pub(crate) fn free(&mut self) {
-            for block in self.blocks.iter_mut() {
-                if let Some(block) = block.take() {
-                    block.discard();
-                }
-            }
-            self.kept = self.blocks.len();
-        }
-    }
-}
-
 /// `sort_row_layout`: stably sorts rows laid out by a `RowLayout`, as
 /// Perfetto's `core/util/row_layout_sort.cc` does. It sorts on the bytes
 /// which differ between rows, as many as fit packed above the row's number
@@ -534,27 +405,26 @@ mod row_blocks {
 mod row_layout_sort {
     use core::cmp::Ordering;
 
-    use super::row_blocks::RowBlocks;
     use crate::algorithms::ordered::key_value;
     use crate::algorithms::radix_sort::{Scratch, sort_words};
     use crate::algorithms::row_layout::Slot;
     use crate::allocator::AllocError;
     use crate::buffer::Unwritten;
-    use crate::containers::{Array, SmallVec};
+    use crate::containers::{Array, Blocks, SmallVec};
     use crate::env::Env;
     use crate::row_batch::BATCH_ROWS_MAX;
 
     /// Rows of `stride` bytes each.
     #[derive(Clone, Copy)]
     struct Rows<'a> {
-        blocks: &'a RowBlocks,
+        blocks: &'a Blocks<u8>,
         stride: usize,
         count: u32,
     }
 
     impl<'a> Rows<'a> {
         fn get(self, row: u32) -> &'a [u8] {
-            self.blocks.get(row)
+            self.blocks.record(row as usize)
         }
     }
 
@@ -824,10 +694,11 @@ mod row_layout_sort {
     pub(crate) fn sort_row_layout(
         scoped: &crate::allocator::ScopedAllocator<'_>,
         env: &Env,
-        row_layout: &mut RowBlocks,
+        row_layout: &mut Blocks<u8>,
     ) -> Result<Sorted, AllocError> {
-        let count = row_layout.len();
-        let rows = Rows { blocks: row_layout, stride: row_layout.stride(), count };
+        #[expect(clippy::cast_possible_truncation, reason = "at most u32 rows")]
+        let count = row_layout.len() as u32;
+        let rows = Rows { blocks: row_layout, stride: row_layout.width(), count };
         // 1. Reuse the order the rows are already in, where it helps.
         let existing = find_existing_order(rows);
         if count <= 1 || existing.sorted || existing.strictly_descending {
@@ -851,10 +722,10 @@ mod row_layout_sort {
         let mut words = Array::from_fn(env, count as usize, |i| {
             #[expect(clippy::cast_possible_truncation, reason = "below `count`")]
             let r = i as u32;
-            let word = packing.word(row_layout.get(r), first, r);
+            let word = packing.word(row_layout.record(i), first, r);
             // A batch's rows at a time, as a block holds a batch's column.
             if in_words && (r + 1).is_multiple_of(BATCH_ROWS_MAX) {
-                row_layout.let_go_below(r + 1, true);
+                row_layout.let_go_below(i + 1);
             }
             word
         })?;
@@ -867,7 +738,7 @@ mod row_layout_sort {
         // 4. If the words left out varying bytes, equal keys may still be
         // different rows: sort each tied group on the bytes after them.
         if varying.len() > packing.key_bytes {
-            let rows = Rows { blocks: row_layout, stride: row_layout.stride(), count };
+            let rows = Rows { blocks: row_layout, stride: row_layout.width(), count };
             sort_ties(&mut words, rows, &varying, packing.key_bytes, packing, &mut scratch);
         }
         Ok(Sorted::Words { words, packing, varying, fixed })
@@ -878,8 +749,6 @@ mod row_layout_sort {
         use alloc::vec::Vec;
 
         use super::*;
-
-        use crate::context::Context;
 
         /// `count` rows of `stride` bytes, of a few values so many tie, with
         /// `fixed` bytes the same in every row.
@@ -901,10 +770,9 @@ mod row_layout_sort {
             let count = u32::try_from(rows.len() / stride).unwrap();
             let row = |i: u32| &rows[i as usize * stride..(i as usize + 1) * stride];
             let env = Env::current();
-            let mut context = Context::new(env, None);
-            let mut row_layout = RowBlocks::new(&context, stride).unwrap();
+            let mut row_layout = Blocks::new(env, stride).unwrap();
             row_layout
-                .extend(&mut context, count, |first, bytes| {
+                .extend(env, count, |first, bytes| {
                     let at = first as usize * stride;
                     bytes.copy_from_slice(&rows[at..at + bytes.len()]);
                 })
@@ -953,14 +821,13 @@ mod row_layout_sort {
 /// rows arrive, the output order is a list of row numbers sorted by them,
 /// and rows are copied out once, in that order.
 pub(crate) mod sorted_rows {
-    use super::row_blocks::RowBlocks;
     use super::row_layout_sort::{SlotInWords, Sorted, sort_row_layout};
     use crate::algorithms::radix_sort::msd_radix_sort;
     use crate::algorithms::row_layout::{self, RowLayout, Word};
     use crate::allocator::AllocError;
     use crate::allocator::ScopedAllocator;
     use crate::column::{ColumnView, DataType, StringRef};
-    use crate::containers::{BitSlice, SmallVec};
+    use crate::containers::{BitSlice, Blocks, SmallVec};
     use crate::context::Context;
     use crate::env::Env;
     use crate::error::Error;
@@ -1001,7 +868,7 @@ pub(crate) mod sorted_rows {
         columns: SmallVec<KeyColumn>,
         /// Each row's keys, until they're sorted and nothing is decoded from
         /// them, once the first batch says how long they are.
-        keys: Option<RowBlocks>,
+        keys: Option<Blocks<u8>>,
         /// The rows themselves, but for the columns `decoded`.
         rows: RowStore,
         /// A bit for each key column not held, as its first key holds its
@@ -1084,13 +951,14 @@ pub(crate) mod sorted_rows {
             }
             if stride > 0 {
                 if self.keys.is_none() {
-                    self.keys = Some(RowBlocks::new(context, stride)?);
+                    self.keys = Some(Blocks::new(context.env(), stride)?);
                 }
                 let (Some(rows), Some(layout)) = (&mut self.keys, &self.layout) else { failed!() };
                 // Rows can't be added once their keys are sorted.
-                let first = rows.len();
+                #[expect(clippy::cast_possible_truncation, reason = "at most u32 rows")]
+                let first = rows.len() as u32;
                 check!(first == self.rows.len());
-                rows.extend(context, count, |row, bytes| {
+                rows.extend(context.env(), count, |row, bytes| {
                     let from = row - first;
                     match laid_out {
                         Some(laid_out) => {
@@ -1165,7 +1033,7 @@ pub(crate) mod sorted_rows {
         /// The keys of the held row `row`, laid out.
         pub(crate) fn keys_of(&self, row: u32) -> &[u8] {
             let Some(keys) = &self.keys else { failed!() };
-            keys.get(row)
+            keys.record(row as usize)
         }
 
         /// How many rows the order has.
@@ -1251,7 +1119,7 @@ pub(crate) mod sorted_rows {
                     if in_words.is_none() && nullable >> column & 1 == 0 {
                         let value_at = usize::from(slot.offset) + 1;
                         values.extend(rows.iter().map(|&row| {
-                            let value = at!(keys.get(row), value_at..value_at + 8);
+                            let value = at!(keys.record(row as usize), value_at..value_at + 8);
                             row_layout::decode_value(slot, value)
                         }));
                         None
@@ -1272,7 +1140,7 @@ pub(crate) mod sorted_rows {
                             }
                         } else {
                             for (r, &row) in (0..).zip(rows) {
-                                put(r, row_layout::decode(slot, keys.get(row)));
+                                put(r, row_layout::decode(slot, keys.record(row as usize)));
                             }
                         }
                         nulls.then(|| validity.finish())
@@ -1322,10 +1190,10 @@ pub(crate) mod sorted_rows {
                     #[expect(clippy::cast_possible_truncation, reason = "a row held")]
                     let row = word_or_row as u32;
                     if row.is_multiple_of(BATCH_ROWS_MAX) {
-                        keys.let_go_below(row, false);
+                        keys.let_go_below(row as usize);
                     }
                     let at = usize::from(slot.offset) + 1;
-                    row_layout::decode_value(*slot, at!(keys.get(row), at..at + 8))
+                    row_layout::decode_value(*slot, at!(keys.record(row as usize), at..at + 8))
                 });
             }
             let by_word = fixed.is_some();

@@ -121,12 +121,6 @@ impl Buffer {
         Ok(Buffer { data })
     }
 
-    /// What the bytes came from, which frees them.
-    fn env(&self) -> &Env {
-        // SAFETY: an `Env` outlives what's allocated from it.
-        unsafe { self.header().env.as_ref() }
-    }
-
     pub fn size_bytes(&self) -> usize {
         self.header().size_bytes
     }
@@ -185,18 +179,6 @@ impl Buffer {
     /// Where the bytes are.
     pub(crate) fn as_non_null(&self) -> NonNull<u8> {
         self.data
-    }
-
-    /// Lets go of the buffer, and if it was the only reference, tells its
-    /// allocator its bytes won't be read again, so their pages can go back
-    /// to the system now rather than when they're next written.
-    pub(crate) fn discard(self) {
-        if self.is_unique() {
-            let header = self.header();
-            let allocator = self.env().allocator(header.kind);
-            // SAFETY: the bytes are in the allocation, which isn't freed yet.
-            unsafe { allocator.discard(self.data, header.size_bytes) };
-        }
     }
 }
 
