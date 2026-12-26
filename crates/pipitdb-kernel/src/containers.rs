@@ -18,9 +18,9 @@ use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
 use crate::allocator::{AllocError, Allocator, layout};
+use crate::allocator::{DeferredDrop, ScopedAllocator, drop_value};
 use crate::buffer::{BUFFER_ALIGNMENT_BYTES, Primitive};
 use crate::env::Env;
-use crate::scoped_allocator::{DeferredDrop, ScopedAllocator, drop_value};
 /// `len` values, zeroed when made, in one allocation of exactly their size,
 /// for data that must be contiguous, such as what a sort splits into slices.
 /// It never grows: data that grows goes in `Blocks`.

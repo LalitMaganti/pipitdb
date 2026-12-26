@@ -4,6 +4,7 @@
 //! and rows are copied out once, in that order.
 
 use crate::allocator::AllocError;
+use crate::allocator::ScopedAllocator;
 use crate::column::{ColumnView, DataType, StringRef};
 use crate::containers::{BitSlice, SmallVec};
 use crate::context::Context;
@@ -15,7 +16,6 @@ use crate::row_blocks::RowBlocks;
 use crate::row_layout::{self, RowLayout, Word};
 use crate::row_layout_sort::{SlotInWords, Sorted, sort_row_layout};
 use crate::row_store::RowStore;
-use crate::scoped_allocator::ScopedAllocator;
 use crate::selection::Selection;
 
 /// A column to sort by, its direction, and where nulls go.

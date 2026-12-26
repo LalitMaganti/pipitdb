@@ -2,8 +2,8 @@
 //! edges.
 
 use crate::allocator::AllocError;
+use crate::allocator::ScopedAllocator;
 use crate::containers::SmallVec;
-use crate::scoped_allocator::ScopedAllocator;
 
 /// The most relations a query graph holds, a bit each of a `u64`.
 pub(super) const RELATIONS_MAX: usize = 64;

@@ -8,9 +8,9 @@ use super::BUILD_COST;
 use super::estimate::Estimator;
 use super::graph::{LIST_MAX, QueryGraph, RELATIONS_MAX};
 use super::tree::{JoinNode, JoinTree};
+use crate::allocator::ScopedAllocator;
 use crate::containers::SmallVec;
 use crate::error::Error;
-use crate::scoped_allocator::ScopedAllocator;
 
 /// The most units it plans: a set of them is the bits of a `u64`.
 const UNITS_MAX: usize = RELATIONS_MAX;

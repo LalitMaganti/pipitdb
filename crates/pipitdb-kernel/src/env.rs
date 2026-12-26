@@ -15,7 +15,7 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use crate::allocator::{AllocError, Allocator};
-use crate::slab_allocator::{INDICES_BYTES, SMALL_BYTES, SlabAllocator, VALUES_BYTES};
+use crate::allocator::{INDICES_BYTES, SMALL_BYTES, SlabAllocator, VALUES_BYTES};
 
 /// A query's environment. Its memory is its budget, which plans, states,
 /// lists and column data of no fixed size come from, and a `SlabAllocator`

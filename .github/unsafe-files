@@ -7,9 +7,7 @@ crates/pipitdb-kernel/src/buffer.rs
 crates/pipitdb-kernel/src/containers.rs
 crates/pipitdb-kernel/src/env.rs
 crates/pipitdb-kernel/src/flat_hash_map.rs
-crates/pipitdb-kernel/src/scoped_allocator.rs
 crates/pipitdb-kernel/src/row_indices.rs
-crates/pipitdb-kernel/src/slab_allocator.rs
 
 # SIMD.
 crates/pipitdb-kernel/src/simd.rs

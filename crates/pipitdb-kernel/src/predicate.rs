@@ -614,7 +614,7 @@ mod tests {
         batches: &[&[ColumnView]],
     ) -> StdVec<StdVec<u16>> {
         let (env, values) = (Env::current(), exprs.values());
-        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        let scoped = crate::allocator::ScopedAllocator::new(env);
         let mut rows = OutputProperties::none(&scoped).unwrap();
         for (id, column) in (0..).zip(batches[0].iter()) {
             let data_type = column.data_type();
@@ -733,7 +733,7 @@ mod tests {
         // false, nested in another: an `AND` wanted true narrows in place.
         let depth = |condition: &Condition| {
             let env = Env::current();
-            let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+            let scoped = crate::allocator::ScopedAllocator::new(env);
             let mut exprs = Exprs::new(env).unwrap();
             let conjunct = exprs.add(plan_of(condition).0.nodes()).unwrap();
             let mut rows = OutputProperties::none(&scoped).unwrap();

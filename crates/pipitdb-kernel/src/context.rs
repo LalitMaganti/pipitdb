@@ -2,6 +2,7 @@
 //! they share can grow without changing every step's functions.
 
 use crate::allocator::AllocError;
+use crate::allocator::SMALL_BYTES;
 use crate::buffer::{Buffer, HEADER_BYTES, Primitive, Unwritten};
 use crate::bytes::{ByteRange, NeedBytes, PendingIo};
 use crate::column::DataType;
@@ -12,7 +13,6 @@ use crate::erase::{RunSinks, Sinks};
 use crate::error::{Error, TypeError};
 use crate::function::DynFunction;
 use crate::selection::Selection;
-use crate::slab_allocator::SMALL_BYTES;
 use crate::statement::{PARAMS_MAX, Statement};
 use crate::string_pool::{Id, StringPool};
 

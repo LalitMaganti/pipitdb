@@ -18,8 +18,8 @@ pub use graph::{EquivalenceSet, JoinEdge, QueryGraph, Relation};
 pub(crate) use region::plan_regions;
 pub use tree::{JoinNode, JoinTree};
 
+use crate::allocator::ScopedAllocator;
 use crate::error::Error;
-use crate::scoped_allocator::ScopedAllocator;
 
 /// The most work greedy ordering and windows do, in edges read. The slowest
 /// plan, of 64 relations, finishes in milliseconds; a soft target.

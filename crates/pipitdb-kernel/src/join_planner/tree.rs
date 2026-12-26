@@ -2,8 +2,8 @@
 //! relations in.
 
 use crate::allocator::AllocError;
+use crate::allocator::ScopedAllocator;
 use crate::containers::SmallVec;
-use crate::scoped_allocator::ScopedAllocator;
 
 /// A node of a join tree.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

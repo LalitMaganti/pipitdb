@@ -55,7 +55,7 @@ fn find_existing_order(rows: Rows) -> ExistingOrder {
 
 /// The positions of the bytes which differ between any two rows.
 fn find_varying_bytes(
-    scoped: &crate::scoped_allocator::ScopedAllocator<'_>,
+    scoped: &crate::allocator::ScopedAllocator<'_>,
     env: &Env,
     rows: Rows,
 ) -> Result<SmallVec<u32>, AllocError> {
@@ -282,7 +282,7 @@ impl SlotInWords {
 /// Stably sorts the rows laid out in `row_layout`. Frees them once sorting
 /// no longer needs them, before the memory the rest of the sort takes.
 pub(crate) fn sort_row_layout(
-    scoped: &crate::scoped_allocator::ScopedAllocator<'_>,
+    scoped: &crate::allocator::ScopedAllocator<'_>,
     env: &Env,
     row_layout: &mut RowBlocks,
 ) -> Result<Sorted, AllocError> {
@@ -369,7 +369,7 @@ mod tests {
                 bytes.copy_from_slice(&rows[at..at + bytes.len()]);
             })
             .unwrap();
-        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        let scoped = crate::allocator::ScopedAllocator::new(env);
         let sorted = sort_row_layout(&scoped, env, &mut row_layout).unwrap();
         let indices: Vec<u32> = (0..count).map(|i| sorted.row(i)).collect();
         let mut expected: Vec<u32> = (0..count).collect();
