@@ -466,14 +466,12 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 name = "pipitdb"
 version = "0.0.0"
 dependencies = [
+ "pipitdb-builtins",
  "pipitdb-csv",
- "pipitdb-dates",
  "pipitdb-kernel",
- "pipitdb-math",
  "pipitdb-parquet",
  "pipitdb-pipesql",
  "pipitdb-sql",
- "pipitdb-strings",
  "pipitdb-testing",
  "ureq",
 ]
@@ -485,15 +483,26 @@ dependencies = [
  "criterion",
  "gungraun",
  "pipitdb",
+ "pipitdb-builtins",
  "pipitdb-csv",
- "pipitdb-dates",
  "pipitdb-kernel",
- "pipitdb-math",
  "pipitdb-parquet",
  "pipitdb-pipesql",
  "pipitdb-sql",
- "pipitdb-strings",
  "pipitdb-testing",
+]
+
+[[package]]
+name = "pipitdb-builtins"
+version = "0.0.0"
+dependencies = [
+ "libm",
+ "pipitdb-kernel",
+ "pipitdb-pipesql",
+ "pipitdb-syntax",
+ "pipitdb-testing",
+ "regex",
+ "regex-lite",
 ]
 
 [[package]]
@@ -507,41 +516,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "pipitdb-dates"
-version = "0.0.0"
-dependencies = [
- "pipitdb-kernel",
- "pipitdb-pipesql",
- "pipitdb-testing",
-]
-
-[[package]]
 name = "pipitdb-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "pipitdb",
+ "pipitdb-builtins",
  "pipitdb-kernel",
- "pipitdb-math",
  "pipitdb-parquet",
  "pipitdb-pipesql",
  "pipitdb-sql",
- "pipitdb-strings",
 ]
 
 [[package]]
 name = "pipitdb-kernel"
 version = "0.0.0"
-
-[[package]]
-name = "pipitdb-math"
-version = "0.0.0"
-dependencies = [
- "libm",
- "pipitdb-kernel",
- "pipitdb-pipesql",
- "pipitdb-testing",
-]
 
 [[package]]
 name = "pipitdb-parquet"
@@ -571,17 +560,6 @@ dependencies = [
  "pipitdb-pipesql",
  "pipitdb-syntax",
  "pipitdb-testing",
-]
-
-[[package]]
-name = "pipitdb-strings"
-version = "0.0.0"
-dependencies = [
- "pipitdb-kernel",
- "pipitdb-pipesql",
- "pipitdb-testing",
- "regex",
- "regex-lite",
 ]
 
 [[package]]

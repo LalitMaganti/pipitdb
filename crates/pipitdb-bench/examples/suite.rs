@@ -41,10 +41,10 @@ static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
 
 static REGISTRY: Registry = Registry::new(&[&PIPESQL, &pipit_sql::SQL]).with_functions(&[
     pipit_pipesql::choices::CHOICES,
-    pipit_strings::STRING_FUNCTIONS,
-    pipit_strings::REGEX_FUNCTIONS,
-    pipit_dates::DATE_FUNCTIONS,
-    pipit_math::MATH_FUNCTIONS,
+    pipit_builtins::STRING_FUNCTIONS,
+    pipit_builtins::REGEX_FUNCTIONS,
+    pipit_builtins::DATE_FUNCTIONS,
+    pipit_builtins::MATH_FUNCTIONS,
 ]);
 
 /// ClickBench's queries: each one's name, PipeSQL, if pipitdb can run it yet,

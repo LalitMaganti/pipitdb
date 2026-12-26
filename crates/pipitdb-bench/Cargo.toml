@@ -10,13 +10,11 @@ publish = false
 
 [dependencies]
 pipitdb = { path = "../pipitdb", default-features = false }
-pipitdb-dates = { path = "../pipitdb-dates", optional = true }
+pipitdb-builtins = { path = "../pipitdb-builtins", default-features = false, optional = true }
 pipitdb-kernel = { path = "../pipitdb-kernel" }
-pipitdb-math = { path = "../pipitdb-math", optional = true }
 pipitdb-parquet = { path = "../pipitdb-parquet" }
 pipitdb-pipesql = { path = "../pipitdb-pipesql" }
 pipitdb-sql = { path = "../pipitdb-sql", optional = true }
-pipitdb-strings = { path = "../pipitdb-strings", optional = true }
 pipitdb-testing = { path = "../pipitdb-testing" }
 pipitdb-csv = { path = "../pipitdb-csv", optional = true }
 
@@ -33,12 +31,12 @@ default = ["check-lines", "strings", "dates", "math", "regex-full", "snappy-cpp"
 check-lines = ["pipitdb-kernel/check-lines"]
 # The string functions, which ClickBench calls, and the size example
 # measures only if asked, as it does the math and date functions.
-strings = ["dep:pipitdb-strings"]
+strings = ["dep:pipitdb-builtins", "pipitdb-builtins/strings"]
 # Regular expressions through `regex`, for ClickBench's queries. Not in the
 # size example, which can't take its `std`.
-regex-full = ["strings", "pipitdb-strings/regex-full"]
-math = ["dep:pipitdb-math"]
-dates = ["dep:pipitdb-dates"]
+regex-full = ["strings", "pipitdb-builtins/regex-full"]
+math = ["dep:pipitdb-builtins", "pipitdb-builtins/math"]
+dates = ["dep:pipitdb-builtins", "pipitdb-builtins/dates"]
 # Snappy through Google's C++ library, for the benchmarks' compressed files.
 # Not in the size example, which can't take its `std`.
 snappy-cpp = ["pipitdb-parquet/snappy-cpp"]

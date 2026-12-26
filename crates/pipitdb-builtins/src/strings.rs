@@ -3,8 +3,6 @@
 //! differ. An embedder registers them as the set `STRING_FUNCTIONS`, and
 //! regular expressions, behind a feature, as `REGEX_FUNCTIONS`.
 
-#![no_std]
-
 #[cfg(any(feature = "regex", feature = "regex-full"))]
 mod regex;
 #[cfg(any(feature = "regex", feature = "regex-full"))]
@@ -19,11 +17,11 @@ use pipit_kernel::error::Error;
 use pipit_kernel::function::Function;
 use pipit_kernel::function::validity_of;
 use pipit_kernel::query::{SMALL_VEC_MAX, Value};
-use pipit_pipesql::ast::Node;
-use pipit_pipesql::compile::Compiler;
-use pipit_pipesql::error::Error as CompileError;
-use pipit_pipesql::expression::{Bind, call_bound, compile_arguments};
-use pipit_pipesql::registry::FunctionRule;
+use pipit_syntax::ast::Node;
+use pipit_syntax::compile::Compiler;
+use pipit_syntax::error::Error as CompileError;
+use pipit_syntax::expression::{Bind, call_bound, compile_arguments};
+use pipit_syntax::registry::FunctionRule;
 
 pub const STRING_FUNCTIONS: &[FunctionRule] = &[
     FunctionRule { name: "length", compile: length },

@@ -8,11 +8,11 @@ use pipit_kernel::context::Context;
 use pipit_kernel::error::Error;
 use pipit_kernel::function::validity_of;
 use pipit_kernel::function::{DynFunction, Function};
-use pipit_pipesql::ast::Node;
-use pipit_pipesql::compile::Compiler;
-use pipit_pipesql::error::{Error as CompileError, ErrorCode};
-use pipit_pipesql::expression::{Bind, call_bound};
-use pipit_pipesql::registry::FunctionRule;
+use pipit_syntax::ast::Node;
+use pipit_syntax::compile::Compiler;
+use pipit_syntax::error::{Error as CompileError, ErrorCode};
+use pipit_syntax::expression::{Bind, call_bound};
+use pipit_syntax::registry::FunctionRule;
 
 pub const REGEX_FUNCTIONS: &[FunctionRule] = &[FunctionRule {
     name: "regexp_replace",

@@ -8,8 +8,6 @@
 //! Those of doubles take integers as doubles. `abs`, `sign`, `greatest` and
 //! `least` are built of `CASE`, so they keep their arguments' type.
 
-#![no_std]
-
 mod float;
 
 use pipit_kernel::column::{ColumnView, DataType};
@@ -18,11 +16,11 @@ use pipit_kernel::error::Error;
 use pipit_kernel::function::Function;
 use pipit_kernel::function::validity_of;
 use pipit_kernel::query::{Binary, Unary, Value};
-use pipit_pipesql::ast::Node;
-use pipit_pipesql::compile::Compiler;
-use pipit_pipesql::error::Error as CompileError;
-use pipit_pipesql::expression::{Bind, call_bound, compile_arguments};
-use pipit_pipesql::registry::FunctionRule;
+use pipit_syntax::ast::Node;
+use pipit_syntax::compile::Compiler;
+use pipit_syntax::error::Error as CompileError;
+use pipit_syntax::expression::{Bind, call_bound, compile_arguments};
+use pipit_syntax::registry::FunctionRule;
 
 /// A function of one double, `$f`, called `$name`.
 macro_rules! unary {
