@@ -206,9 +206,11 @@ impl StringPool {
             }
             return Ok(());
         }
-        for first in (0..count).step_by(CHUNK_ROWS) {
+        let mut first = 0;
+        while first < count {
             let rows = CHUNK_ROWS.min(count - first);
             self.intern_chunk(env, first, rows, &string, &mut out)?;
+            first += CHUNK_ROWS;
         }
         Ok(())
     }

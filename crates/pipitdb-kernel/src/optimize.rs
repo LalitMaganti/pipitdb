@@ -199,7 +199,7 @@ pub fn answer_from_summaries(
 ) -> Result<(), AllocError> {
     for id in 0..plan.nodes.len() {
         // Children are added before their parents.
-        let (below, rest) = plan.nodes.split_at_mut(id);
+        let Some((below, rest)) = plan.nodes.split_at_mut_checked(id) else { failed!() };
         let node = at_mut!(rest, 0);
         let &[child] = &node.children[..] else { continue };
         if node.op.use_summary(env, &at!(below, child as usize).op)? {
@@ -320,7 +320,7 @@ fn move_one_filter(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<bool, AllocE
     for id in 0..plan.nodes.len() {
         let &[child] = &at!(plan.nodes, id).children[..] else { continue };
         // Children are added before their parents.
-        let (below, rest) = plan.nodes.split_at_mut(id);
+        let Some((below, rest)) = plan.nodes.split_at_mut_checked(id) else { failed!() };
         let below = &at!(below, child as usize).op;
         let moved = at_mut!(rest, 0).op.split_below(&plan.exprs, env, below)?;
         if moved.filters.iter().all(Option::is_none) {

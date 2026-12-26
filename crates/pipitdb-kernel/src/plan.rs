@@ -341,7 +341,7 @@ impl<'c> DynOp<'c> {
         if let Some(estimate) = self.op_estimate(exprs, inputs) {
             return estimate;
         }
-        let Some(input) = inputs.first() else { return Estimate::UNKNOWN };
+        let Some(input) = inputs.first() else { return Estimate::of(RowEstimate::UNKNOWN) };
         let mut out = Estimate::of(input.rows);
         for &(column, key) in input.known_keys() {
             if self.passes_through(column) {

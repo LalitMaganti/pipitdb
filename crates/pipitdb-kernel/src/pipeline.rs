@@ -647,7 +647,7 @@ impl<'p> Run<'p> {
         let (segments, slots, mut calls) = self.states.split();
         let segment = at_mut!(segments, k);
         let end = segment.end;
-        let (before, after) = slots.split_at_mut(end);
+        let Some((before, after)) = slots.split_at_mut_checked(end) else { failed!() };
         let batch = if after.is_empty() { output } else { &mut at_mut!(after, 0).input };
         let failed = &self.failed;
         let (made, first) = if k == 0 {
@@ -681,7 +681,7 @@ impl<'p> Run<'p> {
     ) -> Made {
         let (segments, slots, mut calls) = self.states.split();
         let end = at!(segments, k).end;
-        let (_, after) = slots.split_at_mut(end);
+        let Some((_, after)) = slots.split_at_mut_checked(end) else { failed!() };
         let batch = if after.is_empty() { output } else { &mut at_mut!(after, 0).input };
         Self::transform(
             &self.failed,
