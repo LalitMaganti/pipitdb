@@ -772,7 +772,7 @@ mod tests {
             descending,
             nulls_first: !descending,
         });
-        let order_by = crate::order_by::OrderByOp {
+        let order_by = crate::sort::OrderByOp {
             keys: SmallVec::fixed_from(env, sort_keys).unwrap(),
             publish: None,
         };
@@ -840,8 +840,7 @@ mod tests {
             let key =
                 SortKey { column: ids[column].column.0, descending, nulls_first: !descending };
             let keys = SmallVec::fixed_from(env, [key].into_iter()).unwrap();
-            let order_by =
-                DynOp::new(env, crate::order_by::OrderByOp { keys, publish: None }).unwrap();
+            let order_by = DynOp::new(env, crate::sort::OrderByOp { keys, publish: None }).unwrap();
             let children = [node];
             node = plan.add_node(order_by, &children).unwrap();
         }
@@ -1339,7 +1338,7 @@ mod tests {
                 Stage::OrderBy => {
                     let key = SortKey { column: ids[1], descending: true, nulls_first: false };
                     let keys = SmallVec::fixed_from(env, [key].into_iter()).unwrap();
-                    DynOp::new(env, crate::order_by::OrderByOp { keys, publish: None }).unwrap()
+                    DynOp::new(env, crate::sort::OrderByOp { keys, publish: None }).unwrap()
                 }
                 Stage::Limit(count) => {
                     DynOp::new(env, crate::limit::LimitOp::literal(count, 0)).unwrap()
@@ -1458,7 +1457,7 @@ mod tests {
         let key = SortKey { column: a.column.0, descending: false, nulls_first: true };
         let keys = SmallVec::fixed_from(env, [key].into_iter()).unwrap();
         let children = [scan.unwrap()];
-        let order_by = DynOp::new(env, crate::order_by::OrderByOp { keys, publish: None }).unwrap();
+        let order_by = DynOp::new(env, crate::sort::OrderByOp { keys, publish: None }).unwrap();
         let children = [plan.add_node(order_by, &children).unwrap()];
         let limit = DynOp::new(env, crate::limit::LimitOp::literal(3, 0)).unwrap();
         plan.add_node(limit, &children).unwrap();

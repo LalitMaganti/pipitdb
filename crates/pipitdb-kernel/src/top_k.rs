@@ -11,8 +11,8 @@ use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
-use crate::row_layout::{Encode, RowLayout, Word, decode, encode_nullable};
-use crate::sorted_rows::{KeyColumn, SortKey, SortedRows, lay_out_keys_from};
+use crate::sort::row_layout::{Encode, RowLayout, Word, decode, encode_nullable};
+use crate::sort::sorted_rows::{KeyColumn, SortKey, SortedRows, lay_out_keys_from};
 use crate::step::Breaker;
 
 /// The breaker that outputs the first `count` rows sorted by `keys`. If it
