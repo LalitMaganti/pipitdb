@@ -9,7 +9,7 @@ use crate::query::{Builder, Column, Relation};
 /// Keys to sort rows by, added one at a time.
 pub struct Sorting {
     /// The keys, in turn.
-    keys: SmallVec<SortKey>,
+    pub(crate) keys: SmallVec<SortKey>,
 }
 
 impl Sorting {

@@ -59,8 +59,7 @@ impl<'c> Op<'c> for OrderByOp {
     }
 
     fn needs(&self, _: u32) -> InputNeeds<'_> {
-        let arranged =
-            Some(Arranged { grouped_by: &[], sorted_by: &self.keys, publish: self.publish });
+        let arranged = Some(Arranged { grouped: 0, keys: &self.keys, publish: self.publish });
         InputNeeds { arranged, ..InputNeeds::NONE }
     }
 

@@ -650,7 +650,7 @@ impl ColumnView {
     /// This view in one of `forms`, which holds `FLAT`: itself if its form is
     /// one, or else a flat copy. For a reader that must take a form the core
     /// couldn't rule out ahead.
-    #[inline]
+    #[inline(never)]
     pub fn in_forms(
         &self,
         context: &mut Context,

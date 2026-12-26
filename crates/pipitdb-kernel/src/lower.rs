@@ -603,15 +603,16 @@ mod tests {
         ) -> Result<OutputProperties<'p>, LowerError> {
             let out = c.input(0).try_clone(c.scoped())?;
             for &(keys, sorted_by) in self.asks {
-                let sorted_by: StdVec<SortKey> = sorted_by
+                let mut all_keys: StdVec<SortKey> = keys
                     .iter()
-                    .map(|&(column, descending)| SortKey {
-                        column,
-                        descending,
-                        nulls_first: !descending,
-                    })
+                    .map(|&column| SortKey { column, descending: false, nulls_first: true })
                     .collect();
-                self.known.borrow_mut().push(out.is_arranged(keys, &sorted_by));
+                all_keys.extend(sorted_by.iter().map(|&(column, descending)| SortKey {
+                    column,
+                    descending,
+                    nulls_first: !descending,
+                }));
+                self.known.borrow_mut().push(out.is_arranged(keys.len(), &all_keys));
             }
             *self.sorted_by_b.borrow_mut() = out.sorted_by(&[1]).len();
             Ok(out)
