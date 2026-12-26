@@ -5,9 +5,9 @@
 use super::estimate::Estimator;
 use super::graph::QueryGraph;
 use super::tree::{JoinNode, JoinTree};
+use crate::allocator::ScopedAllocator;
 use crate::containers::SmallVec;
 use crate::error::Error;
-use crate::scoped_allocator::ScopedAllocator;
 
 /// No node or tree.
 const NONE: u32 = u32::MAX;

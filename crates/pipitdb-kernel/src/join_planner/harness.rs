@@ -8,12 +8,12 @@ use std::string::String;
 use std::vec::Vec;
 use std::{format, vec};
 
+use crate::allocator::ScopedAllocator;
 use crate::error::Error;
 use crate::join_planner::estimate::ROWS_MAX;
 use crate::join_planner::{
     BUILD_COST, EquivalenceSet, Estimator, JoinEdge, JoinNode, JoinTree, QueryGraph, Relation,
 };
-use crate::scoped_allocator::ScopedAllocator;
 
 /// Picks a valid join tree for a graph, with memory from a `ScopedAllocator`.
 pub type Enumerator =

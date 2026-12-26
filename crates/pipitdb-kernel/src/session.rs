@@ -79,7 +79,7 @@ impl<'e> Session<'e> {
     /// computed as built, and [`Error::OutOfMemory`] if preparing it takes
     /// more memory than the session's `Env` has left.
     pub fn prepare(&self, mut query: Query<'e>) -> Result<Prepared<'e>, Error> {
-        let scoped = crate::scoped_allocator::ScopedAllocator::new(self.env);
+        let scoped = crate::allocator::ScopedAllocator::new(self.env);
         let plan = PhysicalPlan::from_logical(&scoped, self.env, &mut query.plan)?;
         Ok(Prepared { plan, session: self.id })
     }

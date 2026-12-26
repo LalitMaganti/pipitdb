@@ -3,6 +3,7 @@
 //! the same way.
 
 use pipit_kernel::allocator::AllocError;
+use pipit_kernel::allocator::ScopedAllocator;
 use pipit_kernel::column::DataType;
 use pipit_kernel::containers::{SmallVec, SpillVec};
 use pipit_kernel::env::Env;
@@ -17,7 +18,6 @@ pub use pipit_kernel::query::Named;
 use pipit_kernel::query::{Binary, Builder, Column, Expr, Query, Relation};
 use pipit_kernel::query::{PLAN_NODES_MAX, SMALL_VEC_MAX};
 use pipit_kernel::scannable::{Catalog, DynScannable};
-use pipit_kernel::scoped_allocator::ScopedAllocator;
 
 use crate::ast::{Ast, Node, Tag};
 use crate::error::{Error, ErrorCode, Span};

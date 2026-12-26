@@ -4,12 +4,12 @@
 //! the node derives what it outputs from that.
 
 use crate::allocator::AllocError;
+use crate::allocator::ScopedAllocator;
 use crate::column::DataType;
 use crate::containers::{SMALL_VEC_MAX, SmallVec};
 use crate::expression::Exprs;
 use crate::lower::LowerError;
 use crate::plan::{ColumnId, LogicalPlan, PlanNodeId, SortKey};
-use crate::scoped_allocator::ScopedAllocator;
 
 /// A layout known to hold for rows: grouped by the columns of its first
 /// `grouped` keys, none meaning one group, and each group sorted by the

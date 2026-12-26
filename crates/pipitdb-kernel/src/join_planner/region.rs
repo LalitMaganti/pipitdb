@@ -2,6 +2,7 @@
 //! plan, and rebuilding it in the order planned.
 
 use crate::allocator::AllocError;
+use crate::allocator::ScopedAllocator;
 use crate::containers::SmallVec;
 use crate::env::Env;
 use crate::error::Error;
@@ -10,7 +11,6 @@ use crate::expression::{Expr, Exprs};
 use crate::join::{JoinKind as Kind, JoinOp, equality};
 use crate::plan::{ColumnId, DynOp, FilterOp, LogicalPlan, PlanNodeId};
 use crate::scannable::Key;
-use crate::scoped_allocator::ScopedAllocator;
 
 use super::graph::RELATIONS_MAX;
 use super::{EquivalenceSet, JoinEdge, JoinNode, JoinTree, QueryGraph, Relation};

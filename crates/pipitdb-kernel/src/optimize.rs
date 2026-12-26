@@ -3,6 +3,7 @@
 //! are optimized too.
 
 use crate::allocator::AllocError;
+use crate::allocator::ScopedAllocator;
 use crate::column::DataType;
 use crate::column::Forms;
 use crate::containers::{SMALL_VEC_MAX, SmallVec};
@@ -13,7 +14,6 @@ use crate::expression::{Expr, ExprOp, ExprStep};
 use crate::join_planner::plan_regions;
 use crate::plan::{Children, ColumnId, Given, LogicalPlan, PLAN_NODES_MAX, PlanNode, PlanNodeId};
 use crate::plan::{DynOp, FilterOp};
-use crate::scoped_allocator::ScopedAllocator;
 use crate::statement::PARAMS_MAX;
 
 /// Runs every pass over `plan`, with scratch memory from `scoped`.

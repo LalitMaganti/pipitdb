@@ -69,7 +69,7 @@ impl<'c> PhysicalPlan<'c> {
     /// `plan` optimized, planned and lowered: what an embedder runs.
     #[inline(never)]
     pub fn from_logical<'p>(
-        scoped: &'p crate::scoped_allocator::ScopedAllocator<'p>,
+        scoped: &'p crate::allocator::ScopedAllocator<'p>,
         env: &Env,
         plan: &mut LogicalPlan<'c>,
     ) -> Result<PhysicalPlan<'c>, LowerError> {
@@ -120,7 +120,7 @@ impl<'c> PhysicalPlan<'c> {
 /// to.
 pub struct Lowering<'a, 'p, 'c> {
     /// Phase-scoped scratch for lowering.
-    scoped: &'p crate::scoped_allocator::ScopedAllocator<'p>,
+    scoped: &'p crate::allocator::ScopedAllocator<'p>,
     /// The plan being lowered.
     plan: &'a LogicalPlan<'c>,
     /// What planning decided of each node.
@@ -150,7 +150,7 @@ pub struct Lowering<'a, 'p, 'c> {
 /// pipeline, and `query_` ones only read what's known.
 impl<'a, 'p, 'c> Lowering<'a, 'p, 'c> {
     /// Phase-scoped scratch for lowering.
-    pub fn scoped(&self) -> &'p crate::scoped_allocator::ScopedAllocator<'p> {
+    pub fn scoped(&self) -> &'p crate::allocator::ScopedAllocator<'p> {
         self.scoped
     }
 
@@ -389,7 +389,7 @@ impl<'a, 'p, 'c> Lowering<'a, 'p, 'c> {
 /// root, with memory from `env`. The physical plan takes the plan's
 /// statement.
 pub fn lower<'p, 'c>(
-    scoped: &'p crate::scoped_allocator::ScopedAllocator<'p>,
+    scoped: &'p crate::allocator::ScopedAllocator<'p>,
     env: &Env,
     plan: &mut LogicalPlan<'c>,
     planned: &Planned<'p>,
@@ -511,7 +511,7 @@ mod tests {
     /// Plans `plan`, then lowers it.
     fn lower_planned<'c>(plan: &mut LogicalPlan<'c>) -> Result<PhysicalPlan<'c>, LowerError> {
         let env = Env::current();
-        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        let scoped = crate::allocator::ScopedAllocator::new(env);
         let planned = plan_nodes(&scoped, plan)?;
         lower(&scoped, env, plan, planned)
     }
@@ -871,7 +871,7 @@ mod tests {
         for &i in output {
             assert!(plan.output.push(bindings[i]).is_ok());
         }
-        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        let scoped = crate::allocator::ScopedAllocator::new(env);
         crate::optimize::optimize(&scoped, env, &mut plan).unwrap();
 
         let physical = lower_planned(&mut plan).unwrap();
@@ -991,7 +991,7 @@ mod tests {
         let filter = filter(&mut plan, &nodes);
         plan.add_node(filter, &[scan]).unwrap();
         assert!(plan.output.push(bindings[1]).is_ok());
-        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        let scoped = crate::allocator::ScopedAllocator::new(env);
         crate::optimize::optimize(&scoped, env, &mut plan).unwrap();
 
         let physical = lower_planned(&mut plan).unwrap();
@@ -1225,7 +1225,7 @@ mod tests {
         for &i in output {
             assert!(plan.output.push(bindings[i]).is_ok());
         }
-        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        let scoped = crate::allocator::ScopedAllocator::new(env);
         crate::optimize::optimize(&scoped, env, &mut plan).unwrap();
 
         let physical = lower_planned(&mut plan).unwrap();
@@ -1350,7 +1350,7 @@ mod tests {
         }
         let a = Named { name: plan.names.add("a").unwrap(), column: Column(ids[0]) };
         assert!(plan.output.push(a).is_ok());
-        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        let scoped = crate::allocator::ScopedAllocator::new(env);
         crate::optimize::optimize(&scoped, env, &mut plan).unwrap();
         lower_planned(&mut plan).unwrap();
         drop(plan);
@@ -1463,7 +1463,7 @@ mod tests {
         let limit = DynOp::new(env, crate::limit::LimitOp::literal(3, 0)).unwrap();
         plan.add_node(limit, &children).unwrap();
         assert!(plan.output.push(a).is_ok());
-        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        let scoped = crate::allocator::ScopedAllocator::new(env);
         crate::optimize::optimize(&scoped, env, &mut plan).unwrap();
         let physical = lower_planned(&mut plan).unwrap();
         let mut memory = Array::empty(env);
@@ -1565,7 +1565,7 @@ mod tests {
         };
         let aggregate = DynOp::new(env, aggregate).unwrap();
         plan.add_node(aggregate, &[scan]).unwrap();
-        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        let scoped = crate::allocator::ScopedAllocator::new(env);
         crate::optimize::optimize(&scoped, env, &mut plan).unwrap();
         let physical = lower_planned(&mut plan).unwrap();
         let query = Env::current();
@@ -1646,7 +1646,7 @@ mod tests {
             let children = [below];
             below = plan.add_node(reads, &children).unwrap();
         }
-        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        let scoped = crate::allocator::ScopedAllocator::new(env);
         choose_forms(&scoped, env, &mut plan).unwrap();
         plan.nodes.len()
     }

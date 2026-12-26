@@ -157,7 +157,7 @@ impl JoinOp {
     /// The build side's columns it outputs.
     fn build_columns<'p>(
         &self,
-        scoped: &'p crate::scoped_allocator::ScopedAllocator<'_>,
+        scoped: &'p crate::allocator::ScopedAllocator<'_>,
     ) -> Result<&'p mut SmallVec<ColumnId>, LowerError> {
         let outputs = at!(self.outputs, self.build as usize);
         let out = SmallVec::new_in(scoped, SMALL_VEC_MAX)?;
@@ -193,7 +193,7 @@ impl JoinOp {
     /// The build columns, then if `tested`, the other columns of `build` the
     /// condition reads: what it holds of each build row.
     fn held<'p>(
-        scoped: &'p crate::scoped_allocator::ScopedAllocator<'_>,
+        scoped: &'p crate::allocator::ScopedAllocator<'_>,
         exprs: &Exprs,
         build: &OutputProperties<'_>,
         outputs: &[ColumnId],
@@ -220,7 +220,7 @@ impl JoinOp {
     /// `probe`'s columns, then the `held` columns of `build`: a pair's.
     fn pairs<'p>(
         &self,
-        scoped: &'p crate::scoped_allocator::ScopedAllocator<'_>,
+        scoped: &'p crate::allocator::ScopedAllocator<'_>,
         probe: &OutputProperties<'_>,
         build: &OutputProperties<'_>,
         held: &[ColumnId],
@@ -1602,7 +1602,7 @@ mod tests {
         let mut join =
             JoinOp::new(Env::current(), JoinKind::Inner, conjuncts, [two(0, 2), two(1, 3)])
                 .unwrap();
-        let scoped = crate::scoped_allocator::ScopedAllocator::new(Env::current());
+        let scoped = crate::allocator::ScopedAllocator::new(Env::current());
         let mut needed = Needed::none(&scoped, 4, &exprs).unwrap();
         needed.need(2);
         needed.need(3);
@@ -1621,7 +1621,7 @@ mod tests {
         let none = SmallVec::fixed(env, 0).unwrap();
         let mut join = JoinOp::new(env, JoinKind::Inner, none, [wide, narrow]).unwrap();
         let exprs = Exprs::new(env).unwrap();
-        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        let scoped = crate::allocator::ScopedAllocator::new(env);
         let mut needed = Needed::none(&scoped, 101, &exprs).unwrap();
         needed.need(99);
         join.prune(&mut needed);
@@ -1642,7 +1642,7 @@ mod tests {
         let mut join = JoinOp::new(env, JoinKind::Inner, none, [one(1), one(2)]).unwrap();
         let exprs = Exprs::new(env).unwrap();
         assert!(join.passes_through(1) && !join.passes_through(2) && !join.passes_through(0));
-        let scoped = crate::scoped_allocator::ScopedAllocator::new(env);
+        let scoped = crate::allocator::ScopedAllocator::new(env);
         let mut needed = Needed::none(&scoped, 3, &exprs).unwrap();
         needed.need(2);
         join.prune(&mut needed);

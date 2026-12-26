@@ -6,9 +6,9 @@ use super::estimate::Estimator;
 use super::exact::{self, Link};
 use super::graph::{LIST_MAX, QueryGraph};
 use super::tree::{JoinNode, JoinTree, Node};
+use crate::allocator::ScopedAllocator;
 use crate::containers::SmallVec;
 use crate::error::Error;
-use crate::scoped_allocator::ScopedAllocator;
 
 /// How many subtrees a window joins.
 const WINDOW: usize = 8;
@@ -197,7 +197,7 @@ mod tests {
     /// A graph of relations of `rows`, each a pair of rows and the most rows,
     /// and inner joins between pairs of relations on domains of `edges`.
     fn graph<'p>(
-        scoped: &'p crate::scoped_allocator::ScopedAllocator<'_>,
+        scoped: &'p crate::allocator::ScopedAllocator<'_>,
         rows: &[(u64, u64)],
         edges: &[(u32, u32, u64)],
     ) -> QueryGraph<'p> {
@@ -225,7 +225,7 @@ mod tests {
                 edges.push((i, j, 10));
             }
         }
-        let scoped = crate::scoped_allocator::ScopedAllocator::new(Env::current());
+        let scoped = crate::allocator::ScopedAllocator::new(Env::current());
         let graph = graph(&scoped, &rows, &edges);
         let tree = plan(&scoped, &graph).unwrap().unwrap();
         let mut seen = [false; 16];

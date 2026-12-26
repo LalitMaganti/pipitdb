@@ -136,9 +136,9 @@ impl<'a> Estimator<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::allocator::ScopedAllocator;
     use crate::env::Env;
     use crate::join_planner::QueryGraph;
-    use crate::scoped_allocator::ScopedAllocator;
 
     /// A graph with equivalence sets of domains 10 and 100, and an edge on
     /// each.

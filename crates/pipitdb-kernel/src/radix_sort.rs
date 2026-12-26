@@ -2,8 +2,8 @@
 //! whole blocks at a time, and sorting strings by their bytes.
 
 use crate::allocator::AllocError;
+use crate::allocator::ScopedAllocator;
 use crate::containers::SmallVec;
-use crate::scoped_allocator::ScopedAllocator;
 
 /// How many bits one partition splits on.
 const DIGIT_BITS: u32 = 8;
