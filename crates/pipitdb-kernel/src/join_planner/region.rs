@@ -2,13 +2,14 @@
 //! plan, and rebuilding it in the order planned.
 
 use crate::allocator::AllocError;
-use crate::containers::{Array, SmallVec};
+use crate::containers::SmallVec;
 use crate::env::Env;
 use crate::error::Error;
 use crate::estimate::Estimate;
 use crate::expression::{Expr, Exprs};
 use crate::join::{JoinKind as Kind, JoinOp, equality};
 use crate::plan::{ColumnId, DynOp, FilterOp, LogicalPlan, PlanNodeId};
+use crate::plan_env::QueryPlanEnv;
 use crate::scannable::Key;
 
 use super::{EquivalenceSet, JoinEdge, JoinNode, JoinTree, QueryGraph, Relation, RelationSet};
@@ -38,6 +39,7 @@ struct Equality {
 /// rebuilds those it finds a plan for in their new order. Returns whether
 /// any changed, which leaves the plan to prune again.
 pub(crate) fn plan_regions(
+    plan_env: &QueryPlanEnv<'_>,
     env: &Env,
     plan: &mut LogicalPlan<'_>,
     estimates: &[Estimate],
@@ -45,7 +47,7 @@ pub(crate) fn plan_regions(
     let count = plan.nodes.len();
     // Each node's parent, `NONE` for the root. Every node is reachable, as
     // the passes before remove those that aren't.
-    let mut parents = SmallVec::fixed_from(env, core::iter::repeat_n(NONE, count))?;
+    let parents = plan_env.slice_fill(count, NONE)?;
     for (id, node) in (0..).zip(plan.nodes.iter()) {
         for &child in node.children.iter() {
             *at_mut!(parents, child as usize) = id;
@@ -59,9 +61,9 @@ pub(crate) fn plan_regions(
         let is_plannable = |id| plannable(&plan.exprs, &at!(plan.nodes, id as usize).op);
         // A region is planned from its root, which no plannable join reads
         // (even through intervening filters).
-        let ancestor = above_filters(plan, &parents, parent);
+        let ancestor = above_filters(plan, parents, parent);
         if is_plannable(id) && (ancestor == NONE || !is_plannable(ancestor)) {
-            changed |= plan_region(env, plan, estimates, &parents, id, parent)?;
+            changed |= plan_region(plan_env, env, plan, estimates, parents, id, parent)?;
         }
     }
     // Pruning next orders the nodes again, inputs first.
@@ -89,6 +91,7 @@ fn plannable(exprs: &Exprs, op: &DynOp<'_>) -> bool {
 /// planning finds a plan. Returns whether it did.
 #[expect(clippy::too_many_lines, reason = "gathers region, filter equalities, plans, and rewires")]
 fn plan_region(
+    plan_env: &QueryPlanEnv<'_>,
     env: &Env,
     plan: &mut LogicalPlan<'_>,
     estimates: &[Estimate],
@@ -97,8 +100,8 @@ fn plan_region(
     parent: PlanNodeId,
 ) -> Result<bool, AllocError> {
     // Its joins, leaves, and filters (above `root` or between its joins).
-    let mut joins = SmallVec::new(env, crate::plan::PLAN_NODES_MAX)?;
-    let mut leaves = SmallVec::new(env, crate::plan::PLAN_NODES_MAX)?;
+    let joins = SmallVec::new_in(plan_env, crate::plan::PLAN_NODES_MAX)?;
+    let leaves = SmallVec::new_in(plan_env, crate::plan::PLAN_NODES_MAX)?;
     let mut filters = [NONE; 16];
     let mut filter_count = 0usize;
     let mut top_filter = NONE;
@@ -112,7 +115,7 @@ fn plan_region(
         filter_count += 1;
         above = *at!(parents, above as usize);
     }
-    let mut pending = SmallVec::new(env, crate::plan::PLAN_NODES_MAX)?;
+    let pending = SmallVec::new_in(plan_env, crate::plan::PLAN_NODES_MAX)?;
     pending.push(root)?;
     while let Some(id) = pending.pop() {
         joins.push(id)?;
@@ -138,7 +141,7 @@ fn plan_region(
         return Ok(false);
     }
     // Each column's relation, by the joins' lists of each child's columns.
-    let mut relation_of = Array::from_fn(env, plan.columns.len(), |_| NONE)?;
+    let relation_of = plan_env.slice_fill(plan.columns.len(), NONE)?;
     for &id in joins.iter() {
         let node = at!(plan.nodes, id as usize);
         let Some(join) = node.op.as_join() else { failed!() };
@@ -153,11 +156,11 @@ fn plan_region(
     }
     // The equalities the region's joins require, plus equalities absorbed from
     // filters above `root` or between its joins.
-    let mut equalities = SmallVec::<Equality>::new(env, crate::expression::EXPR_NODES_MAX)?;
+    let equalities = SmallVec::<Equality>::new_in(plan_env, crate::expression::EXPR_NODES_MAX)?;
     for &id in joins.iter() {
         let Some(join) = at!(plan.nodes, id as usize).op.as_join() else { failed!() };
         for &conjunct in join.conjuncts() {
-            if !add_equality(&plan.exprs, &relation_of, &mut equalities, conjunct)? {
+            if !add_equality(&plan.exprs, relation_of, equalities, conjunct)? {
                 return Ok(false);
             }
         }
@@ -166,18 +169,18 @@ fn plan_region(
     let (from_filter, remaining) = if filters.is_empty() {
         (false, None)
     } else {
-        gather_filter_equalities(env, plan, filters, &relation_of, &mut equalities)?
+        gather_filter_equalities(env, plan, filters, relation_of, equalities)?
     };
     if leaves.len() == 2 && !from_filter {
         return Ok(false);
     }
-    let graph = graph(env, plan.columns.len(), estimates, &leaves, &equalities)?;
-    let tree = match super::plan(env, &graph) {
+    let graph = graph(plan_env, plan.columns.len(), estimates, leaves, equalities)?;
+    let tree = match super::plan(plan_env, &graph) {
         Ok(Some(tree)) => tree,
         Ok(None) | Err(Error::Unsupported) => return Ok(false),
         Err(_) => return Err(AllocError),
     };
-    let new_root = rebuild(env, plan, &joins, &leaves, &equalities, &relation_of, &tree)?;
+    let new_root = rebuild(env, plan, joins, leaves, equalities, relation_of, &tree)?;
     let top = match remaining {
         None => new_root,
         Some(op) => {
@@ -253,14 +256,14 @@ fn gather_filter_equalities<'c>(
 
 /// The query graph of a region's relations, whose estimates are those of
 /// `leaves`, joined by `equalities`.
-fn graph(
-    env: &Env,
+fn graph<'p>(
+    plan_env: &'p QueryPlanEnv<'_>,
     columns: usize,
     estimates: &[Estimate],
     leaves: &[PlanNodeId],
     equalities: &[Equality],
-) -> Result<QueryGraph, AllocError> {
-    let mut graph = QueryGraph::new(env)?;
+) -> Result<QueryGraph<'p>, AllocError> {
+    let graph = QueryGraph::new(plan_env)?;
     for &leaf in leaves {
         let estimate = at!(estimates, leaf as usize);
         // A filter lowers a relation's estimate, but not the most it can
@@ -270,7 +273,7 @@ fn graph(
     }
     // Each column's equivalence set: columns joined by equality, directly or
     // through others, hold the same values.
-    let mut set_of = Array::from_fn(env, columns, |_| NONE)?;
+    let set_of = plan_env.slice_fill(columns, NONE)?;
     for equality in equalities {
         let [a, b] = equality.columns.map(|column| *at!(set_of, column as usize));
         let set = match (a, b) {
@@ -313,10 +316,10 @@ fn graph(
         }
     }
     for equality in equalities {
-        let (mut left, mut right) = (RelationSet::new(env)?, RelationSet::new(env)?);
+        let (mut left, mut right) = (RelationSet::new(), RelationSet::new());
         let ([a, b], [column, _]) = (equality.relations, equality.columns);
-        left.insert(a)?;
-        right.insert(b)?;
+        left.insert(plan_env, a)?;
+        right.insert(plan_env, b)?;
         let equivalence = *at!(set_of, column as usize);
         graph.edges.push(JoinEdge { left, right, equivalence })?;
     }
@@ -334,7 +337,7 @@ fn rebuild(
     leaves: &[PlanNodeId],
     equalities: &[Equality],
     relation_of: &[u32],
-    tree: &JoinTree,
+    tree: &JoinTree<'_>,
 ) -> Result<PlanNodeId, AllocError> {
     let nodes = &tree.nodes;
     check!(!nodes.is_empty() && nodes.len() < TREE_MAX);
@@ -511,7 +514,8 @@ mod tests {
             root = Some((join, all));
             previous = b.column.0;
         }
-        crate::optimize::optimize(env, &mut plan).unwrap();
+        let plan_env = QueryPlanEnv::new(env);
+        crate::optimize::optimize(&plan_env, env, &mut plan).unwrap();
         shape(&plan, plan.root)
     }
 
@@ -598,7 +602,8 @@ mod tests {
         let cond = plan.exprs.add(&steps).unwrap();
         let filter = FilterOp::new(env, &plan.exprs, cond).unwrap();
         plan.root = plan.add_node(DynOp::new(env, filter).unwrap(), &[join_root]).unwrap();
-        crate::optimize::optimize(env, &mut plan).unwrap();
+        let plan_env = QueryPlanEnv::new(env);
+        crate::optimize::optimize(&plan_env, env, &mut plan).unwrap();
         // Both equalities absorbed into joins (no FilterOp left) and reordered
         // to join the smaller tables (100, 50) before 10000.
         assert!(at!(plan.nodes, plan.root as usize).op.as_filter().is_none());

@@ -20,6 +20,7 @@ use core::ptr::NonNull;
 use crate::allocator::{AllocError, Allocator, layout};
 use crate::buffer::{BUFFER_ALIGNMENT_BYTES, Primitive};
 use crate::env::Env;
+use crate::plan_env::{DeferredDrop, QueryPlanEnv, drop_value};
 /// `len` values, zeroed when made, in one allocation of exactly their size,
 /// for data that must be contiguous, such as what a sort splits into slices.
 /// It never grows: data that grows goes in `Blocks`.
@@ -265,6 +266,7 @@ pub const SMALL_VEC_MAX: usize = 1 << 31;
 /// Every `SmallVec` has a most values it can hold, `max`, a power of two. One
 /// made by `new` grows towards it as needed, doubling; one made by `fixed`
 /// has room for `max` from the start, and never grows.
+#[repr(transparent)]
 pub struct SmallVec<T> {
     raw: RawVec,
     values: PhantomData<T>,
@@ -272,7 +274,7 @@ pub struct SmallVec<T> {
 
 /// A `SmallVec`'s memory and counts, which don't depend on its values' type.
 /// Its counts are `u32`s, so a `SmallVec` is four words.
-struct RawVec {
+pub(crate) struct RawVec {
     /// Room for a power of two values, or none before any are added, the
     /// first `len` of them written. Dropped by `SmallVec`'s drop, so a
     /// `SmallVec` is dropped in one call.
@@ -301,6 +303,40 @@ impl<T> SmallVec<T> {
     #[inline]
     pub fn fixed(env: &Env, len: usize) -> Result<SmallVec<T>, AllocError> {
         SmallVec::empty(env, len, len)
+    }
+
+    /// An empty `SmallVec` owned by `plan_env`, growing up to `max` values.
+    #[inline]
+    #[expect(clippy::mut_from_ref, reason = "allocates fresh non-aliasing storage")]
+    pub fn new_in<'p>(
+        plan_env: &'p QueryPlanEnv<'_>,
+        max: usize,
+    ) -> Result<&'p mut SmallVec<T>, AllocError> {
+        const { assert!(size_of::<T>() > 0 && align_of::<T>() <= BUFFER_ALIGNMENT_BYTES) };
+        let raw =
+            RawVec::new_in(plan_env, size_of::<T>(), 0, max, <SmallVec<T> as DeferredDrop>::DROP)?;
+        // SAFETY: `SmallVec<T>` is `#[repr(transparent)]` over `RawVec`.
+        Ok(unsafe { &mut *raw.cast::<SmallVec<T>>().as_ptr() })
+    }
+
+    /// An empty `SmallVec` owned by `plan_env`, with room for `len` values,
+    /// rounded up, that never grows.
+    #[inline]
+    #[expect(clippy::mut_from_ref, reason = "allocates fresh non-aliasing storage")]
+    pub fn fixed_in<'p>(
+        plan_env: &'p QueryPlanEnv<'_>,
+        len: usize,
+    ) -> Result<&'p mut SmallVec<T>, AllocError> {
+        const { assert!(size_of::<T>() > 0 && align_of::<T>() <= BUFFER_ALIGNMENT_BYTES) };
+        let raw = RawVec::new_in(
+            plan_env,
+            size_of::<T>(),
+            len,
+            len,
+            <SmallVec<T> as DeferredDrop>::DROP,
+        )?;
+        // SAFETY: `SmallVec<T>` is `#[repr(transparent)]` over `RawVec`.
+        Ok(unsafe { &mut *raw.cast::<SmallVec<T>>().as_ptr() })
     }
 
     /// The `Env` its values come from.
@@ -458,13 +494,38 @@ impl RawVec {
     /// is at least `capacity`: both rounded up to a power of two, but for a
     /// `capacity` of 0.
     #[inline(never)]
-    fn new(env: &Env, item: usize, capacity: usize, max: usize) -> Result<RawVec, AllocError> {
+    pub(crate) fn new(
+        env: &Env,
+        item: usize,
+        capacity: usize,
+        max: usize,
+    ) -> Result<RawVec, AllocError> {
         let capacity = if capacity == 0 { 0 } else { capacity.next_power_of_two() };
         let Ok(max) = u32::try_from(max.next_power_of_two()) else { return Err(AllocError) };
         // SAFETY: a `SmallVec` reads only the values below `len`, which it
         // has written.
         let memory = unsafe { RawVec::room(env, item, capacity)? };
         Ok(RawVec { memory: ManuallyDrop::new(memory), len: 0, max })
+    }
+
+    /// Allocates a `RawVec` in `plan_env` and links its destructor.
+    #[inline(never)]
+    fn new_in(
+        plan_env: &QueryPlanEnv<'_>,
+        item: usize,
+        capacity: usize,
+        max: usize,
+        drop: unsafe fn(NonNull<()>),
+    ) -> Result<NonNull<RawVec>, AllocError> {
+        let mut raw = RawVec::new(plan_env.env_for_container(), item, capacity, max)?;
+        let Ok(slot) = plan_env.alloc_node(size_of::<RawVec>(), false, Some(drop)) else {
+            raw.free();
+            return Err(AllocError);
+        };
+        let ptr = slot.cast::<RawVec>();
+        // SAFETY: `ptr` is aligned and writable for one `RawVec`.
+        unsafe { ptr.write(raw) };
+        Ok(ptr)
     }
 
     fn len(&self) -> usize {
@@ -513,7 +574,7 @@ impl RawVec {
 
     /// Empties it and frees its memory without dropping values.
     #[inline(never)]
-    fn free(&mut self) {
+    pub(crate) fn free(&mut self) {
         self.replace(Array::empty(self.memory.env()));
         self.len = 0;
     }
@@ -650,6 +711,24 @@ impl<T> DerefMut for SmallVec<T> {
         // SAFETY: as in `deref`, and this is the only reference.
         unsafe { core::slice::from_raw_parts_mut(self.slot(0).as_ptr(), self.raw.len()) }
     }
+}
+
+/// Frees a `RawVec`'s backing buffer without dropping its elements. Shared by
+/// every `SmallVec<T>` whose `T` has no destructor.
+///
+/// # Safety
+///
+/// `this` must point to an initialized `RawVec` (or `SmallVec<T>` where
+/// `!core::mem::needs_drop::<T>()`) and must not be used after.
+#[inline(never)]
+unsafe fn drop_raw_vec(this: NonNull<()>) {
+    // SAFETY: upheld by the caller.
+    unsafe { this.cast::<RawVec>().as_mut().free() };
+}
+
+impl<T> DeferredDrop for SmallVec<T> {
+    const DROP: unsafe fn(NonNull<()>) =
+        if core::mem::needs_drop::<T>() { drop_value::<Self> } else { drop_raw_vec };
 }
 
 impl<T> Drop for SmallVec<T> {

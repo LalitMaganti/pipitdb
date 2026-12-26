@@ -5,9 +5,9 @@
 use super::estimate::Estimator;
 use super::graph::{QueryGraph, Sides};
 use super::tree::{JoinNode, JoinTree};
-use crate::containers::{Array, BitSlice, SmallVec};
-use crate::env::Env;
+use crate::containers::{BitSlice, SmallVec};
 use crate::error::Error;
+use crate::plan_env::QueryPlanEnv;
 
 /// No node, tree or edge.
 const NONE: u32 = u32::MAX;
@@ -46,19 +46,19 @@ struct Edge {
 }
 
 /// The forest as it's joined, and what it reads of the graph.
-struct Greedy<'g, 'e> {
+struct Greedy<'p, 'g, 'q, 'e> {
     /// The graph being planned.
-    graph: &'g QueryGraph,
+    graph: &'g QueryGraph<'q>,
     /// Estimates the rows of the joins it tries.
     estimator: &'e mut Estimator<'g>,
     /// How many words a set of relations takes.
     words: usize,
     /// The forest's nodes.
-    nodes: SmallVec<Node>,
+    nodes: &'p mut SmallVec<Node>,
     /// Each node's relations, `words` words a node.
-    sets: Array<u64>,
+    sets: &'p mut [u64],
     /// The graph's edges.
-    edges: SmallVec<Edge>,
+    edges: &'p mut SmallVec<Edge>,
     /// The first of the hyperedges, linked through `Edge::next`, or `NONE`.
     /// A hyperedge with the same sides as the one linked before it is left
     /// out, as it can't change whether a join is valid.
@@ -68,21 +68,21 @@ struct Greedy<'g, 'e> {
 /// Plans `graph` greedily, drawing on `work`: once it's spent, the first
 /// valid pair is joined. `None` if no valid pair is left in a connected
 /// graph, which hyperedges can cause.
-pub(super) fn plan<'g>(
-    env: &Env,
-    graph: &'g QueryGraph,
+pub(super) fn plan<'p, 'g>(
+    plan_env: &'p QueryPlanEnv<'_>,
+    graph: &'g QueryGraph<'_>,
     estimator: &mut Estimator<'g>,
     work: &mut usize,
-) -> Result<Option<JoinTree>, Error> {
+) -> Result<Option<JoinTree<'p>>, Error> {
     let count = graph.relations.len();
     let words = BitSlice::<u64>::words_for(count);
     let mut greedy = Greedy {
         graph,
         estimator,
         words,
-        nodes: SmallVec::fixed(env, 2 * count - 1)?,
-        sets: Array::zeroed(env, (2 * count - 1) * words)?,
-        edges: SmallVec::fixed(env, graph.edges.len())?,
+        nodes: SmallVec::fixed_in(plan_env, 2 * count - 1)?,
+        sets: plan_env.slice_zeroed((2 * count - 1) * words)?,
+        edges: SmallVec::fixed_in(plan_env, graph.edges.len())?,
         hypers: NONE,
     };
     #[expect(clippy::cast_possible_truncation, reason = "at most `2 * LIST_MAX`")]
@@ -110,7 +110,7 @@ pub(super) fn plan<'g>(
     if !greedy.join_all(work) {
         return Ok(None);
     }
-    let mut tree = JoinTree::new(env, count)?;
+    let mut tree = JoinTree::new(plan_env, count)?;
     #[expect(clippy::cast_possible_truncation, reason = "at most `2 * LIST_MAX`")]
     for (index, node) in (0..greedy.nodes.len() as u32).zip(greedy.nodes.iter()) {
         match node.right {
@@ -121,7 +121,7 @@ pub(super) fn plan<'g>(
     Ok(Some(tree))
 }
 
-impl Greedy<'_, '_> {
+impl Greedy<'_, '_, '_, '_> {
     /// Sets the place of each relation of node `node` to `value`.
     #[inline(never)]
     fn mark(&mut self, node: u32, value: u32) {
@@ -156,7 +156,7 @@ impl Greedy<'_, '_> {
     #[inline(never)]
     fn join(&mut self, slot: u32, left: u32, right: u32, rows: f64) {
         *at_mut!(self.nodes, slot as usize) = Node { left, right, rows, place: NONE };
-        super::graph::union(&mut self.sets, self.words, slot, [left, right]);
+        super::graph::union(self.sets, self.words, slot, [left, right]);
     }
 
     /// The trees that hold all of each side of edge `e`. A side whose
@@ -354,19 +354,20 @@ mod tests {
 
     /// A graph of relations of `rows`, each a pair of rows and the most rows,
     /// and inner joins between pairs of relations on domains of `edges`.
-    fn graph(rows: &[(u64, u64)], edges: &[(u32, u32, u64)]) -> QueryGraph {
-        let mut graph = QueryGraph::new(Env::current()).unwrap();
+    fn graph<'p>(
+        plan_env: &'p QueryPlanEnv<'_>,
+        rows: &[(u64, u64)],
+        edges: &[(u32, u32, u64)],
+    ) -> QueryGraph<'p> {
+        let graph = QueryGraph::new(plan_env).unwrap();
         for &(rows, max_rows) in rows {
             graph.relations.push(Relation { rows, max_rows }).unwrap();
         }
         for (equivalence, &(left, right, domain)) in (0..).zip(edges) {
             graph.equivalences.push(EquivalenceSet { domain }).unwrap();
-            let (mut left_set, mut right_set) = (
-                RelationSet::new(Env::current()).unwrap(),
-                RelationSet::new(Env::current()).unwrap(),
-            );
-            left_set.insert(left).unwrap();
-            right_set.insert(right).unwrap();
+            let (mut left_set, mut right_set) = (RelationSet::new(), RelationSet::new());
+            left_set.insert(plan_env, left).unwrap();
+            right_set.insert(plan_env, right).unwrap();
             let (left, right) = (left_set, right_set);
             graph.edges.push(JoinEdge { left, right, equivalence }).unwrap();
         }
@@ -374,23 +375,25 @@ mod tests {
     }
 
     /// The first join greedy ordering makes in `graph`.
-    fn first_join(graph: &QueryGraph) -> JoinNode {
+    fn first_join(plan_env: &QueryPlanEnv<'_>, graph: &QueryGraph<'_>) -> JoinNode {
         let mut estimator = Estimator::new(graph, &mut []);
         let mut work = 1 << 20;
-        let tree = plan(Env::current(), graph, &mut estimator, &mut work).unwrap().unwrap();
+        let tree = plan(plan_env, graph, &mut estimator, &mut work).unwrap().unwrap();
         at!(tree.nodes, graph.relations.len()).kind
     }
 
     #[test]
     fn cross_products_join_the_smallest_trees() {
-        let graph = graph(&[(100, 100), (5, 5), (7, 7)], &[]);
-        assert_eq!(first_join(&graph), JoinNode::Join { left: 1, right: 2 });
+        let plan_env = QueryPlanEnv::new(Env::current());
+        let graph = graph(&plan_env, &[(100, 100), (5, 5), (7, 7)], &[]);
+        assert_eq!(first_join(&plan_env, &graph), JoinNode::Join { left: 1, right: 2 });
     }
 
     #[test]
     fn one_row_relations_join_the_smallest_tree() {
+        let plan_env = QueryPlanEnv::new(Env::current());
         // The edge's join makes 1000 rows, and the one-row relation's 10.
-        let graph = graph(&[(1000, 1000), (10, 10), (1, 1)], &[(0, 1, 10)]);
-        assert_eq!(first_join(&graph), JoinNode::Join { left: 2, right: 1 });
+        let graph = graph(&plan_env, &[(1000, 1000), (10, 10), (1, 1)], &[(0, 1, 10)]);
+        assert_eq!(first_join(&plan_env, &graph), JoinNode::Join { left: 2, right: 1 });
     }
 }

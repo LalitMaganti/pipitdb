@@ -45,6 +45,7 @@ mod ordered;
 pub(crate) mod output_properties;
 pub(crate) mod pipeline;
 pub(crate) mod plan;
+pub mod plan_env;
 pub mod predicate;
 pub mod query;
 mod radix_sort;

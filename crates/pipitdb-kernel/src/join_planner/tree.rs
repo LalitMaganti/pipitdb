@@ -3,7 +3,7 @@
 
 use crate::allocator::AllocError;
 use crate::containers::SmallVec;
-use crate::env::Env;
+use crate::plan_env::QueryPlanEnv;
 
 /// A node of a join tree.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,14 +23,17 @@ pub struct Node {
 }
 
 /// A join tree. Its nodes can be in any order, but the root is last.
-pub struct JoinTree {
-    pub nodes: SmallVec<Node>,
+pub struct JoinTree<'p> {
+    pub nodes: &'p mut SmallVec<Node>,
 }
 
-impl JoinTree {
+impl<'p> JoinTree<'p> {
     /// An empty tree with room for a join of `relations` relations.
-    pub fn new(env: &Env, relations: usize) -> Result<JoinTree, AllocError> {
-        Ok(JoinTree { nodes: SmallVec::fixed(env, (2 * relations).saturating_sub(1))? })
+    pub fn new(
+        plan_env: &'p QueryPlanEnv<'_>,
+        relations: usize,
+    ) -> Result<JoinTree<'p>, AllocError> {
+        Ok(JoinTree { nodes: SmallVec::fixed_in(plan_env, (2 * relations).saturating_sub(1))? })
     }
 
     /// Adds a node to a tree that has room for it, and returns it.
@@ -56,7 +59,8 @@ mod tests {
 
     #[test]
     fn trees_number_their_nodes() {
-        let mut tree = JoinTree::new(Env::current(), 2).unwrap();
+        let plan_env = QueryPlanEnv::new(Env::current());
+        let mut tree = JoinTree::new(&plan_env, 2).unwrap();
         let (a, b) = (tree.add(JoinNode::Relation(1), 10.0), tree.add(JoinNode::Relation(0), 20.0));
         assert_eq!(tree.add(JoinNode::Join { left: a, right: b }, 5.0), 2);
         assert_eq!(at!(tree.nodes, 2).kind, JoinNode::Join { left: 0, right: 1 });

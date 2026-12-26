@@ -6,45 +6,45 @@ use super::estimate::Estimator;
 use super::exact::{self, Link};
 use super::graph::{LIST_MAX, QueryGraph};
 use super::tree::{JoinNode, JoinTree, Node};
-use crate::containers::{Array, BitSlice, SmallVec};
-use crate::env::Env;
+use crate::containers::{BitSlice, SmallVec};
 use crate::error::Error;
+use crate::plan_env::QueryPlanEnv;
 
 /// How many subtrees a window joins.
 const WINDOW: usize = 8;
 
 /// The plan as it's improved, and what it reads of the graph.
-struct Windows<'a, 'g, 'e, 't> {
+struct Windows<'p, 'g, 'q, 'e, 't> {
     /// Where the windows' searches get their memory.
-    env: &'a Env,
+    plan_env: &'p QueryPlanEnv<'p>,
     /// The graph being planned.
-    graph: &'g QueryGraph,
+    graph: &'g QueryGraph<'q>,
     /// Estimates the rows of the joins it tries.
     estimator: &'e mut Estimator<'g>,
     /// The plan.
-    tree: &'t mut JoinTree,
+    tree: &'t mut JoinTree<'p>,
     /// How many words a set of relations takes.
     words: usize,
     /// Each node's relations, `words` words a node.
-    sets: Array<u64>,
+    sets: &'p mut [u64],
     /// For each relation of the window, the subtree it's in.
-    label: Array<u8>,
+    label: &'p mut [u8],
     /// The edges between the window's subtrees.
-    links: SmallVec<Link>,
+    links: &'p mut SmallVec<Link>,
 }
 
 /// Improves `tree`, a plan of `graph` whose joins come after their
 /// children, with windows, drawing on `work`. Once it's spent, windows stop.
-pub(super) fn improve<'g>(
-    env: &Env,
-    graph: &'g QueryGraph,
+pub(super) fn improve<'p, 'g>(
+    plan_env: &'p QueryPlanEnv<'_>,
+    graph: &'g QueryGraph<'_>,
     estimator: &mut Estimator<'g>,
-    tree: &mut JoinTree,
+    tree: &mut JoinTree<'p>,
     work: &mut usize,
 ) -> Result<(), Error> {
     let count = graph.relations.len();
     let words = BitSlice::<u64>::words_for(count);
-    let mut sets = Array::zeroed(env, tree.nodes.len() * words)?;
+    let sets = plan_env.slice_zeroed(tree.nodes.len() * words)?;
     for (node, found) in tree.nodes.iter().enumerate() {
         match found.kind {
             JoinNode::Relation(relation) => {
@@ -53,19 +53,19 @@ pub(super) fn improve<'g>(
             }
             JoinNode::Join { left, right } => {
                 #[expect(clippy::cast_possible_truncation, reason = "at most `2 * LIST_MAX`")]
-                super::graph::union(&mut sets, words, node as u32, [left, right]);
+                super::graph::union(sets, words, node as u32, [left, right]);
             }
         }
     }
     let mut windows = Windows {
-        env,
+        plan_env,
         graph,
         estimator,
         tree,
         words,
         sets,
-        label: Array::zeroed(env, count)?,
-        links: SmallVec::new(env, LIST_MAX)?,
+        label: plan_env.slice_zeroed(count)?,
+        links: SmallVec::new_in(plan_env, LIST_MAX)?,
     };
     // Joins come after their children, so each window's subtrees have
     // already been improved.
@@ -79,7 +79,7 @@ pub(super) fn improve<'g>(
     Ok(())
 }
 
-impl Windows<'_, '_, '_, '_> {
+impl Windows<'_, '_, '_, '_, '_> {
     /// The relations of node `node`.
     fn set(&self, node: u32) -> &[u64] {
         at!(self.sets, node as usize * self.words..(node as usize + 1) * self.words)
@@ -144,7 +144,7 @@ impl Windows<'_, '_, '_, '_> {
             }
         });
         let (rows, links) = (at!(rows, ..k), &self.links);
-        let solved = exact::solve(self.env, graph, self.estimator, links, rows, single)?;
+        let solved = exact::solve(self.plan_env, graph, self.estimator, links, rows, single)?;
         let Some(solved) = solved else { return Ok(()) };
         // Its nodes come after their children and its root last, so the new
         // root goes in `root`, the first slot, which is taken last.
@@ -207,7 +207,7 @@ impl Windows<'_, '_, '_, '_> {
     fn join(&mut self, slot: u32, [left, right]: [u32; 2], rows: f64) {
         let kind = JoinNode::Join { left, right };
         *at_mut!(self.tree.nodes, slot as usize) = Node { kind, rows };
-        super::graph::union(&mut self.sets, self.words, slot, [left, right]);
+        super::graph::union(self.sets, self.words, slot, [left, right]);
     }
 }
 
@@ -220,19 +220,20 @@ mod tests {
 
     /// A graph of relations of `rows`, each a pair of rows and the most rows,
     /// and inner joins between pairs of relations on domains of `edges`.
-    fn graph(rows: &[(u64, u64)], edges: &[(u32, u32, u64)]) -> QueryGraph {
-        let mut graph = QueryGraph::new(Env::current()).unwrap();
+    fn graph<'p>(
+        plan_env: &'p crate::plan_env::QueryPlanEnv<'_>,
+        rows: &[(u64, u64)],
+        edges: &[(u32, u32, u64)],
+    ) -> QueryGraph<'p> {
+        let graph = QueryGraph::new(plan_env).unwrap();
         for &(rows, max_rows) in rows {
             graph.relations.push(Relation { rows, max_rows }).unwrap();
         }
         for (equivalence, &(left, right, domain)) in (0..).zip(edges) {
             graph.equivalences.push(EquivalenceSet { domain }).unwrap();
-            let (mut left_set, mut right_set) = (
-                RelationSet::new(Env::current()).unwrap(),
-                RelationSet::new(Env::current()).unwrap(),
-            );
-            left_set.insert(left).unwrap();
-            right_set.insert(right).unwrap();
+            let (mut left_set, mut right_set) = (RelationSet::new(), RelationSet::new());
+            left_set.insert(plan_env, left).unwrap();
+            right_set.insert(plan_env, right).unwrap();
             let (left, right) = (left_set, right_set);
             graph.edges.push(JoinEdge { left, right, equivalence }).unwrap();
         }
@@ -247,8 +248,9 @@ mod tests {
             (0..70).map(|i| (10 + i * 7 % 100, 10 + i * 7 % 100)).collect();
         rows.push((1, 1));
         let edges: alloc::vec::Vec<(u32, u32, u64)> = (1..70).map(|i| (i - 1, i, 10)).collect();
-        let graph = graph(&rows, &edges);
-        let tree = plan(Env::current(), &graph).unwrap().unwrap();
+        let plan_env = crate::plan_env::QueryPlanEnv::new(Env::current());
+        let graph = graph(&plan_env, &rows, &edges);
+        let tree = plan(&plan_env, &graph).unwrap().unwrap();
         let mut seen = [false; 71];
         for node in tree.nodes.iter() {
             if let JoinNode::Relation(relation) = node.kind {

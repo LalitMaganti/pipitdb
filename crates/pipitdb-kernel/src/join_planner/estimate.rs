@@ -62,7 +62,7 @@ impl<'a> Estimator<'a> {
 
     /// Estimates joins of `graph`, with `stamps`, as many as
     /// `Estimator::stamps` says.
-    pub fn new(graph: &'a QueryGraph, stamps: &'a mut [u64]) -> Estimator<'a> {
+    pub fn new(graph: &'a QueryGraph<'_>, stamps: &'a mut [u64]) -> Estimator<'a> {
         stamps.fill(0);
         let (divided, stamp, rows) = (0, 0, 0.0);
         let (equivalences, relations) = (&*graph.equivalences, &*graph.relations);
@@ -80,7 +80,7 @@ impl<'a> Estimator<'a> {
     }
 
     /// Applies `edge` to the join.
-    pub fn apply(&mut self, edge: &JoinEdge) {
+    pub fn apply(&mut self, edge: &JoinEdge<'_>) {
         let domain = at!(self.equivalences, edge.equivalence as usize).domain;
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
         let domain = domain.max(1) as f64;
@@ -101,8 +101,8 @@ impl<'a> Estimator<'a> {
 
     /// Records that the join divided by `domain` for `edge`, if it's between
     /// two single relations.
-    fn add_to_pair(&mut self, edge: &JoinEdge, domain: f64) {
-        let single = |set: &RelationSet| {
+    fn add_to_pair(&mut self, edge: &JoinEdge<'_>, domain: f64) {
+        let single = |set: &RelationSet<'_>| {
             let alone = set.word(0).is_power_of_two() && (1..set.words()).all(|i| set.word(i) == 0);
             alone.then(|| set.word(0).trailing_zeros())
         };
@@ -143,19 +143,17 @@ mod tests {
     use super::*;
     use crate::env::Env;
     use crate::join_planner::{QueryGraph, RelationSet};
+    use crate::plan_env::QueryPlanEnv;
 
     /// A graph with equivalence sets of domains 10 and 100, and an edge on
     /// each.
-    fn graph() -> QueryGraph {
-        let mut graph = QueryGraph::new(Env::current()).unwrap();
+    fn graph<'p>(plan_env: &'p QueryPlanEnv<'_>) -> QueryGraph<'p> {
+        let graph = QueryGraph::new(plan_env).unwrap();
         for domain in [10, 100] {
             graph.equivalences.push(EquivalenceSet { domain }).unwrap();
         }
         for equivalence in [0, 1] {
-            let (left, right) = (
-                RelationSet::new(Env::current()).unwrap(),
-                RelationSet::new(Env::current()).unwrap(),
-            );
+            let (left, right) = (RelationSet::new(), RelationSet::new());
             graph.edges.push(JoinEdge { left, right, equivalence }).unwrap();
         }
         graph
@@ -163,7 +161,8 @@ mod tests {
 
     /// The rows of joining 1000 rows to 4, by edges `edges` of `graph()`.
     fn rows(edges: &[usize]) -> f64 {
-        let graph = graph();
+        let plan_env = QueryPlanEnv::new(Env::current());
+        let graph = graph(&plan_env);
         let mut estimator = Estimator::new(&graph, &mut []);
         estimator.start(1000.0, 4.0);
         for &edge in edges {
@@ -182,18 +181,17 @@ mod tests {
     /// The rows of joining relations of 6000 and 800 rows on two keys, of
     /// domains `domains`.
     fn composite(domains: [u64; 2]) -> f64 {
-        let env = Env::current();
-        let mut graph = QueryGraph::new(env).unwrap();
+        let plan_env = QueryPlanEnv::new(Env::current());
+        let graph = QueryGraph::new(&plan_env).unwrap();
         for rows in [6000, 800] {
             let relation = Relation { rows, max_rows: rows };
             graph.relations.push(relation).unwrap();
         }
         for (equivalence, domain) in (0..).zip(domains) {
             graph.equivalences.push(EquivalenceSet { domain }).unwrap();
-            let (mut left, mut right) =
-                (RelationSet::new(env).unwrap(), RelationSet::new(env).unwrap());
-            left.insert(0).unwrap();
-            right.insert(1).unwrap();
+            let (mut left, mut right) = (RelationSet::new(), RelationSet::new());
+            left.insert(&plan_env, 0).unwrap();
+            right.insert(&plan_env, 1).unwrap();
             graph.edges.push(JoinEdge { left, right, equivalence }).unwrap();
         }
         let mut estimator = Estimator::new(&graph, &mut []);
@@ -215,7 +213,8 @@ mod tests {
 
     #[test]
     fn estimates_saturate() {
-        let graph = graph();
+        let plan_env = QueryPlanEnv::new(Env::current());
+        let graph = graph(&plan_env);
         let mut estimator = Estimator::new(&graph, &mut []);
         estimator.start(ROWS_MAX, ROWS_MAX);
         assert!(estimator.finish() <= ROWS_MAX);
