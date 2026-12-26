@@ -279,31 +279,37 @@ impl<'q, 'c> Compiler<'q, 'c> {
 
     /// Deduplicates the current rows by grouping on `columns`.
     pub fn apply_distinct(&mut self, columns: &[Named]) -> Result<(), Error> {
-        let mut grouping = self.builder.group(columns.len(), 0)?;
-        for named in columns {
-            self.builder.group_by(&mut grouping, named.column)?;
-        }
         let rows = self.rows();
-        let rows = self.builder.grouped(rows, grouping)?;
+        let rows = Self::distinct_on(&mut self.builder, rows, columns)?;
         self.set_rows(rows);
         Ok(())
     }
 
     /// Deduplicates the current rows by grouping on every column in scope.
     pub fn apply_distinct_scope(&mut self) -> Result<(), Error> {
-        let mut grouping = self.builder.group(self.scope.len(), 0)?;
-        for named in self.scope.iter() {
-            self.builder.group_by(&mut grouping, named.column)?;
-        }
         let rows = self.rows();
-        let rows = self.builder.grouped(rows, grouping)?;
+        let rows = Self::distinct_on(&mut self.builder, rows, self.scope)?;
         self.set_rows(rows);
         Ok(())
+    }
+
+    #[inline(never)]
+    fn distinct_on(
+        builder: &mut Builder<'c>,
+        rows: Relation,
+        columns: &[Named],
+    ) -> Result<Relation, Error> {
+        let mut grouping = builder.group(columns.len(), 0)?;
+        for named in columns {
+            builder.group_by(&mut grouping, named.column)?;
+        }
+        Ok(builder.grouped(rows, grouping)?)
     }
 
     /// Combines the current rows and `right` with `kind` (`UNION ALL`,
     /// `UNION DISTINCT`, `INTERSECT`, or `EXCEPT`), keeping the left side's
     /// column names.
+    #[inline(never)]
     pub fn apply_set_op(
         &mut self,
         right: Scanned<'_, '_>,
@@ -409,6 +415,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// Compiles `ORDER BY` over `list` of `Tag::SortKey` nodes. When
     /// `output_scope` is `Some`, 1-based ordinals and bare output aliases
     /// resolve against it before falling back to `self.scope`.
+    #[inline(never)]
     pub fn apply_order_by(
         &mut self,
         list: Node,
@@ -486,6 +493,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
 
     /// Compiles `JOIN ... USING (k1, ...)` against `build`, updating
     /// `self.scope` to put joined keys first (from `build` when `right_outer`).
+    #[inline(never)]
     pub fn compile_using(
         &mut self,
         build: &[Named],
@@ -580,7 +588,6 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// name, of a query `WITH` named, compiled where it's read, or else of a
     /// table in the catalog, scanned. Every source of rows is compiled
     /// through this, as Perfetto's pipe sources are.
-    #[inline]
     pub fn compile_relation(&mut self, source: Node) -> Result<Scanned<'q, 'c>, Error> {
         if source.tag() == Tag::Query {
             return self.compile_subquery(source);

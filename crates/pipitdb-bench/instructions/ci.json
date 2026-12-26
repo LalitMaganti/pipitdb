@@ -27,7 +27,7 @@
   "perfetto_filter.eq_string": 3050291,
   "perfetto_filter.eq_uint32": 3790666,
   "perfetto_filter.lt_int64": 3792202,
-  "query.typical": 787836,
+  "query.typical": 799336,
   "small.empty": 45922,
   "small.join": 159879,
   "small.join_empty": 170918,

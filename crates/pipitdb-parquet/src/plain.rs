@@ -44,6 +44,7 @@ pub(crate) fn words(
 
 /// The plain fixed-width value of `column` at `at` (a bit offset for
 /// `Boolean`, byte offset otherwise) in `bytes`, as a word.
+#[inline(never)]
 pub(crate) fn word(column: Column, bytes: &[u8], at: usize) -> Result<i64, Error> {
     if column.physical == Physical::Boolean {
         let byte = *bytes.get(at / 8).ok_or(Error::Corrupt)?;

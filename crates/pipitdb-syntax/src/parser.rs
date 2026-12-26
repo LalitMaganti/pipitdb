@@ -100,6 +100,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Moves past the current token if it is `kind`, and fails otherwise.
+    #[inline(never)]
     pub fn expect(&mut self, kind: TokenKind) -> Result<Token, Error> {
         if self.current.kind != kind {
             return Err(Error::expected(kind, self.current.span));
@@ -123,12 +124,14 @@ impl<'a> Parser<'a> {
 
     /// Writes `children` to the tree, next to each other, and returns their
     /// parent, which is not in the tree yet.
+    #[inline(never)]
     pub fn operation(&mut self, tag: Tag, operator: Operator, children: &[Node]) -> Node {
         Node::operation(tag, operator, self.write(children))
     }
 
     /// Writes `nodes` to the tree, next to each other, and returns the index
     /// of the first.
+    #[inline(never)]
     pub fn write(&mut self, nodes: &[Node]) -> u32 {
         let first = self.nodes.len();
         for &node in nodes {
@@ -482,11 +485,11 @@ impl Parser<'_> {
     /// `operand IS NULL` or `operand IS NOT NULL`, from the `IS`.
     fn is_null(&mut self, operand: Node) -> Result<Node, Error> {
         self.advance()?;
-        let not = self.at_word("not");
+        let not = self.at_keyword(Keyword::Not);
         if not {
             self.advance()?;
         }
-        if !self.at_word("null") {
+        if !self.at_keyword(Keyword::Null) {
             return Err(Error::new(ErrorCode::ExpectedWord, self.current().span));
         }
         self.advance()?;
@@ -494,26 +497,37 @@ impl Parser<'_> {
         Ok(self.operation(Tag::Unary, operator, &[operand]))
     }
 
-    /// Pops a call and its arguments off `stack`, `last` being its last
-    /// argument, and writes them to the tree. Returns the call and the binding
-    /// power to go back to.
-    fn call(&mut self, stack: &mut Stack<'_>, last: Node) -> (Node, u8) {
+    /// Pops a call or `CASE` and its parts off `stack`, writes them to the
+    /// tree followed by `last` (and an empty `ELSE` when `empty_else`), and
+    /// returns the list node and the binding power to go back to.
+    #[inline(never)]
+    fn close_list(
+        &mut self,
+        stack: &mut Stack<'_>,
+        tag: Tag,
+        last: Node,
+        empty_else: bool,
+    ) -> (Node, u8) {
         let frames = stack.frames();
-        let mut call = frames.len() - 1;
-        while let Pending::Argument(_) = at!(frames, call).pending {
-            call -= 1;
+        let mut start = frames.len() - 1;
+        while matches!(at!(frames, start).pending, Pending::Argument(_) | Pending::CasePart(..)) {
+            start -= 1;
         }
-        let power = at!(frames, call).min_power;
-        let frames = at!(frames, call..);
+        let power = at!(frames, start).min_power;
         let first_child = self.node_count();
-        for frame in frames {
-            if let Pending::Call(node) | Pending::Argument(node) = frame.pending {
-                self.write(&[node]);
+        for frame in at!(frames, start..) {
+            if let Pending::Call(node) | Pending::Argument(node) | Pending::CasePart(node, _) =
+                frame.pending
+            {
+                self.push(node);
             }
         }
-        self.write(&[last]);
-        stack.truncate(call);
-        (Node::list(Tag::Call, self.node_count() - first_child, first_child), power)
+        self.push(last);
+        if empty_else {
+            self.push(Node::empty());
+        }
+        stack.truncate(start);
+        (Node::list(tag, self.node_count() - first_child, first_child), power)
     }
 
     /// Pushes `pending`, from `token`, going back to `min_power` once it has
@@ -579,7 +593,8 @@ impl Parser<'_> {
                     stack.push(Pending::CasePart(operand, keyword), 0, token)?;
                     return Ok(Ended::Next);
                 }
-                let (case, power) = self.case(stack, operand, before);
+                let (case, power) =
+                    self.close_list(stack, Tag::Case, operand, before != Keyword::Else);
                 Ok(Ended::Closed(case, power))
             }
             #[cfg(feature = "cast")]
@@ -606,7 +621,7 @@ impl Parser<'_> {
                 if token.kind != TokenKind::RightParen {
                     return Err(Error::expected(TokenKind::RightParen, token.span));
                 }
-                let (call, power) = self.call(stack, operand);
+                let (call, power) = self.close_list(stack, Tag::Call, operand, false);
                 Ok(Ended::Closed(call, power))
             }
             Pending::Unary(_)
@@ -614,32 +629,6 @@ impl Parser<'_> {
             | Pending::Concat(..)
             | Pending::Parenthesis => Ok(Ended::No),
         }
-    }
-
-    /// Pops a `CASE` and its parts off `stack`, checked to be in order as
-    /// they ended, `last` its last, after a part ended by `before`, and
-    /// writes them to the tree: its subject, each condition and value, and
-    /// its `ELSE`'s value, an empty node for one it hasn't. Returns the `CASE`
-    /// and the binding power to go back to.
-    fn case(&mut self, stack: &mut Stack<'_>, last: Node, before: Keyword) -> (Node, u8) {
-        let frames = stack.frames();
-        let mut case = frames.len() - 1;
-        while let Pending::CasePart(..) = at!(frames, case).pending {
-            case -= 1;
-        }
-        let first_child = self.node_count();
-        let power = at!(frames, case).min_power;
-        for frame in at!(frames, case + 1..) {
-            if let Pending::CasePart(node, _) = frame.pending {
-                self.write(&[node]);
-            }
-        }
-        self.write(&[last]);
-        if before != Keyword::Else {
-            self.write(&[Node::empty()]);
-        }
-        stack.truncate(case);
-        (Node::list(Tag::Case, self.node_count() - first_child, first_child), power)
     }
 
     /// Whether the current token is the keyword `keyword`.
@@ -713,6 +702,25 @@ impl Parser<'_> {
 
     /// The keyword `token` is, if it's one.
     fn keyword(&self, token: Token) -> Keyword {
+        static KEYWORDS: [(u64, Keyword); 17] = [
+            (packed(b"or"), Keyword::Or),
+            (packed(b"is"), Keyword::Is),
+            (packed(b"in"), Keyword::In),
+            (packed(b"and"), Keyword::And),
+            (packed(b"end"), Keyword::End),
+            (packed(b"not"), Keyword::Not),
+            (packed(b"case"), Keyword::Case),
+            (packed(b"when"), Keyword::When),
+            (packed(b"then"), Keyword::Then),
+            (packed(b"true"), Keyword::True),
+            (packed(b"null"), Keyword::Null),
+            (packed(b"else"), Keyword::Else),
+            (packed(b"like"), Keyword::Like),
+            (packed(b"false"), Keyword::False),
+            (packed(b"exists"), Keyword::Exists),
+            (packed(b"between"), Keyword::Between),
+            (packed(b"distinct"), Keyword::Distinct),
+        ];
         if token.kind != TokenKind::Identifier {
             return Keyword::None;
         }
@@ -723,31 +731,7 @@ impl Parser<'_> {
         // Setting the bit only case changes lowers a letter, and keywords are
         // only letters.
         let word = text.iter().rev().fold(0, |word, &byte| word << 8 | u64::from(byte | 0x20));
-        #[expect(clippy::cast_possible_truncation, reason = "the first letter")]
-        let first = word as u8;
-        let keyword = match (text.len(), first) {
-            (2, b'o') => (Keyword::Or, const { packed(b"or") }),
-            (2, _) if word >> 8 == u64::from(b's') => (Keyword::Is, const { packed(b"is") }),
-            (2, _) => (Keyword::In, const { packed(b"in") }),
-            (3, b'a') => (Keyword::And, const { packed(b"and") }),
-            (3, b'e') => (Keyword::End, const { packed(b"end") }),
-            (3, _) => (Keyword::Not, const { packed(b"not") }),
-            (4, b'c') => (Keyword::Case, const { packed(b"case") }),
-            (4, b'w') => (Keyword::When, const { packed(b"when") }),
-            (4, b't') if word >> 8 & 0xff == u64::from(b'h') => {
-                (Keyword::Then, const { packed(b"then") })
-            }
-            (4, b't') => (Keyword::True, const { packed(b"true") }),
-            (4, b'n') => (Keyword::Null, const { packed(b"null") }),
-            (4, b'e') => (Keyword::Else, const { packed(b"else") }),
-            (4, _) => (Keyword::Like, const { packed(b"like") }),
-            (5, _) => (Keyword::False, const { packed(b"false") }),
-            (6, _) => (Keyword::Exists, const { packed(b"exists") }),
-            (7, _) => (Keyword::Between, const { packed(b"between") }),
-            (8, _) => (Keyword::Distinct, const { packed(b"distinct") }),
-            _ => return Keyword::None,
-        };
-        if word == keyword.1 { keyword.0 } else { Keyword::None }
+        KEYWORDS.iter().find(|&&(packed, _)| packed == word).map_or(Keyword::None, |&(_, k)| k)
     }
 }
 

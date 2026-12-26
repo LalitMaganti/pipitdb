@@ -273,6 +273,25 @@ fn parse_clause(
     shared: Shared,
     required: bool,
 ) -> Result<Node, Error> {
+    parse_words_list(parser, words, shared, required, false)
+}
+
+fn parse_parenthesized(
+    parser: &mut Parser<'_>,
+    words: &[&str],
+    shared: Shared,
+) -> Result<Node, Error> {
+    parse_words_list(parser, words, shared, false, true)
+}
+
+#[inline(never)]
+fn parse_words_list(
+    parser: &mut Parser<'_>,
+    words: &[&str],
+    shared: Shared,
+    required: bool,
+    parenthesized: bool,
+) -> Result<Node, Error> {
     let Some((first, rest)) = words.split_first() else { pipit_kernel::failed!() };
     if !parser.at_word(first) {
         if required {
@@ -287,26 +306,12 @@ fn parse_clause(
         }
         parser.advance()?;
     }
-    parse_list_of(parser, shared)
-}
-
-fn parse_parenthesized(
-    parser: &mut Parser<'_>,
-    words: &[&str],
-    shared: Shared,
-) -> Result<Node, Error> {
-    let Some(first) = words.first() else { pipit_kernel::failed!() };
-    if !parser.at_word(first) {
-        return Ok(parser.list(Tag::List, &[]));
+    if parenthesized {
+        parser.expect(TokenKind::LeftParen)?;
     }
-    for word in words {
-        if !parser.at_word(word) {
-            return Err(Error::new(ErrorCode::ExpectedWord, parser.current().span));
-        }
-        parser.advance()?;
-    }
-    parser.expect(TokenKind::LeftParen)?;
     let list = parse_list_of(parser, shared)?;
-    parser.expect(TokenKind::RightParen)?;
+    if parenthesized {
+        parser.expect(TokenKind::RightParen)?;
+    }
     Ok(list)
 }
