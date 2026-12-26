@@ -467,9 +467,9 @@ mod scan {
 mod sort {
     use crate::containers::SmallVec;
     use crate::error::Error;
-    use crate::order_by::OrderByOp;
     use crate::plan::{DynOp, SortKey};
     use crate::query::{Builder, Column, Relation};
+    use crate::sort::OrderByOp;
 
     /// Keys to sort rows by, added one at a time.
     pub struct Sorting {
