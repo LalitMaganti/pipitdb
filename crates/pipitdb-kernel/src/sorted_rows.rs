@@ -330,7 +330,8 @@ impl SortedRows {
         };
         #[expect(clippy::cast_possible_truncation, reason = "at most a batch's")]
         let all = Selection::all(rows.len().min(BATCH_ROWS_MAX as usize) as u32);
-        self.rows.gather(context, out, (rows, &all), at, &mut { given })
+        let mut given = given;
+        self.rows.gather(context, out, (rows, &all), at, Some(&mut given))
     }
 
     /// Copies the columns `RowStore::scatter` can into the order, once

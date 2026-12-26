@@ -1165,7 +1165,7 @@ impl Built {
             let Some(strings) = strings else { failed!() };
             strings.gather(context, rows, selection)
         };
-        self.rows.gather(context, out, (rows, selection), 0, &mut given)
+        self.rows.gather(context, out, (rows, selection), 0, Some(&mut given))
     }
 }
 
