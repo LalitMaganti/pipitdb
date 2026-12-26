@@ -314,7 +314,7 @@ impl Accumulators<'_> {
 // =============================================================================
 
 /// Any `AggregateFunction`, held by value, with a table of its functions.
-pub type DynAggregate = Copied<'static, AggregateTable<Opaque>>;
+pub type DynAggregate = Copied<'static, AggregateTable<Opaque>, 2>;
 
 /// Holds `T`'s table of functions.
 struct Aggregates<T>(PhantomData<T>);
@@ -776,7 +776,7 @@ impl AggregateCall {
     /// of its column, keeps only the values new to their group if `distinct`,
     /// then updates.
     #[inline(never)]
-    fn update(
+    pub(crate) fn update(
         &self,
         context: &mut Context,
         batch: &RowBatch,
@@ -824,7 +824,7 @@ impl AggregateCall {
 // =============================================================================
 
 /// The values a `DISTINCT` aggregate has already counted, for each group.
-struct DistinctValues {
+pub(crate) struct DistinctValues {
     /// Each (group, value) pair counted.
     set: FlatHashMap<(u32, i64), ()>,
     /// For strings: the pool words of the last dictionary's entries, so each

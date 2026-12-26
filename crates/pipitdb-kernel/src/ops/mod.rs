@@ -12,6 +12,10 @@ mod aggregate;
 pub mod aggregates {
     pub use crate::aggregate_builtin::{Avg, Count, Max, Min, Sum};
 }
+/// The built-in window functions.
+pub mod windows {
+    pub use crate::window_builtin::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
+}
 mod compute;
 mod filter;
 mod join;
