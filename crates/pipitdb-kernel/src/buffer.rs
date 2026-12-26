@@ -917,6 +917,26 @@ impl StringPacker {
         Ok(())
     }
 
+    #[cfg(feature = "cast")]
+    pub(crate) fn push_written<E>(
+        &mut self,
+        write: impl FnOnce(&mut SmallVec<u8>) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<AllocError>,
+    {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(&[0; 4])?;
+        write(&mut self.bytes)?;
+        let len = self.bytes.len() - start - 4;
+        let (Ok(at32), Ok(len32)) = (u32::try_from(start), u32::try_from(len)) else {
+            return Err(AllocError.into());
+        };
+        at_mut!(self.bytes, start..start + 4).copy_from_slice(&len32.to_le_bytes());
+        self.words.push(i64::from(at32));
+        Ok(())
+    }
+
     pub(crate) fn byte_len(&self) -> usize {
         self.bytes.len()
     }

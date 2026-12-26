@@ -36,9 +36,8 @@ use crate::output_properties::{DeriveContext, OutputProperties};
 use crate::plan::{ColumnId, DynOp, Op, PlanNode, Scope};
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::scannable::Key as ScanKey;
-use crate::step::{Breaker, DynSource};
+use crate::step::{Breaker, DynSource, Values};
 use crate::string_pool::CACHED_SLOTS;
-use crate::values::Values;
 
 // =============================================================================
 // The interface of an aggregate function
