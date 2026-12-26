@@ -475,6 +475,7 @@ fn double(bytes: &[u8], column: Column) -> Option<i64> {
 }
 
 /// A statistic of `column`, an integer column it can read, as its value.
+#[inline(never)]
 fn integer(bytes: &[u8], column: Column) -> Option<i64> {
     column.data_type().filter(|&data_type| data_type == DataType::Int64)?;
     Some(match (column.physical, column.logical) {

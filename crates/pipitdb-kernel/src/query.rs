@@ -305,7 +305,7 @@ impl<'e> Builder<'e> {
     ///
     /// [`Error::TooLarge`] if the expression has the most nodes it can.
     pub fn column_value(&mut self, column: Column) -> Result<Value, Error> {
-        self.push(ExprStep::new(ExprOp::Column, column.0, 0, 0))
+        self.push_op(ExprOp::Column, column.0, 0, 0)
     }
 
     /// Declares a bound parameter of `data_type`, whose value is supplied on
@@ -390,7 +390,7 @@ impl<'e> Builder<'e> {
     ///
     /// [`Error::TooLarge`] if the expression has the most nodes it can.
     pub fn int(&mut self, value: i64) -> Result<Value, Error> {
-        self.push(ExprStep::new(ExprOp::Constant, 0, 0, value))
+        self.push_op(ExprOp::Constant, 0, 0, value)
     }
 
     /// The double `value`.
@@ -423,7 +423,7 @@ impl<'e> Builder<'e> {
     ///
     /// [`Error::TooLarge`] if the expression has the most nodes it can.
     pub fn null(&mut self) -> Result<Value, Error> {
-        self.push(ExprStep::new(ExprOp::Null, 0, 0, 0))
+        self.push_op(ExprOp::Null, 0, 0, 0)
     }
 
     /// `a op b`.
@@ -432,7 +432,7 @@ impl<'e> Builder<'e> {
     ///
     /// [`Error::TooLarge`] if the expression has the most nodes it can.
     pub fn binary(&mut self, op: Binary, a: Value, b: Value) -> Result<Value, Error> {
-        self.push(ExprStep::new(*at!(BINARY, op as usize), a.0, b.0, 0))
+        self.push_op(*at!(BINARY, op as usize), a.0, b.0, 0)
     }
 
     /// `op a`.
@@ -441,7 +441,7 @@ impl<'e> Builder<'e> {
     ///
     /// [`Error::TooLarge`] if the expression has the most nodes it can.
     pub fn unary(&mut self, op: Unary, a: Value) -> Result<Value, Error> {
-        self.push(ExprStep::new(*at!(UNARY, op as usize), a.0, 0, 0))
+        self.push_op(*at!(UNARY, op as usize), a.0, 0, 0)
     }
 
     /// Whether `a` matches `pattern`, in which `%` is any bytes and `_` any
@@ -452,7 +452,7 @@ impl<'e> Builder<'e> {
     /// [`Error::TooLarge`] if the expression has the most nodes it can.
     pub fn like(&mut self, a: Value, pattern: &[u8]) -> Result<Value, Error> {
         let pattern = self.plan.add_literal(self.env, pattern)?;
-        self.push(ExprStep::new(ExprOp::Like, a.0, pattern.raw_id(), 0))
+        self.push_op(ExprOp::Like, a.0, pattern.raw_id(), 0)
     }
 
     /// A test of whether `value` is in a list, which [`Builder::list_int`]
@@ -593,7 +593,14 @@ impl<'e> Builder<'e> {
     /// [`Error::TooLarge`] if the expression has the most nodes it can.
     #[cfg(feature = "cast")]
     pub fn cast(&mut self, value: Value, target: CastTarget) -> Result<Value, Error> {
-        self.push(ExprStep::new(ExprOp::Cast, value.0, target as u32, 0))
+        self.push_op(ExprOp::Cast, value.0, target as u32, 0)
+    }
+
+    /// Builds a plain `ExprStep` and pushes it, avoiding stack construction at
+    /// every call site.
+    #[inline(never)]
+    fn push_op(&mut self, op: ExprOp, a: u32, b: u32, int_value: i64) -> Result<Value, Error> {
+        self.push(ExprStep::new(op, a, b, int_value))
     }
 
     /// Adds `step` to the expression being built.

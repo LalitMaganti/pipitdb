@@ -636,8 +636,14 @@ impl ColumnView {
     #[inline]
     pub fn make_in(&mut self, context: &mut Context, forms: Forms) -> Result<(), AllocError> {
         if !self.is_in(forms) {
-            *self = self.flatten(context)?;
+            self.flatten_in_place(context)?;
         }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn flatten_in_place(&mut self, context: &mut Context) -> Result<(), AllocError> {
+        *self = self.flatten(context)?;
         Ok(())
     }
 

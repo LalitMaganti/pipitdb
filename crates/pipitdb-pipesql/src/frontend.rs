@@ -217,12 +217,7 @@ fn parse_shared(parser: &mut Parser<'_>, shared: Shared) -> Result<Node, Error> 
             } else {
                 parse_shared(parser, Shared::Name)?
             };
-            if !parser.at_word("as") {
-                return Ok(source);
-            }
-            parser.advance()?;
-            let alias = parse_shared(parser, Shared::Name)?;
-            Ok(Node::list(Tag::Named, 2, parser.write(&[source, alias])))
+            parse_as_name(parser, source, false)
         }
         Shared::Expr => parser.expression(),
         Shared::Aliased | Shared::Written | Shared::Renamed | Shared::Assigned => {
@@ -232,35 +227,41 @@ fn parse_shared(parser: &mut Parser<'_>, shared: Shared) -> Result<Node, Error> 
     }
 }
 
-fn parse_named(parser: &mut Parser<'_>, shared: Shared) -> Result<Node, Error> {
-    let (expression, name) = if shared == Shared::Assigned {
-        let name = parse_shared(parser, Shared::Column)?;
-        parser.expect(TokenKind::Equal)?;
-        (parser.expression()?, name)
-    } else {
-        let aliased = matches!(shared, Shared::Aliased | Shared::Written);
-        let current = parser.current();
-        let start = current.span.start - u32::from(current.kind == TokenKind::Quoted);
-        let expression = parse_shared(parser, if aliased { Shared::Expr } else { Shared::Column })?;
-        if !parser.at_word("as") {
-            if shared == Shared::Written && !matches!(expression.tag(), Tag::Name | Tag::Qualified)
-            {
-                let end = parser.previous_end();
-                let span = Span { start, len: end - start };
-                if core::str::from_utf8(parser.bytes(span)).is_ok() {
-                    let name = leaf(Token { kind: TokenKind::Identifier, span })?;
-                    return Ok(Node::list(Tag::Named, 2, parser.write(&[expression, name])));
-                }
-            }
-            if aliased {
-                return Ok(expression);
-            }
+fn parse_as_name(parser: &mut Parser<'_>, node: Node, required: bool) -> Result<Node, Error> {
+    if !parser.at_word("as") {
+        if required {
             return Err(Error::new(ErrorCode::ExpectedAs, parser.current().span));
         }
-        parser.advance()?;
-        (expression, parse_shared(parser, Shared::Name)?)
-    };
-    Ok(Node::list(Tag::Named, 2, parser.write(&[expression, name])))
+        return Ok(node);
+    }
+    parser.advance()?;
+    let name = parse_shared(parser, Shared::Name)?;
+    Ok(Node::list(Tag::Named, 2, parser.write(&[node, name])))
+}
+
+fn parse_named(parser: &mut Parser<'_>, shared: Shared) -> Result<Node, Error> {
+    if shared == Shared::Assigned {
+        let name = parse_shared(parser, Shared::Column)?;
+        parser.expect(TokenKind::Equal)?;
+        let expression = parser.expression()?;
+        return Ok(Node::list(Tag::Named, 2, parser.write(&[expression, name])));
+    }
+    let aliased = matches!(shared, Shared::Aliased | Shared::Written);
+    let current = parser.current();
+    let start = current.span.start - u32::from(current.kind == TokenKind::Quoted);
+    let expression = parse_shared(parser, if aliased { Shared::Expr } else { Shared::Column })?;
+    if shared == Shared::Written
+        && !parser.at_word("as")
+        && !matches!(expression.tag(), Tag::Name | Tag::Qualified)
+    {
+        let end = parser.previous_end();
+        let span = Span { start, len: end - start };
+        if core::str::from_utf8(parser.bytes(span)).is_ok() {
+            let name = leaf(Token { kind: TokenKind::Identifier, span })?;
+            return Ok(Node::list(Tag::Named, 2, parser.write(&[expression, name])));
+        }
+    }
+    parse_as_name(parser, expression, !aliased)
 }
 
 fn parse_list_of(parser: &mut Parser<'_>, shared: Shared) -> Result<Node, Error> {
