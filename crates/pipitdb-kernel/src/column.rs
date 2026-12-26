@@ -1,21 +1,20 @@
 //! `ColumnView`: a range of rows over a column's buffers.
 
-#![allow(unsafe_code)]
-
-use crate::containers::{BitSlice, SmallVec};
+use crate::containers::BitSlice;
 use alloc::borrow::Cow;
 use core::cell::Cell;
-use core::marker::PhantomData;
 use core::mem::MaybeUninit;
-use core::ptr::NonNull;
 
 use crate::allocator::AllocError;
-use crate::buffer::{Buffer, Primitive, Unwritten};
+pub(crate) use crate::buffer::StringRef;
+use crate::buffer::{
+    Buffer, ColumnStorage, GatherBuffers, Primitive, Shared, StringPacker, StringWriter, Unwritten,
+};
+pub use crate::buffer::{Built, PlainStrings, Strings, strings_valid};
 use crate::context::Context;
 use crate::env::MemoryKind;
 use crate::row_batch::BATCH_ROWS_MAX;
 use crate::row_indices::RowIndices;
-use crate::selection::Selection;
 
 /// A set of the forms a column may come in: what a plan lets a producer
 /// make a column in, and what a consumer takes it in. Every producer can
@@ -119,8 +118,8 @@ impl Bounds {
 /// integration keeps for itself, such as a chunk's dictionary, may have more.
 #[derive(Clone)]
 pub struct ColumnView {
-    /// A `Header`, written in it.
-    header: Buffer,
+    /// The column's shared buffers and metadata.
+    header: Shared<Header>,
     /// Where the view's rows start among the header's.
     start: u32,
     /// How many rows the view has.
@@ -128,15 +127,11 @@ pub struct ColumnView {
 }
 
 /// A column's buffers and what they hold, shared by its views. Its values
-/// are `len` of `values`, and of `bytes` and `validity` if any, from
-/// `value_start`. A flat header's rows are its values, a dictionary one's its
-/// `indices`, and a constant or lazy one's as many as its views say. A lazy
-/// header's `values` hold its handle, `len` bytes of it.
+/// are `len` of `storage`, and of `validity` if any, from `value_start`.
 struct Header {
     data_type: DataType,
     kind: Kind,
-    values: Buffer,
-    bytes: Option<Buffer>,
+    storage: ColumnStorage,
     validity: Option<Buffer>,
     indices: Option<Buffer>,
     value_start: u32,
@@ -147,35 +142,16 @@ struct Header {
 /// A flat view, with where its values are, flat enough to read in a loop
 /// as Perfetto's `GatherSource`: row `row` is the word at `row` and the bit
 /// at `row`.
-///
-/// Each word is an integer, a float's bits, or a string's word into `bytes`.
-/// It keeps the view, so the buffers its pointers are into stay alive, and
-/// they aren't written once shared. Their bytes don't move with it. Each
-/// is a cache line, so finding one is a shift and reading one a line.
-#[repr(align(64))]
-pub(crate) struct GatherSource {
-    view: ColumnView,
-    words: NonNull<[i64; BATCH_ROWS_MAX as usize]>,
-    validity: Option<NonNull<[u8; BATCH_ROWS_MAX as usize / 8]>>,
-    bytes: NonNull<[u8]>,
-}
+pub(crate) struct GatherSource(GatherBuffers<ColumnView>);
 
 impl GatherSource {
     /// `view`'s, which must `fit`.
     pub(crate) fn of(view: &ColumnView) -> GatherSource {
-        check!(GatherSource::fits(view));
-        let header = view.header();
-        let start = (header.value_start + view.start) as usize;
-        let at = |buffer: &Buffer, at: usize| buffer.as_ptr::<u8>().wrapping_add(at).cast_mut();
-        let validity = header.validity.as_ref().map(|bits| at(bits, start / 8));
-        let bytes = header.bytes.as_ref().map_or(&[][..], Buffer::as_slice::<u8>);
-        let Some(words) = NonNull::new(at(&header.values, start * 8)) else { failed!() };
-        GatherSource {
-            view: view.clone(),
-            words: words.cast(),
-            validity: validity.and_then(NonNull::new).map(NonNull::cast),
-            bytes: NonNull::from(bytes),
-        }
+        GatherSource(GatherBuffers::new(view.clone(), |v| {
+            let header = v.header();
+            let start = (header.value_start + v.start) as usize;
+            (&header.storage, header.validity.as_ref(), start)
+        }))
     }
 
     /// Whether `view` has a batch's worth of words and of bits from its
@@ -185,80 +161,38 @@ impl GatherSource {
         let header = view.header();
         let start = (header.value_start + view.start) as usize;
         let rows = BATCH_ROWS_MAX as usize;
-        header.values.size_bytes() >= (start + rows) * 8
+        header.storage.values().size_bytes() >= (start + rows) * 8
             && header.validity.as_ref().is_none_or(|bits| {
                 start.is_multiple_of(8) && bits.size_bytes() >= (start + rows) / 8
             })
     }
 
     pub(crate) fn view(&self) -> &ColumnView {
-        &self.view
-    }
-
-    /// What a string column's words are into, or none.
-    pub(crate) fn bytes(&self) -> Option<&Buffer> {
-        self.view.header().bytes.as_ref()
+        self.0.owner()
     }
 
     /// The word of row `row`, a row of a batch.
     #[inline]
     pub(crate) fn word(&self, row: u32) -> i64 {
-        // SAFETY: made from the view's words, which it keeps alive.
-        let words = unsafe { self.words.as_ref() };
-        *at!(words, row as usize % BATCH_ROWS_MAX as usize)
+        self.0.word(row)
     }
 
     /// Whether row `row`, a row of a batch, isn't null.
     #[inline]
     pub(crate) fn is_valid(&self, row: u32) -> bool {
-        let row = row as usize % BATCH_ROWS_MAX as usize;
-        self.validity.is_none_or(|bits| {
-            // SAFETY: made from the view's validity, which it keeps alive.
-            let bits = unsafe { bits.as_ref() };
-            BitSlice::of(bits).get(row)
-        })
+        self.0.is_valid(row)
     }
 
     /// The string at `word` of a string column's bytes.
     #[inline]
     pub(crate) fn string(&self, word: u64) -> &[u8] {
-        // SAFETY: made from the view's bytes, which it keeps alive, and
-        // `word` is one of its words, valid when it was made.
-        unsafe { string_at(self.bytes.as_ref(), word) }
+        self.0.string(word)
     }
 
     /// As `string`, as a `StringRef`.
     #[inline]
     pub(crate) fn string_ref(&self, word: u64) -> StringRef<'_> {
-        #[expect(clippy::cast_possible_truncation, reason = "an offset is its low half")]
-        let at = word as u32 as usize;
-        // SAFETY: `word` is one of the view's, so its length is at `at`, in
-        // the bytes.
-        let length = unsafe { self.bytes.cast::<u8>().add(at) };
-        StringRef { length, bytes: PhantomData }
-    }
-}
-
-/// A string of a column, as where its length is, its bytes after it: a
-/// word, where the slice it reads as is two.
-#[derive(Clone, Copy)]
-pub(crate) struct StringRef<'a> {
-    length: NonNull<u8>,
-    bytes: PhantomData<&'a [u8]>,
-}
-
-impl<'a> StringRef<'a> {
-    #[inline]
-    pub(crate) fn get(self) -> &'a [u8] {
-        // SAFETY: `string_ref` made it from a valid word of a column that
-        // outlives `'a`: its length, then that many bytes.
-        unsafe {
-            let length = self.length.cast::<[u8; 4]>().read_unaligned();
-            core::slice::from_raw_parts(
-                self.length.as_ptr().add(4),
-                u32::from_le_bytes(length) as usize,
-            )
-        }
+        self.0.string_ref(word)
     }
 }
 
@@ -310,7 +244,7 @@ impl ColumnView {
         let Ok(len) = u32::try_from(values.size_bytes() / data_type.width_bytes()) else {
             failed!();
         };
-        ColumnView::flat(context, data_type, values, None, validity, len)
+        ColumnView::flat(context, data_type, ColumnStorage::from_values(values), validity, len)
     }
 
     /// `Int64` values, each null if `None`, in buffers of their own: for
@@ -344,30 +278,7 @@ impl ColumnView {
         bytes: Buffer,
         validity: Option<Buffer>,
     ) -> Result<ColumnView, AllocError> {
-        check!(strings_valid(words.as_slice(), bytes.as_slice()));
-        // SAFETY: each word was checked just above.
-        unsafe { ColumnView::strings_unchecked(context, words, bytes, validity) }
-    }
-
-    /// As `strings`, for words already known to be valid, as whoever wrote
-    /// them checked or made them so.
-    ///
-    /// # Safety
-    ///
-    /// Each word's low half, a null's too, must be where a 4-byte
-    /// little-endian length is in `bytes`, followed by that many bytes, all
-    /// in `bytes`: strings are read without checks.
-    pub unsafe fn strings_unchecked(
-        context: &mut Context,
-        words: Buffer,
-        bytes: Buffer,
-        validity: Option<Buffer>,
-    ) -> Result<ColumnView, AllocError> {
-        check!(words.size_bytes().is_multiple_of(8));
-        let Ok(len) = u32::try_from(words.size_bytes() / 8) else {
-            failed!();
-        };
-        ColumnView::flat(context, DataType::String, words, Some(bytes), validity, len)
+        ColumnView::built_strings(context, Built::validate(words, bytes), validity)
     }
 
     /// `count` strings, string `i` being `string(i)`, null if `None`, in
@@ -392,12 +303,20 @@ impl ColumnView {
     /// The strings `string_buffers` or `PlainStrings` built.
     pub fn built_strings(
         context: &mut Context,
-        Built(words, bytes): Built,
+        built: Built,
         validity: Option<Buffer>,
     ) -> Result<ColumnView, AllocError> {
-        // SAFETY: only `string_buffers` and `PlainStrings` make a `Built`, and
-        // each makes every word where its string is.
-        unsafe { ColumnView::strings_unchecked(context, words, bytes, validity) }
+        check!(built.words().size_bytes().is_multiple_of(8));
+        let Ok(len) = u32::try_from(built.words().size_bytes() / 8) else {
+            failed!();
+        };
+        ColumnView::flat(
+            context,
+            DataType::String,
+            ColumnStorage::from_strings(built),
+            validity,
+            len,
+        )
     }
 
     /// `rows` rows of `text`, each a word of one copy of it.
@@ -409,15 +328,13 @@ impl ColumnView {
     ) -> Result<ColumnView, AllocError> {
         let mut words = context.values::<u64>(rows)?;
         words.fill(0);
-        // SAFETY: every word is 0, where the string just written is.
-        unsafe { ColumnView::strings_unchecked(context, words.finish(), bytes, validity) }
+        ColumnView::built_strings(context, Built::repeated(words.finish(), bytes), validity)
     }
 
     fn flat(
         context: &mut Context,
         data_type: DataType,
-        values: Buffer,
-        bytes: Option<Buffer>,
+        storage: ColumnStorage,
         validity: Option<Buffer>,
         len: u32,
     ) -> Result<ColumnView, AllocError> {
@@ -426,17 +343,8 @@ impl ColumnView {
         }
         let (indices, bounds) = (None, Cell::new(UNKNOWN));
         let kind = Kind::Flat;
-        let header = Header {
-            data_type,
-            kind,
-            values,
-            bytes,
-            validity,
-            indices,
-            value_start: 0,
-            len,
-            bounds,
-        };
+        let header =
+            Header { data_type, kind, storage, validity, indices, value_start: 0, len, bounds };
         ColumnView::with_header(context, header, len)
     }
 
@@ -485,8 +393,7 @@ impl ColumnView {
         let header = Header {
             data_type: DataType::Int64,
             kind: Kind::Sequence,
-            values,
-            bytes: None,
+            storage: ColumnStorage::from_values(values),
             validity: None,
             indices: None,
             value_start: 0,
@@ -512,8 +419,7 @@ impl ColumnView {
         let header = Header {
             data_type,
             kind: Kind::Lazy,
-            values,
-            bytes: None,
+            storage: ColumnStorage::from_values(values),
             validity: None,
             indices: None,
             value_start: 0,
@@ -533,7 +439,7 @@ impl ColumnView {
     pub fn handle(&self) -> (&[u8], u32) {
         let header = self.header();
         check!(header.kind == Kind::Lazy);
-        (header.values.as_slice::<u8>(), self.start)
+        (header.storage.values().as_slice::<u8>(), self.start)
     }
 
     /// A header for a new view of this one's values: those of its rows, for
@@ -544,8 +450,7 @@ impl ColumnView {
         Header {
             data_type: header.data_type,
             kind: header.kind,
-            values: header.values.clone(),
-            bytes: header.bytes.clone(),
+            storage: header.storage.clone(),
             validity: header.validity.clone(),
             indices,
             value_start: values.start,
@@ -561,21 +466,12 @@ impl ColumnView {
         header: Header,
         row_count: u32,
     ) -> Result<ColumnView, AllocError> {
-        // SAFETY: a header is written in it just below, and its bytes are
-        // never read as such.
-        let mut block = unsafe {
-            Buffer::allocate_uninit(context.env(), MemoryKind::Small, size_of::<Header>())?
-        };
-        // SAFETY: the block is the size of a `Header`, aligned for any, and
-        // only this view has it.
-        unsafe { block.as_mut_non_null().cast::<Header>().write(header) };
-        Ok(ColumnView { header: block, start: 0, row_count })
+        let header = Shared::new(context.env(), MemoryKind::Small, header)?;
+        Ok(ColumnView { header, start: 0, row_count })
     }
 
     fn header(&self) -> &Header {
-        // SAFETY: a `Header` was written in the block when the view was made,
-        // and is dropped only with the last view.
-        unsafe { header_in(&self.header).as_ref() }
+        &self.header
     }
 
     /// This view, said to have every value that isn't null within `bounds`,
@@ -608,7 +504,7 @@ impl ColumnView {
                 ))
             }
             Kind::Sequence => {
-                let first = *at!(header.values.as_slice::<i64>(), 0);
+                let first = *at!(header.storage.values().as_slice::<i64>(), 0);
                 Form::Sequence(first.wrapping_add(i64::from(self.start)))
             }
             Kind::Lazy => failed!(),
@@ -666,7 +562,7 @@ impl ColumnView {
     /// buffer, as two batches of a dictionary column from one chunk share.
     pub fn shares_values(&self, other: &ColumnView) -> bool {
         let (mine, theirs) = (self.header(), other.header());
-        core::ptr::eq(mine.values.as_ptr::<u8>(), theirs.values.as_ptr::<u8>())
+        core::ptr::eq(mine.storage.values().as_ptr::<u8>(), theirs.storage.values().as_ptr::<u8>())
             && (mine.value_start, mine.len) == (theirs.value_start, theirs.len)
     }
 
@@ -706,9 +602,7 @@ impl ColumnView {
                 bits.fill(0);
                 for row in 0..self.row_count {
                     let i = index(row);
-                    check!(i < values.len);
-                    // SAFETY: `i` is one of the values, checked just above.
-                    let valid = unsafe { valid.is_valid_unchecked(i) };
+                    let valid = valid.is_valid(i as usize);
                     BitSlice::of_mut(bits.written_mut()).set_if(row as usize, valid);
                 }
                 Some(bits.finish())
@@ -716,19 +610,20 @@ impl ColumnView {
         };
         // A string is a word too: the words are gathered, and keep their
         // bytes, so no string is copied.
-        let words = values.slice_of::<i64>();
-        let mut out = context.values::<i64>(rows)?;
-        match form {
-            Form::Dictionary(indices) => out.extend_gathered(words, at!(indices, ..rows)),
-            Form::Flat | Form::Constant | Form::Sequence(_) => out.fill(*at!(words, 0)),
+        let indices = match form {
+            Form::Dictionary(indices) => Some(at!(indices, ..rows)),
+            Form::Flat | Form::Constant | Form::Sequence(_) => None,
+        };
+        let storage = values.header.storage.flatten(
+            values.start as usize,
+            values.len as usize,
+            context.values::<i64>(rows)?,
+            indices,
+        );
+        let flat = ColumnView::flat(context, self.data_type(), storage, validity, self.row_count)?;
+        if !self.data_type().has_bytes() {
+            flat.header().bounds.set(self.header().bounds.get());
         }
-        let out = out.finish();
-        if let Some(bytes) = &values.header.bytes {
-            // SAFETY: each word is one of the view's, valid when it was made.
-            return unsafe { ColumnView::strings_unchecked(context, out, bytes.clone(), validity) };
-        }
-        let flat = ColumnView::new(context, self.data_type(), out, validity)?;
-        flat.header().bounds.set(self.header().bounds.get());
         Ok(flat)
     }
 
@@ -827,21 +722,6 @@ impl ColumnView {
     }
 }
 
-impl Drop for ColumnView {
-    fn drop(&mut self) {
-        if self.header.is_unique() {
-            // SAFETY: this is the header's last view, so its fields are
-            // dropped once, before its block is let go.
-            unsafe { core::ptr::drop_in_place(header_in(&self.header).as_ptr()) }
-        }
-    }
-}
-
-/// Where the `Header` in `block` is: buffers are aligned for any.
-fn header_in(block: &Buffer) -> NonNull<Header> {
-    block.as_non_null().cast()
-}
-
 impl<'a> Values<'a> {
     pub fn len(self) -> u32 {
         self.len
@@ -870,8 +750,7 @@ impl<'a> Values<'a> {
 
     pub fn strings(self) -> Strings<'a> {
         check!(self.header.data_type == DataType::String);
-        let Some(bytes) = &self.header.bytes else { failed!() };
-        Strings { words: self.slice_of::<u64>(), bytes: bytes.as_slice() }
+        self.header.storage.strings(self.start as usize, self.len as usize)
     }
 
     /// Which values aren't null, or `None` if none are, for reading in a loop.
@@ -890,109 +769,29 @@ impl<'a> Values<'a> {
     fn slice_of<T: Primitive>(self) -> &'a [T] {
         let width = self.header.data_type.width_bytes() / size_of::<T>();
         let (start, len) = (self.start as usize * width, self.len as usize * width);
-        at!(self.header.values.as_slice::<T>(), start..start + len)
+        at!(self.header.storage.values().as_slice::<T>(), start..start + len)
     }
-}
-
-/// A string column's values: words into bytes, each where a string's length
-/// is, its bytes after it.
-#[derive(Clone, Copy)]
-pub struct Strings<'a> {
-    /// Where each value's length is in `bytes`, in its low half.
-    words: &'a [u64],
-    /// What the words are into.
-    bytes: &'a [u8],
-}
-
-impl<'a> Strings<'a> {
-    pub fn len(self) -> usize {
-        self.words.len()
-    }
-
-    pub fn is_empty(self) -> bool {
-        self.words.is_empty()
-    }
-
-    /// The length of string `row`.
-    #[inline]
-    pub fn len_of(self, row: usize) -> usize {
-        // SAFETY: the column's words were valid when it was made.
-        unsafe { length_at(self.bytes, *at!(self.words, row)) }
-    }
-
-    /// Narrows `selection` to the rows whose string `keep` is true for:
-    /// checked once that the words cover every row it can keep, so each
-    /// row's string is read without checking.
-    #[inline]
-    pub fn retain(self, selection: &mut Selection, mut keep: impl FnMut(&[u8]) -> bool) {
-        // SAFETY: each word is one of the column's, valid when it was made.
-        selection.retain_cells(self.words, |word| keep(unsafe { string_at(self.bytes, word) }));
-    }
-
-    #[inline]
-    pub fn get(self, row: usize) -> &'a [u8] {
-        // SAFETY: the column's words were valid when it was made.
-        unsafe { string_at(self.bytes, *at!(self.words, row)) }
-    }
-
-    /// What the strings are in.
-    pub fn bytes(self) -> &'a [u8] {
-        self.bytes
-    }
-}
-
-/// The length of the string at `word` of `bytes`, unchecked, as filters
-/// read many.
-///
-/// # Safety
-///
-/// `word` must be valid, as `ColumnView::strings_unchecked` says.
-#[inline]
-unsafe fn length_at(bytes: &[u8], word: u64) -> usize {
-    #[expect(clippy::cast_possible_truncation, reason = "an offset is its low half")]
-    let at = word as u32 as usize;
-    // SAFETY: the 4 bytes from `at` are in `bytes`, as the caller promises.
-    let length = unsafe { bytes.as_ptr().add(at).cast::<[u8; 4]>().read_unaligned() };
-    u32::from_le_bytes(length) as usize
-}
-
-/// Whether each of `words` is where a string is in `bytes`, its length and
-/// then its bytes, with nothing in its high half, as strings are read
-/// without checks.
-pub fn strings_valid(words: &[u64], bytes: &[u8]) -> bool {
-    words.iter().all(|&word| {
-        let Ok(at) = u32::try_from(word) else { return false };
-        let at = at as usize;
-        let Some(&length) = bytes.get(at..).and_then(<[u8]>::first_chunk::<4>) else {
-            return false;
-        };
-        let end = (at + 4).checked_add(u32::from_le_bytes(length) as usize);
-        end.is_some_and(|end| end <= bytes.len())
-    })
 }
 
 /// A column packed a row at a time into a batch's worth of words: values,
 /// or a string column's strings, each written as its length then its
 /// bytes, after an empty string at 0 that empty strings point to: valid by
 /// how they're written, as only this writes them.
-pub(crate) struct Packed {
-    /// A word for each row so far: its value, or where its string's length
-    /// is in `bytes`.
-    words: Unwritten<i64>,
-    /// For a string column, the empty string, then each string's length and
-    /// bytes.
-    bytes: Option<SmallVec<u8>>,
+pub(crate) enum Packed {
+    /// Fixed-width values packed into a batch's worth of words.
+    Values(Unwritten<i64>),
+    /// Strings packed into a growing byte buffer and word offsets.
+    Strings(StringPacker),
 }
 
 impl Packed {
     pub(crate) fn new(context: &mut Context, strings: bool) -> Result<Packed, AllocError> {
         let words = context.values::<i64>(BATCH_ROWS_MAX as usize)?;
-        let mut bytes = None;
         if strings {
-            let empty = bytes.insert(SmallVec::new(context.env(), 1 << 31)?);
-            empty.extend_from_slice(&[0; 4])?;
+            Ok(Packed::Strings(StringPacker::new(context.env(), words)?))
+        } else {
+            Ok(Packed::Values(words))
         }
-        Ok(Packed { words, bytes })
     }
 
     /// Adds row `row` of `values`, whose words are `words` unless they're
@@ -1004,42 +803,36 @@ impl Packed {
         row: u32,
         valid: bool,
     ) -> Result<(), AllocError> {
-        let Some(bytes) = &mut self.bytes else {
-            self.words.push(*at!(words, row as usize));
-            return Ok(());
-        };
-        let string = if valid { values.strings().get(row as usize) } else { &[] };
-        if string.is_empty() {
-            self.words.push(0);
-            return Ok(());
+        match self {
+            Packed::Values(out) => {
+                out.push(*at!(words, row as usize));
+                Ok(())
+            }
+            Packed::Strings(packer) => {
+                let string = if valid { values.strings().get(row as usize) } else { &[] };
+                packer.push(string)
+            }
         }
-        let (Ok(at), Ok(len)) = (u32::try_from(bytes.len()), u32::try_from(string.len())) else {
-            return Err(AllocError);
-        };
-        bytes.extend_from_slice(&len.to_le_bytes())?;
-        bytes.extend_from_slice(string)?;
-        self.words.push(i64::from(at));
-        Ok(())
     }
 
     /// The rows, as a column of `data_type` of a batch's rows, those after
     /// the rows added zero or empty, with `validity`.
     pub(crate) fn finish(
-        mut self,
+        self,
         context: &mut Context,
         data_type: DataType,
         validity: Option<Buffer>,
     ) -> Result<ColumnView, AllocError> {
-        self.words.fill_zeroed();
-        let words = self.words.finish();
-        let Some(packed) = self.bytes else {
-            return ColumnView::new(context, data_type, words, validity);
-        };
-        let mut bytes = context.bytes::<u8>(packed.len())?;
-        bytes.extend_from_slice(&packed);
-        // SAFETY: each word is where a string's length and that many bytes
-        // were written, or the empty string's at 0, as only this writes them.
-        unsafe { ColumnView::strings_unchecked(context, words, bytes.finish(), validity) }
+        match self {
+            Packed::Values(mut words) => {
+                words.fill_zeroed();
+                ColumnView::new(context, data_type, words.finish(), validity)
+            }
+            Packed::Strings(packer) => {
+                let bytes = context.bytes::<u8>(packer.byte_len())?;
+                ColumnView::built_strings(context, packer.finish(bytes), validity)
+            }
+        }
     }
 }
 
@@ -1054,16 +847,10 @@ pub(crate) fn shared_strings<I: Iterator<Item = u32>>(
     rows_in: impl Fn() -> I,
     validity: Option<Buffer>,
 ) -> Result<ColumnView, AllocError> {
-    let Some(bytes) = source.bytes() else { failed!() };
-    let word = |row| source.word(row);
-    let Some(first) = rows_in().next() else { failed!() };
-    let mut words = context.values::<i64>(rows)?;
-    words.fill(word(first));
-    let mut words = words.finish();
-    kept.scatter(at_mut!(words.as_mut_slice::<i64>(), ..rows), rows_in().map(word));
-    // SAFETY: every word is one of `source`'s, valid when its column was
-    // made.
-    unsafe { ColumnView::strings_unchecked(context, words, bytes.clone(), validity) }
+    let Some(bytes) = source.view().header().storage.bytes() else { failed!() };
+    let out = context.values::<i64>(rows)?;
+    let built = Built::scatter_shared(&source.0, bytes, (rows, kept), rows_in, out);
+    ColumnView::built_strings(context, built, validity)
 }
 
 /// A string column of `rows` rows: each of `kept`'s rows its string of
@@ -1076,22 +863,10 @@ pub(crate) fn copied_strings<'s, I: Iterator<Item = &'s [u8]>>(
     (strings, total): (impl Fn() -> I, u32),
     validity: Option<Buffer>,
 ) -> Result<ColumnView, AllocError> {
-    let mut bytes = context.bytes::<u8>(total as usize)?;
-    bytes.extend_from_slice(&[0; 4]);
-    let mut words = zeroed(context, rows)?;
-    let at = strings().map(|string| {
-        let at = bytes.written().len();
-        let (Ok(at32), Ok(len)) = (u32::try_from(at), u32::try_from(string.len())) else {
-            failed!()
-        };
-        bytes.extend_from_slice(&len.to_le_bytes());
-        bytes.extend_from_slice(string);
-        i64::from(at32)
-    });
-    kept.scatter(at_mut!(words.as_mut_slice::<i64>(), ..rows), at);
-    // SAFETY: each word is where a string's length and that many bytes
-    // were just written, or the empty string's, at 0.
-    unsafe { ColumnView::strings_unchecked(context, words, bytes.finish(), validity) }
+    let bytes = context.bytes::<u8>(total as usize)?;
+    let words = zeroed(context, rows)?;
+    let built = Built::scatter_copied((rows, kept), strings, words, bytes);
+    ColumnView::built_strings(context, built, validity)
 }
 
 /// The words of `column` at the rows `select` keeps: all of them if it's
@@ -1122,12 +897,7 @@ pub(crate) fn zeroed(context: &mut Context, len: usize) -> Result<Buffer, AllocE
 /// then its bytes, after an empty string at 0 that empty strings and nulls
 /// point to: its words are valid by how they're written, so it's read
 /// without checks, and no caller need promise it.
-pub struct StringsBuilder {
-    /// A word for each string so far: where its length is in `bytes`.
-    words: Unwritten<u64>,
-    /// The empty string, then each string's length and bytes.
-    bytes: Unwritten<u8>,
-}
+pub struct StringsBuilder(StringWriter);
 
 impl StringsBuilder {
     /// Room for `count` strings and `bytes` bytes of them, counting 4 for
@@ -1138,40 +908,26 @@ impl StringsBuilder {
         } else {
             context.values::<u64>(count)?
         };
-        let mut bytes = context.bytes::<u8>(bytes)?;
-        bytes.extend_from_slice(&[0; 4]);
-        Ok(StringsBuilder { words, bytes })
+        let bytes = context.bytes::<u8>(bytes)?;
+        Ok(StringsBuilder(StringWriter::new(words, bytes)))
     }
 
     /// Adds the empty string, as a null's is.
     #[inline]
     pub fn push_empty(&mut self) {
-        self.words.push(0);
+        self.0.push_empty();
     }
 
     /// Adds `string`.
     #[inline]
     pub fn push(&mut self, string: &[u8]) {
-        self.push_with(|room| at_mut!(room, ..string.len()).write_copy_of_slice(string));
+        self.0.push(string);
     }
 
     /// Adds the string of `bytes`, written as they come.
     #[inline]
     pub fn push_iter(&mut self, bytes: impl Iterator<Item = u8>) {
-        let at = self.bytes.written().len();
-        self.bytes.extend_from_slice(&[0; 4]);
-        self.bytes.extend(bytes);
-        self.write_length(at);
-    }
-
-    /// Writes the length of the string at `at`, its bytes written.
-    #[inline]
-    fn write_length(&mut self, at: usize) {
-        let len = self.bytes.written().len() - at - 4;
-        // Words have nothing in their high half, as `strings_valid` says.
-        let (Ok(len32), Ok(at32)) = (u32::try_from(len), u32::try_from(at)) else { failed!() };
-        at_mut!(self.bytes.written_mut(), at..at + 4).copy_from_slice(&len32.to_le_bytes());
-        self.words.push(u64::from(at32));
+        self.0.push_iter(bytes);
     }
 
     /// Adds the string `write` writes in place, in the room after the
@@ -1181,68 +937,17 @@ impl StringsBuilder {
         &mut self,
         write: impl for<'a> FnOnce(&'a mut [MaybeUninit<u8>]) -> &'a mut [u8],
     ) {
-        let at = self.bytes.written().len();
-        // Its length, written once its bytes are.
-        self.bytes.extend_from_slice(&[0; 4]);
-        self.bytes.write_in_place(write);
-        self.write_length(at);
+        self.0.push_with(write);
     }
 
     /// The column, with `validity`, once every string is added. Bytes room
     /// was made for and not used are zeroed, so every byte is written.
     pub fn finish(
-        mut self,
+        self,
         context: &mut Context,
         validity: Option<Buffer>,
     ) -> Result<ColumnView, AllocError> {
-        self.bytes.fill(0);
-        let (words, bytes) = (self.words.finish(), self.bytes.finish());
-        // SAFETY: each word is where a string's length and that many bytes
-        // were written, or the empty string's at 0, as only this writes them.
-        unsafe { ColumnView::strings_unchecked(context, words, bytes, validity) }
-    }
-}
-
-/// Words, and the bytes where each one's string is, as `string_buffers`
-/// or `PlainStrings` makes them: valid, so read without checks.
-#[derive(Clone)]
-pub struct Built(Buffer, Buffer);
-
-/// Finds the words of strings already in bytes one after another, each its
-/// length and then its bytes, as Parquet's plain encoding lays them out:
-/// each word is checked as it's found, so they're valid by how they're
-/// found, and the strings are read where they are.
-pub struct PlainStrings<'b> {
-    /// A word for each string so far.
-    words: Unwritten<u64>,
-    /// The bytes the strings are in.
-    bytes: &'b [u8],
-}
-
-impl<'b> PlainStrings<'b> {
-    pub fn new(words: Unwritten<u64>, bytes: &'b [u8]) -> PlainStrings<'b> {
-        PlainStrings { words, bytes }
-    }
-
-    /// Adds the string at `at`, and returns where the next one starts, or
-    /// `None` if it isn't all in the bytes.
-    #[inline]
-    pub fn push(&mut self, at: usize) -> Option<usize> {
-        let (length, rest) = self.bytes.get(at..)?.split_first_chunk::<4>()?;
-        let len = u32::from_le_bytes(*length) as usize;
-        if len > rest.len() || at > u32::MAX as usize {
-            return None;
-        }
-        self.words.push(at as u64);
-        Some(at + 4 + len)
-    }
-
-    /// The words, into `bytes`, which must be the bytes the strings were
-    /// found in, once every word is added.
-    pub fn finish(self, bytes: Buffer) -> Built {
-        let found = bytes.as_slice::<u8>();
-        check!(found.as_ptr() == self.bytes.as_ptr() && found.len() >= self.bytes.len());
-        Built(self.words.finish(), bytes)
+        ColumnView::built_strings(context, self.0.finish(), validity)
     }
 }
 
@@ -1262,39 +967,22 @@ pub(crate) fn string_buffers<'s>(
     if u32::try_from(total).is_err() {
         return Err(AllocError);
     }
-    let mut bytes = context.bytes::<u8>(total)?;
-    let mut words = if count > BATCH_ROWS_MAX as usize {
+    let words = if count > BATCH_ROWS_MAX as usize {
         context.bytes::<u64>(count)?
     } else {
         context.values::<u64>(count)?
     };
-    bytes.extend_from_slice(&[0; 4]);
+    let bytes = context.bytes::<u8>(total)?;
+    let mut writer = StringWriter::new(words, bytes);
     for i in 0..count {
         let value = string(i);
         if value.is_empty() {
-            words.push(0);
-            continue;
+            writer.push_empty();
+        } else {
+            writer.push(value);
         }
-        words.push(bytes.written().len() as u64);
-        #[expect(clippy::cast_possible_truncation, reason = "below `total`")]
-        bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(value);
     }
-    Ok(Built(words.finish(), bytes.finish()))
-}
-
-/// The string at `word` of `bytes`, unchecked.
-///
-/// # Safety
-///
-/// `word` must be valid, as `ColumnView::strings_unchecked` says.
-#[inline]
-pub(crate) unsafe fn string_at(bytes: &[u8], word: u64) -> &[u8] {
-    #[expect(clippy::cast_possible_truncation, reason = "an offset is its low half")]
-    let first = word as u32 as usize + 4;
-    // SAFETY: the caller promises the length and the bytes after it are in
-    // `bytes`.
-    unsafe { core::slice::from_raw_parts(bytes.as_ptr().add(first), length_at(bytes, word)) }
+    Ok(writer.finish())
 }
 
 /// A view's bitmap of the rows that aren't null.
@@ -1311,33 +999,15 @@ impl<'a> Validity<'a> {
     }
 
     /// Whether row `row` isn't null.
-    #[inline]
     pub fn is_valid(self, row: usize) -> bool {
         check!(row < self.row_count as usize);
-        #[expect(clippy::cast_possible_truncation, reason = "checked just above")]
-        // SAFETY: checked just above.
-        unsafe {
-            self.is_valid_unchecked(row as u32)
-        }
+        BitSlice::of(self.bits).get(self.start as usize + row)
     }
 
     /// The bitmap from the byte holding the first row's bit, and which bit
     /// of it that is.
     pub(crate) fn bits(self) -> (&'a [u8], u32) {
         (at!(self.bits, self.start as usize / 8..), self.start % 8)
-    }
-
-    /// Whether `row` isn't null, without checking it's a row.
-    ///
-    /// # Safety
-    ///
-    /// `row` must be below `row_count`.
-    #[inline]
-    pub unsafe fn is_valid_unchecked(self, row: u32) -> bool {
-        let bit = (self.start + row) as usize;
-        // SAFETY: `ColumnView::new` checked the bitmap covers every row, and
-        // `slice` keeps rows within it.
-        unsafe { BitSlice::of(self.bits).get_unchecked(bit) }
     }
 }
 

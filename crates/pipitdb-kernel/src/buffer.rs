@@ -9,7 +9,11 @@ use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
 use crate::allocator::AllocError;
+use crate::containers::{BitSlice, SmallVec};
 use crate::env::{Env, MemoryKind};
+use crate::row_batch::BATCH_ROWS_MAX;
+use crate::row_indices::RowIndices;
+use crate::selection::Selection;
 
 pub const BUFFER_ALIGNMENT_BYTES: usize = 64;
 
@@ -420,6 +424,507 @@ impl Drop for Buffer {
             // SAFETY: that was the last reference.
             unsafe { deallocate(self.data) };
         }
+    }
+}
+
+/// A refcounted `T` allocated in a [`Buffer`], dropped when the last clone
+/// drops.
+pub(crate) struct Shared<T> {
+    buffer: Buffer,
+    _marker: PhantomData<T>,
+}
+
+impl<T> Shared<T> {
+    pub(crate) fn new(env: &Env, kind: MemoryKind, value: T) -> Result<Shared<T>, AllocError> {
+        const { assert!(align_of::<T>() <= BUFFER_ALIGNMENT_BYTES) };
+        // SAFETY: `value` is written below before anything reads it, and the
+        // buffer's bytes are never read as bytes.
+        let mut buffer = unsafe { Buffer::allocate_uninit(env, kind, size_of::<T>())? };
+        // SAFETY: `buffer` has size `size_of::<T>()` and alignment
+        // `BUFFER_ALIGNMENT_BYTES >= align_of::<T>()`, and is uniquely owned.
+        unsafe { buffer.as_mut_non_null().cast::<T>().write(value) };
+        Ok(Shared { buffer, _marker: PhantomData })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_unique(&self) -> bool {
+        self.buffer.is_unique()
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Shared<T> {
+        Shared { buffer: self.buffer.clone(), _marker: PhantomData }
+    }
+}
+
+impl<T> core::ops::Deref for Shared<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        // SAFETY: `new` wrote a `T` at the start of `buffer`, and it stays
+        // live until the last clone drops.
+        unsafe { self.buffer.as_non_null().cast::<T>().as_ref() }
+    }
+}
+
+impl<T> Drop for Shared<T> {
+    fn drop(&mut self) {
+        if self.buffer.is_unique() {
+            // SAFETY: this is the last clone, so `T` is dropped once before
+            // `buffer` frees the memory.
+            unsafe { core::ptr::drop_in_place(self.buffer.as_non_null().cast::<T>().as_ptr()) }
+        }
+    }
+}
+
+/// Either fixed-width values (`bytes: None`) or validated `(words, bytes)`
+/// strings (`bytes: Some`), with the exact same 16-byte layout as
+/// `(Buffer, Option<Buffer>)` and no enum discriminant branch.
+#[derive(Clone)]
+pub(crate) struct ColumnStorage {
+    values: Buffer,
+    bytes: Option<Buffer>,
+}
+
+impl ColumnStorage {
+    pub(crate) fn from_values(values: Buffer) -> ColumnStorage {
+        ColumnStorage { values, bytes: None }
+    }
+
+    pub(crate) fn from_strings(built: Built) -> ColumnStorage {
+        ColumnStorage { values: built.words, bytes: Some(built.bytes) }
+    }
+
+    #[inline]
+    pub(crate) fn values(&self) -> &Buffer {
+        &self.values
+    }
+
+    #[inline]
+    pub(crate) fn bytes(&self) -> Option<&Buffer> {
+        self.bytes.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn strings(&self, start: usize, len: usize) -> Strings<'_> {
+        let Some(bytes) = &self.bytes else { failed!() };
+        Strings {
+            words: at!(self.values.as_slice::<u64>(), start..start + len),
+            bytes: bytes.as_slice::<u8>(),
+        }
+    }
+
+    /// Flattens `self` into `out` by gathering `indices` (when `Some`) or
+    /// repeating the element at `start` (when `None`), preserving validated
+    /// string bytes if present.
+    pub(crate) fn flatten(
+        &self,
+        start: usize,
+        len: usize,
+        mut out: Unwritten<i64>,
+        indices: Option<&[u32]>,
+    ) -> ColumnStorage {
+        let words = at!(self.values.as_slice::<i64>(), start..start + len);
+        match indices {
+            Some(indices) => out.extend_gathered(words, indices),
+            None => out.fill(*at!(words, 0)),
+        }
+        ColumnStorage { values: out.finish(), bytes: self.bytes.clone() }
+    }
+}
+
+/// Validated `(words, bytes)` for a string column: every word's low half is a
+/// byte offset in `bytes` where a 4-byte little-endian length and that many
+/// bytes live, so strings can be read without per-row bounds checks.
+#[derive(Clone)]
+pub struct Built {
+    words: Buffer,
+    bytes: Buffer,
+}
+
+impl Built {
+    /// Checks every word in `words` against `bytes` and returns a validated
+    /// pair.
+    pub(crate) fn validate(words: Buffer, bytes: Buffer) -> Built {
+        check!(words.size_bytes().is_multiple_of(8));
+        check!(strings_valid(words.as_slice(), bytes.as_slice()));
+        Built { words, bytes }
+    }
+
+    /// Validates that `bytes` has a string at offset 0 and pairs it with
+    /// `words`, which must all be 0.
+    pub(crate) fn repeated(words: Buffer, bytes: Buffer) -> Built {
+        check!(words.size_bytes().is_multiple_of(8));
+        check!(strings_valid(&[0], bytes.as_slice()));
+        Built { words, bytes }
+    }
+
+    /// Pairs `words` with `bytes` when every word was constructed as valid
+    /// within this module.
+    fn new_valid(words: Buffer, bytes: Buffer) -> Built {
+        Built { words, bytes }
+    }
+
+    pub(crate) fn words(&self) -> &Buffer {
+        &self.words
+    }
+
+    /// Scatters words read from `source` at `rows_in` into `out`, sharing
+    /// `bytes` from `source`.
+    pub(crate) fn scatter_shared<O, I: Iterator<Item = u32>>(
+        source: &GatherBuffers<O>,
+        bytes: &Buffer,
+        (rows, kept): (usize, &RowIndices),
+        rows_in: impl Fn() -> I,
+        mut out: Unwritten<i64>,
+    ) -> Built {
+        check!(core::ptr::eq(bytes.as_ptr::<u8>(), source.bytes.as_ptr().cast::<u8>()));
+        let Some(first) = rows_in().next() else { failed!() };
+        out.fill(source.word(first));
+        let mut words = out.finish();
+        kept.scatter(
+            at_mut!(words.as_mut_slice::<i64>(), ..rows),
+            rows_in().map(|row| source.word(row)),
+        );
+        Built::new_valid(words, bytes.clone())
+    }
+
+    /// Copies strings from `strings` into `bytes` and scatters their offsets
+    /// into `words` at `kept`.
+    pub(crate) fn scatter_copied<'s, I: Iterator<Item = &'s [u8]>>(
+        (rows, kept): (usize, &RowIndices),
+        strings: impl Fn() -> I,
+        mut words: Buffer,
+        mut bytes: Unwritten<u8>,
+    ) -> Built {
+        bytes.extend_from_slice(&[0; 4]);
+        let at = strings().map(|string| {
+            let at = bytes.written().len();
+            let (Ok(at32), Ok(len)) = (u32::try_from(at), u32::try_from(string.len())) else {
+                failed!()
+            };
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(string);
+            i64::from(at32)
+        });
+        kept.scatter(at_mut!(words.as_mut_slice::<i64>(), ..rows), at);
+        Built::new_valid(words, bytes.finish())
+    }
+}
+
+/// Builds a string column by appending strings into an `Unwritten` byte buffer
+/// and recording each string's offset in `words`.
+pub(crate) struct StringWriter {
+    words: Unwritten<u64>,
+    bytes: Unwritten<u8>,
+}
+
+impl StringWriter {
+    pub(crate) fn new(words: Unwritten<u64>, mut bytes: Unwritten<u8>) -> StringWriter {
+        bytes.extend_from_slice(&[0; 4]);
+        StringWriter { words, bytes }
+    }
+
+    #[inline]
+    pub(crate) fn push_empty(&mut self) {
+        self.words.push(0);
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, string: &[u8]) {
+        self.push_with(|room| at_mut!(room, ..string.len()).write_copy_of_slice(string));
+    }
+
+    #[inline]
+    pub(crate) fn push_iter(&mut self, bytes: impl Iterator<Item = u8>) {
+        let at = self.bytes.written().len();
+        self.bytes.extend_from_slice(&[0; 4]);
+        self.bytes.extend(bytes);
+        self.write_length(at);
+    }
+
+    #[inline]
+    pub(crate) fn push_with(
+        &mut self,
+        write: impl for<'a> FnOnce(&'a mut [MaybeUninit<u8>]) -> &'a mut [u8],
+    ) {
+        let at = self.bytes.written().len();
+        self.bytes.extend_from_slice(&[0; 4]);
+        self.bytes.write_in_place(write);
+        self.write_length(at);
+    }
+
+    #[inline]
+    fn write_length(&mut self, at: usize) {
+        let len = self.bytes.written().len() - at - 4;
+        let (Ok(len32), Ok(at32)) = (u32::try_from(len), u32::try_from(at)) else { failed!() };
+        at_mut!(self.bytes.written_mut(), at..at + 4).copy_from_slice(&len32.to_le_bytes());
+        self.words.push(u64::from(at32));
+    }
+
+    pub(crate) fn finish(mut self) -> Built {
+        self.bytes.fill(0);
+        Built::new_valid(self.words.finish(), self.bytes.finish())
+    }
+}
+
+/// Finds the words of strings already in bytes one after another, each its
+/// length and then its bytes, as Parquet's plain encoding lays them out:
+/// each word is checked as it's found, so they're valid by how they're
+/// found, and the strings are read where they are.
+pub struct PlainStrings<'b> {
+    /// A word for each string so far.
+    words: Unwritten<u64>,
+    /// The bytes the strings are in.
+    bytes: &'b [u8],
+}
+
+impl<'b> PlainStrings<'b> {
+    pub fn new(words: Unwritten<u64>, bytes: &'b [u8]) -> PlainStrings<'b> {
+        PlainStrings { words, bytes }
+    }
+
+    /// Adds the string at `at`, and returns where the next one starts, or
+    /// `None` if it isn't all in the bytes.
+    #[inline]
+    pub fn push(&mut self, at: usize) -> Option<usize> {
+        let (length, rest) = self.bytes.get(at..)?.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*length) as usize;
+        if len > rest.len() || at > u32::MAX as usize {
+            return None;
+        }
+        self.words.push(at as u64);
+        Some(at + 4 + len)
+    }
+
+    /// The words, into `bytes`, which must be the bytes the strings were
+    /// found in, once every word is added.
+    pub fn finish(self, bytes: Buffer) -> Built {
+        let found = bytes.as_slice::<u8>();
+        check!(found.as_ptr() == self.bytes.as_ptr() && found.len() >= self.bytes.len());
+        Built::new_valid(self.words.finish(), bytes)
+    }
+}
+
+/// A string column's values: words into bytes, each where a string's length
+/// is, its bytes after it.
+#[derive(Clone, Copy)]
+pub struct Strings<'a> {
+    /// Where each value's length is in `bytes`, in its low half.
+    words: &'a [u64],
+    /// What the words are into.
+    bytes: &'a [u8],
+}
+
+impl<'a> Strings<'a> {
+    pub fn len(self) -> usize {
+        self.words.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.words.is_empty()
+    }
+
+    /// The length of string `row`.
+    #[inline]
+    pub fn len_of(self, row: usize) -> usize {
+        // SAFETY: `Strings` is only made from a validated `Built`.
+        unsafe { length_at(self.bytes, *at!(self.words, row)) }
+    }
+
+    /// Narrows `selection` to the rows whose string `keep` is true for.
+    #[inline]
+    pub fn retain(self, selection: &mut Selection, mut keep: impl FnMut(&[u8]) -> bool) {
+        // SAFETY: `Strings` is only made from a validated `Built`.
+        selection.retain_cells(self.words, |word| keep(unsafe { string_at(self.bytes, word) }));
+    }
+
+    #[inline]
+    pub fn get(self, row: usize) -> &'a [u8] {
+        // SAFETY: `Strings` is only made from a validated `Built`.
+        unsafe { string_at(self.bytes, *at!(self.words, row)) }
+    }
+
+    /// What the strings are in.
+    pub fn bytes(self) -> &'a [u8] {
+        self.bytes
+    }
+}
+
+/// Whether each of `words` is where a string is in `bytes`, its length and
+/// then its bytes, with nothing in its high half, as strings are read
+/// without checks.
+pub fn strings_valid(words: &[u64], bytes: &[u8]) -> bool {
+    words.iter().all(|&word| {
+        let Ok(at) = u32::try_from(word) else { return false };
+        let at = at as usize;
+        let Some(&length) = bytes.get(at..).and_then(<[u8]>::first_chunk::<4>) else {
+            return false;
+        };
+        let end = (at + 4).checked_add(u32::from_le_bytes(length) as usize);
+        end.is_some_and(|end| end <= bytes.len())
+    })
+}
+
+/// The length of the string at `word` of `bytes`, unchecked.
+///
+/// # Safety
+///
+/// `word` must be a valid offset from a `Built` whose bytes are `bytes`.
+#[inline]
+unsafe fn length_at(bytes: &[u8], word: u64) -> usize {
+    #[expect(clippy::cast_possible_truncation, reason = "an offset is its low half")]
+    let at = word as u32 as usize;
+    // SAFETY: the 4 bytes from `at` are in `bytes`, as the caller promises.
+    let length = unsafe { bytes.as_ptr().add(at).cast::<[u8; 4]>().read_unaligned() };
+    u32::from_le_bytes(length) as usize
+}
+
+/// The string at `word` of `bytes`, unchecked.
+///
+/// # Safety
+///
+/// `word` must be a valid offset from a `Built` whose bytes are `bytes`.
+#[inline]
+unsafe fn string_at(bytes: &[u8], word: u64) -> &[u8] {
+    #[expect(clippy::cast_possible_truncation, reason = "an offset is its low half")]
+    let first = word as u32 as usize + 4;
+    // SAFETY: the caller promises the length and the bytes after it are in
+    // `bytes`.
+    unsafe { core::slice::from_raw_parts(bytes.as_ptr().add(first), length_at(bytes, word)) }
+}
+
+/// A string of a column, as where its length is, its bytes after it: a word,
+/// where the slice it reads as is two.
+#[derive(Clone, Copy)]
+pub(crate) struct StringRef<'a> {
+    length: NonNull<u8>,
+    bytes: PhantomData<&'a [u8]>,
+}
+
+impl<'a> StringRef<'a> {
+    #[inline]
+    pub(crate) fn get(self) -> &'a [u8] {
+        // SAFETY: made from a valid word of a `Built` that outlives `'a`: its
+        // length, then that many bytes.
+        unsafe {
+            let length = self.length.cast::<[u8; 4]>().read_unaligned();
+            core::slice::from_raw_parts(
+                self.length.as_ptr().add(4),
+                u32::from_le_bytes(length) as usize,
+            )
+        }
+    }
+}
+
+/// Direct pointers into an owner's buffers for a single batch, kept in one
+/// cache line so gather loops avoid header indirection.
+#[repr(align(64))]
+pub(crate) struct GatherBuffers<O> {
+    owner: O,
+    words: NonNull<[i64; BATCH_ROWS_MAX as usize]>,
+    validity: Option<NonNull<[u8; BATCH_ROWS_MAX as usize / 8]>>,
+    bytes: NonNull<[u8]>,
+}
+
+impl<O> GatherBuffers<O> {
+    /// Builds direct pointers into `owner`'s batch buffers starting at `start`.
+    #[inline(never)]
+    pub(crate) fn new(
+        owner: O,
+        buffers: impl FnOnce(&O) -> (&ColumnStorage, Option<&Buffer>, usize),
+    ) -> GatherBuffers<O> {
+        let (storage, validity_buf, start) = buffers(&owner);
+        let rows = BATCH_ROWS_MAX as usize;
+        check!(storage.values.size_bytes() >= (start + rows) * 8);
+        if let Some(bits) = validity_buf {
+            check!(start.is_multiple_of(8) && bits.size_bytes() >= (start + rows) / 8);
+        }
+        let at =
+            |buffer: &Buffer, offset: usize| buffer.as_ptr::<u8>().wrapping_add(offset).cast_mut();
+        let Some(words) = NonNull::new(at(&storage.values, start * 8)) else { failed!() };
+        let validity = validity_buf.map(|bits| at(bits, start / 8)).and_then(NonNull::new);
+        let bytes = NonNull::from(storage.bytes.as_ref().map_or(&[][..], Buffer::as_slice::<u8>));
+        GatherBuffers { owner, words: words.cast(), validity: validity.map(NonNull::cast), bytes }
+    }
+
+    pub(crate) fn owner(&self) -> &O {
+        &self.owner
+    }
+
+    #[inline]
+    pub(crate) fn word(&self, row: u32) -> i64 {
+        // SAFETY: `owner` keeps the words buffer alive and `new` checked length.
+        let words = unsafe { self.words.as_ref() };
+        *at!(words, row as usize % BATCH_ROWS_MAX as usize)
+    }
+
+    #[inline]
+    pub(crate) fn is_valid(&self, row: u32) -> bool {
+        let row = row as usize % BATCH_ROWS_MAX as usize;
+        self.validity.is_none_or(|bits| {
+            // SAFETY: `owner` keeps the validity buffer alive and `new` checked length.
+            let bits = unsafe { bits.as_ref() };
+            BitSlice::of(bits).get(row)
+        })
+    }
+
+    #[inline]
+    pub(crate) fn string(&self, word: u64) -> &[u8] {
+        // SAFETY: `bytes` came from a validated `Built` kept alive by `owner`.
+        unsafe { string_at(self.bytes.as_ref(), word) }
+    }
+
+    #[inline]
+    pub(crate) fn string_ref(&self, word: u64) -> StringRef<'_> {
+        #[expect(clippy::cast_possible_truncation, reason = "an offset is its low half")]
+        let at = word as u32 as usize;
+        // SAFETY: `word` is a valid offset into `self.bytes`.
+        let length = unsafe { self.bytes.cast::<u8>().add(at) };
+        StringRef { length, bytes: PhantomData }
+    }
+}
+
+/// Packs strings one at a time into a growing byte buffer, producing a
+/// validated [`Built`] without re-scanning.
+pub(crate) struct StringPacker {
+    words: Unwritten<i64>,
+    bytes: SmallVec<u8>,
+}
+
+impl StringPacker {
+    pub(crate) fn new(env: &Env, words: Unwritten<i64>) -> Result<StringPacker, AllocError> {
+        let mut bytes = SmallVec::new(env, 1 << 31)?;
+        bytes.extend_from_slice(&[0; 4])?;
+        Ok(StringPacker { words, bytes })
+    }
+
+    #[inline(never)]
+    pub(crate) fn push(&mut self, string: &[u8]) -> Result<(), AllocError> {
+        if string.is_empty() {
+            self.words.push(0);
+            return Ok(());
+        }
+        let (Ok(at), Ok(len)) = (u32::try_from(self.bytes.len()), u32::try_from(string.len()))
+        else {
+            return Err(AllocError);
+        };
+        self.bytes.extend_from_slice(&len.to_le_bytes())?;
+        self.bytes.extend_from_slice(string)?;
+        self.words.push(i64::from(at));
+        Ok(())
+    }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(crate) fn finish(mut self, mut bytes: Unwritten<u8>) -> Built {
+        self.words.fill_zeroed();
+        bytes.extend_from_slice(&self.bytes);
+        Built::new_valid(self.words.finish(), bytes.finish())
     }
 }
 
