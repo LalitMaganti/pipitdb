@@ -1,13 +1,13 @@
 //! `Condition`: what a plan's filters keep of one column, pushed down to
 //! the scan that makes it, which may apply it as it reads.
 
+use crate::algorithms::ordered::string_key_padded;
 use crate::column::ColumnView;
 use crate::column::{Bounds, DataType};
 use crate::constraints::{Summary, Values, summarize_one};
 use crate::context::Context;
 use crate::expression::{ExprOp, ExprStep};
 use crate::filter::{self, Range};
-use crate::ordered::string_key_padded;
 use crate::selection::Selection;
 use crate::string_pool::{Id, StringPool};
 

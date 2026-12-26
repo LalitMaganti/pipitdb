@@ -1,12 +1,12 @@
 //! `StringPool`: interns strings, handing out compact ids that give each one
 //! back in O(1), ported from Perfetto's.
 
+use crate::algorithms::murmur_hash;
 use crate::allocator::AllocError;
 use crate::buffer::{HEADER_BYTES, Unwritten};
 use crate::containers::{Array, SmallVec};
 use crate::containers::{FlatHashMap, Key, prefetch};
 use crate::env::{Env, MemoryKind};
-use crate::murmur_hash;
 use crate::row_batch::BATCH_ROWS_MAX;
 
 /// How many bits of an id say where in its block its string is.

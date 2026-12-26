@@ -2,6 +2,8 @@
 //! operators that group rows. A string key is grouped by its id in the
 //! run's `StringPool`.
 
+use crate::algorithms::murmur_hash::{SEED, combine};
+use crate::algorithms::ordered::canonical;
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Unwritten};
 use crate::column::{ColumnView, DataType, Form, StringsBuilder, gathered};
@@ -11,8 +13,6 @@ use crate::containers::{
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
-use crate::murmur_hash::{SEED, combine};
-use crate::ordered::canonical;
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::string_pool::{CACHED_SLOTS, Id, NO_NUMBER};
 

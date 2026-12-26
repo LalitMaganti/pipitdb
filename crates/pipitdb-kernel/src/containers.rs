@@ -2366,11 +2366,11 @@ mod flat_hash_map {
     use core::mem;
     use core::ptr::NonNull;
 
+    use crate::algorithms::murmur_hash;
     use crate::allocator::AllocError;
     use crate::buffer::BUFFER_ALIGNMENT_BYTES;
     use crate::containers::Array;
     use crate::env::Env;
-    use crate::murmur_hash;
 
     /// A key: compared, and hashed as Perfetto's `MurmurHash` hashes it.
     pub trait Key: Copy + Eq {

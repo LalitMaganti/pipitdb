@@ -7,12 +7,12 @@
 use crate::containers::{Array, BitSlice};
 use core::cmp::Ordering;
 
+use crate::algorithms::murmur_hash;
+pub use crate::algorithms::ordered::{float_key, string_key};
 use crate::allocator::AllocError;
 use crate::column::{ColumnView, DataType, Form, Forms, Strings};
 use crate::containers::{FlatHashMap, Key};
 use crate::env::Env;
-use crate::murmur_hash;
-pub use crate::ordered::{float_key, string_key};
 use crate::row_batch::BATCH_ROWS_MAX;
 use crate::selection::Selection;
 use crate::simd;

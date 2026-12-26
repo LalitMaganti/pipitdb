@@ -16,6 +16,8 @@
 
 use core::marker::PhantomData;
 
+use crate::algorithms::murmur_hash;
+use crate::algorithms::ordered::{canonical, double, mask};
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Unwritten};
 use crate::column::{ColumnView, DataType, Forms, gathered};
@@ -29,9 +31,7 @@ use crate::estimate::{Estimate, RowEstimate};
 use crate::expression::Exprs;
 use crate::group_table::{GroupTable, Interned, KEYS_MAX, load_string_words};
 use crate::lower::{LowerError, Lowering};
-use crate::murmur_hash;
 use crate::optimize::{Needed, Pruned};
-use crate::ordered::{canonical, double, mask};
 use crate::output_properties::{DeriveContext, OutputProperties};
 use crate::plan::{ColumnId, DynOp, Op, PlanNode, Scope};
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};

@@ -8,6 +8,7 @@
 //! can read, and is every node built since an operation last took one:
 //! [`Builder::expr`] takes it, typed.
 
+use crate::algorithms::ordered::float_key;
 #[cfg(feature = "cast")]
 pub use crate::cast::CastTarget;
 use crate::column::DataType;
@@ -22,7 +23,6 @@ use crate::expression::{
 };
 use crate::function::DynFunction;
 use crate::names::{Name, Names};
-use crate::ordered::float_key;
 pub use crate::plan::PLAN_NODES_MAX;
 use crate::plan::{CHILDREN_MAX, ColumnId, DynOp, LogicalPlan, PlanNodeId, Scope, has};
 use crate::scalar::BindScalarOp;
