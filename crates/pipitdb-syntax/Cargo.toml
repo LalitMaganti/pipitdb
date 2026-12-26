@@ -11,7 +11,6 @@ rust-version.workspace = true
 name = "pipit_syntax"
 
 [dependencies]
-pipitdb-diagnostics = { path = "../pipitdb-diagnostics", optional = true }
 pipitdb-kernel = { path = "../pipitdb-kernel" }
 
 [dev-dependencies]
@@ -22,7 +21,7 @@ pipitdb-testing = { path = "../pipitdb-testing" }
 # `CAST(x AS type)` conversions between integer, double, string, and boolean.
 cast = ["pipitdb-kernel/cast"]
 # Error messages for compact query errors.
-diagnostics = ["dep:pipitdb-diagnostics"]
+diagnostics = []
 
 [lints]
 workspace = true
