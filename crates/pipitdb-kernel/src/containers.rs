@@ -1243,6 +1243,11 @@ impl<T: Primitive> Blocks<T> {
         unsafe { core::slice::from_raw_parts(starts.as_ptr().cast(), starts.len()) }
     }
 
+    /// Drops all records without freeing the backing blocks.
+    pub(crate) fn clear(&mut self) {
+        self.raw.len = 0;
+    }
+
     /// How many records there's room for.
     pub(crate) fn capacity(&self) -> usize {
         self.raw.capacity()

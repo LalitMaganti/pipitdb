@@ -19,6 +19,7 @@ mod limit;
 mod scan;
 mod sort;
 mod union;
+mod window;
 
 pub use aggregate::{Aggregate, DynAggregate, Grouping};
 pub use compute::{Compute, Extension};
@@ -28,6 +29,7 @@ pub use limit::Limit;
 pub use scan::Scan;
 pub use sort::{Nulls, Order, Sort, Sorting};
 pub use union::Union;
+pub use window::{DynWindowFunction, Window};
 
 use crate::column::DataType;
 use crate::error::{Error, TypeError};
