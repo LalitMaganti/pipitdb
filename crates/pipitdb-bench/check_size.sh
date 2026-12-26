@@ -19,7 +19,10 @@ esac
 # shellcheck disable=SC2086 # $link is flags, split on purpose.
 cargo rustc -q --release --target "$target" -p pipitdb-bench --example size --no-default-features --features size -- $link
 case $target in
-  wasm32-*) file=size.wasm ;;
+  wasm32-*)
+    file=size.opt.wasm
+    wasm-opt -Oz --all-features "target/$target/release/examples/size.wasm" -o "target/$target/release/examples/$file"
+    ;;
   *) file=libsize.so ;;
 esac
 
