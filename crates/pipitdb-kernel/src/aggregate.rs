@@ -204,9 +204,9 @@ impl<'a> GroupedValues<'a> {
     }
 }
 
-/// Computes a group's result from its accumulator's words, or `None` for
-/// null.
-pub(crate) type ResultOf<'a> = &'a dyn Fn(&[i64]) -> Option<i64>;
+/// Computes a group's result from a caller-provided context word and its
+/// accumulator's words, or `None` for null.
+pub(crate) type ResultOf = fn(u64, &[i64]) -> Option<i64>;
 
 /// One aggregate function's accumulators, one per group, each a few words of
 /// the group's record.
@@ -266,7 +266,7 @@ impl Accumulators<'_> {
         context: &mut Context,
         output: DataType,
         groups: &[u32],
-        result: Option<ResultOf>,
+        result: Option<(ResultOf, u64)>,
     ) -> Result<ColumnView, Error> {
         let rows = groups.len();
         let mut values = context.values::<i64>(rows)?;
@@ -275,9 +275,9 @@ impl Accumulators<'_> {
         let bits = BitSlice::of_mut(valid.written_mut());
         match result {
             None => self.gather(groups, 1, &mut values),
-            Some(result) => {
+            Some((result, arg)) => {
                 for (i, words) in self.words.each(groups, self.words.width()).enumerate() {
-                    let value = result(words);
+                    let value = result(arg, words);
                     if value.is_none() {
                         bits.clear(i);
                     }

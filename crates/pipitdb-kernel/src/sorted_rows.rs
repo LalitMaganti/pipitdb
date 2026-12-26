@@ -175,12 +175,7 @@ impl SortedRows {
                     DataType::String => row_layout::Type::Uint32,
                 };
                 let (descending, nulls_first) = (key.descending, key.nulls_first);
-                columns.push(row_layout::Column {
-                    data_type,
-                    nullable: true,
-                    descending,
-                    nulls_first,
-                })?;
+                columns.push(row_layout::Column { data_type, descending, nulls_first })?;
             }
             self.layout = Some(RowLayout::new(env, &columns)?);
         }
@@ -297,7 +292,7 @@ impl SortedRows {
             }
             let Some(keys) = keys else { failed!() };
             if in_words.is_none() && nullable >> column & 1 == 0 {
-                let value_at = usize::from(slot.offset) + usize::from(slot.nullable);
+                let value_at = usize::from(slot.offset) + 1;
                 values.extend(rows.iter().map(|&row| {
                     let value = at!(keys.get(row), value_at..value_at + 8);
                     row_layout::decode_value(slot, value)
@@ -367,7 +362,7 @@ impl SortedRows {
                 if row.is_multiple_of(BATCH_ROWS_MAX) {
                     keys.let_go_below(row, false);
                 }
-                let at = usize::from(slot.offset) + usize::from(slot.nullable);
+                let at = usize::from(slot.offset) + 1;
                 row_layout::decode_value(*slot, at!(keys.get(row), at..at + 8))
             });
         }

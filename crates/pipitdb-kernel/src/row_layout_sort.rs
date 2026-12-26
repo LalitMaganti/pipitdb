@@ -12,15 +12,10 @@ use crate::buffer::Unwritten;
 use crate::containers::{Array, SmallVec};
 use crate::env::Env;
 use crate::ordered::key_value;
-use crate::radix_sort::{Scratch, merge, sort_words};
+use crate::radix_sort::{Scratch, sort_words};
 use crate::row_batch::BATCH_ROWS_MAX;
 use crate::row_blocks::RowBlocks;
 use crate::row_layout::Slot;
-
-/// Up to this many ascending runs, of this many rows on average, are merged
-/// rather than sorted.
-const MAX_MERGED_RUNS: usize = 32;
-const ROWS_PER_MERGED_RUN: usize = 256;
 
 /// Rows of `stride` bytes each.
 #[derive(Clone, Copy)]
@@ -42,79 +37,30 @@ struct ExistingOrder {
     sorted: bool,
     /// Whether each row sorts before the one before it.
     strictly_descending: bool,
-    /// Where each ascending run starts, then the row count, if there are few:
-    /// the first `runs_len`.
-    runs: [u32; MAX_MERGED_RUNS + 2],
-    /// How many of `runs` there are.
-    runs_len: usize,
 }
 
-/// Stops as soon as the rows are neither in a few runs nor strictly
-/// descending, which for most input is within a few rows.
+/// Stops as soon as the rows are neither sorted nor strictly descending,
+/// which for most input is within a few rows.
 fn find_existing_order(rows: Rows) -> ExistingOrder {
-    let max_runs = MAX_MERGED_RUNS.min(rows.count as usize / ROWS_PER_MERGED_RUN);
-    let mut order = ExistingOrder {
-        sorted: false,
-        strictly_descending: false,
-        runs: [0; MAX_MERGED_RUNS + 2],
-        runs_len: 1,
-    };
-    let (mut few_runs, mut descending) = (true, true);
+    let (mut sorted, mut descending) = (true, true);
     let mut r = 1;
-    while r < rows.count && (few_runs || descending) {
+    while r < rows.count && (sorted || descending) {
         let cmp = rows.get(r - 1).cmp(rows.get(r));
+        sorted &= cmp != Ordering::Greater;
         descending &= cmp == Ordering::Greater;
-        if cmp == Ordering::Greater && few_runs {
-            few_runs = order.runs_len < max_runs;
-            *at_mut!(order.runs, order.runs_len) = r;
-            order.runs_len += 1;
-        }
         r += 1;
     }
-    order.sorted = few_runs && order.runs_len == 1;
-    order.strictly_descending = descending;
-    if few_runs {
-        *at_mut!(order.runs, order.runs_len) = rows.count;
-        order.runs_len += 1;
-    } else {
-        order.runs_len = 0;
-    }
-    order
+    ExistingOrder { sorted, strictly_descending: descending }
 }
 
 /// The positions of the bytes which differ between any two rows.
 fn find_varying_bytes(env: &Env, rows: Rows) -> Result<SmallVec<u32>, AllocError> {
     let stride = rows.stride;
     let mut differs = Array::<u8>::zeroed(env, stride)?;
-    if stride >= 8 {
-        // A word at a time, the last of which may overlap the one before it.
-        let words = stride.div_ceil(8);
-        let word_at = |w: usize| (w * 8).min(stride - 8);
-        let word = |row: &[u8], w: usize| {
-            let mut bytes = [0; 8];
-            bytes.copy_from_slice(at!(row, word_at(w)..word_at(w) + 8));
-            u64::from_ne_bytes(bytes)
-        };
-        let first = rows.get(0);
-        let mut diff = Array::<u64>::zeroed(env, words)?;
-        // XOR each row with the first and gather the differences. A byte is
-        // the same in every row exactly when none of its bits are set.
-        for r in 0..rows.count {
-            let row = rows.get(r);
-            for (w, d) in diff.iter_mut().enumerate() {
-                *d |= word(row, w) ^ word(first, w);
-            }
-        }
-        for (w, d) in diff.iter().enumerate() {
-            for (b, byte) in d.to_ne_bytes().into_iter().enumerate() {
-                *at_mut!(differs, word_at(w) + b) |= u8::from(byte != 0);
-            }
-        }
-    } else {
-        for r in 0..rows.count {
-            for (b, (byte, first)) in rows.get(r).iter().zip(rows.get(0)).enumerate() {
-                *at_mut!(differs, b) |= u8::from(byte != first);
-            }
+    let first = rows.get(0);
+    for r in 1..rows.count {
+        for (diff, (&byte, &first)) in differs.iter_mut().zip(rows.get(r).iter().zip(first)) {
+            *diff |= byte ^ first;
         }
     }
     let count = differs.iter().filter(|&&d| d != 0).count();
@@ -165,37 +111,6 @@ impl Words {
         let row = (word & ((1 << self.row_bits) - 1)) as u32;
         row
     }
-}
-
-/// Merges pairs of the runs `words` starts with at `runs` until one is
-/// left. Returns whether the result is in `scratch` rather than `words`.
-fn merge_runs(words: &mut [u64], scratch: &mut [u64], order: &mut ExistingOrder) -> bool {
-    let (mut source, mut dest) = (words, scratch);
-    let mut in_scratch = false;
-    let ExistingOrder { runs, runs_len, .. } = order;
-    while *runs_len > 2 {
-        let mut kept = 0;
-        let mut r = 0;
-        while r + 2 < *runs_len {
-            let [start, mid, end] = [r, r + 1, r + 2].map(|i| *at!(runs, i) as usize);
-            merge(source, dest, start, mid, end);
-            *at_mut!(runs, kept) = *at!(runs, r);
-            kept += 1;
-            r += 2;
-        }
-        if r + 1 < *runs_len {
-            // An odd last run has no partner: it's carried into the next pass.
-            let (start, end) = (*at!(runs, r) as usize, *at!(runs, r + 1) as usize);
-            at_mut!(dest, start..end).copy_from_slice(at!(source, start..end));
-            *at_mut!(runs, kept) = *at!(runs, r);
-            kept += 1;
-        }
-        *at_mut!(runs, kept) = *at!(runs, *runs_len - 1);
-        *runs_len = kept + 1;
-        core::mem::swap(&mut source, &mut dest);
-        in_scratch = !in_scratch;
-    }
-    in_scratch
 }
 
 /// Sorts each run of words with equal keys on the varying bytes from
@@ -287,11 +202,10 @@ pub(crate) struct SlotInWords {
 impl SlotInWords {
     pub(crate) fn new(packing: Words, varying: &[u32], fixed: &[u8], slot: Slot) -> SlotInWords {
         let flag_at = usize::from(slot.offset);
-        let start = flag_at + usize::from(slot.nullable);
+        let start = flag_at + 1;
         let mut bytes = [0; 8];
         bytes.copy_from_slice(at!(fixed, start..start + 8));
-        let (mut value, flag) =
-            (u64::from_be_bytes(bytes), if slot.nullable { *at!(fixed, flag_at) } else { 0 });
+        let (mut value, flag) = (u64::from_be_bytes(bytes), *at!(fixed, flag_at));
         let runs = [(0, 0, 0); 8];
         let (flag_shift, flag_mask) = (0, 0);
         let mut in_words =
@@ -300,7 +214,7 @@ impl SlotInWords {
         let count = varying.len() as u32;
         for (v, &b) in (0_u32..).zip(varying) {
             let (b, from) = (b as usize, (count - 1 - v) * 8);
-            if slot.nullable && b == flag_at {
+            if b == flag_at {
                 (in_words.flag_shift, in_words.flag_mask) = (from, 0xff);
             }
             if !(start..start + 8).contains(&b) {
@@ -330,7 +244,7 @@ impl SlotInWords {
     pub(crate) fn decode_all(&self, words: &[u64], out: &mut Unwritten<i64>) -> bool {
         let invert = if self.slot.descending { u64::MAX } else { 0 };
         let flag_invert = if self.slot.nulls_first { 0 } else { u8::MAX };
-        let present = !self.slot.nullable || self.flag ^ flag_invert != 0;
+        let present = self.flag ^ flag_invert != 0;
         if self.flag_mask != 0 || !present || self.len != 1 {
             return false;
         }
@@ -344,23 +258,17 @@ impl SlotInWords {
 
     /// The value `word`'s row has in the slot, an integer or a float's
     /// bits; `None` if none.
-    #[inline]
     pub(crate) fn decode(&self, word: u64) -> Option<i64> {
         let key = self.packing.key(word);
         let mut value = self.value;
-        if self.len == 1 {
-            let (from, to, mask) = *at!(self.runs, 0);
+        for &(from, to, mask) in at!(self.runs, ..self.len) {
             value |= (key >> from & mask) << to;
-        } else {
-            for &(from, to, mask) in at!(self.runs, ..self.len) {
-                value |= (key >> from & mask) << to;
-            }
         }
         #[expect(clippy::cast_possible_truncation, reason = "a byte")]
         let flag = self.flag & !self.flag_mask | (key >> self.flag_shift) as u8 & self.flag_mask;
         let invert = if self.slot.descending { u64::MAX } else { 0 };
         let flag_invert = if self.slot.nulls_first { 0 } else { u8::MAX };
-        if self.slot.nullable && flag ^ flag_invert == 0 {
+        if flag ^ flag_invert == 0 {
             return None;
         }
         Some(key_value(value, invert))
@@ -372,9 +280,8 @@ impl SlotInWords {
 pub(crate) fn sort_row_layout(env: &Env, row_layout: &mut RowBlocks) -> Result<Sorted, AllocError> {
     let count = row_layout.len();
     let rows = Rows { blocks: row_layout, stride: row_layout.stride(), count };
-    // 1. Reuse the order the rows are already in, where it helps: keep where
-    // runs start, to merge them, if there are few.
-    let mut existing = find_existing_order(rows);
+    // 1. Reuse the order the rows are already in, where it helps.
+    let existing = find_existing_order(rows);
     if count <= 1 || existing.sorted || existing.strictly_descending {
         // No two rows are equal when strictly descending, so reversing keeps
         // ties in order.
@@ -407,15 +314,8 @@ pub(crate) fn sort_row_layout(env: &Env, row_layout: &mut RowBlocks) -> Result<S
         row_layout.free();
     }
     let mut scratch = Scratch::new(env, count as usize)?;
-    // 3. Merge the runs, or sort.
-    if existing.runs_len > 0 {
-        let mut other = Array::zeroed(env, count as usize)?;
-        if merge_runs(&mut words, &mut other, &mut existing) {
-            words = other;
-        }
-    } else {
-        sort_words(&mut words, &mut scratch);
-    }
+    // 3. Sort.
+    sort_words(&mut words, &mut scratch);
     // 4. If the words left out varying bytes, equal keys may still be
     // different rows: sort each tied group on the bytes after them.
     if varying.len() > packing.key_bytes {

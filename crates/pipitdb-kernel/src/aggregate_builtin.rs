@@ -7,8 +7,6 @@ use core::cmp::Ordering;
 use crate::aggregate::{
     Accumulators, AggregateFunction, AggregateInfo, ColumnRead, GroupedValues, SummaryValue,
 };
-use crate::allocator::AllocError;
-use crate::buffer::Unwritten;
 use crate::column::{ColumnView, DataType, Form};
 use crate::containers::BitSlice;
 use crate::context::Context;
@@ -167,6 +165,9 @@ impl AggregateFunction for Sum {
         accumulators: Accumulators,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
+        fn result(_: u64, words: &[i64]) -> Option<i64> {
+            (*at!(words, 1) != 0).then(|| *at!(words, 0))
+        }
         if self.double {
             return Avg::finalize_doubles(context, &accumulators, groups, false);
         }
@@ -174,8 +175,7 @@ impl AggregateFunction for Sum {
         if !accumulators.tracking {
             return accumulators.finish(context, DataType::Int64, groups, None);
         }
-        let result = |words: &[i64]| (*at!(words, 1) != 0).then(|| *at!(words, 0));
-        accumulators.finish(context, DataType::Int64, groups, Some(&result))
+        accumulators.finish(context, DataType::Int64, groups, Some((result, 0)))
     }
 }
 
@@ -251,17 +251,13 @@ impl Avg {
         groups: &[u32],
         mean: bool,
     ) -> Result<ColumnView, Error> {
-        accumulators.finish(
-            context,
-            DataType::Float64,
-            groups,
-            Some(&|words| {
-                let (sum, count) = (*at!(words, 0), *at!(words, 1));
-                #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
-                let divisor = if mean { count as f64 } else { 1.0 };
-                (count != 0).then(|| (double(sum, true) / divisor).to_bits().cast_signed())
-            }),
-        )
+        fn result(mean: u64, words: &[i64]) -> Option<i64> {
+            let (sum, count) = (*at!(words, 0), *at!(words, 1));
+            #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
+            let divisor = if mean != 0 { count as f64 } else { 1.0 };
+            (count != 0).then(|| (double(sum, true) / divisor).to_bits().cast_signed())
+        }
+        accumulators.finish(context, DataType::Float64, groups, Some((result, u64::from(mean))))
     }
 }
 
@@ -308,24 +304,19 @@ impl AggregateFunction for Avg {
         accumulators: Accumulators,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
+        fn result(_: u64, words: &[i64]) -> Option<i64> {
+            let (low, high, count) = (*at!(words, 0), *at!(words, 1), *at!(words, Avg::INT_COUNT));
+            // i128 to f64 is a slow library call, and few sums need it.
+            #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
+            let sum = if high == low >> 63 { low as f64 } else { Avg::sum(words) as f64 };
+            #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
+            let mean = sum / count as f64;
+            (count != 0).then(|| mean.to_bits().cast_signed())
+        }
         if self.double {
             return Avg::finalize_doubles(context, &accumulators, groups, true);
         }
-        accumulators.finish(
-            context,
-            DataType::Float64,
-            groups,
-            Some(&|words| {
-                let (low, high, count) =
-                    (*at!(words, 0), *at!(words, 1), *at!(words, Avg::INT_COUNT));
-                // i128 to f64 is a slow library call, and few sums need it.
-                #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
-                let sum = if high == low >> 63 { low as f64 } else { Avg::sum(words) as f64 };
-                #[expect(clippy::cast_precision_loss, reason = "means are approximate")]
-                let mean = sum / count as f64;
-                (count != 0).then(|| mean.to_bits().cast_signed())
-            }),
-        )
+        accumulators.finish(context, DataType::Float64, groups, Some((result, 0)))
     }
 }
 
@@ -335,29 +326,31 @@ impl AggregateFunction for Avg {
 
 /// `MIN(x)`: a group's least value that isn't null, or null if it has none.
 #[derive(Clone, Copy)]
-pub struct Min(Extreme);
+pub struct Min;
 
 impl Min {
     /// `MIN(x)` of a column of type `input`.
-    pub fn new(input: DataType) -> Min {
-        Min(Extreme { input, max: false })
+    #[expect(clippy::new_ret_no_self, reason = "Min and Max share one Extreme vtable")]
+    pub fn new(input: DataType) -> Extreme {
+        Extreme { input, max: false }
     }
 }
 
 /// `MAX(x)`: a group's greatest value that isn't null, or null if it has none.
 #[derive(Clone, Copy)]
-pub struct Max(Extreme);
+pub struct Max;
 
 impl Max {
     /// `MAX(x)` of a column of type `input`.
-    pub fn new(input: DataType) -> Max {
-        Max(Extreme { input, max: true })
+    #[expect(clippy::new_ret_no_self, reason = "Min and Max share one Extreme vtable")]
+    pub fn new(input: DataType) -> Extreme {
+        Extreme { input, max: true }
     }
 }
 
-impl AggregateFunction for Min {
+impl AggregateFunction for Extreme {
     fn info(&self) -> AggregateInfo {
-        self.0.info()
+        (*self).info()
     }
 
     fn update(
@@ -366,7 +359,7 @@ impl AggregateFunction for Min {
         input: &GroupedValues,
         accumulators: Accumulators,
     ) -> Result<(), Error> {
-        self.0.update(context, input, accumulators)
+        (*self).update(context, input, accumulators)
     }
 
     fn finalize(
@@ -375,31 +368,7 @@ impl AggregateFunction for Min {
         accumulators: Accumulators,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
-        self.0.finalize(context, &accumulators, groups)
-    }
-}
-
-impl AggregateFunction for Max {
-    fn info(&self) -> AggregateInfo {
-        self.0.info()
-    }
-
-    fn update(
-        &self,
-        context: &mut Context,
-        input: &GroupedValues,
-        accumulators: Accumulators,
-    ) -> Result<(), Error> {
-        self.0.update(context, input, accumulators)
-    }
-
-    fn finalize(
-        &self,
-        context: &mut Context,
-        accumulators: Accumulators,
-        groups: &[u32],
-    ) -> Result<ColumnView, Error> {
-        self.0.finalize(context, &accumulators, groups)
+        (*self).finalize(context, &accumulators, groups)
     }
 }
 
@@ -417,7 +386,7 @@ impl AggregateFunction for Max {
 /// each group's best of the batch is interned, at the end of the batch, so
 /// strings beaten within it never are.
 #[derive(Clone, Copy)]
-struct Extreme {
+pub struct Extreme {
     /// The type of its values.
     input: DataType,
     /// Whether it's `MAX`.
@@ -497,6 +466,7 @@ impl Extreme {
 
     /// `update` for strings: compares each row's string with its group's best
     /// so far.
+    #[inline(never)]
     fn update_strings(
         self,
         context: &mut Context,
@@ -507,43 +477,19 @@ impl Extreme {
         check!(column.data_type() == DataType::String);
         let values = column.values();
         let strings = values.strings();
-        let form = column.form();
-        let indices = match form {
+        let indices = match column.form() {
             Form::Flat => None,
             Form::Dictionary(indices) => Some(indices),
             Form::Constant | Form::Sequence(_) => failed!(),
         };
-        // The string at batch row `row`, or `None` if it's null.
-        let string = |row: usize| {
-            let value = indices.map_or(row, |indices| *at!(indices, row) as usize);
-            #[expect(clippy::cast_possible_truncation, reason = "a batch's value")]
-            (!values.is_null(value as u32)).then(|| strings.get(value))
-        };
-        // Of one group, only a dictionary's first row of each entry need be
-        // compared, if it has no more entries than rows.
-        let (groups, mut rows) = (input.groups, input.rows);
-        let mut firsts = None;
-        if let Form::Dictionary(indices) = form
-            && groups.is_none()
-            && values.len() as usize <= rows
-        {
-            let entries = values.len() as usize;
-            let firsts = firsts.insert(context.indices::<u32>(rows)?);
-            Extreme::first_rows(context, indices, entries, select, rows, firsts)?;
-            rows = firsts.written().len();
-        }
-        let firsts = firsts.as_ref().map(Unwritten::written);
+        let (groups, rows) = (input.groups, input.rows);
         let wanted = if self.max { Ordering::Greater } else { Ordering::Less };
         let mut touched = context.indices::<u32>(rows)?;
         let env = context.env();
         let pool = context.string_pool()?;
         for i in 0..rows {
-            let row = match firsts {
-                Some(firsts) => *at!(firsts, i) as usize,
-                None if select.is_empty() => i,
-                None => usize::from(*at!(select, i)),
-            };
-            let Some(candidate) = string(row) else { continue };
+            let row = if select.is_empty() { i } else { usize::from(*at!(select, i)) };
+            let Some(candidate) = batch_string(values, strings, indices, row) else { continue };
             let group = groups.map_or(0, |groups| *at!(groups, i));
             let state = *accumulators.word_mut(group);
             #[expect(
@@ -552,7 +498,7 @@ impl Extreme {
                 reason = "a row or an id"
             )]
             let best = if state & Extreme::BATCH_ROW != 0 {
-                string((state & !Extreme::BATCH_ROW) as usize)
+                batch_string(values, strings, indices, (state & !Extreme::BATCH_ROW) as usize)
             } else {
                 pool.get(Id::raw(state as u32))
             };
@@ -568,36 +514,9 @@ impl Extreme {
         for &group in touched.written() {
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a row")]
             let row = (accumulators.word(group) & !Extreme::BATCH_ROW) as usize;
-            *accumulators.word_mut(group) =
-                i64::from(pool.intern_string(env, string(row))?.raw_id());
-        }
-        Ok(())
-    }
-
-    /// Writes to `firsts` the first row holding each of a dictionary's
-    /// `entries`, among the `rows` rows `select` keeps (all of them if it's
-    /// empty). `indices` gives each row's entry.
-    fn first_rows(
-        context: &mut Context,
-        indices: &[u32],
-        entries: usize,
-        select: &[u16],
-        rows: usize,
-        firsts: &mut Unwritten<u32>,
-    ) -> Result<(), AllocError> {
-        let mut seen = context.small::<u8>(entries.div_ceil(8))?;
-        seen.fill(0);
-        let seen = seen.written_mut();
-        for i in 0..rows {
-            let row = if select.is_empty() { i } else { usize::from(*at!(select, i)) };
-            let entry = *at!(indices, row) as usize;
-            let bit = 1 << (entry % 8);
-            let byte = at_mut!(seen, entry / 8);
-            if *byte & bit == 0 {
-                *byte |= bit;
-                #[expect(clippy::cast_possible_truncation, reason = "a batch's row")]
-                firsts.push(row as u32);
-            }
+            *accumulators.word_mut(group) = i64::from(
+                pool.intern_string(env, batch_string(values, strings, indices, row))?.raw_id(),
+            );
         }
         Ok(())
     }
@@ -608,14 +527,36 @@ impl Extreme {
         accumulators: &Accumulators,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
+        fn result(arg: u64, words: &[i64]) -> Option<i64> {
+            let tracking = arg & 1 != 0;
+            let extreme = Extreme {
+                input: if arg & 4 != 0 { DataType::Float64 } else { DataType::Int64 },
+                max: arg & 2 != 0,
+            };
+            (!tracking || *at!(words, 1) != 0).then(|| extreme.decode(*at!(words, 0)))
+        }
         if self.input == DataType::String {
             let mut ids = context.values::<i64>(groups.len())?;
             accumulators.gather(groups, 1, &mut ids);
             return write_strings(context, ids.written());
         }
-        let tracking = accumulators.tracking;
-        let result =
-            |words: &[i64]| (!tracking || *at!(words, 1) != 0).then(|| self.decode(*at!(words, 0)));
-        accumulators.finish(context, self.input, groups, Some(&result))
+        // Pack `tracking`, `max`, and `is_float` into one context word.
+        let arg = u64::from(accumulators.tracking)
+            | u64::from(self.max) << 1
+            | u64::from(self.input == DataType::Float64) << 2;
+        accumulators.finish(context, self.input, groups, Some((result, arg)))
     }
+}
+
+/// The string at batch row `row`, or `None` if it's null.
+#[inline(never)]
+fn batch_string<'a>(
+    values: crate::column::Values<'a>,
+    strings: crate::column::Strings<'a>,
+    indices: Option<&[u32]>,
+    row: usize,
+) -> Option<&'a [u8]> {
+    let value = indices.map_or(row, |indices| *at!(indices, row) as usize);
+    #[expect(clippy::cast_possible_truncation, reason = "a batch's value")]
+    (!values.is_null(value as u32)).then(|| strings.get(value))
 }

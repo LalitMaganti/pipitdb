@@ -63,7 +63,6 @@ impl Cutoff {
 
 /// How row `row` of `values`, a string column, compares with the cutoff's
 /// string `theirs`.
-#[inline]
 fn compare_string(
     values: Values,
     row: u32,

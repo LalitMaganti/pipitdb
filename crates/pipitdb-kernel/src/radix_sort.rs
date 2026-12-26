@@ -192,17 +192,6 @@ pub(crate) fn sort_words(words: &mut [u64], scratch: &mut Scratch) {
     }
 }
 
-/// Merges the sorted `source[start..mid]` and `source[mid..end]` into
-/// `dest[start..end]`.
-pub(crate) fn merge(source: &[u64], dest: &mut [u64], start: usize, mid: usize, end: usize) {
-    let (mut a, mut b) = (start, mid);
-    for out in at_mut!(dest, start..end) {
-        let left = b == end || (a < mid && at!(source, a) <= at!(source, b));
-        *out = if left { *at!(source, a) } else { *at!(source, b) };
-        if left { a += 1 } else { b += 1 }
-    }
-}
-
 /// Below this many, a bucket of strings is sorted by insertion.
 const MSD_INSERTION_SORT: usize = 24;
 
