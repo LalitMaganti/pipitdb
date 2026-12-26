@@ -342,6 +342,10 @@ fn unsupported(found: &str, detail: u16) -> (String, String) {
         what if what == Unsupported::Join as u16 => {
             ("joins can't be run yet".into(), "a join".into())
         }
+        what if what == Unsupported::WindowFrame as u16 => (
+            "window frame clauses aren't supported yet".into(),
+            "frame clause inside `OVER`".into(),
+        ),
         _ => ("not supported yet".into(), "this can't be run yet".into()),
     }
 }

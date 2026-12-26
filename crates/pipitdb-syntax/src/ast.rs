@@ -59,6 +59,10 @@ pub enum Tag {
     /// `t.x`, a column of alias `t`: two `Name`s from `first_child`, the
     /// alias's and the column's, either of which can be quoted.
     Qualified,
+    /// `f(...) OVER ([PARTITION BY ...] [ORDER BY ...])`: three children from
+    /// `first_child`, the `Call`, a `List` of partition keys, and a `List` of
+    /// `SortKey`s.
+    Over,
 }
 
 impl Tag {
@@ -82,6 +86,7 @@ impl Tag {
             14 => Tag::Query,
             15 => Tag::With,
             16 => Tag::Qualified,
+            17 => Tag::Over,
             _ => return None,
         })
     }
@@ -345,12 +350,17 @@ impl Node {
 /// A parsed tree. The root is the last node.
 pub struct Ast {
     nodes: Nodes,
+    has_window: bool,
 }
 
 impl Ast {
-    pub(crate) fn new(nodes: Nodes) -> Ast {
+    pub(crate) fn new(nodes: Nodes, has_window: bool) -> Ast {
         check!(nodes.len() > 0);
-        Ast { nodes }
+        Ast { nodes, has_window }
+    }
+
+    pub fn has_window(&self) -> bool {
+        self.has_window
     }
 
     pub fn root(&self) -> u32 {
