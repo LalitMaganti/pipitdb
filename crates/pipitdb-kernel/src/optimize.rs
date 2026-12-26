@@ -285,19 +285,20 @@ fn give_to_scan(
             let top = *at!(at!(plan.nodes, above as usize).children, input as usize);
             // Bounds on one scan share one filter, so its rows are loaded once.
             let shared = at!(plan.nodes, top as usize).op.as_filter();
-            if let Some(filter) = shared.filter(|filter| filter.only_bounds(&plan.exprs)) {
-                let mut conjuncts = SmallVec::fixed(env, filter.conjuncts.len() + 1)?;
-                conjuncts.extend_from_slice(&filter.conjuncts)?;
-                conjuncts.push(condition)?;
-                at_mut!(plan.nodes, top as usize).op = DynOp::new(env, FilterOp { conjuncts })?;
-                return Ok(false);
+            let existing = shared
+                .filter(|filter| filter.only_bounds(&plan.exprs))
+                .map(|filter| &filter.conjuncts[..]);
+            let mut conjuncts = SmallVec::fixed(env, existing.map_or(0, <[Expr]>::len) + 1)?;
+            if let Some(prev) = existing {
+                conjuncts.extend_from_slice(prev)?;
             }
-            let mut conjuncts = SmallVec::fixed(env, 1)?;
             conjuncts.push(condition)?;
             let filter = DynOp::new(env, FilterOp { conjuncts })?;
-            let children = Children::from_slice(&[top])?;
-            insert_node(plan, above, PlanNode { op: filter, children })?;
-            *at_mut!(at_mut!(plan.nodes, above as usize + 1).children, input as usize) = above;
+            if existing.is_some() {
+                at_mut!(plan.nodes, top as usize).op = filter;
+                return Ok(false);
+            }
+            insert_below(plan, above, input as usize, filter)?;
             return Ok(true);
         }
         let below = if node.op.as_filter().is_some() {
@@ -322,21 +323,16 @@ fn move_one_filter(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<bool, AllocE
         // Children are added before their parents.
         let Some((below, rest)) = plan.nodes.split_at_mut_checked(id) else { failed!() };
         let below = &at!(below, child as usize).op;
-        let moved = at_mut!(rest, 0).op.split_below(&plan.exprs, env, below)?;
+        let mut moved = at_mut!(rest, 0).op.split_below(&plan.exprs, env, below)?;
         if moved.filters.iter().all(Option::is_none) {
             continue;
         }
         #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
         let mut filter = id as PlanNodeId;
         let mut under = child;
-        for (input, op) in moved.filters.into_iter().enumerate() {
-            let Some(op) = op else { continue };
-            let grandchild = *at!(at!(plan.nodes, under as usize).children, input);
-            let children = Children::from_slice(&[grandchild])?;
-            // Inserted just before the op it goes under, so every node still
-            // comes after its inputs.
-            insert_node(plan, under, PlanNode { op, children })?;
-            *at_mut!(at_mut!(plan.nodes, under as usize + 1).children, input) = under;
+        for input in 0..moved.filters.len() {
+            let Some(op) = at_mut!(moved.filters, input).take() else { continue };
+            insert_below(plan, under, input, op)?;
             (under, filter) = (under + 1, filter + 1);
         }
         if moved.emptied {
@@ -451,8 +447,8 @@ enum Load {
 fn first_read(
     plan: &LogicalPlan<'_>,
     parents: &[Option<(PlanNodeId, usize)>],
-    reads: &[Needed<'_>],
-    output: &Needed<'_>,
+    reads: &[bool],
+    columns: usize,
     maker: usize,
     column: ColumnId,
 ) -> (Load, bool, Forms) {
@@ -460,21 +456,20 @@ fn first_read(
     let data_type = at!(plan.columns, column as usize).data_type;
     let (mut at, mut above_parent) = (*at!(parents, maker), false);
     let (mut first, mut accepted) = (None, ANY_FORM);
+    let mut passed_all = true;
     while let Some((parent, slot)) = at {
         let op = &at!(nodes, parent as usize).op;
-        if at!(reads, parent as usize).is_needed(column) {
+        if *at!(reads, parent as usize * columns + column as usize) {
             accepted = accepted & op.accepts(exprs, column, data_type);
             first.get_or_insert((Load::Below(parent, slot), above_parent));
         }
         if !op.passes_through(column) {
-            return match first {
-                Some((load, above_parent)) => (load, above_parent, accepted),
-                None => (Load::Never, above_parent, Forms::FLAT),
-            };
+            passed_all = false;
+            break;
         }
         (at, above_parent) = (*at!(parents, parent as usize), true);
     }
-    if output.is_needed(column) {
+    if passed_all && *at!(reads, nodes.len() * columns + column as usize) {
         accepted = accepted & OUTPUT_FORMS;
         first.get_or_insert((Load::AtRoot, above_parent));
     }
@@ -502,22 +497,24 @@ pub fn choose_forms(
 ) -> Result<(), AllocError> {
     let (nodes, columns) = (plan.nodes.len(), plan.columns.len());
     let parents = parents(scoped, plan)?;
-    let reads = SmallVec::fixed_in(scoped, nodes)?;
-    for node in plan.nodes.iter() {
-        let mut read = Needed::none(scoped, columns, &plan.exprs)?;
+    // One flat table: rows `0..nodes` for each node's reads, row `nodes` for the output.
+    let reads = scoped.slice_fill((nodes + 1) * columns, false)?;
+    for (id, node) in plan.nodes.iter().enumerate() {
+        let mut read = Needed {
+            columns: at_mut!(reads, id * columns..(id + 1) * columns),
+            exprs: &plan.exprs,
+        };
         node.op.reads(&mut read);
-        reads.push(read)?;
     }
-    let mut output = Needed::none(scoped, columns, &plan.exprs)?;
     for column in plan.output.iter() {
-        output.need(column.column.0);
+        *at_mut!(reads, nodes * columns + column.column.0 as usize) = true;
     }
     // Each column made lazy: what made it, and where it's loaded.
     let lazy = SmallVec::new_in(scoped, SMALL_VEC_MAX)?;
     for maker in 0..nodes {
         for column in (0..).take(columns) {
             let (load, above_parent, accepted) =
-                first_read(plan, parents, reads, &output, maker, column);
+                first_read(plan, parents, reads, columns, maker, column);
             // A column nothing reads may be lazy too, and isn't loaded.
             let worth = above_parent || load == Load::Never;
             let allowed = if worth { accepted | Forms::LAZY } else { accepted };
@@ -544,31 +541,44 @@ pub fn choose_forms(
             }
         }
         let op = at!(plan.nodes, maker).op.materialize(env, loaded)?;
-        let below = match load {
-            Load::Below(parent, slot) => *at!(at!(plan.nodes, parent as usize).children, slot),
-            Load::AtRoot | Load::Never => plan.root,
-        };
-        let children = Children::from_slice(&[below])?;
         // Just before what reads it, so inputs still come before their readers.
         #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
         let id = match load {
-            Load::Below(parent, _) => parent,
-            Load::AtRoot | Load::Never => plan.nodes.len() as PlanNodeId,
+            Load::Below(parent, slot) => {
+                insert_below(plan, parent, slot, op)?;
+                parent
+            }
+            Load::AtRoot | Load::Never => {
+                let id = plan.nodes.len() as PlanNodeId;
+                let children = Children::from_slice(&[plan.root])?;
+                insert_node(plan, id, PlanNode { op, children })?;
+                plan.root = id;
+                id
+            }
         };
-        insert_node(plan, id, PlanNode { op, children })?;
         for (maker, load, ..) in lazy.iter_mut() {
             *maker += usize::from(*maker >= id as usize);
             if let Load::Below(parent, _) = load {
                 *parent += PlanNodeId::from(*parent >= id);
             }
         }
-        match load {
-            Load::Below(parent, slot) => {
-                *at_mut!(at_mut!(plan.nodes, parent as usize + 1).children, slot) = id;
-            }
-            Load::AtRoot | Load::Never => plan.root = id,
-        }
     }
+    Ok(())
+}
+
+/// Inserts `op` just before `parent`, wired between `parent`'s `slot` child
+/// and `parent` itself.
+#[inline(never)]
+fn insert_below<'c>(
+    plan: &mut LogicalPlan<'c>,
+    parent: PlanNodeId,
+    slot: usize,
+    op: DynOp<'c>,
+) -> Result<(), AllocError> {
+    let child = *at!(at!(plan.nodes, parent as usize).children, slot);
+    let children = Children::from_slice(&[child])?;
+    insert_node(plan, parent, PlanNode { op, children })?;
+    *at_mut!(at_mut!(plan.nodes, parent as usize + 1).children, slot) = parent;
     Ok(())
 }
 

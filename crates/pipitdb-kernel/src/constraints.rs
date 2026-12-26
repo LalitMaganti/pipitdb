@@ -293,6 +293,11 @@ fn rewrite_filter(
     if conjuncts.is_empty() || conjuncts.len() >= out.buf.len() {
         return Ok(false);
     }
+    if let &[only] = conjuncts
+        && at!(exprs.nodes(only), only.root as usize).op != ExprOp::Or
+    {
+        return Ok(false);
+    }
     combined.set_top(true, false);
     let mut has_or = false;
     let mut replaced_any = false;
@@ -301,9 +306,6 @@ fn rewrite_filter(
     for &conjunct in conjuncts {
         let nodes = exprs.nodes(conjunct);
         let is_or = at!(nodes, conjunct.root as usize).op == ExprOp::Or;
-        if conjuncts.len() == 1 && !is_or {
-            return Ok(false);
-        }
         has_or |= is_or;
         summarize(nodes, exprs.values(), conjunct.root, true, 0, None, s);
         let e0 = *at!(s.entries, 0);
@@ -378,20 +380,20 @@ fn collect_or_in(
     target: &mut Option<(ColumnId, DataType)>,
     buf: &mut [i64; SET_MAX],
     len: &mut usize,
+    scratch: &mut Summary,
 ) -> bool {
     let step = *at!(nodes, root as usize);
     match step.op {
         ExprOp::Or => {
-            collect_or_in(nodes, listed, step.a, target, buf, len)
-                && collect_or_in(nodes, listed, step.b, target, buf, len)
+            collect_or_in(nodes, listed, step.a, target, buf, len, scratch)
+                && collect_or_in(nodes, listed, step.b, target, buf, len, scratch)
         }
         ExprOp::Eq => {
-            let mut s = Summary::new();
-            summarize_comparison(nodes, step, true, None, &mut s);
-            let e = *at!(s.entries, 0);
+            summarize_comparison(nodes, step, true, None, scratch);
+            let e = *at!(scratch.entries, 0);
             let Values::Range(r, true) = e.values else { return false };
-            s.exact
-                && s.col_len == 1
+            scratch.exact
+                && scratch.col_len == 1
                 && r.span == 0
                 && *target.get_or_insert((e.col, e.data_type)) == (e.col, e.data_type)
                 && insert_sorted(buf, len, r.lo)
@@ -418,6 +420,7 @@ fn try_rewrite_or_in(
     let mut target = None;
     let mut buf = [0_i64; SET_MAX];
     let mut len = 0usize;
+    let mut scratch = Summary::new();
     if !collect_or_in(
         exprs.nodes(conjunct),
         exprs.values(),
@@ -425,6 +428,7 @@ fn try_rewrite_or_in(
         &mut target,
         &mut buf,
         &mut len,
+        &mut scratch,
     ) || len < 2
     {
         return Ok(false);
@@ -568,7 +572,7 @@ fn summarize_comparison(
     if !want {
         cmp = cmp.negated();
     }
-    let (left, right) = (*at!(nodes, step.a as usize), *at!(nodes, step.b as usize));
+    let (left, right) = (at!(nodes, step.a as usize), at!(nodes, step.b as usize));
     if cmp == Comparison::Equal && left.op == ExprOp::Column && right.op == ExprOp::Column {
         if left.a != right.a {
             out.set_top(true, false);
