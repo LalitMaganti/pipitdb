@@ -12,6 +12,7 @@ use crate::containers::{Array, BitSlice, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
+use crate::ordered::float_key;
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::selection::{Kept, Selection};
 use core::ops::Range;
@@ -355,6 +356,51 @@ impl RowStore {
         source.is_valid(row).then(|| source.string_ref(source.word(row).cast_unsigned()))
     }
 
+    /// Comparable cell value of held row `row` in `column`.
+    #[inline(never)]
+    pub(crate) fn cell(&self, column: u32, row: u32) -> CellValue<'_> {
+        check!(self.packed == 0);
+        let place = self.place(row);
+        let source = self.held.source((place >> ROW_BITS) as usize, column as usize);
+        let row = place & ROW_MASK;
+        if !source.is_valid(row) {
+            return CellValue::Null;
+        }
+        let word = source.word(row);
+        match source.view().data_type() {
+            DataType::Int64 => CellValue::Word(word),
+            DataType::Float64 => CellValue::Word(float_key(f64::from_bits(word.cast_unsigned()))),
+            DataType::String => CellValue::Bytes(source.string(word.cast_unsigned())),
+        }
+    }
+}
+
+/// Comparable cell value for equality checks (`NaN == NaN`, `-0.0 == 0.0`,
+/// `NULL == NULL`).
+#[derive(PartialEq, Eq)]
+pub(crate) enum CellValue<'a> {
+    Null,
+    Word(i64),
+    Bytes(&'a [u8]),
+}
+
+impl CellValue<'_> {
+    /// Reads cell `(column, row)` from a flat `RowBatch`.
+    #[inline(never)]
+    pub(crate) fn from_batch<'a>(batch: &'a RowBatch<'_>, column: u32, row: u32) -> CellValue<'a> {
+        let col = batch.column(column);
+        if col.is_null(row) {
+            return CellValue::Null;
+        }
+        match col.data_type() {
+            DataType::Int64 => CellValue::Word(*at!(col.int64s(), row as usize)),
+            DataType::Float64 => CellValue::Word(float_key(*at!(col.float64s(), row as usize))),
+            DataType::String => CellValue::Bytes(col.string_values().get(row as usize)),
+        }
+    }
+}
+
+impl RowStore {
     /// Fills `out` with up to a batch's worth of `rows`, in that order and
     /// repeats included, returning how many. Only the rows `kept` keeps are
     /// read and written, but a string not kept is empty. Rows held one

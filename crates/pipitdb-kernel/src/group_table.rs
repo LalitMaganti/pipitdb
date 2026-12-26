@@ -111,12 +111,6 @@ impl GroupTable {
         self.table.len()
     }
 
-    /// Drops all groups without freeing the backing buffers.
-    pub(crate) fn clear(&mut self) {
-        self.table.clear();
-        self.number_groups.truncate(0);
-    }
-
     /// As [`GroupTable::find_or_create`], reading key columns `cols` from `batch`.
     #[inline(never)]
     pub(crate) fn find_or_create_batch(
