@@ -11,9 +11,6 @@ crates/pipitdb-kernel/src/scoped_allocator.rs
 crates/pipitdb-kernel/src/row_indices.rs
 crates/pipitdb-kernel/src/slab_allocator.rs
 
-# A column's header in its block, and strings read unchecked once validated.
-crates/pipitdb-kernel/src/column.rs
-
 # SIMD.
 crates/pipitdb-kernel/src/simd.rs
 
