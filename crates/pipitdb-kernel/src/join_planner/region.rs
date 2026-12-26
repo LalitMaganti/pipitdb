@@ -190,7 +190,7 @@ fn plan_region(
     };
     let replaced = if top_filter == NONE { root } else { top_filter };
     match above {
-        NONE => plan.root = top,
+        NONE => plan.replace_root(replaced, top),
         parent => {
             let children = &mut at_mut!(plan.nodes, parent as usize).children;
             for child in children.iter_mut().filter(|child| **child == replaced) {

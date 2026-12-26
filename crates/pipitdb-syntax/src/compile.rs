@@ -10,8 +10,8 @@ use pipit_kernel::function::{DynFunction, Function};
 use pipit_kernel::names::Name;
 use pipit_kernel::ops::aggregates::{Max, Min};
 use pipit_kernel::ops::{
-    Aggregate, Compute, DynAggregate, Extension, Filter, Join, JoinKind, Joining, Limit, Nulls,
-    Order, Scan, Sort, Union,
+    Aggregate, Compute, Cte, CteId, DynAggregate, Extension, Filter, Join, JoinKind, Joining,
+    Limit, Nulls, Order, Scan, Sort, Union,
 };
 pub use pipit_kernel::query::Named;
 use pipit_kernel::query::{Binary, Builder, Column, Expr, Query, Relation};
@@ -20,7 +20,7 @@ use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::scoped_allocator::ScopedAllocator;
 
 use crate::ast::{Ast, Node, Tag};
-use crate::error::{Error, ErrorCode, Span, Unsupported};
+use crate::error::{Error, ErrorCode, Span};
 use crate::expression::{compile_expr, finish_expr};
 use crate::keywords::{hash, same_word};
 use crate::parser::{QUERIES_NESTED_MAX, parse_query};
@@ -98,9 +98,14 @@ pub struct Compiler<'q, 'c> {
     /// How many of `named` a name can be: those before the one being
     /// compiled, so none reads itself.
     named_visible: u32,
-    /// A bit for each of the first 64 of `named` that's been read. A query
-    /// can name no more than that.
-    named_read: u64,
+    /// Compiled shared CTEs: `(cte_id, name_start, name_len)` for each `WITH`
+    /// entry compiled so far.
+    named_ctes: &'q mut [Option<(CteId, usize, usize)>],
+    /// Bitmask of `WITH` entries referenced more than once (materialized);
+    /// entries with bit 0 are inlined directly.
+    named_shared: u64,
+    /// Column names of compiled CTEs, concatenated.
+    cte_names: &'q mut SmallVec<Name>,
     /// How many queries are being compiled, each within the last.
     depth: usize,
     /// How deep the expression a subquery being compiled is in nests: its
@@ -613,15 +618,40 @@ impl<'q, 'c> Compiler<'q, 'c> {
         }
         let span = source.span();
         if let Some((at, query)) = self.named_query(span) {
-            if self.named_read >> at & 1 != 0 {
-                return Err(Error::unsupported(Unsupported::ReadTwice, span));
+            if self.named_shared >> at & 1 == 0 {
+                let visible = core::mem::replace(&mut self.named_visible, at);
+                let relation = self.compile_subquery(query);
+                self.named_visible = visible;
+                return relation;
             }
-            self.named_read |= 1 << at;
-            // It reads only the queries named before it.
-            let visible = core::mem::replace(&mut self.named_visible, at);
-            let relation = self.compile_subquery(query);
-            self.named_visible = visible;
-            return relation;
+            let (cte_id, name_start, name_len) =
+                if let Some(entry) = *at!(self.named_ctes, at as usize) {
+                    entry
+                } else {
+                    // It reads only the queries named before it.
+                    let visible = core::mem::replace(&mut self.named_visible, at);
+                    let compiled = self.compile_subquery(query);
+                    self.named_visible = visible;
+                    let scanned = compiled?;
+                    let cols = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
+                    let name_start = self.cte_names.len();
+                    for &named in scanned.columns.iter() {
+                        cols.push(named.column)?;
+                        self.cte_names.push(named.name)?;
+                    }
+                    let cte_id = self.builder.define_cte(scanned.rows, cols)?;
+                    let entry = (cte_id, name_start, cols.len());
+                    *at_mut!(self.named_ctes, at as usize) = Some(entry);
+                    entry
+                };
+            let (relation, made) = self.builder.read_cte(cte_id)?;
+            let columns = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
+            for (&name, column) in
+                at!(self.cte_names, name_start..name_start + name_len).iter().zip(made.iter())
+            {
+                columns.push(Named { name, column })?;
+            }
+            return Ok(Scanned { rows: relation, columns, table: None });
         }
         let Some(table) = self.catalog.find(self.text(span)) else {
             return Err(Error::new(ErrorCode::UnknownTable, span));
@@ -767,6 +797,51 @@ impl<'q, 'c> Compiler<'q, 'c> {
     }
 }
 
+/// Bitmask of `WITH` entries in `list` referenced more than once.
+///
+/// Counts `Name` leaves matching each CTE name and subtracts occurrences in
+/// non-relation positions (`Qualified`, `Named` aliases/definitions, and
+/// `Call` targets).
+fn shared_ctes(ast: &Ast, source: &[u8], list: Node) -> u64 {
+    let n = list.child_count();
+    let mut counts = [0_i32; 64];
+    let mut adjust = |node: Node, delta: i32| {
+        if node.tag() != Tag::Name {
+            return;
+        }
+        let span = node.span();
+        let text = at!(source, span.start as usize..(span.start + span.len) as usize);
+        for at in 0..n {
+            let entry = ast.node(list.first_child() + at);
+            let name = ast.node(entry.first_child() + 1).span();
+            let entry_text = at!(source, name.start as usize..(name.start + name.len) as usize);
+            if same_word(entry_text, text) {
+                *at_mut!(counts, at as usize) += delta;
+            }
+        }
+    };
+    for i in 0..ast.node_count() {
+        let node = ast.node(i);
+        match node.tag() {
+            Tag::Name => adjust(node, 1),
+            Tag::Qualified => {
+                adjust(ast.node(node.first_child()), -1);
+                adjust(ast.node(node.first_child() + 1), -1);
+            }
+            Tag::Named => adjust(ast.node(node.first_child() + 1), -1),
+            Tag::Call => adjust(ast.node(node.first_child()), -1),
+            _ => {}
+        }
+    }
+    let mut mask = 0_u64;
+    for at in 0..n {
+        if *at!(counts, at as usize) > 1 {
+            mask |= 1_u64 << at;
+        }
+    }
+    mask
+}
+
 /// Parses `source` with the stages in `registry`, and compiles it into a
 /// query with memory from `env`, finding tables in `catalog`. The query's
 /// result is the last stage's columns.
@@ -787,6 +862,7 @@ pub fn compile<'e>(
         let past = ast.node(named.first_child() + 64);
         return Err(Error::new(ErrorCode::ListTooLong, ast.node(past.first_child() + 1).span()));
     }
+    let named_shared = named.map_or(0, |list| shared_ctes(&ast, source, list));
     let scoped = ScopedAllocator::new(env);
     let mut compiler = Compiler {
         source,
@@ -804,7 +880,9 @@ pub fn compile<'e>(
         scope_hidden: false,
         named,
         named_visible: named.map_or(0, Node::child_count),
-        named_read: 0,
+        named_ctes: scoped.slice_fill(named.map_or(0, Node::child_count) as usize, None)?,
+        named_shared,
+        cte_names: SmallVec::new_in(&scoped, SMALL_VEC_MAX)?,
         depth: 0,
         expr_depth: 0,
         substitutions: SmallVec::new_in(&scoped, SMALL_VEC_MAX)?,

@@ -17,6 +17,7 @@ pub mod windows {
     pub use crate::window_builtin::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
 }
 mod compute;
+mod cte;
 mod filter;
 mod join;
 mod limit;
@@ -27,6 +28,8 @@ mod window;
 
 pub use aggregate::{Aggregate, DynAggregate, Grouping};
 pub use compute::{Compute, Extension};
+pub(crate) use cte::SpoolSink;
+pub use cte::{Cte, CteId, ReadCteOp};
 pub use filter::Filter;
 pub use join::{Join, JoinKind, Joining};
 pub use limit::Limit;

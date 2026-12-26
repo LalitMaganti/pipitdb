@@ -1,6 +1,6 @@
-aarch64-unknown-linux-gnu kernel 219000
-aarch64-unknown-linux-gnu core 292000
-x86_64-unknown-linux-gnu kernel 236000
-x86_64-unknown-linux-gnu core 313500
-wasm32-unknown-unknown kernel 228000
-wasm32-unknown-unknown core 306500
+aarch64-unknown-linux-gnu kernel 225500
+aarch64-unknown-linux-gnu core 300000
+x86_64-unknown-linux-gnu kernel 242500
+x86_64-unknown-linux-gnu core 321500
+wasm32-unknown-unknown kernel 234500
+wasm32-unknown-unknown core 314500
