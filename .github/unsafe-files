@@ -12,10 +12,8 @@ crates/pipitdb-kernel/src/row_indices.rs
 # SIMD.
 crates/pipitdb-kernel/src/simd.rs
 
-# Type erasure: to go through one primitive in the core.
+# Type erasure.
 crates/pipitdb-kernel/src/erase.rs
-crates/pipitdb-kernel/src/erase/run.rs
-crates/pipitdb-kernel/src/erase/sinks.rs
 
 # Calls into C libraries.
 crates/pipitdb-parquet/src/ffi.rs
