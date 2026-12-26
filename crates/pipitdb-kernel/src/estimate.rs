@@ -95,11 +95,17 @@ impl Estimate {
         self.bounded_count += 1;
     }
 
+    /// The known bounds of `column`, if any.
+    #[inline(never)]
+    pub fn bounds_of(&self, column: ColumnId) -> Option<Bounds> {
+        let &(_, bounds) = self.known_bounds().iter().find(|&&(c, _)| c == column)?;
+        Some(bounds)
+    }
+
     /// How many values `column` can take, if its bounds are known: as many
     /// as lie within them.
     pub fn span(&self, column: ColumnId) -> Option<u64> {
-        let &(_, bounds) = self.known_bounds().iter().find(|&&(c, _)| c == column)?;
-        Some(bounds.count())
+        Some(self.bounds_of(column)?.count())
     }
 
     fn known_bounds(&self) -> &[(ColumnId, Bounds)] {
@@ -152,14 +158,23 @@ impl Estimate {
         let after = Bounds { min: bounds.min.max(min), max: bounds.max.min(max) };
         let kept = if after.min > after.max { 0 } else { after.count() };
         *bounds = after;
-        #[expect(clippy::cast_possible_truncation, reason = "at most the rows")]
-        #[expect(clippy::cast_precision_loss, reason = "an estimate")]
-        #[expect(clippy::cast_sign_loss, reason = "a share of the rows")]
-        let rows = (self.rows.estimated as f64 * (kept as f64 / before as f64)) as u64;
-        self.rows.estimated = rows.max(1).min(self.rows.estimated);
+        self.scale(kept, before);
         if self.key(column) >= Key::Unique {
             self.rows.max = self.rows.max.min(kept);
         }
+    }
+
+    /// Scales `self.rows.estimated` by `kept / of`, clamping to `[1, current]`.
+    #[inline(never)]
+    pub fn scale(&mut self, kept: u64, of: u64) {
+        if kept >= of || of == 0 {
+            return;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "at most the rows")]
+        #[expect(clippy::cast_precision_loss, reason = "an estimate")]
+        #[expect(clippy::cast_sign_loss, reason = "a share of the rows")]
+        let rows = (self.rows.estimated as f64 * (kept as f64 / of as f64)) as u64;
+        self.rows.estimated = rows.max(1).min(self.rows.estimated);
     }
 
     /// Applies a filter keeping the rows where `column` has one of `count`
