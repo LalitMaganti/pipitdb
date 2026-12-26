@@ -220,15 +220,18 @@ impl<'p> OutputProperties<'p> {
     /// `sorted_by`. Sorting by some keys first also groups by them, and a
     /// sort key on a grouped column is the same within a group, so means
     /// nothing.
-    pub fn is_arranged(&self, keys: &[ColumnId], sorted_by: &[SortKey]) -> bool {
-        if keys.is_empty() && sorted_by.is_empty() {
+    pub fn is_arranged(&self, grouped: usize, all_keys: &[SortKey]) -> bool {
+        let grouped_keys = at!(all_keys, ..grouped);
+        let sorted_by = at!(all_keys, grouped..);
+        if all_keys.is_empty() {
             return true;
         }
+        let has_group = |col: ColumnId| grouped_keys.iter().any(|k| k.column == col);
         'arrangements: for arrangement in self.arrangements.known() {
             let mut missing = [0; ARRANGEMENT_KEYS_MAX];
             let mut len = 0;
             for column in arrangement.grouped_by() {
-                if !has_col(keys, column) {
+                if !has_group(column) {
                     continue 'arrangements;
                 }
                 (*at_mut!(missing, len), len) = (column, len + 1);
@@ -247,16 +250,23 @@ impl<'p> OutputProperties<'p> {
             };
             let mut next = next_sorted(&mut si);
             while let Some(key) = next
-                && has_col(keys, key.column)
+                && has_group(key.column)
             {
                 (*at_mut!(missing, len), len) = (key.column, len + 1);
                 next = next_sorted(&mut si);
             }
-            if !is_permutation(at!(missing, ..len), keys) {
+            let mut gcols = [0; ARRANGEMENT_KEYS_MAX];
+            let glen = grouped_keys.len().min(ARRANGEMENT_KEYS_MAX);
+            for (dst, k) in at_mut!(gcols, ..glen).iter_mut().zip(grouped_keys.iter()) {
+                *dst = k.column;
+            }
+            if grouped_keys.len() > ARRANGEMENT_KEYS_MAX
+                || !is_permutation(at!(missing, ..len), at!(gcols, ..glen))
+            {
                 continue;
             }
             for want in sorted_by {
-                if has_col(keys, want.column) {
+                if has_group(want.column) {
                     continue;
                 }
                 if next != Some(want) {
@@ -297,11 +307,11 @@ pub struct Type {
     pub data_type: DataType,
 }
 
-/// Grouped by `grouped_by` and sorted by `sorted_by` within each group.
+/// Grouped by `keys[..grouped]` and sorted by `keys[grouped..]` within each group.
 #[derive(Clone, Copy)]
 pub struct Arranged<'a> {
-    pub grouped_by: &'a [ColumnId],
-    pub sorted_by: &'a [SortKey],
+    pub grouped: usize,
+    pub keys: &'a [SortKey],
     /// The slot a `TopK` sorting them, if one does, publishes a `Bound` on
     /// the first key in, for a filter below.
     pub publish: Option<u32>,
@@ -428,7 +438,7 @@ struct InputPlanner<'p, 'a> {
 impl<'p> InputPlanner<'p, '_> {
     fn meet(&mut self, planned: &mut Planned<'p>, needs: &InputNeeds) -> Result<(), LowerError> {
         if let Some(arranged) = needs.arranged {
-            self.arrange(planned, arranged.grouped_by, arranged.sorted_by, arranged.publish)?;
+            self.arrange(planned, arranged.grouped, arranged.keys, arranged.publish)?;
         }
         self.types(needs.types_then)
     }
@@ -450,18 +460,16 @@ impl<'p> InputPlanner<'p, '_> {
     fn arrange(
         &mut self,
         planned: &mut Planned<'p>,
-        keys: &[ColumnId],
-        sorted_by: &[SortKey],
+        grouped: usize,
+        keys: &[SortKey],
         publish: Option<u32>,
     ) -> Result<(), AllocError> {
-        if self.out.rows.is_arranged(keys, sorted_by)
-            || (self.drop_open_sort(planned) && self.out.rows.is_arranged(keys, sorted_by))
+        if self.out.rows.is_arranged(grouped, keys)
+            || (self.drop_open_sort(planned) && self.out.rows.is_arranged(grouped, keys))
         {
             return Ok(());
         }
-        // No op needs its input grouped.
-        check!(keys.is_empty());
-        self.sort(sorted_by, publish)
+        self.sort(keys, publish)
     }
 
     fn drop_open_sort(&mut self, planned: &mut Planned<'p>) -> bool {
@@ -485,16 +493,17 @@ impl<'p> InputPlanner<'p, '_> {
         let sort = OpenSort { node: self.node, input: self.input };
         let keys_copy = SmallVec::fixed_in(self.scoped, keys.len())?;
         keys_copy.extend_from_slice(keys)?;
+        let unsorted = rows.arrangements;
+        rows.arrangements = Arrangements::NONE;
+        rows.arrangements.push(&[], keys_copy);
+        rows.open_sort = Some(sort);
         self.out.sort = Some(InputSort {
             keys: keys_copy,
             keep: None,
             publish,
-            unsorted: rows.arrangements,
+            unsorted,
             scan: rows.scan.take(),
         });
-        rows.arrangements = Arrangements::NONE;
-        rows.arrangements.push(&[], keys);
-        rows.open_sort = Some(sort);
         Ok(())
     }
 }
@@ -553,12 +562,16 @@ mod tests {
         let key = |column| SortKey { column, descending: false, nulls_first: true };
         let sorted_by: Vec<SortKey> = (0..10).map(key).collect();
         rows.arrangements.push(&[10], &sorted_by);
-        assert!(rows.is_arranged(&[10], &sorted_by[..7]));
-        assert!(!rows.is_arranged(&[10], &sorted_by[..8]));
+        let mut ask: Vec<SortKey> = Vec::with_capacity(9);
+        ask.push(key(10));
+        ask.extend_from_slice(&sorted_by[..8]);
+        assert!(rows.is_arranged(1, &ask[..8]));
+        assert!(!rows.is_arranged(1, &ask[..9]));
         // Grouping by too many keys says nothing of grouping by fewer.
         let keys: Vec<ColumnId> = (0..9).collect();
+        let key_sorts: Vec<SortKey> = (0..9).map(key).collect();
         rows.arrangements.push(&keys, &[]);
-        assert!(!rows.is_arranged(&keys[..8], &[]));
+        assert!(!rows.is_arranged(8, &key_sorts[..8]));
     }
 
     #[test]
@@ -568,6 +581,6 @@ mod tests {
         let key = |column| SortKey { column, descending: false, nulls_first: true };
         // Two keys on one column group by it once, not by two columns.
         rows.arrangements.push(&[], &[key(0), key(0)]);
-        assert!(!rows.is_arranged(&[0, 1], &[]));
+        assert!(!rows.is_arranged(2, &[key(0), key(1)]));
     }
 }

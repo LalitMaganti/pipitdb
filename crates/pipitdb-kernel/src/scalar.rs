@@ -15,6 +15,59 @@ use crate::plan::{ColumnId, Op, PlanNode, Scope};
 use crate::row_batch::RowBatch;
 use crate::step::Sink;
 
+/// A non-negative integer count or offset in the logical plan (such as a
+/// `LIMIT`, `OFFSET`, or `LAG`/`LEAD` offset): a literal, a bound parameter
+/// slot, or a computed scalar index.
+#[derive(Clone, Copy)]
+pub(crate) enum CountSpec {
+    Literal(u64),
+    Param(u32),
+    Scalar(u32),
+}
+
+/// A lowered [`CountSpec`]: either a literal or a `Context` parameter/scalar
+/// slot read at execution time.
+#[derive(Clone, Copy)]
+pub(crate) enum BoundCount {
+    Literal(u64),
+    Slot(u32),
+}
+
+impl BoundCount {
+    /// Lowers `spec`, recording a pipeline dependency if it reads a computed
+    /// scalar.
+    pub(crate) fn lower(
+        lowering: &mut Lowering<'_, '_, '_>,
+        spec: CountSpec,
+    ) -> Result<BoundCount, LowerError> {
+        Ok(match spec {
+            CountSpec::Literal(n) => BoundCount::Literal(n),
+            CountSpec::Param(slot) => BoundCount::Slot(slot),
+            CountSpec::Scalar(index) => {
+                let slot = lowering.declared_params() + index;
+                lowering.depends_on_slot(slot, true)?;
+                BoundCount::Slot(slot)
+            }
+        })
+    }
+
+    /// Reads the count, returning `null_default` when the slot is `NULL` or
+    /// [`Error::NegativeLimit`] if it is negative.
+    pub(crate) fn read(self, context: &Context, null_default: u64) -> Result<u64, Error> {
+        match self {
+            BoundCount::Literal(n) => Ok(n),
+            BoundCount::Slot(slot) => {
+                let value = context.param(slot);
+                if value.valid {
+                    u64::try_from(value.word).map_err(|_| Error::NegativeLimit)
+                } else {
+                    Ok(null_default)
+                }
+            }
+        }
+    }
+}
+
 /// Runs child 1 (a 1-column subquery) into `ScalarSink` to populate computed
 /// scalar slot `scalar`, while passing child 0's rows through unchanged.
 pub(crate) struct BindScalarOp {

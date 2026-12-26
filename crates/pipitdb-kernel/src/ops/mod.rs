@@ -31,6 +31,9 @@ pub use union::Union;
 
 use crate::column::DataType;
 use crate::error::{Error, TypeError};
+use crate::expression::ExprOp;
+use crate::query::{Builder, Expr, Relation};
+use crate::scalar::CountSpec;
 
 /// Checks a condition of type `data_type` is a number, true where it isn't
 /// 0, as a comparison is.
@@ -39,4 +42,35 @@ pub(crate) fn check_condition(data_type: DataType) -> Result<(), Error> {
         DataType::Int64 | DataType::Float64 => Ok(()),
         DataType::String => Err(Error::WrongType(TypeError::Condition)),
     }
+}
+
+/// Binds a column-free `Int64` count or offset expression (such as `LIMIT`,
+/// `OFFSET`, or a `LAG`/`LEAD` offset) into a [`CountSpec`].
+#[inline(never)]
+pub(crate) fn count_spec(
+    builder: &mut Builder<'_>,
+    mut relation: Relation,
+    expr: &Expr,
+) -> Result<(Relation, CountSpec), Error> {
+    if expr.data_type() != DataType::Int64 {
+        return Err(Error::WrongType(TypeError::Integers));
+    }
+    let spec = match builder.plan.exprs.nodes(expr.plan_expr()) {
+        [step] if step.op == ExprOp::Constant && step.int_value >= 0 => {
+            CountSpec::Literal(step.int_value.cast_unsigned())
+        }
+        [step] if step.op == ExprOp::Bound => {
+            if step.b == 0 {
+                CountSpec::Param(step.a)
+            } else {
+                CountSpec::Scalar(step.a)
+            }
+        }
+        _ => {
+            let (rel, scalar) = builder.bind_expr(relation, expr)?;
+            relation = rel;
+            CountSpec::Scalar(scalar.index)
+        }
+    };
+    Ok((relation, spec))
 }
