@@ -29,6 +29,9 @@ TARGETS = {
 }
 
 
+TIERS = ["kernel", "core"]
+
+
 def show(ref, path):
     out = subprocess.run(["git", "show", f"{ref}:{path}"], capture_output=True, text=True)
     if out.returncode == 0:
@@ -39,8 +42,15 @@ def show(ref, path):
 
 
 def sizes(ref):
-    lines = (line.split() for line in show(ref, "crates/pipitdb-bench/sizes").splitlines())
-    return {words[0]: int(words[1]) for words in lines if len(words) == 2}
+    result = {}
+    for line in show(ref, "crates/pipitdb-bench/sizes").splitlines():
+        words = line.split()
+        if len(words) == 2:
+            # Before size tiers: one budget per target, which is `core`.
+            result[(words[0], "core")] = int(words[1])
+        elif len(words) == 3:
+            result[(words[0], words[1])] = int(words[2])
+    return result
 
 
 def counts(ref):
@@ -50,11 +60,18 @@ def counts(ref):
 
 def numbers(base, head):
     before, after = sizes(base), sizes(head)
-    changes = [(name, after[t] - before.get(t, after[t])) for t, name in TARGETS.items() if t in after]
-    if all(change == 0 for _, change in changes):
-        size = "Size: unchanged."
-    else:
-        size = "Size: " + ", ".join(f"{change:+d} B on {name}" for name, change in changes) + "."
+    size_lines = []
+    for tier in TIERS:
+        changes = [
+            (name, after[(t, tier)] - before.get((t, tier), after[(t, tier)]))
+            for t, name in TARGETS.items()
+            if (t, tier) in after
+        ]
+        if any(change != 0 for _, change in changes):
+            delta = ", ".join(f"{change:+d} B on {name}" for name, change in changes)
+            size_lines.append(f"Size ({tier}): {delta}.")
+    if not size_lines:
+        size_lines = ["Size: unchanged."]
 
     before, after = counts(base), counts(head)
     moved = [
@@ -64,7 +81,7 @@ def numbers(base, head):
     ]
     fewer = sorted(m for m in moved if m[0] < 0)[:SHOWN_MAX]
     more = sorted((m for m in moved if m[0] > 0), reverse=True)[:SHOWN_MAX]
-    lines = [size, ""]
+    lines = [*size_lines, ""]
     if not moved:
         lines.append(f"Instructions: no query changes by {SHOWN_PCT}% or more.")
     else:
