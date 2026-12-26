@@ -351,13 +351,15 @@ fn case(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Val
         if subject.is_empty() { None } else { Some(compile(compiler, subject, depth + 1)?) };
     // Each `WHEN`'s condition and value.
     let branches = SmallVec::fixed_in(compiler.scoped(), (count as usize - 2) / 2)?;
-    for i in (1..count - 1).step_by(2) {
+    let mut i = 1;
+    while i < count - 1 {
         let mut condition = compile(compiler, compiler.child(node, i), depth + 1)?;
         if let Some(subject) = subject {
             condition = compiler.builder.binary(Binary::Equal, subject, condition)?;
         }
         let value = compile(compiler, compiler.child(node, i + 1), depth + 1)?;
         branches.push((Some(condition), value))?;
+        i += 2;
     }
     let otherwise = compiler.child(node, count - 1);
     let otherwise = if otherwise.is_empty() {
