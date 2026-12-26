@@ -1155,8 +1155,9 @@ pub(crate) struct Blocks<T: Primitive> {
 /// What `Blocks` keeps that doesn't depend on its values' type, shared by
 /// every `Blocks`, as `SmallVec` shares its code.
 struct RawBlocks {
-    /// The blocks, as bytes: their alignment suits any `Primitive`.
-    arrays: SmallVec<Array<u8>>,
+    /// The blocks, as bytes: their alignment suits any `Primitive`. `None`
+    /// once let go of by `let_go_below` or `free`.
+    arrays: SmallVec<Option<Array<u8>>>,
     /// Where each of `arrays` starts.
     starts: SmallVec<*mut u8>,
     /// How many bytes a record is.
@@ -1164,6 +1165,8 @@ struct RawBlocks {
     /// How many records the first block has room for: `BLOCK_RECORDS` once
     /// there's a second.
     first: usize,
+    /// The first block not let go of.
+    kept: usize,
     /// How many records there are.
     len: usize,
 }
@@ -1190,7 +1193,7 @@ impl RawBlocks {
             self.arrays.reserve(1)?;
             self.starts.reserve(1)?;
             let mut block = Array::zeroed(env, records * self.record_bytes)?;
-            if grow && let Some(old) = self.arrays.pop() {
+            if grow && let Some(Some(old)) = self.arrays.pop() {
                 self.starts.pop();
                 // All of it, not just the records pushed: any in the room
                 // `reserve` made can be written, through `record_ptr`.
@@ -1199,8 +1202,8 @@ impl RawBlocks {
             if grow {
                 self.first = records;
             }
-            let (Ok(()), Ok(())) = (self.starts.push(block.as_mut_ptr()), self.arrays.push(block))
-            else {
+            let ptr = block.as_mut_ptr();
+            let (Ok(()), Ok(())) = (self.starts.push(ptr), self.arrays.push(Some(block))) else {
                 failed!()
             };
         }
@@ -1208,16 +1211,35 @@ impl RawBlocks {
     }
 
     fn clear(&mut self) {
+        check!(self.kept == 0);
         let mut remaining = self.len * self.record_bytes;
         for block in self.arrays.iter_mut() {
             if remaining == 0 {
                 break;
             }
+            let Some(block) = block else { failed!() };
             let n = remaining.min(block.len());
             at_mut!(block, ..n).fill(0);
             remaining -= n;
         }
         self.len = 0;
+    }
+
+    fn let_go_below(&mut self, row: usize) {
+        let block = row.min(self.len) >> BLOCK_SHIFT;
+        for b in self.kept.min(block)..block {
+            *at_mut!(self.arrays, b) = None;
+            *at_mut!(self.starts, b) = core::ptr::null_mut();
+        }
+        self.kept = self.kept.max(block);
+    }
+
+    fn free(&mut self) {
+        for (block, start) in self.arrays.iter_mut().zip(self.starts.iter_mut()) {
+            *block = None;
+            *start = core::ptr::null_mut();
+        }
+        self.kept = self.arrays.len();
     }
 }
 
@@ -1229,6 +1251,7 @@ impl<T: Primitive> Blocks<T> {
             starts: SmallVec::new(env, BLOCKS_MAX)?,
             record_bytes: width * size_of::<T>(),
             first: 0,
+            kept: 0,
             len: 0,
         };
         Ok(Blocks { raw, width, holds: PhantomData })
@@ -1297,27 +1320,91 @@ impl<T: Primitive> Blocks<T> {
     }
 
     pub(crate) fn record(&self, i: usize) -> &[T] {
-        check!(i < self.raw.len);
-        // SAFETY: the record exists, checked above.
+        check!(i >= self.raw.kept * BLOCK_RECORDS && i < self.raw.len);
+        // SAFETY: the record exists and its block hasn't been let go of.
         unsafe { core::slice::from_raw_parts(self.record_ptr(i), self.width) }
     }
 
     /// As `record`, to change it.
     pub(crate) fn record_mut(&mut self, i: usize) -> &mut [T] {
-        check!(i < self.raw.len);
-        // SAFETY: the record exists, checked above, and the borrow is unique.
+        check!(i >= self.raw.kept * BLOCK_RECORDS && i < self.raw.len);
+        // SAFETY: the record exists, its block hasn't been let go of, and the
+        // borrow is unique.
         unsafe { core::slice::from_raw_parts_mut(self.record_ptr(i), self.width) }
+    }
+
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Lets go of every block whose records are all below `row`.
+    pub(crate) fn let_go_below(&mut self, row: usize) {
+        self.raw.let_go_below(row);
+    }
+
+    /// Lets go of every block.
+    pub(crate) fn free(&mut self) {
+        self.raw.free();
     }
 
     /// Every record there's room for, to read and change by number, and to
     /// add to.
     pub(crate) fn records(&mut self) -> Records<'_, T> {
+        check!(self.raw.kept == 0);
         let capacity = self.capacity();
         let RawBlocks { starts, len, .. } = &mut self.raw;
-        // SAFETY: as in `starts`.
+        // SAFETY: as in `starts`, and `kept == 0` so no block was let go of.
         let starts = unsafe { core::slice::from_raw_parts(starts.as_ptr().cast(), starts.len()) };
         let width = self.width;
         Records { starts, stride: width, offset: 0, width, capacity, len, borrows: PhantomData }
+    }
+}
+
+impl Blocks<u8> {
+    /// Appends `count` records, passing each block's slice of whole records
+    /// and its first record's number to `write`.
+    pub(crate) fn extend(
+        &mut self,
+        env: &Env,
+        count: u32,
+        mut write: impl FnMut(u32, &mut [u8]),
+    ) -> Result<(), AllocError> {
+        check!(self.raw.kept == 0);
+        let end = self.raw.len.checked_add(count as usize).ok_or(AllocError)?;
+        self.reserve(env, end)?;
+        let stride = self.width;
+        while self.raw.len < end {
+            let block = self.raw.len >> BLOCK_SHIFT;
+            let at = self.raw.len & (BLOCK_RECORDS - 1);
+            let block_len = if block == 0 { self.raw.first } else { BLOCK_RECORDS };
+            let take = (block_len - at).min(end - self.raw.len);
+            let Some(bytes) = at_mut!(self.raw.arrays, block) else { failed!() };
+            #[expect(clippy::cast_possible_truncation, reason = "callers stay within u32 rows")]
+            let first = self.raw.len as u32;
+            write(first, at_mut!(bytes, at * stride..(at + take) * stride));
+            self.raw.len += take;
+        }
+        Ok(())
+    }
+
+    /// Calls `write` with the written records of each block and its first
+    /// record's number.
+    pub(crate) fn for_each_block_mut(&mut self, mut write: impl FnMut(u32, &mut [u8])) {
+        check!(self.raw.kept == 0);
+        let stride = self.width;
+        let mut first = 0usize;
+        for (i, block) in self.raw.arrays.iter_mut().enumerate() {
+            if first >= self.raw.len {
+                break;
+            }
+            let block_len = if i == 0 { self.raw.first } else { BLOCK_RECORDS };
+            let rows = block_len.min(self.raw.len - first);
+            let Some(bytes) = block else { failed!() };
+            #[expect(clippy::cast_possible_truncation, reason = "callers stay within u32 rows")]
+            let first_u32 = first as u32;
+            write(first_u32, at_mut!(bytes, ..rows * stride));
+            first += rows;
+        }
     }
 }
 
