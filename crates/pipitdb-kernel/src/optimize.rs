@@ -199,7 +199,7 @@ pub fn answer_from_summaries(
 ) -> Result<(), AllocError> {
     for id in 0..plan.nodes.len() {
         // Children are added before their parents.
-        let (below, rest) = plan.nodes.split_at_mut(id);
+        let Some((below, rest)) = plan.nodes.split_at_mut_checked(id) else { failed!() };
         let node = at_mut!(rest, 0);
         let &[child] = &node.children[..] else { continue };
         if node.op.use_summary(env, &at!(below, child as usize).op)? {
@@ -320,7 +320,7 @@ fn move_one_filter(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<bool, AllocE
     for id in 0..plan.nodes.len() {
         let &[child] = &at!(plan.nodes, id).children[..] else { continue };
         // Children are added before their parents.
-        let (below, rest) = plan.nodes.split_at_mut(id);
+        let Some((below, rest)) = plan.nodes.split_at_mut_checked(id) else { failed!() };
         let below = &at!(below, child as usize).op;
         let moved = at_mut!(rest, 0).op.split_below(&plan.exprs, env, below)?;
         if moved.filters.iter().all(Option::is_none) {
@@ -600,11 +600,10 @@ mod tests {
     use super::*;
 
     use crate::column::DataType;
-    use crate::estimate::Estimate;
-    use crate::expression::{Expr, ExprOp, ExprStep, Exprs};
+    use crate::expression::{Expr, ExprOp, ExprStep};
     use crate::lower::{LowerError, Lowering};
     use crate::output_properties::{DeriveContext, OutputProperties};
-    use crate::plan::{Conjuncts, DynOp, Given, LogicalPlan, Op, PlanNode};
+    use crate::plan::{DynOp, Given, LogicalPlan, Op, PlanNode};
 
     /// Makes column 0, and records the forms it's allowed in.
     struct Maker<'a>(&'a Cell<Forms>);
@@ -616,13 +615,16 @@ mod tests {
         passes_through: bool,
     }
 
-    impl<'c> Op<'c> for Maker<'_> {
-        fn allow(&mut self, column: ColumnId, allowed: Forms) -> Forms {
-            if column == 0 {
-                self.0.set(allowed);
-            }
-            Forms::FLAT
-        }
+    impl<'c> Op<'c> for Maker<'c> {
+        const HOOKS: Option<&'c crate::erase::OpHooks<'c, Self>> = Some(&crate::erase::OpHooks {
+            allow: Some(|op, column, allowed| {
+                if column == 0 {
+                    op.0.set(allowed);
+                }
+                Forms::FLAT
+            }),
+            ..crate::erase::OpHooks::EMPTY
+        });
 
         fn derive<'p>(
             &self,
@@ -637,13 +639,11 @@ mod tests {
     }
 
     impl<'c> Op<'c> for Reader {
-        fn accepts(&self, _: &Exprs, _: ColumnId, _: DataType) -> Forms {
-            self.accepts
-        }
-
-        fn passes_through(&self, _: ColumnId) -> bool {
-            self.passes_through
-        }
+        const HOOKS: Option<&'c crate::erase::OpHooks<'c, Self>> = Some(&crate::erase::OpHooks {
+            accepts: Some(|op, _, _, _| op.accepts),
+            passes_through: Some(|op, _| op.passes_through),
+            ..crate::erase::OpHooks::EMPTY
+        });
 
         fn derive<'p>(
             &self,
@@ -706,21 +706,15 @@ mod tests {
         seen: &'a Cell<Option<bool>>,
     }
 
-    impl<'c> Op<'c> for Taker<'_> {
-        fn takes_condition(&self, column: ColumnId) -> bool {
-            column == 0
-        }
-
-        fn take_condition(
-            &mut self,
-            _: &Exprs,
-            _: &Env,
-            _: ColumnId,
-            _: Conjuncts,
-        ) -> Result<(), AllocError> {
-            self.0.set(true);
-            Ok(())
-        }
+    impl<'c> Op<'c> for Taker<'c> {
+        const HOOKS: Option<&'c crate::erase::OpHooks<'c, Self>> = Some(&crate::erase::OpHooks {
+            takes_condition: Some(|_, column| column == 0),
+            take_condition: Some(|op, _, _, _, _| {
+                op.0.set(true);
+                Ok(())
+            }),
+            ..crate::erase::OpHooks::EMPTY
+        });
 
         fn derive<'p>(
             &self,
@@ -735,14 +729,12 @@ mod tests {
     }
 
     impl<'c> Op<'c> for Giver {
-        fn give_condition(
-            &mut self,
-            _: &Exprs,
-            env: &Env,
-            _: ColumnId,
-        ) -> Result<Given, AllocError> {
-            Ok(Given::Passed(Some(SmallVec::fixed_from(env, [self.0].into_iter())?)))
-        }
+        const HOOKS: Option<&'c crate::erase::OpHooks<'c, Self>> = Some(&crate::erase::OpHooks {
+            give_condition: Some(|op, _, env, _| {
+                Ok(Given::Passed(Some(SmallVec::fixed_from(env, [op.0].into_iter())?)))
+            }),
+            ..crate::erase::OpHooks::EMPTY
+        });
 
         fn derive<'p>(
             &self,
@@ -756,10 +748,11 @@ mod tests {
         }
     }
 
-    impl<'c> Op<'c> for Chooser<'_> {
-        fn choose(&mut self, _: &Exprs, _: &[Estimate]) {
-            self.seen.set(Some(self.taken.get()));
-        }
+    impl<'c> Op<'c> for Chooser<'c> {
+        const HOOKS: Option<&'c crate::erase::OpHooks<'c, Self>> = Some(&crate::erase::OpHooks {
+            choose: Some(|op, _, _| op.seen.set(Some(op.taken.get()))),
+            ..crate::erase::OpHooks::EMPTY
+        });
 
         fn derive<'p>(
             &self,

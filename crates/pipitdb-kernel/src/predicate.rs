@@ -759,7 +759,7 @@ mod tests {
 
     #[test]
     fn tests_what_a_filter_gives_a_column() {
-        use crate::plan::{FilterOp, Given, Op};
+        use crate::plan::{FilterOp, Given};
         const A2: Condition = Condition::Greater(0, 2);
         const A4_OR_NULL: Condition =
             Condition::Or(&Condition::Greater(0, 4), &Condition::IsNull(0));

@@ -453,7 +453,7 @@ mod tests {
     use crate::context::Context;
     use crate::env::Env;
     use crate::error::Error;
-    use crate::expression::{ExprOp, ExprStep, Exprs};
+    use crate::expression::{ExprOp, ExprStep};
     use crate::filter::Comparison;
     use crate::optimize::{Needed, choose_forms};
     use crate::output_properties::plan_nodes;
@@ -596,7 +596,7 @@ mod tests {
         sorted_by_b: &'t RefCell<usize>,
     }
 
-    impl<'c> Op<'c> for Knows<'_> {
+    impl<'c> Op<'c> for Knows<'c> {
         fn derive<'p>(
             &self,
             c: &mut DeriveContext<'p, '_, 'c>,
@@ -1559,12 +1559,17 @@ mod tests {
     }
 
     impl<'c> Op<'c> for Reads {
+        const HOOKS: Option<&'c crate::erase::OpHooks<'c, Self>> = Some(&crate::erase::OpHooks {
+            accepts: Some(
+                |op, _, column, _| {
+                    if column == op.column { op.accepts } else { Forms::FLAT }
+                },
+            ),
+            ..crate::erase::OpHooks::EMPTY
+        });
+
         fn reads(&self, reads: &mut Needed) {
             reads.need(self.column);
-        }
-
-        fn accepts(&self, _: &Exprs, column: ColumnId, _: DataType) -> Forms {
-            if column == self.column { self.accepts } else { Forms::FLAT }
         }
 
         fn derive<'p>(

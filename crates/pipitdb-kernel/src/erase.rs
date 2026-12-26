@@ -17,7 +17,7 @@ mod plan;
 mod run;
 mod sinks;
 
-pub use plan::OpTable;
+pub use plan::{MovesCondition, OpHooks, OpTable};
 pub(crate) use run::{RunCalls, RunStates};
 #[cfg(test)]
 pub(crate) use sinks::SharedState;

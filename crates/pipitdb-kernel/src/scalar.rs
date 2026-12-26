@@ -28,6 +28,10 @@ pub(crate) struct BindScalarOp {
 }
 
 impl<'c> Op<'c> for BindScalarOp {
+    const MOVES_CONDITION: Option<
+        for<'v> fn(crate::erase::ValueRef<'v, Self>, ColumnId) -> Option<u32>,
+    > = Some(|_, _| Some(0));
+
     fn prune(&mut self, needed: &mut Needed) -> Pruned {
         self.reads(needed);
         Pruned::Keep
@@ -41,10 +45,6 @@ impl<'c> Op<'c> for BindScalarOp {
         scope.pass(0);
         scope.read(1, self.column)?;
         Ok(())
-    }
-
-    fn moves_condition(&self, _: ColumnId) -> Option<u32> {
-        Some(0)
     }
 
     fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {

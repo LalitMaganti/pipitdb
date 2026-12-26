@@ -13,6 +13,7 @@ use crate::column::{ColumnView, DataType, Form, Forms};
 use crate::condition::Bound;
 use crate::containers::{Array, BitSlice, Bitmap, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
+use crate::erase::{OpHooks, ValueRef};
 use crate::error::Error;
 use crate::estimate::Estimate;
 use crate::expression::{
@@ -234,10 +235,10 @@ impl JoinOp {
     }
 }
 
-impl<'c> Op<'c> for JoinOp {
+impl JoinOp {
     /// An inner join's probe side's key, if it has one, an integer: no row
     /// outside the build side's keys pairs with one.
-    fn give_bound(
+    fn give_bound_impl(
         &mut self,
         exprs: &Exprs,
         slot: u32,
@@ -258,9 +259,101 @@ impl<'c> Op<'c> for JoinOp {
         })
     }
 
-    fn as_join(&self) -> Option<&JoinOp> {
-        Some(self)
+    /// An integer key's sequences, as a table's ids come: a build side's it
+    /// holds no hash table for. A string key's dictionaries and constants,
+    /// as its entries are each interned once, rather than each row's. A
+    /// string build column's dictionaries and constants, as one it outputs as
+    /// a dictionary interns each entry once. Every other column flat.
+    fn accepts_impl(&self, exprs: &Exprs, column: ColumnId, data_type: DataType) -> Forms {
+        let key = self.conjuncts.iter().any(|&conjunct| {
+            equality(exprs.nodes(conjunct)).is_some_and(|columns| columns.contains(&column))
+        });
+        let string = data_type == DataType::String;
+        if string && (key || self.is_build_column(column)) {
+            Forms::FLAT | Forms::DICTIONARY | Forms::CONSTANT
+        } else if key {
+            Forms::FLAT | Forms::SEQUENCE
+        } else {
+            Forms::FLAT
+        }
     }
+
+    /// Dictionaries of the build columns it outputs, where allowed.
+    fn allow_impl(&mut self, column: ColumnId, allowed: Forms) -> Forms {
+        let (columns, outputs) =
+            (at!(self.columns, self.build as usize), at!(self.outputs, self.build as usize));
+        if !allowed.contains(Forms::DICTIONARY) {
+            return Forms::FLAT;
+        }
+        let Some(i) = columns.iter().position(|&c| c == column) else { return Forms::FLAT };
+        let place = (0..i).filter(|&i| outputs.get(i)).count();
+        // A row store drops only its first 63 columns.
+        if place >= 63 || !outputs.get(i) {
+            return Forms::FLAT;
+        }
+        self.dictionaries |= 1 << place;
+        Forms::FLAT | Forms::DICTIONARY
+    }
+
+    /// A condition on a child's column can be applied to that child, but
+    /// for a left join's second: the join outputs each row of its first
+    /// whatever rows of its second it has.
+    fn moves_condition_impl(&self, column: ColumnId) -> Option<u32> {
+        if self.mark == Some(column) {
+            return None;
+        }
+        let child = self.child_of(column);
+        (self.kind == JoinKind::Inner || child == 0).then_some(child)
+    }
+
+    /// Builds a side whose key is an id, as it's never hashed; otherwise the
+    /// side whose hash table is smaller by planning's estimates.
+    fn choose(&mut self, exprs: &Exprs, inputs: &[Estimate]) {
+        let &[first, second] = inputs else { failed!() };
+        // A mark join only looks for build rows.
+        if self.kind == JoinKind::Mark {
+            return;
+        }
+        let keys = self.side_keys(exprs, inputs);
+        let rank = |side: usize, input: &Estimate| {
+            let key = *at!(keys, side);
+            let outputs = at!(self.outputs, side).count_ones();
+            let bytes = input.rows.estimated.saturating_mul(u64::from(outputs) + 1);
+            (key == Key::Id, u64::MAX - bytes, key)
+        };
+        // As written if nothing tells them apart.
+        self.build = u32::from(rank(0, &first) <= rank(1, &second));
+        let build = at!(inputs, self.build as usize);
+        self.selective_build = build.rows.max == u64::MAX || build.rows.estimated < build.rows.max;
+    }
+
+    /// The probe side's columns, as they are, even those pruned.
+    fn passes_through(&self, column: ColumnId) -> bool {
+        at!(self.columns, self.probe() as usize).contains(&column)
+    }
+
+    fn give_condition_impl(&self, column: ColumnId) -> Given {
+        if self.kind != JoinKind::Inner && self.child_of(column) == 1 || self.mark == Some(column) {
+            return Given::Stop;
+        }
+        Given::Passed(None)
+    }
+}
+
+impl<'c> Op<'c> for JoinOp {
+    const MOVES_CONDITION: Option<for<'v> fn(ValueRef<'v, Self>, ColumnId) -> Option<u32>> =
+        Some(|op, column| op.moves_condition_impl(column));
+
+    const HOOKS: Option<&'c OpHooks<'c, Self>> = Some(&OpHooks {
+        as_join: Some(|op| Some(ValueRef::get(op))),
+        accepts: Some(|op, exprs, column, data_type| op.accepts_impl(exprs, column, data_type)),
+        allow: Some(|mut op, column, allowed| op.allow_impl(column, allowed)),
+        choose: Some(|mut op, exprs, inputs| op.choose(exprs, inputs)),
+        passes_through: Some(|op, column| op.passes_through(column)),
+        give_condition: Some(|op, _, _, column| Ok(op.give_condition_impl(column))),
+        give_bound: Some(|mut op, exprs, slot, bounded| op.give_bound_impl(exprs, slot, bounded)),
+        ..OpHooks::EMPTY
+    });
 
     /// Keeps the columns needed above.
     fn prune(&mut self, needed: &mut Needed) -> Pruned {
@@ -308,78 +401,6 @@ impl<'c> Op<'c> for JoinOp {
         }
     }
 
-    /// An integer key's sequences, as a table's ids come: a build side's it
-    /// holds no hash table for. A string key's dictionaries and constants,
-    /// as its entries are each interned once, rather than each row's. A
-    /// string build column's dictionaries and constants, as one it outputs as
-    /// a dictionary interns each entry once. Every other column flat.
-    fn accepts(&self, exprs: &Exprs, column: ColumnId, data_type: DataType) -> Forms {
-        let key = self.conjuncts.iter().any(|&conjunct| {
-            equality(exprs.nodes(conjunct)).is_some_and(|columns| columns.contains(&column))
-        });
-        let string = data_type == DataType::String;
-        if string && (key || self.is_build_column(column)) {
-            Forms::FLAT | Forms::DICTIONARY | Forms::CONSTANT
-        } else if key {
-            Forms::FLAT | Forms::SEQUENCE
-        } else {
-            Forms::FLAT
-        }
-    }
-
-    /// Dictionaries of the build columns it outputs, where allowed.
-    fn allow(&mut self, column: ColumnId, allowed: Forms) -> Forms {
-        let (columns, outputs) =
-            (at!(self.columns, self.build as usize), at!(self.outputs, self.build as usize));
-        if !allowed.contains(Forms::DICTIONARY) {
-            return Forms::FLAT;
-        }
-        let Some(i) = columns.iter().position(|&c| c == column) else { return Forms::FLAT };
-        let place = (0..i).filter(|&i| outputs.get(i)).count();
-        // A row store drops only its first 63 columns.
-        if place >= 63 || !outputs.get(i) {
-            return Forms::FLAT;
-        }
-        self.dictionaries |= 1 << place;
-        Forms::FLAT | Forms::DICTIONARY
-    }
-
-    /// A condition on a child's column can be applied to that child, but
-    /// for a left join's second: the join outputs each row of its first
-    /// whatever rows of its second it has.
-    fn moves_condition(&self, column: ColumnId) -> Option<u32> {
-        if self.mark == Some(column) {
-            return None;
-        }
-        let child = self.child_of(column);
-        (self.kind == JoinKind::Inner || child == 0).then_some(child)
-    }
-
-    /// Builds a side whose key is an id, as it's never hashed; otherwise the
-    /// side whose hash table is smaller by planning's estimates: its rows,
-    /// each a word for every column it outputs and one for its entry. Of
-    /// sides of one size, one whose key is unique, as each probe row then
-    /// has one build row. A left join that builds its first child outputs
-    /// its unmatched rows at the end.
-    fn choose(&mut self, exprs: &Exprs, inputs: &[Estimate]) {
-        let &[first, second] = inputs else { failed!() };
-        // A mark join only looks for build rows.
-        if self.kind == JoinKind::Mark {
-            return;
-        }
-        let keys = self.side_keys(exprs, inputs);
-        let rank = |side: usize, input: &Estimate| {
-            let key = *at!(keys, side);
-            let outputs = at!(self.outputs, side).count_ones();
-            let bytes = input.rows.estimated.saturating_mul(u64::from(outputs) + 1);
-            (key == Key::Id, u64::MAX - bytes, key)
-        };
-        // As written if nothing tells them apart.
-        self.build = u32::from(rank(0, &first) <= rank(1, &second));
-        let build = at!(inputs, self.build as usize);
-        self.selective_build = build.rows.max == u64::MAX || build.rows.estimated < build.rows.max;
-    }
-
     /// As many rows as the probe side, narrowed by any inner-join build key's
     /// known bounds and unique-key selectivity.
     fn estimate(&self, exprs: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
@@ -407,29 +428,6 @@ impl<'c> Op<'c> for JoinOp {
             }
         }
         Some(out)
-    }
-
-    /// The probe side's columns, as they are, even those pruned: its batches
-    /// still hold them. The build side's it outputs are copies, and a column
-    /// of neither side's it doesn't output.
-    fn passes_through(&self, column: ColumnId) -> bool {
-        at!(self.columns, self.probe() as usize).contains(&column)
-    }
-
-    /// Nothing of its own. A condition above only drops rows it would
-    /// output, but for one on a left join's build column: skipping build
-    /// rows by it could leave a probe row with none, whose nulls it may be
-    /// true for.
-    fn give_condition(
-        &mut self,
-        _: &Exprs,
-        _: &Env,
-        column: ColumnId,
-    ) -> Result<Given, AllocError> {
-        if self.kind != JoinKind::Inner && self.child_of(column) == 1 || self.mark == Some(column) {
-            return Ok(Given::Stop);
-        }
-        Ok(Given::Passed(None))
     }
 
     /// The probe side's columns, less some rows, then the build columns of

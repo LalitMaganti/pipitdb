@@ -22,7 +22,7 @@ use crate::column::{ColumnView, DataType, Forms, gathered};
 use crate::containers::{BitSlice, Blocks, Records, SmallVec};
 use crate::context::Context;
 use crate::env::Env;
-use crate::erase::{AggregateTable, Copied, Opaque};
+use crate::erase::{AggregateTable, Copied, OpHooks, Opaque, ValueRef};
 use crate::error::Error;
 use crate::estimate::{Estimate, RowEstimate};
 use crate::expression::Exprs;
@@ -385,7 +385,48 @@ impl AggregateOp {
     }
 }
 
+impl AggregateOp {
+    fn accepts_impl(&self, column: ColumnId, data_type: DataType) -> Forms {
+        let key = self.keys.contains(&column);
+        let input = self.aggregates.iter().any(|aggregate| aggregate.input == Some(column));
+        AggregateOp::forms(data_type, key && !input)
+    }
+
+    fn use_summary_impl(&mut self, env: &Env, child: &DynOp<'_>) -> Result<bool, AllocError> {
+        if !self.keys.is_empty() {
+            return Ok(false);
+        }
+        let mut values = SmallVec::fixed(env, self.aggregates.len())?;
+        for aggregate in self.aggregates.iter() {
+            // A summary's bounds are the least and greatest values. With no
+            // rows, there are none, and MIN and MAX are null: scanned.
+            let Some(summary) = child.summary(aggregate.input) else { return Ok(false) };
+            let value = match aggregate.function.info().from_summary {
+                Some(SummaryValue::Rows) => Some(summary.rows),
+                Some(SummaryValue::Min) => summary.bounds.map(|b| b.min),
+                Some(SummaryValue::Max) => summary.bounds.map(|b| b.max),
+                None => None,
+            };
+            let Some(value) = value else { return Ok(false) };
+            values.push(value)?;
+        }
+        self.from_summary = Some(values);
+        Ok(true)
+    }
+}
+
 impl<'c> Op<'c> for AggregateOp {
+    /// A condition on a group key can be applied to the input rows instead:
+    /// a group passes it exactly when its rows do.
+    const MOVES_CONDITION: Option<for<'v> fn(ValueRef<'v, Self>, ColumnId) -> Option<u32>> =
+        Some(|op, column| (op.from_summary.is_none() && op.keys.contains(&column)).then_some(0));
+
+    const HOOKS: Option<&'c OpHooks<'c, Self>> = Some(&OpHooks {
+        accepts: Some(|op, _, column, data_type| op.accepts_impl(column, data_type)),
+        passes_through: Some(|_, _| false),
+        use_summary: Some(|mut op, env, child| op.use_summary_impl(env, child)),
+        ..OpHooks::EMPTY
+    });
     /// Drops the aggregates nothing reads, keeping one if there are no keys:
     /// a batch with no columns has no rows.
     fn prune(&mut self, needed: &mut Needed) -> Pruned {
@@ -426,53 +467,6 @@ impl<'c> Op<'c> for AggregateOp {
         for input in self.aggregates.iter().filter_map(|aggregate| aggregate.input) {
             reads.need(input);
         }
-    }
-
-    /// A string key's dictionaries and constants, as the group table looks
-    /// each entry up once rather than each row's, and a string input's
-    /// dictionaries, as `MIN` and `MAX` compare each entry once. Every other
-    /// column flat, as dictionaries of numbers save nothing. A key that's also
-    /// an input takes no constants, which `MIN` and `MAX` don't read.
-    fn accepts(&self, _: &Exprs, column: ColumnId, data_type: DataType) -> Forms {
-        let key = self.keys.contains(&column);
-        let input = self.aggregates.iter().any(|aggregate| aggregate.input == Some(column));
-        AggregateOp::forms(data_type, key && !input)
-    }
-
-    /// False for every column: what comes out is one row per group, and any
-    /// column it doesn't output is gone.
-    fn passes_through(&self, _: ColumnId) -> bool {
-        false
-    }
-
-    /// With no keys, and only `COUNT(*)`, `MIN` and `MAX`: from what `child`
-    /// knows of its rows without reading them, if it knows enough.
-    fn use_summary(&mut self, env: &Env, child: &DynOp<'c>) -> Result<bool, AllocError> {
-        if !self.keys.is_empty() {
-            return Ok(false);
-        }
-        let mut values = SmallVec::fixed(env, self.aggregates.len())?;
-        for aggregate in self.aggregates.iter() {
-            // A summary's bounds are the least and greatest values. With no
-            // rows, there are none, and MIN and MAX are null: scanned.
-            let Some(summary) = child.summary(aggregate.input) else { return Ok(false) };
-            let value = match aggregate.function.info().from_summary {
-                Some(SummaryValue::Rows) => Some(summary.rows),
-                Some(SummaryValue::Min) => summary.bounds.map(|b| b.min),
-                Some(SummaryValue::Max) => summary.bounds.map(|b| b.max),
-                None => None,
-            };
-            let Some(value) = value else { return Ok(false) };
-            values.push(value)?;
-        }
-        self.from_summary = Some(values);
-        Ok(true)
-    }
-
-    /// A condition on a group key can be applied to the input rows instead:
-    /// a group passes it exactly when its rows do.
-    fn moves_condition(&self, column: ColumnId) -> Option<u32> {
-        (self.from_summary.is_none() && self.keys.contains(&column)).then_some(0)
     }
 
     /// With no keys, it makes one row. With one key, it makes a row per

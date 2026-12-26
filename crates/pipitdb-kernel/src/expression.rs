@@ -1779,13 +1779,16 @@ fn lower_error(error: Error, column: ColumnId) -> LowerError {
 impl<'c> Op<'c> for ComputeOp {
     /// A condition on a column it doesn't compute can be applied to its
     /// input: it neither drops nor adds rows.
-    fn moves_condition(&self, column: ColumnId) -> Option<u32> {
-        (!self.items.iter().any(|item| item.output == column)).then_some(0)
-    }
+    const MOVES_CONDITION: Option<
+        for<'v> fn(crate::erase::ValueRef<'v, Self>, ColumnId) -> Option<u32>,
+    > = Some(|op, column| (!op.items.iter().any(|item| item.output == column)).then_some(0));
 
     /// The same as its input's: it keeps every row, in order.
     fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
-        Some(inputs.first().map_or(Estimate::UNKNOWN, |input| input.after_filters()))
+        Some(inputs.first().map_or_else(
+            || Estimate::of(crate::estimate::RowEstimate::UNKNOWN),
+            |input| input.after_filters(),
+        ))
     }
 
     /// Drops the items whose columns aren't needed, and itself with the

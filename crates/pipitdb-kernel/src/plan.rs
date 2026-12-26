@@ -11,16 +11,15 @@ use crate::column::{DataType, Forms};
 use crate::condition::{CONDITIONS_MAX, Condition};
 use crate::containers::{BitSlice, InlineVec, SMALL_VEC_MAX, SmallVec};
 use crate::env::Env;
-use crate::erase::{Erased, OpTable, Opaque, ValueRef};
+use crate::erase::{Erased, MovesCondition, OpHooks, OpTable, Opaque, ValueRef};
 use crate::error::Error;
 use crate::estimate::{Estimate, RowEstimate};
 use crate::expression::{Expr, ExprOp, Exprs, columns_of, conjuncts, mark_expr_columns};
 use crate::function::DynFunction;
-use crate::join::JoinOp;
 use crate::lower::{LowerError, Lowering};
 use crate::names::Names;
 use crate::optimize::{Needed, Pruned};
-use crate::output_properties::{ARRANGEMENT_KEYS_MAX, DeriveContext, InputNeeds, OutputProperties};
+use crate::output_properties::{ARRANGEMENT_KEYS_MAX, DeriveContext, OutputProperties};
 use crate::predicate::{Filter, tested_forms};
 use crate::query::Named;
 use crate::scannable::{DynScannable, Key, Summary};
@@ -55,7 +54,16 @@ pub struct ColumnSchema {
 
 /// An operation in a plan that reads what it borrows for `'c`, and knows how
 /// to lower itself.
-pub trait Op<'c> {
+pub trait Op<'c>: Sized + 'c {
+    /// Which input, if any, a condition from above on `column` can be
+    /// applied to instead, with the same result. For example, a condition on
+    /// a column one side of a join makes can be applied to that side. By
+    /// default, none.
+    const MOVES_CONDITION: Option<MovesCondition<Self>> = None;
+
+    /// Optional optimizer and planning hooks. By default, none.
+    const HOOKS: Option<&'c OpHooks<'c, Self>> = None;
+
     /// Drops the columns this makes that aren't in `needed`, and marks the
     /// ones it reads. By default, it drops none, and marks what `reads` does.
     fn prune(&mut self, needed: &mut Needed) -> Pruned {
@@ -78,120 +86,6 @@ pub trait Op<'c> {
         Ok(())
     }
 
-    /// Of the columns this reads, the forms it takes `column` in. By default,
-    /// flat only. Accept a form only where it gains, not just where it can be
-    /// read: a dictionary pays where testing an entry costs much more than
-    /// looking a row's entry up, as comparing strings, hashing into a group
-    /// or adding to a set do, and not where it costs about as much, as
-    /// comparing an integer does (ClickBench's integer filters were 11-63%
-    /// slower through dictionaries). `data_type` is `column`'s type.
-    fn accepts(&self, exprs: &Exprs, column: ColumnId, data_type: DataType) -> Forms {
-        let _ = (exprs, column, data_type);
-        Forms::FLAT
-    }
-
-    /// Whether this op hands `column` on to the ops above it, as a filter
-    /// does. False for an aggregate's keys, which come out one row per
-    /// group. When false, ops above don't affect which forms, such as
-    /// dictionary, the column can be loaded in. True by default.
-    fn passes_through(&self, column: ColumnId) -> bool {
-        let _ = column;
-        true
-    }
-
-    /// Tells this, if it makes `column`, the forms the plan allows it in,
-    /// and returns those of them it will make it in. By default, flat only.
-    fn allow(&mut self, column: ColumnId, allowed: Forms) -> Forms {
-        let _ = (column, allowed);
-        Forms::FLAT
-    }
-
-    /// If this passes on its child's rows as they are but for leaving some
-    /// out, as a filter does: a copy of the part of its condition that reads
-    /// only `column`, for what makes the rows to skip by. By default, it
-    /// passes on other rows, so nothing below can use its condition.
-    fn give_condition(
-        &mut self,
-        exprs: &Exprs,
-        env: &Env,
-        column: ColumnId,
-    ) -> Result<Given, AllocError> {
-        let _ = (exprs, env, column);
-        Ok(Given::Stop)
-    }
-
-    /// Which input, if any, a condition from above on `column` can be
-    /// applied to instead, with the same result. For example, a condition on
-    /// a column one side of a join makes can be applied to that side. By
-    /// default, none.
-    fn moves_condition(&self, column: ColumnId) -> Option<u32> {
-        let _ = column;
-        None
-    }
-
-    /// For an op that drops rows by a condition, as a filter does: splits off
-    /// the parts of the condition that `below`, its child, can apply to one
-    /// of its inputs instead (see `moves_condition`), returning them as new
-    /// filters, one per input, and keeping the rest. By default, nothing is
-    /// split off.
-    fn split_below(
-        &mut self,
-        exprs: &Exprs,
-        env: &Env,
-        below: &DynOp<'c>,
-    ) -> Result<Moved<'c>, AllocError> {
-        let _ = (exprs, env, below);
-        Ok(Moved::none())
-    }
-
-    /// Whether this makes `column` and takes conditions on it. By default,
-    /// no.
-    fn takes_condition(&self, column: ColumnId) -> bool {
-        let _ = column;
-        false
-    }
-
-    /// Takes `condition`, from an op above, on the rows it makes of
-    /// `column`: pushdown. Only called if `takes_condition` says so.
-    fn take_condition(
-        &mut self,
-        exprs: &Exprs,
-        env: &Env,
-        column: ColumnId,
-        condition: Conjuncts,
-    ) -> Result<(), AllocError> {
-        let _ = (exprs, env, column, condition);
-        failed!()
-    }
-
-    /// The op that loads `columns`, which this makes lazy, each in one of
-    /// the forms given with it, to put above it. Only called for columns
-    /// `allow` said it would make lazy.
-    fn materialize(
-        &self,
-        env: &Env,
-        columns: SmallVec<(ColumnId, Forms)>,
-    ) -> Result<DynOp<'c>, AllocError> {
-        let _ = (env, columns);
-        failed!()
-    }
-
-    /// What's known of the rows this makes without reading them, and of
-    /// `column`'s values if given, as `Scannable::summary`. By default,
-    /// nothing.
-    fn summary(&self, column: Option<ColumnId>) -> Option<Summary> {
-        let _ = column;
-        None
-    }
-
-    /// Whether this now makes its rows from what `child`, its one child,
-    /// says of its own in `summary`, without reading them. By default, it
-    /// can't.
-    fn use_summary(&mut self, env: &Env, child: &DynOp<'c>) -> Result<bool, AllocError> {
-        let _ = (env, child);
-        Ok(false)
-    }
-
     /// The estimate of the rows this will make, worked out from its inputs'
     /// estimates, or `None` for the default. The default is at most as many
     /// rows as the first input, with that input's keys that this passes
@@ -199,51 +93,6 @@ pub trait Op<'c> {
     fn estimate(&self, exprs: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         let _ = (exprs, inputs);
         None
-    }
-
-    /// Takes `slot` to publish a `Bound` in, as it runs, on a column of one
-    /// of its inputs that its rows outside of can't change what it outputs,
-    /// if it has one that `bounded` says can be: as a sort a `LIMIT` reads
-    /// the first rows of does on its first key, once it holds enough rows.
-    /// Returns which input, and the column. By default, it has none.
-    fn give_bound(
-        &mut self,
-        exprs: &Exprs,
-        slot: u32,
-        bounded: Bounded<'_>,
-    ) -> Option<(u32, ColumnId)> {
-        let _ = (exprs, slot, bounded);
-        None
-    }
-
-    /// This, if it's a join: what the join planner reorders. By default,
-    /// it isn't.
-    fn as_join(&self) -> Option<&JoinOp> {
-        None
-    }
-
-    /// Whether it can leave columns it makes unread until rows are kept, as
-    /// a scan of Parquet does: then dropping rows early saves reading them.
-    /// By default, it can't.
-    fn defers(&self) -> bool {
-        false
-    }
-
-    /// This, if it's a filter. By default, it isn't.
-    fn as_filter(&self) -> Option<&FilterOp> {
-        None
-    }
-
-    /// Makes the choices that depend on its inputs' estimates, such as which
-    /// side of a join to build. By default, there are none.
-    fn choose(&mut self, exprs: &Exprs, inputs: &[Estimate]) {
-        let _ = (exprs, inputs);
-    }
-
-    /// What this needs of the rows of input `input`. By default, nothing.
-    fn needs(&self, input: u32) -> InputNeeds<'_> {
-        let _ = input;
-        InputNeeds::NONE
     }
 
     /// What is known of this node's output, given its inputs' needs are met.
@@ -306,28 +155,11 @@ impl<'c, T: Op<'c> + 'c> Functions<'c, T> {
         prune: |mut op, needed| op.prune(needed),
         reads: |op, reads| op.reads(reads),
         scope: |op, scope| op.scope(scope),
-        accepts: |op, exprs, column, data_type| op.accepts(exprs, column, data_type),
-        passes_through: |op, column| op.passes_through(column),
-        allow: |mut op, column, allowed| op.allow(column, allowed),
-        give_condition: |mut op, exprs, env, column| op.give_condition(exprs, env, column),
-        takes_condition: |op, column| op.takes_condition(column),
-        take_condition: |mut op, exprs, env, column, condition| {
-            op.take_condition(exprs, env, column, condition)
-        },
-        materialize: |op, env, columns| op.materialize(env, columns),
-        summary: |op, column| op.summary(column),
-        use_summary: |mut op, env, child| op.use_summary(env, child),
-        moves_condition: |op, column| op.moves_condition(column),
-        split_below: |mut op, exprs, env, below| op.split_below(exprs, env, below),
+        moves_condition: T::MOVES_CONDITION,
         estimate: |op, exprs, inputs| op.estimate(exprs, inputs),
-        choose: |mut op, exprs, inputs| op.choose(exprs, inputs),
-        as_join: |op| ValueRef::get(op).as_join(),
-        defers: |op| op.defers(),
-        as_filter: |op| ValueRef::get(op).as_filter(),
-        give_bound: |mut op, exprs, slot, bounded| op.give_bound(exprs, slot, bounded),
-        needs: |op, input| ValueRef::get(op).needs(input),
         derive: |op, derive| op.derive(derive),
         lower: |op, node, lowering| op.lower(node, lowering),
+        hooks: T::HOOKS,
     };
 }
 
@@ -341,7 +173,7 @@ impl<'c> DynOp<'c> {
         if let Some(estimate) = self.op_estimate(exprs, inputs) {
             return estimate;
         }
-        let Some(input) = inputs.first() else { return Estimate::UNKNOWN };
+        let Some(input) = inputs.first() else { return Estimate::of(RowEstimate::UNKNOWN) };
         let mut out = Estimate::of(input.rows);
         for &(column, key) in input.known_keys() {
             if self.passes_through(column) {
@@ -590,26 +422,8 @@ pub struct ScanColumn {
     pub forms: Forms,
 }
 
-impl<'c> Op<'c> for ScanOp<'c> {
-    /// Makes the columns it binds.
-    fn scope(&self, scope: &mut Scope<'_>) -> Result<(), Error> {
-        for column in self.columns.iter() {
-            scope.make(column.binding);
-        }
-        Ok(())
-    }
-
-    /// Keeps the needed columns, and at least one: a batch with no columns
-    /// has no rows.
-    fn prune(&mut self, needed: &mut Needed) -> Pruned {
-        self.columns.retain(|column| needed.is_needed(column.binding));
-        Pruned::Keep
-    }
-
-    /// Reads none: it makes them.
-    fn reads(&self, _: &mut Needed) {}
-
-    fn allow(&mut self, column: ColumnId, allowed: Forms) -> Forms {
+impl<'c> ScanOp<'c> {
+    fn allow_impl(&mut self, column: ColumnId, allowed: Forms) -> Forms {
         let found = self.find(column).map(|at| at_mut!(self.columns, at));
         // Chosen once: a column chosen already is loaded already.
         let Some(scanned) = found.filter(|scanned| scanned.forms == Forms::FLAT) else {
@@ -619,22 +433,21 @@ impl<'c> Op<'c> for ScanOp<'c> {
         scanned.forms
     }
 
-    fn defers(&self) -> bool {
+    fn defers_impl(&self) -> bool {
         let lazy = |column: &ScanColumn| self.scannable.forms(column.column).contains(Forms::LAZY);
         self.columns.iter().any(lazy)
     }
 
-    /// Those on its columns.
-    fn takes_condition(&self, column: ColumnId) -> bool {
+    fn takes_condition_impl(&self, column: ColumnId) -> bool {
         self.find(column).is_some()
     }
 
-    fn take_condition(
+    fn take_condition_impl(
         &mut self,
         exprs: &Exprs,
         env: &Env,
         column: ColumnId,
-        condition: Conjuncts,
+        condition: &Conjuncts,
     ) -> Result<(), AllocError> {
         let Some(scanned) = self.find(column).map(|at| at!(self.columns, at)) else {
             failed!();
@@ -657,7 +470,7 @@ impl<'c> Op<'c> for ScanOp<'c> {
         Ok(())
     }
 
-    fn materialize(
+    fn materialize_impl(
         &self,
         env: &Env,
         columns: SmallVec<(ColumnId, Forms)>,
@@ -665,14 +478,45 @@ impl<'c> Op<'c> for ScanOp<'c> {
         DynOp::new(env, MaterializeOp { scannable: self.scannable, columns })
     }
 
-    /// Its scannable's.
-    fn summary(&self, column: Option<ColumnId>) -> Option<Summary> {
+    fn summary_impl(&self, column: Option<ColumnId>) -> Option<Summary> {
         let scanned = match column {
             Some(column) => Some(at!(self.columns, self.find(column)?).column),
             None => None,
         };
         self.scannable.summary(scanned)
     }
+}
+
+impl<'c> Op<'c> for ScanOp<'c> {
+    const HOOKS: Option<&'c OpHooks<'c, Self>> = Some(&OpHooks {
+        allow: Some(|mut op, column, allowed| op.allow_impl(column, allowed)),
+        defers: Some(|op| op.defers_impl()),
+        takes_condition: Some(|op, column| op.takes_condition_impl(column)),
+        take_condition: Some(|mut op, exprs, env, column, condition| {
+            op.take_condition_impl(exprs, env, column, &condition)
+        }),
+        materialize: Some(|op, env, columns| op.materialize_impl(env, columns)),
+        summary: Some(|op, column| op.summary_impl(column)),
+        ..OpHooks::EMPTY
+    });
+
+    /// Makes the columns it binds.
+    fn scope(&self, scope: &mut Scope<'_>) -> Result<(), Error> {
+        for column in self.columns.iter() {
+            scope.make(column.binding);
+        }
+        Ok(())
+    }
+
+    /// Keeps the needed columns, and at least one: a batch with no columns
+    /// has no rows.
+    fn prune(&mut self, needed: &mut Needed) -> Pruned {
+        self.columns.retain(|column| needed.is_needed(column.binding));
+        Pruned::Keep
+    }
+
+    /// Reads none: it makes them.
+    fn reads(&self, _: &mut Needed) {}
 
     /// The table's row count, which of the columns read are keys, and the
     /// bounds of those it knows the bounds of. If the scan took pushed-down
@@ -830,35 +674,16 @@ fn kept(
     Ok(Some(parts))
 }
 
-impl<'c> Op<'c> for FilterOp {
-    fn as_filter(&self) -> Option<&FilterOp> {
-        Some(self)
-    }
-
-    /// Its conditions' columns.
-    fn reads(&self, reads: &mut Needed) {
-        for &conjunct in self.conjuncts.iter() {
-            mark_expr_columns(conjunct, reads);
-        }
-    }
-
-    fn scope(&self, scope: &mut Scope<'_>) -> Result<(), Error> {
-        for &conjunct in self.conjuncts.iter() {
-            scope.read_expr(conjunct)?;
-        }
-        scope.pass(0);
-        Ok(())
-    }
-
+impl FilterOp {
     /// Constants, which it tests once, and dictionaries and sequences where
-    /// its tests gain from them: see `tested_forms` and `Op::accepts`.
-    fn accepts(&self, exprs: &Exprs, column: ColumnId, _: DataType) -> Forms {
+    /// its tests gain from them: see `tested_forms`.
+    fn accepts_impl(&self, exprs: &Exprs, column: ColumnId) -> Forms {
         tested_forms(exprs, &self.conjuncts, column)
     }
 
     /// Splits off the conjuncts that `below` can apply to an input instead:
     /// those whose columns are all in one of its inputs.
-    fn split_below(
+    fn split_below_impl<'c>(
         &mut self,
         exprs: &Exprs,
         env: &Env,
@@ -906,7 +731,7 @@ impl<'c> Op<'c> for FilterOp {
     }
 
     /// Its conjuncts that read only `column`.
-    fn give_condition(
+    pub(crate) fn give_condition(
         &mut self,
         exprs: &Exprs,
         env: &Env,
@@ -921,6 +746,31 @@ impl<'c> Op<'c> for FilterOp {
             read && !other
         };
         Ok(Given::Passed(kept(env, &self.conjuncts, &reads_only)?))
+    }
+}
+
+impl<'c> Op<'c> for FilterOp {
+    const HOOKS: Option<&'c OpHooks<'c, Self>> = Some(&OpHooks {
+        as_filter: Some(|op| Some(ValueRef::get(op))),
+        accepts: Some(|op, exprs, column, _| op.accepts_impl(exprs, column)),
+        split_below: Some(|mut op, exprs, env, below| op.split_below_impl(exprs, env, below)),
+        give_condition: Some(|mut op, exprs, env, column| op.give_condition(exprs, env, column)),
+        ..OpHooks::EMPTY
+    });
+
+    /// Its conditions' columns.
+    fn reads(&self, reads: &mut Needed) {
+        for &conjunct in self.conjuncts.iter() {
+            mark_expr_columns(conjunct, reads);
+        }
+    }
+
+    fn scope(&self, scope: &mut Scope<'_>) -> Result<(), Error> {
+        for &conjunct in self.conjuncts.iter() {
+            scope.read_expr(conjunct)?;
+        }
+        scope.pass(0);
+        Ok(())
     }
 
     /// Its input's estimate, less the rows its conjuncts are expected to

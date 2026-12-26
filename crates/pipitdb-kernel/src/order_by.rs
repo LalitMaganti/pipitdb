@@ -1,8 +1,8 @@
 //! `OrderByOp`: its child's rows sorted by keys, as `ORDER BY` does.
 
 use crate::containers::SmallVec;
+use crate::erase::{OpHooks, ValueRef};
 use crate::error::Error;
-use crate::expression::Exprs;
 use crate::lower::{LowerError, Lowering};
 use crate::optimize::{Needed, Pruned};
 use crate::output_properties::{Arranged, DeriveContext, InputNeeds, OutputProperties};
@@ -19,27 +19,33 @@ pub struct OrderByOp {
     pub publish: Option<u32>,
 }
 
-impl<'c> Op<'c> for OrderByOp {
-    /// A condition can be applied before the sort: sorting doesn't change
-    /// which rows pass.
-    fn moves_condition(&self, _: ColumnId) -> Option<u32> {
-        Some(0)
-    }
-
-    /// Its first key, which a `TopK` it becomes publishes a bound on once
-    /// it holds enough rows.
-    fn give_bound(
-        &mut self,
-        _: &Exprs,
-        slot: u32,
-        bounded: Bounded<'_>,
-    ) -> Option<(u32, ColumnId)> {
+impl OrderByOp {
+    fn give_bound_impl(&mut self, slot: u32, bounded: Bounded<'_>) -> Option<(u32, ColumnId)> {
         let first = self.keys.first()?.column;
         bounded(first).then(|| {
             self.publish = Some(slot);
             (0, first)
         })
     }
+
+    fn needs_impl(&self) -> InputNeeds<'_> {
+        let arranged =
+            Some(Arranged { grouped_by: &[], sorted_by: &self.keys, publish: self.publish });
+        InputNeeds { arranged, ..InputNeeds::NONE }
+    }
+}
+
+impl<'c> Op<'c> for OrderByOp {
+    /// A condition can be applied before the sort: sorting doesn't change
+    /// which rows pass.
+    const MOVES_CONDITION: Option<for<'v> fn(ValueRef<'v, Self>, ColumnId) -> Option<u32>> =
+        Some(|_, _| Some(0));
+
+    const HOOKS: Option<&'c OpHooks<'c, Self>> = Some(&OpHooks {
+        give_bound: Some(|mut op, _, slot, bounded| op.give_bound_impl(slot, bounded)),
+        needs: Some(|op, _| ValueRef::get(op).needs_impl()),
+        ..OpHooks::EMPTY
+    });
 
     /// Its input's columns.
     fn scope(&self, scope: &mut Scope<'_>) -> Result<(), Error> {
@@ -56,12 +62,6 @@ impl<'c> Op<'c> for OrderByOp {
             needed.need(key.column);
         }
         Pruned::Keep
-    }
-
-    fn needs(&self, _: u32) -> InputNeeds<'_> {
-        let arranged =
-            Some(Arranged { grouped_by: &[], sorted_by: &self.keys, publish: self.publish });
-        InputNeeds { arranged, ..InputNeeds::NONE }
     }
 
     fn derive<'p>(
