@@ -293,11 +293,6 @@ impl SetOps for RelationSet {
     }
 }
 
-/// The words of `set`.
-fn words(set: &RelationSet) -> Vec<u64> {
-    (0..set.words()).map(|i| set.word(i)).collect()
-}
-
 /// The rows joining `left`, of `left_rows` rows, to `right`, of
 /// `right_rows`, makes by every edge between them, and whether any edge
 /// joins them.
@@ -363,8 +358,6 @@ pub enum Invalid {
     /// A join has no edge, though the graph is connected, and neither side
     /// is one relation of at most one row.
     CrossProduct,
-    /// A join the graph's `executable` says can't run.
-    Executable,
 }
 
 /// A tree's cost, and whether it's valid.
@@ -392,12 +385,7 @@ fn check_join(graph: &QueryGraph, left: &RelationSet, right: &RelationSet) -> Re
             return Err(Invalid::Edge(index));
         }
     }
-    match graph.executable {
-        Some(executable) if !executable(graph, &words(left), &words(right)) => {
-            Err(Invalid::Executable)
-        }
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 /// The nodes of `tree` in an order that puts each join after its children,
@@ -567,9 +555,6 @@ pub fn exhaustive(graph: &QueryGraph) -> Result<(JoinTree, f64), String> {
                 } else if (l_edge | r_edge) & !left != 0 && (l_edge | r_edge) & !right != 0 {
                     valid = false;
                 }
-            }
-            if let Some(executable) = graph.executable {
-                valid &= executable(graph, &[u64::from(left)], &[u64::from(right)]);
             }
             let one_row = |set: u32| {
                 let relation = graph.relations.get(set.trailing_zeros() as usize);
@@ -760,29 +745,5 @@ mod tests {
             assert!(planned.valid.is_ok());
             assert!(!connected || planned.cost <= optimum * (1.0 + 1e-9));
         }
-    }
-
-    #[test]
-    fn plans_keep_to_joins_that_can_run() {
-        // A chain of 3, whose first two relations can't be joined directly.
-        let mut graph = QueryGraph::new(Env::current()).unwrap();
-        for rows in [10, 20, 30] {
-            graph.relations.push(Relation { rows, max_rows: rows }).unwrap();
-            graph.equivalences.push(EquivalenceSet { domain: 10 }).unwrap();
-        }
-        for (left, right, equivalence) in [(0, 1, 0), (1, 2, 1)] {
-            let (left, right) = (relation_set([left]).unwrap(), relation_set([right]).unwrap());
-            graph.edges.push(JoinEdge { left, right, equivalence }).unwrap();
-        }
-        graph.executable = Some(|_, left, right| (left[0] | right[0]) != 0b11);
-        let written = as_written(Env::current(), &graph).unwrap();
-        assert_eq!(cost(&graph, &written).unwrap().valid, Err(Invalid::Executable));
-        let (tree, _) = exhaustive(&graph).unwrap();
-        assert!(cost(&graph, &tree).unwrap().valid.is_ok());
-        assert!(cost(&graph, &plan(Env::current(), &graph).unwrap()).unwrap().valid.is_ok());
-        // Too big for exact search, so planned greedily, then by windows.
-        let mut graph = generate(Shape::Chain, 70).unwrap();
-        graph.executable = Some(|_, left, right| (left[0] | right[0]) != 0b11);
-        assert!(cost(&graph, &plan(Env::current(), &graph).unwrap()).unwrap().valid.is_ok());
     }
 }

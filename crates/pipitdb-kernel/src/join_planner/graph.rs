@@ -164,11 +164,6 @@ impl Sides {
     }
 }
 
-/// Whether the join operator can run a join of two sets of relations, each
-/// given as the words of a `RelationSet`. The optimizer passes it in, for
-/// joins the operator can't run yet.
-pub type Executable = fn(&QueryGraph, &[u64], &[u64]) -> bool;
-
 /// The relations of a join region and the joins between them.
 pub struct QueryGraph {
     /// The relations, by index.
@@ -177,18 +172,15 @@ pub struct QueryGraph {
     pub edges: SmallVec<JoinEdge>,
     /// The equivalence sets the joins join on, by index.
     pub equivalences: SmallVec<EquivalenceSet>,
-    /// Which joins can run, if not all of them.
-    pub executable: Option<Executable>,
 }
 
 impl QueryGraph {
-    /// An empty graph whose joins can all run.
+    /// An empty graph.
     pub fn new(env: &Env) -> Result<QueryGraph, AllocError> {
         Ok(QueryGraph {
             relations: SmallVec::new(env, LIST_MAX)?,
             edges: SmallVec::new(env, LIST_MAX)?,
             equivalences: SmallVec::new(env, LIST_MAX)?,
-            executable: None,
         })
     }
 }

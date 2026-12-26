@@ -385,7 +385,7 @@ impl ColumnView {
             BitSlice::of_mut(bits.written_mut()).set_if(i, value);
             nulls |= !value;
         }
-        let built = string_buffers(context, count, |i| string(i).unwrap_or_default())?;
+        let built = string_buffers(context, count, &|i| string(i).unwrap_or_default())?;
         ColumnView::built_strings(context, built, nulls.then(|| bits.finish()))
     }
 
@@ -1242,10 +1242,11 @@ impl<'b> PlainStrings<'b> {
 
 /// The words and bytes of `count` strings, string `i` being `string(i)`, in
 /// buffers from `context`. Every empty string is one, first in the bytes.
+#[inline(never)]
 pub(crate) fn string_buffers<'s>(
     context: &mut Context,
     count: usize,
-    string: impl Fn(usize) -> &'s [u8],
+    string: &dyn Fn(usize) -> &'s [u8],
 ) -> Result<Built, AllocError> {
     let total = (0..count).fold(4, |total, i| {
         let len = string(i).len();

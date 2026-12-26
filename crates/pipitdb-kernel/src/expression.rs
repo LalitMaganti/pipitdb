@@ -359,6 +359,7 @@ fn bound_slice(
 }
 
 /// Materializes `BATCH_ROWS_MAX` copies of one scalar (or null) value.
+#[inline(never)]
 fn repeated_scalar(
     context: &mut Context,
     data_type: DataType,
@@ -850,7 +851,7 @@ fn choose_strings<'r>(
         let null = column.is_null(row as u32);
         if null { &[][..] } else { column.string_values().get(row) }
     };
-    let built = crate::column::string_buffers(context, rows, chosen)?;
+    let built = crate::column::string_buffers(context, rows, &chosen)?;
     ColumnView::built_strings(context, built, validity)
 }
 
@@ -906,6 +907,7 @@ fn overflows(op: ExprOp, a: i64, b: i64) -> bool {
 /// Which rows of a step reading `a`, and `b` if any, aren't null: those where
 /// each isn't, and for a division, where `divisor`, the divisor's words and
 /// whether they're doubles' bits, isn't zero. `None` if that's every row.
+#[inline(never)]
 fn validity(
     context: &mut Context,
     a: &ColumnView,
@@ -1000,10 +1002,6 @@ fn nonzero(divisor: Option<(&[i64], bool)>, at: usize, count: usize) -> u64 {
 /// The most nodes an `Expr` has: more than other engines' default limits on
 /// a whole query, such as 50,000.
 pub const EXPR_NODES_MAX: usize = 1 << 16;
-
-/// How many nodes typing an expression holds in place, so typing most needs
-/// only the stack.
-const EXPR_NODES_INLINE: usize = 1 << 5;
 
 /// A scalar expression over the columns of a row, as a plan holds it: column
 /// references, literals, NULL and arithmetic. Its nodes are in its plan's
@@ -1217,15 +1215,23 @@ impl Typer<'_> {
 
     /// The register holding node `i` as `data_type`: a null of that type for
     /// a bare NULL, an integer widened for a double.
+    #[inline(never)]
     fn materialize(&mut self, i: u32, data_type: DataType) -> Result<u32, Error> {
         let (node_type, register, _) = *at!(self.nodes, i as usize);
         match node_type {
-            None => self.add(step(ExprOp::Null, data_type, 0, 0)),
+            None => self.emit(ExprOp::Null, data_type, 0, 0),
             Some(DataType::Int64) if data_type == DataType::Float64 => {
-                self.add(step(ExprOp::ToDouble, data_type, register, 0))
+                self.emit(ExprOp::ToDouble, data_type, register, 0)
             }
             Some(_) => Ok(register),
         }
+    }
+
+    /// Appends a plain step with `op`, `data_type`, `a`, `b`. Out of line so
+    /// call sites pass four scalars instead of building a 48-byte `ExprStep`.
+    #[inline(never)]
+    fn emit(&mut self, op: ExprOp, data_type: DataType, a: u32, b: u32) -> Result<u32, Error> {
+        self.add(step(op, data_type, a, b))
     }
 
     /// Appends `step`, if building, and returns its register. Out of line:
@@ -1351,7 +1357,7 @@ impl Typer<'_> {
         // One operand's `b` is its own, such as a bound's slot.
         let [a, b] = registers;
         let b = if b_len == 0 { node.b } else { b };
-        Ok((Some(result), self.add(step(node.op, result, a, b))?))
+        Ok((Some(result), self.emit(node.op, result, a, b)?))
     }
 
     /// Types `node`, an `In`, whose operand must be of its list's kind:
@@ -1368,7 +1374,7 @@ impl Typer<'_> {
         let keyed = a_type == DataType::Float64 || node.data_type == DataType::Float64;
         if keyed {
             let double = self.materialize(node.a, DataType::Float64)?;
-            a = self.add(step(ExprOp::Key, DataType::Int64, double, 0))?;
+            a = self.emit(ExprOp::Key, DataType::Int64, double, 0)?;
         }
         let mut test = step(ExprOp::In, DataType::Int64, a, node.b);
         (test.c, test.int_value) = (node.c, i64::from(keyed && node.data_type == DataType::Int64));
@@ -1395,7 +1401,7 @@ impl Typer<'_> {
         let Some(data_type) = one_type(types)? else { return Ok((None, 0)) };
         // Each branch's condition and value, then its `When`s together, as
         // the `Case` reads them.
-        let mut branches = SpillVec::<(u32, u32), EXPR_NODES_INLINE>::new(self.env, EXPR_NODES_MAX);
+        let mut branches = SmallVec::<(u32, u32)>::fixed(self.env, whens.len())?;
         for when in whens {
             let condition = if when.a == PRESENT { PRESENT } else { self.condition(when.a)? };
             branches.push((condition, self.materialize(when.b, data_type)?))?;
@@ -1439,6 +1445,7 @@ impl Typer<'_> {
 
     /// The register holding node `i` as an Int64 condition: a double is true
     /// unless it's zero.
+    #[inline(never)]
     fn condition(&mut self, i: u32) -> Result<u32, Error> {
         let (data_type, register, _) = *at!(self.nodes, i as usize);
         if data_type != Some(DataType::Float64) {
@@ -1471,7 +1478,7 @@ impl Typer<'_> {
             // as arithmetic takes it.
             (a, b) = (self.key(nodes, node.a)?, self.key(nodes, node.b)?);
         }
-        Ok((Some(DataType::Int64), self.add(step(node.op, DataType::Int64, a, b))?))
+        Ok((Some(DataType::Int64), self.emit(node.op, DataType::Int64, a, b)?))
     }
 
     /// The register holding the key `float_key` gives node `i`, one of
@@ -1481,7 +1488,7 @@ impl Typer<'_> {
         let literal = at!(nodes, i as usize);
         if literal.op != ExprOp::Constant {
             let double = self.materialize(i, DataType::Float64)?;
-            return self.add(step(ExprOp::Key, DataType::Int64, double, 0));
+            return self.emit(ExprOp::Key, DataType::Int64, double, 0);
         }
         let mut double = literal.double_value;
         if literal.data_type == DataType::Int64 {
@@ -1552,12 +1559,7 @@ fn type_nodes(
     nodes: &[ExprStep],
     condition: bool,
 ) -> Result<(DataType, u32), Error> {
-    let mut found = SpillVec::<Typed, EXPR_NODES_INLINE>::filled(
-        env,
-        EXPR_NODES_MAX,
-        nodes.len(),
-        (None, 0, false),
-    )?;
+    let mut found = SmallVec::fixed_from(env, core::iter::repeat_n((None, 0, false), nodes.len()))?;
     let building = build.is_some();
     let mut typer = Typer { env, type_of, build, nodes: &mut found };
     // A result which is only ever NULL is a column of Int64 nulls.
@@ -1705,7 +1707,7 @@ pub fn type_conjuncts(
     values: Option<Buffer>,
 ) -> Result<ExprProgram, Error> {
     let mut steps = SmallVec::new(env, 4 * EXPR_NODES_MAX)?;
-    let mut roots = SpillVec::<u32, CONJUNCTS_INLINE>::new(env, EXPR_NODES_MAX);
+    let mut roots = SmallVec::fixed(env, conjuncts.len())?;
     let type_of = |column| rows.type_of(column);
     for &conjunct in conjuncts {
         let build = Some((rows, &mut steps));
@@ -1721,9 +1723,6 @@ pub fn type_conjuncts(
     }
     Ok(ExprProgram { steps, values })
 }
-
-/// How many conjuncts typing them holds in place.
-const CONJUNCTS_INLINE: usize = 32;
 
 /// A column a `ComputeOp` adds.
 pub struct ComputeItem {

@@ -2,13 +2,13 @@
 //! plan, and rebuilding it in the order planned.
 
 use crate::allocator::AllocError;
-use crate::containers::{Array, SmallVec, SpillVec};
+use crate::containers::{Array, SmallVec};
 use crate::env::Env;
 use crate::error::Error;
 use crate::estimate::Estimate;
 use crate::expression::{Expr, Exprs};
 use crate::join::{JoinKind as Kind, JoinOp, equality};
-use crate::plan::{ColumnId, DynOp, FilterOp, LogicalPlan, PLAN_NODES_MAX, PlanNodeId};
+use crate::plan::{ColumnId, DynOp, FilterOp, LogicalPlan, PlanNodeId};
 use crate::scannable::Key;
 
 use super::{EquivalenceSet, JoinEdge, JoinNode, JoinTree, QueryGraph, Relation, RelationSet};
@@ -23,10 +23,6 @@ const RELATIONS_MAX: usize = 64;
 /// The most nodes a region's join tree has: a leaf for each relation, and a
 /// join for each but one.
 const TREE_MAX: usize = 2 * RELATIONS_MAX;
-
-/// How many nodes' parents finding regions holds in place, as most plans
-/// have no more.
-const NODES_INLINE: usize = 64;
 
 /// An equality between two columns, of different relations, that a join in
 /// a region requires: the `conjunct` that requires it, and the relation each
@@ -49,7 +45,7 @@ pub(crate) fn plan_regions(
     let count = plan.nodes.len();
     // Each node's parent, `NONE` for the root. Every node is reachable, as
     // the passes before remove those that aren't.
-    let mut parents = SpillVec::<u32, NODES_INLINE>::filled(env, PLAN_NODES_MAX, count, NONE)?;
+    let mut parents = SmallVec::fixed_from(env, core::iter::repeat_n(NONE, count))?;
     for (id, node) in (0..).zip(plan.nodes.iter()) {
         for &child in node.children.iter() {
             *at_mut!(parents, child as usize) = id;
@@ -381,7 +377,7 @@ fn rebuild(
             if (a & under_left != 0 && b & under_right != 0)
                 || (a & under_right != 0 && b & under_left != 0)
             {
-                conjuncts.extend_within(core::iter::once(equality.conjunct));
+                conjuncts.push(equality.conjunct)?;
             }
         }
         let columns =

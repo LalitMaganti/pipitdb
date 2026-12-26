@@ -180,11 +180,6 @@ impl Greedy<'_, '_> {
     /// never apply above it. And the operator must be able to run it.
     fn valid(&self, a: u32, b: u32, work: &mut usize) -> bool {
         let (a, b) = (self.set(a), self.set(b));
-        if let Some(executable) = self.graph.executable
-            && !executable(self.graph, a, b)
-        {
-            return false;
-        }
         let (mut e, mut fits) = (self.hypers as usize, true);
         while fits && let Some(edge) = self.edges.get(e) {
             // The right side first: it's often one relation, in neither tree.

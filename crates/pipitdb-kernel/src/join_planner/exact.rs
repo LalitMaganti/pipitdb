@@ -46,20 +46,15 @@ struct Plan {
 /// An empty slot.
 const EMPTY: Plan = Plan { set: 0, cost: f64::INFINITY, rows: 0.0, split: 0 };
 
-/// Whether the operator can run a join of two sets of units.
-type CanRun<'r> = &'r mut dyn FnMut(u64, u64) -> bool;
-
 /// The search's state.
 #[repr(C)]
-struct Exact<'g, 'e, 'l, 'r> {
+struct Exact<'g, 'e, 'l> {
     /// The graph being planned.
     graph: &'g QueryGraph,
     /// Estimates the rows of the joins it tries.
     estimator: &'e mut Estimator<'g>,
     /// The edges between the units.
     links: &'l [Link],
-    /// Which joins of units can run.
-    can_run: CanRun<'r>,
     /// Whether an edge has a side of more than one unit.
     hyper: bool,
     /// The units that are one relation of at most one row, which may be
@@ -101,13 +96,10 @@ pub(super) fn plan<'g>(
         let estimate = relation.rows as f64;
         *rows = estimate;
     }
-    let mut can_run = |left, right| {
-        graph.executable.is_none_or(|executable| executable(graph, &[left], &[right]))
-    };
     let single = (0..)
         .zip(graph.relations.iter())
         .fold(0, |single, (i, relation)| single | u64::from(relation.max_rows <= 1) << i);
-    let mut exact = Exact::new(env, graph, estimator, &links, &mut can_run, count, single);
+    let mut exact = Exact::new(env, graph, estimator, &links, count, single);
     // A graph of n relations has fewer than 2^n connected sets. Each set
     // the search visits but the relations is made by a pair it counted.
     let small = (count <= SMALL_MAX).then(|| 1 << count);
@@ -131,10 +123,9 @@ pub(super) fn solve<'g>(
     links: &[Link],
     rows: &[f64],
     single: u64,
-    can_run: CanRun,
 ) -> Result<Option<JoinTree>, Error> {
     let units = rows.len();
-    let mut exact = Exact::new(env, graph, estimator, links, can_run, units, single);
+    let mut exact = Exact::new(env, graph, estimator, links, units, single);
     exact.dense = true;
     exact.table(env, rows, 1 << units)?;
     // Each split of a set is tried once: the left side holds its lowest
@@ -153,7 +144,7 @@ pub(super) fn solve<'g>(
     exact.tree(env, units)
 }
 
-impl<'g, 'e, 'l, 'r> Exact<'g, 'e, 'l, 'r> {
+impl<'g, 'e, 'l> Exact<'g, 'e, 'l> {
     /// A search of `units` units, joined by `links`, of which those in
     /// `single` are one relation of at most one row.
     fn new(
@@ -161,10 +152,9 @@ impl<'g, 'e, 'l, 'r> Exact<'g, 'e, 'l, 'r> {
         graph: &'g QueryGraph,
         estimator: &'e mut Estimator<'g>,
         links: &'l [Link],
-        can_run: CanRun<'r>,
         units: usize,
         single: u64,
-    ) -> Exact<'g, 'e, 'l, 'r> {
+    ) -> Exact<'g, 'e, 'l> {
         let (mut adjacent, mut hyper) = ([0; UNITS_MAX], false);
         for link in links {
             let [left, right] = link.sides;
@@ -178,19 +168,7 @@ impl<'g, 'e, 'l, 'r> Exact<'g, 'e, 'l, 'r> {
         let full = u64::MAX >> (UNITS_MAX - units);
         let plans = SmallVec::none(env);
         let (visits, dense) = (0, false);
-        Exact {
-            graph,
-            estimator,
-            links,
-            can_run,
-            hyper,
-            single,
-            full,
-            visits,
-            dense,
-            plans,
-            adjacent,
-        }
+        Exact { graph, estimator, links, hyper, single, full, visits, dense, plans, adjacent }
     }
 
     /// Makes room for `sets` sets, and a tree of each unit of `rows` rows.
@@ -381,7 +359,7 @@ impl<'g, 'e, 'l, 'r> Exact<'g, 'e, 'l, 'r> {
         } else {
             self.adjacent(left) & right != 0 || lone
         };
-        if !valid || !(self.can_run)(left, right) {
+        if !valid {
             return;
         }
         let rows = if fresh { self.estimator.finish() } else { found.rows };
