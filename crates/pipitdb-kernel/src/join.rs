@@ -1563,7 +1563,8 @@ mod tests {
         let mut join =
             JoinOp::new(Env::current(), JoinKind::Inner, conjuncts, [two(0, 2), two(1, 3)])
                 .unwrap();
-        let mut needed = Needed::none(Env::current(), 4, &exprs).unwrap();
+        let plan_env = crate::plan_env::QueryPlanEnv::new(Env::current());
+        let mut needed = Needed::none(&plan_env, 4, &exprs).unwrap();
         needed.need(2);
         needed.need(3);
         join.prune(&mut needed);
@@ -1581,10 +1582,11 @@ mod tests {
         let none = SmallVec::fixed(env, 0).unwrap();
         let mut join = JoinOp::new(env, JoinKind::Inner, none, [wide, narrow]).unwrap();
         let exprs = Exprs::new(env).unwrap();
-        let mut needed = Needed::none(env, 101, &exprs).unwrap();
+        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
+        let mut needed = Needed::none(&plan_env, 101, &exprs).unwrap();
         needed.need(99);
         join.prune(&mut needed);
-        let mut reads = Needed::none(env, 101, &exprs).unwrap();
+        let mut reads = Needed::none(&plan_env, 101, &exprs).unwrap();
         join.reads(&mut reads);
         assert!(reads.is_needed(99) && !reads.is_needed(0) && !reads.is_needed(100));
     }
@@ -1601,7 +1603,8 @@ mod tests {
         let mut join = JoinOp::new(env, JoinKind::Inner, none, [one(1), one(2)]).unwrap();
         let exprs = Exprs::new(env).unwrap();
         assert!(join.passes_through(1) && !join.passes_through(2) && !join.passes_through(0));
-        let mut needed = Needed::none(env, 3, &exprs).unwrap();
+        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
+        let mut needed = Needed::none(&plan_env, 3, &exprs).unwrap();
         needed.need(2);
         join.prune(&mut needed);
         assert!(join.passes_through(1));

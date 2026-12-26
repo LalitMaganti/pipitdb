@@ -68,10 +68,11 @@ impl<'c> PhysicalPlan<'c> {
     /// `plan` optimized, planned and lowered: what an embedder runs.
     #[inline(never)]
     pub fn from_logical(
+        plan_env: &crate::plan_env::QueryPlanEnv<'_>,
         env: &Env,
         plan: &mut LogicalPlan<'c>,
     ) -> Result<PhysicalPlan<'c>, LowerError> {
-        optimize(env, plan)?;
+        optimize(plan_env, env, plan)?;
         let planned = plan_nodes(env, plan)?;
         lower(env, plan, &planned)
     }
@@ -819,7 +820,8 @@ mod tests {
         for &i in output {
             assert!(plan.output.push(bindings[i]).is_ok());
         }
-        crate::optimize::optimize(env, &mut plan).unwrap();
+        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
+        crate::optimize::optimize(&plan_env, env, &mut plan).unwrap();
 
         let physical = lower_planned(&mut plan).unwrap();
         let query = Env::current();
@@ -938,7 +940,8 @@ mod tests {
         let filter = filter(&mut plan, &nodes);
         plan.add_node(filter, &[scan]).unwrap();
         assert!(plan.output.push(bindings[1]).is_ok());
-        crate::optimize::optimize(env, &mut plan).unwrap();
+        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
+        crate::optimize::optimize(&plan_env, env, &mut plan).unwrap();
 
         let physical = lower_planned(&mut plan).unwrap();
         let query = Env::current();
@@ -1171,7 +1174,8 @@ mod tests {
         for &i in output {
             assert!(plan.output.push(bindings[i]).is_ok());
         }
-        crate::optimize::optimize(env, &mut plan).unwrap();
+        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
+        crate::optimize::optimize(&plan_env, env, &mut plan).unwrap();
 
         let physical = lower_planned(&mut plan).unwrap();
         let query = Env::current();
@@ -1295,7 +1299,8 @@ mod tests {
         }
         let a = Named { name: plan.names.add("a").unwrap(), column: Column(ids[0]) };
         assert!(plan.output.push(a).is_ok());
-        crate::optimize::optimize(env, &mut plan).unwrap();
+        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
+        crate::optimize::optimize(&plan_env, env, &mut plan).unwrap();
         lower_planned(&mut plan).unwrap();
         drop(plan);
         conditions.borrow().clone()
@@ -1407,7 +1412,8 @@ mod tests {
         let limit = DynOp::new(env, crate::limit::LimitOp::literal(3, 0)).unwrap();
         plan.add_node(limit, &children).unwrap();
         assert!(plan.output.push(a).is_ok());
-        crate::optimize::optimize(env, &mut plan).unwrap();
+        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
+        crate::optimize::optimize(&plan_env, env, &mut plan).unwrap();
         let physical = lower_planned(&mut plan).unwrap();
         let mut memory = Array::empty(env);
         let mut execution = physical.start(env, &mut memory, &[]).unwrap();
@@ -1508,7 +1514,8 @@ mod tests {
         };
         let aggregate = DynOp::new(env, aggregate).unwrap();
         plan.add_node(aggregate, &[scan]).unwrap();
-        crate::optimize::optimize(env, &mut plan).unwrap();
+        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
+        crate::optimize::optimize(&plan_env, env, &mut plan).unwrap();
         let physical = lower_planned(&mut plan).unwrap();
         let query = Env::current();
         let mut memory = Array::empty(query);
@@ -1585,7 +1592,8 @@ mod tests {
             let children = [below];
             below = plan.add_node(reads, &children).unwrap();
         }
-        choose_forms(env, &mut plan).unwrap();
+        let plan_env = crate::plan_env::QueryPlanEnv::new(env);
+        choose_forms(&plan_env, env, &mut plan).unwrap();
         plan.nodes.len()
     }
 

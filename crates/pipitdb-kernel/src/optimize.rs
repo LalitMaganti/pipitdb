@@ -13,34 +13,39 @@ use crate::expression::{Expr, ExprOp, ExprStep};
 use crate::join_planner::plan_regions;
 use crate::plan::{Children, ColumnId, Given, LogicalPlan, PLAN_NODES_MAX, PlanNode, PlanNodeId};
 use crate::plan::{DynOp, FilterOp};
+use crate::plan_env::QueryPlanEnv;
 use crate::statement::PARAMS_MAX;
 
-/// Runs every pass over `plan`, with scratch memory from `env`.
-pub fn optimize(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
-    prune_columns(env, plan)?;
-    answer_from_summaries(env, plan)?;
+/// Runs every pass over `plan`, with scratch memory from `plan_env`.
+pub fn optimize(
+    plan_env: &QueryPlanEnv<'_>,
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+) -> Result<(), AllocError> {
+    prune_columns(plan_env, plan)?;
+    answer_from_summaries(plan_env, env, plan)?;
     crate::constraints::simplify_filters(env, plan)?;
-    place_filters(env, plan)?;
-    push_down_conditions(env, plan)?;
+    place_filters(plan_env, env, plan)?;
+    push_down_conditions(plan_env, env, plan)?;
     // Runs after pushdown, which can make scans skip rows, and before
     // forms, which depend on what is chosen here. Joins planned in a new
     // order choose again, and keep only the columns needed.
-    let estimates = choose_by_estimates(env, plan)?;
-    if plan_regions(env, plan, &estimates)? {
-        remove_unreachable_nodes(env, plan)?;
-        place_filters(env, plan)?;
-        prune_columns(env, plan)?;
-        choose_by_estimates(env, plan)?;
+    let estimates = choose_by_estimates(plan_env, plan)?;
+    if plan_regions(plan_env, env, plan, estimates)? {
+        remove_unreachable_nodes(plan_env, plan)?;
+        place_filters(plan_env, env, plan)?;
+        prune_columns(plan_env, plan)?;
+        choose_by_estimates(plan_env, plan)?;
     }
     // After joins choose their build sides, which publish their bounds.
     give_bounds(env, plan)?;
-    choose_forms(env, plan)
+    choose_forms(plan_env, env, plan)
 }
 
 /// The columns something later in a plan uses, by id.
 pub struct Needed<'e> {
     /// Whether each column, by id, is used.
-    columns: SmallVec<bool>,
+    columns: &'e mut [bool],
     /// The plan's expressions, which ops' columns are read in.
     exprs: &'e Exprs,
 }
@@ -48,11 +53,11 @@ pub struct Needed<'e> {
 impl<'e> Needed<'e> {
     /// None of `count` columns, of a plan whose expressions are `exprs`.
     pub(crate) fn none(
-        env: &Env,
+        plan_env: &'e QueryPlanEnv<'_>,
         count: usize,
         exprs: &'e Exprs,
     ) -> Result<Needed<'e>, AllocError> {
-        let columns = SmallVec::fixed_from(env, core::iter::repeat_n(false, count))?;
+        let columns = plan_env.slice_fill(count, false)?;
         Ok(Needed { columns, exprs })
     }
 
@@ -89,14 +94,17 @@ pub enum Pruned {
 /// skip work nobody reads, as Perfetto's `PruneColumns`. From the output down,
 /// each op drops what it makes that isn't needed, and marks what it reads.
 #[inline(never)]
-pub fn prune_columns(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
-    let mut needed = Needed::none(env, plan.columns.len(), &plan.exprs)?;
+pub fn prune_columns(
+    plan_env: &QueryPlanEnv<'_>,
+    plan: &mut LogicalPlan<'_>,
+) -> Result<(), AllocError> {
+    let mut needed = Needed::none(plan_env, plan.columns.len(), &plan.exprs)?;
     for column in plan.output.iter() {
         needed.need(column.column.0);
     }
     // Nodes left to prune, and where each is referred to from: its parent's
     // children, or the root if `None`.
-    let mut pending = SmallVec::new(env, PLAN_NODES_MAX)?;
+    let pending = SmallVec::new_in(plan_env, PLAN_NODES_MAX)?;
     pending.push((plan.root, None::<(PlanNodeId, usize)>))?;
     while let Some((mut id, from)) = pending.pop() {
         loop {
@@ -117,20 +125,23 @@ pub fn prune_columns(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocE
             pending.push((child, Some((id, slot))))?;
         }
     }
-    remove_unreachable_nodes(env, plan)?;
+    remove_unreachable_nodes(plan_env, plan)?;
     Ok(())
 }
 
 /// Removes the nodes pruning or answering left unread, so nothing after it
 /// can reach them, and orders the rest so inputs come before what reads
 /// them: a pass may rebuild part of a plan in another order.
-fn remove_unreachable_nodes(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
+fn remove_unreachable_nodes(
+    plan_env: &QueryPlanEnv<'_>,
+    plan: &mut LogicalPlan<'_>,
+) -> Result<(), AllocError> {
     // Each node's new id: the order a walk from the root finishes them, then
     // the unreachable ones'.
     let count = plan.nodes.len();
-    let mut new_ids = SmallVec::fixed_from(env, core::iter::repeat_n(PlanNodeId::MAX, count))?;
+    let new_ids = plan_env.slice_fill(count, PlanNodeId::MAX)?;
     // Nodes to visit, and, with `DONE`, to number once their children are.
-    let mut pending = SmallVec::new(env, 2 * PLAN_NODES_MAX)?;
+    let pending = SmallVec::new_in(plan_env, 2 * PLAN_NODES_MAX)?;
     pending.push(plan.root)?;
     let mut kept = 0;
     while let Some(next) = pending.pop() {
@@ -181,7 +192,11 @@ const _: () = assert!(PLAN_NODES_MAX < DONE as usize);
 /// Has each op that can make its rows from what its one child knows of its
 /// own without reading them, such as an aggregate from a file's statistics,
 /// do so. The child is then left unread, and removed.
-pub fn answer_from_summaries(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
+pub fn answer_from_summaries(
+    plan_env: &QueryPlanEnv<'_>,
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+) -> Result<(), AllocError> {
     for id in 0..plan.nodes.len() {
         // Children are added before their parents.
         let (below, rest) = plan.nodes.split_at_mut(id);
@@ -191,7 +206,7 @@ pub fn answer_from_summaries(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<()
             node.children = Children::new();
         }
     }
-    remove_unreachable_nodes(env, plan)?;
+    remove_unreachable_nodes(plan_env, plan)?;
     Ok(())
 }
 
@@ -202,10 +217,14 @@ pub fn answer_from_summaries(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<()
 /// This repeats until nothing moves. A filter left with no conditions is
 /// removed.
 #[inline(never)]
-pub fn place_filters(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
+pub fn place_filters(
+    plan_env: &QueryPlanEnv<'_>,
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+) -> Result<(), AllocError> {
     // Filters only move down, so this ends.
     while move_one_filter(env, plan)? {}
-    remove_unreachable_nodes(env, plan)?;
+    remove_unreachable_nodes(plan_env, plan)?;
     Ok(())
 }
 
@@ -348,12 +367,12 @@ fn bypass(plan: &mut LogicalPlan<'_>, id: PlanNodeId, child: PlanNodeId) {
 /// Works out each node's estimate from its children's, from the scans up,
 /// and lets each op make the choices that depend on them, such as which
 /// side of a join to build. Returns the estimates.
-pub fn choose_by_estimates(
-    env: &Env,
+pub fn choose_by_estimates<'p>(
+    plan_env: &'p QueryPlanEnv<'_>,
     plan: &mut LogicalPlan<'_>,
-) -> Result<SmallVec<Estimate>, AllocError> {
-    let mut estimates = SmallVec::fixed(env, plan.nodes.len())?;
-    let mut inputs = SmallVec::new(env, PLAN_NODES_MAX)?;
+) -> Result<&'p [Estimate], AllocError> {
+    let estimates = SmallVec::fixed_in(plan_env, plan.nodes.len())?;
+    let inputs = SmallVec::new_in(plan_env, PLAN_NODES_MAX)?;
     let exprs = &plan.exprs;
     for node in plan.nodes.iter_mut() {
         inputs.retain(|_| false);
@@ -361,8 +380,8 @@ pub fn choose_by_estimates(
             // Children are added before their parents.
             inputs.push(*at!(estimates, child as usize))?;
         }
-        node.op.choose(exprs, &inputs);
-        estimates.push(node.op.estimate(exprs, &inputs))?;
+        node.op.choose(exprs, inputs);
+        estimates.push(node.op.estimate(exprs, inputs))?;
     }
     Ok(estimates)
 }
@@ -370,12 +389,11 @@ pub fn choose_by_estimates(
 /// Each node's parent, and which of its children it is; `None` for the
 /// root.
 #[inline(never)]
-fn parents(
-    env: &Env,
+fn parents<'p>(
+    plan_env: &'p QueryPlanEnv<'_>,
     plan: &LogicalPlan<'_>,
-) -> Result<SmallVec<Option<(PlanNodeId, usize)>>, AllocError> {
-    let orphans = core::iter::repeat_n(None, plan.nodes.len());
-    let mut parents = SmallVec::fixed_from(env, orphans)?;
+) -> Result<&'p [Option<(PlanNodeId, usize)>], AllocError> {
+    let parents = plan_env.slice_fill(plan.nodes.len(), None)?;
     for (id, node) in (0..).zip(plan.nodes.iter()) {
         for (slot, &child) in node.children.iter().enumerate() {
             *at_mut!(parents, child as usize) = Some((id, slot));
@@ -388,8 +406,12 @@ fn parents(
 /// conditions on, copies of the parts of filters' predicates above it that
 /// read only that column, up to the first op that passes on other rows, so
 /// it can skip rows failing them. The filters still test every row.
-pub fn push_down_conditions(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
-    let parents = parents(env, plan)?;
+pub fn push_down_conditions(
+    plan_env: &QueryPlanEnv<'_>,
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+) -> Result<(), AllocError> {
+    let parents = parents(plan_env, plan)?;
     for maker in 0..plan.nodes.len() {
         for column in (0..).take(plan.columns.len()) {
             if !at!(plan.nodes, maker).op.takes_condition(column) {
@@ -473,25 +495,29 @@ const ANY_FORM: Forms = OUTPUT_FORMS.union(Forms::LAZY).union(Forms::SEQUENCE);
 /// accepts. A column read later than it's made may be lazy, loaded just below
 /// the first op that reads it unless that op accepts it lazy, so its values
 /// are read only for the rows left then. Each op takes part through `Op`.
-pub fn choose_forms(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
+pub fn choose_forms(
+    plan_env: &QueryPlanEnv<'_>,
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+) -> Result<(), AllocError> {
     let (nodes, columns) = (plan.nodes.len(), plan.columns.len());
-    let parents = parents(env, plan)?;
-    let mut reads = SmallVec::fixed(env, nodes)?;
+    let parents = parents(plan_env, plan)?;
+    let reads = SmallVec::fixed_in(plan_env, nodes)?;
     for node in plan.nodes.iter() {
-        let mut read = Needed::none(env, columns, &plan.exprs)?;
+        let mut read = Needed::none(plan_env, columns, &plan.exprs)?;
         node.op.reads(&mut read);
         reads.push(read)?;
     }
-    let mut output = Needed::none(env, columns, &plan.exprs)?;
+    let mut output = Needed::none(plan_env, columns, &plan.exprs)?;
     for column in plan.output.iter() {
         output.need(column.column.0);
     }
     // Each column made lazy: what made it, and where it's loaded.
-    let mut lazy = SmallVec::new(env, SMALL_VEC_MAX)?;
+    let lazy = SmallVec::new_in(plan_env, SMALL_VEC_MAX)?;
     for maker in 0..nodes {
         for column in (0..).take(columns) {
             let (load, above_parent, accepted) =
-                first_read(plan, &parents, &reads, &output, maker, column);
+                first_read(plan, parents, reads, &output, maker, column);
             // A column nothing reads may be lazy too, and isn't loaded.
             let worth = above_parent || load == Load::Never;
             let allowed = if worth { accepted | Forms::LAZY } else { accepted };
@@ -502,9 +528,6 @@ pub fn choose_forms(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocEr
             }
         }
     }
-    // They read the plan's expressions, which go on, but not the nodes,
-    // which change.
-    drop((reads, output));
     // One op loads the columns one node made lazy that are loaded at one
     // place. Consumed entries are marked `Load::Never`, which never appears
     // in `lazy`.
@@ -645,7 +668,8 @@ mod tests {
             node = plan.add_node(DynOp::new(env, reader).unwrap(), &children).unwrap();
         }
         assert!(plan.output.push(column).is_ok());
-        choose_forms(env, &mut plan).unwrap();
+        let plan_env = QueryPlanEnv::new(env);
+        choose_forms(&plan_env, env, &mut plan).unwrap();
         allowed.get()
     }
 
@@ -747,7 +771,8 @@ mod tests {
         }
         at_mut!(plan.nodes, 1).children = Children::from_slice(&[3]).unwrap();
         plan.root = 1;
-        remove_unreachable_nodes(Env::current(), &mut plan).unwrap();
+        let plan_env = QueryPlanEnv::new(Env::current());
+        remove_unreachable_nodes(&plan_env, &mut plan).unwrap();
         assert_eq!(plan.nodes.len(), 2);
         assert_eq!((plan.root, &at!(plan.nodes, 1).children[..]), (1, &[0][..]));
     }
@@ -768,7 +793,8 @@ mod tests {
             node = plan.add_node(op, &[node]).unwrap();
         }
         assert!(plan.output.push(column).is_ok());
-        optimize(Env::current(), &mut plan).unwrap();
+        let plan_env = QueryPlanEnv::new(Env::current());
+        optimize(&plan_env, Env::current(), &mut plan).unwrap();
         assert_eq!(seen.get(), Some(true));
     }
 }

@@ -53,20 +53,23 @@ struct Outcome {
     peak: usize,
 }
 
-fn run(planner: Enumerator, graph: &QueryGraph) -> Result<Outcome, String> {
+fn run(planner: Enumerator, graph: &QueryGraph<'_>) -> Result<Outcome, String> {
     let env = Env::new(Memory::new(Heap, usize::MAX)).map_err(fail)?;
-    let tree = planner(&env, graph).map_err(fail)?;
-    let costed = cost(graph, &tree)?;
-    drop(tree);
+    let costed = {
+        let plan_env = crate::plan_env::QueryPlanEnv::new(&env);
+        let tree = planner(&plan_env, graph).map_err(fail)?;
+        cost(graph, &tree)?
+    };
     let peak = env.peak();
 
     let mut times = Vec::new();
     let started = Instant::now();
     while times.len() < 3 || (started.elapsed() < TIMING && times.len() < 101) {
         let start = Instant::now();
-        let tree = planner(Env::current(), graph).map_err(fail)?;
+        let plan_env = crate::plan_env::QueryPlanEnv::new(Env::current());
+        let _tree = planner(&plan_env, graph).map_err(fail)?;
         times.push(start.elapsed());
-        drop(tree);
+        drop(plan_env);
         if times.len() == 1 && started.elapsed() > TIMING * 5 {
             break;
         }
@@ -94,12 +97,12 @@ fn format_ratio(ratio: f64) -> String {
     if ratio < 1000.0 { format!("{ratio:.3}") } else { format!("{ratio:.2e}") }
 }
 
-fn print_graph(name: &str, graph: &QueryGraph) {
+fn print_graph(name: &str, graph: &QueryGraph<'_>) {
     println!("{name}: {} relations", graph.relations.len());
     for (i, relation) in graph.relations.iter().enumerate() {
         println!("  r{i}: {} of at most {} rows", relation.rows, relation.max_rows);
     }
-    let relations = |set: &RelationSet| -> Vec<u32> {
+    let relations = |set: &RelationSet<'_>| -> Vec<u32> {
         (0..u32::try_from(graph.relations.len()).unwrap_or(u32::MAX))
             .filter(|&r| set.contains(r))
             .collect()
@@ -190,7 +193,8 @@ fn report() -> Result<(), String> {
         let (Some(shape), Some(size @ 2..), 2) = (shape, size, parts.len()) else {
             return Err(format!("no graph {graph}"));
         };
-        print_graph(graph, &generate(shape, size)?);
+        let graph_env = crate::plan_env::QueryPlanEnv::new(Env::current());
+        print_graph(graph, &generate(&graph_env, shape, size)?);
         return Ok(());
     }
     let mut best: HashMap<String, f64> = HashMap::new();
@@ -214,10 +218,12 @@ fn report() -> Result<(), String> {
     for &shape in &options.shapes {
         for &size in &options.sizes {
             let name = name(shape, size);
-            let graph = generate(shape, size)?;
+            let graph_env = crate::plan_env::QueryPlanEnv::new(Env::current());
+            let graph = generate(&graph_env, shape, size)?;
             let mut reference = None;
             if size <= options.exhaustive {
-                let (tree, optimum) = exhaustive(&graph)?;
+                let plan_env = crate::plan_env::QueryPlanEnv::new(Env::current());
+                let (tree, optimum) = exhaustive(&plan_env, &graph)?;
                 let costed = cost(&graph, &tree)?;
                 if (costed.cost - optimum).abs() > optimum * 1e-9 || costed.valid.is_err() {
                     return Err(format!(

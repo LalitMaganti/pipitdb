@@ -18,9 +18,8 @@ pub use graph::{EquivalenceSet, JoinEdge, QueryGraph, Relation, RelationSet};
 pub(crate) use region::plan_regions;
 pub use tree::{JoinNode, JoinTree};
 
-use crate::containers::Array;
-use crate::env::Env;
 use crate::error::Error;
+use crate::plan_env::QueryPlanEnv;
 
 /// The most work greedy ordering and windows do, in edges read. The slowest
 /// plan, of 1,000 relations, takes about 1 s; a soft target.
@@ -37,19 +36,22 @@ pub const BUILD_COST: f64 = 10.0;
 /// else greedily, improved by windows. `None` keeps the plan as written: for
 /// one or two relations, which have one plan, or if greedy ordering is
 /// stuck, which hyperedges can cause.
-pub fn plan(env: &Env, graph: &QueryGraph) -> Result<Option<JoinTree>, Error> {
+pub fn plan<'p>(
+    plan_env: &'p QueryPlanEnv<'_>,
+    graph: &QueryGraph<'_>,
+) -> Result<Option<JoinTree<'p>>, Error> {
     if graph.relations.len() < 2 {
         return Ok(None);
     }
-    let mut stamps = Array::zeroed(env, Estimator::stamps(graph.equivalences.len()))?;
-    let mut estimator = Estimator::new(graph, &mut stamps);
-    if let Some(tree) = exact::plan(env, graph, &mut estimator)? {
+    let stamps = plan_env.slice_zeroed(Estimator::stamps(graph.equivalences.len()))?;
+    let mut estimator = Estimator::new(graph, stamps);
+    if let Some(tree) = exact::plan(plan_env, graph, &mut estimator)? {
         return Ok(Some(tree));
     }
     let mut work = WORK_MAX;
-    let Some(mut tree) = greedy::plan(env, graph, &mut estimator, &mut work)? else {
+    let Some(mut tree) = greedy::plan(plan_env, graph, &mut estimator, &mut work)? else {
         return Ok(None);
     };
-    windows::improve(env, graph, &mut estimator, &mut tree, &mut work)?;
+    windows::improve(plan_env, graph, &mut estimator, &mut tree, &mut work)?;
     Ok(Some(tree))
 }

@@ -3,7 +3,7 @@
 
 use crate::allocator::AllocError;
 use crate::containers::{BitSlice, SmallVec, Word};
-use crate::env::Env;
+use crate::plan_env::QueryPlanEnv;
 
 /// The most relations, edges or equivalence sets a graph holds.
 pub(super) const LIST_MAX: usize = 1 << 24;
@@ -13,17 +13,17 @@ const WORDS_MAX: usize = LIST_MAX / 64;
 
 /// A set of relations, by index. The first 64 relations take one word,
 /// and the set grows a word at a time past them.
-pub struct RelationSet {
+pub struct RelationSet<'p> {
     /// Relations 0 to 63.
     first: u64,
     /// Relations 64 and up, 64 to a word. Words past the end are empty.
-    rest: SmallVec<u64>,
+    rest: Option<&'p mut SmallVec<u64>>,
 }
 
-impl RelationSet {
+impl<'p> RelationSet<'p> {
     /// An empty set. It allocates nothing until it holds a relation past 63.
-    pub fn new(env: &Env) -> Result<RelationSet, AllocError> {
-        Ok(RelationSet { first: 0, rest: SmallVec::new(env, WORDS_MAX)? })
+    pub fn new() -> RelationSet<'p> {
+        RelationSet { first: 0, rest: None }
     }
 
     /// Word `i`, which holds relations `64 * i` to `64 * i + 63`.
@@ -31,22 +31,34 @@ impl RelationSet {
     pub fn word(&self, i: usize) -> u64 {
         match i {
             0 => self.first,
-            _ => self.rest.get(i - 1).copied().unwrap_or(0),
+            _ => self.rest.as_deref().and_then(|rest| rest.get(i - 1).copied()).unwrap_or(0),
         }
     }
 
     /// How many words it has. All words past these are empty.
     #[inline]
     pub fn words(&self) -> usize {
-        1 + self.rest.len()
+        1 + self.rest.as_deref().map_or(0, |rest| rest.len())
     }
 
-    pub fn insert(&mut self, relation: u32) -> Result<(), AllocError> {
+    pub fn insert(
+        &mut self,
+        plan_env: &'p QueryPlanEnv<'_>,
+        relation: u32,
+    ) -> Result<(), AllocError> {
         let word = relation as usize / 64;
-        if word >= self.words() {
-            self.rest.extend_zeroed(word + 1 - self.words())?;
+        if word == 0 {
+            self.first = self.first.or(relation as usize, true);
+            return Ok(());
         }
-        let bits = self.word_mut(word);
+        let rest = match &mut self.rest {
+            Some(rest) => rest,
+            None => self.rest.insert(SmallVec::new_in(plan_env, WORDS_MAX)?),
+        };
+        if word > rest.len() {
+            rest.extend_zeroed(word - rest.len())?;
+        }
+        let bits = at_mut!(rest, word - 1);
         *bits = bits.or(relation as usize % 64, true);
         Ok(())
     }
@@ -62,17 +74,10 @@ impl RelationSet {
         }
         (some, all)
     }
-
-    fn word_mut(&mut self, i: usize) -> &mut u64 {
-        match i {
-            0 => &mut self.first,
-            _ => at_mut!(self.rest, i - 1),
-        }
-    }
 }
 
-impl PartialEq for RelationSet {
-    fn eq(&self, other: &RelationSet) -> bool {
+impl PartialEq for RelationSet<'_> {
+    fn eq(&self, other: &RelationSet<'_>) -> bool {
         (0..self.words().max(other.words())).all(|i| self.word(i) == other.word(i))
     }
 }
@@ -100,12 +105,12 @@ pub struct EquivalenceSet {
 
 /// A join between two sets of relations. It's an edge of the graph, or a
 /// hyperedge if either side has more than one relation.
-pub struct JoinEdge {
+pub struct JoinEdge<'p> {
     /// The relations that must be on one side of a join for this edge to
     /// apply there: the relations its condition reads.
-    pub left: RelationSet,
+    pub left: RelationSet<'p>,
     /// The same for the other side.
-    pub right: RelationSet,
+    pub right: RelationSet<'p>,
     /// The equivalence set it joins on, by index.
     pub equivalence: u32,
 }
@@ -133,7 +138,7 @@ pub(super) struct Sides {
 
 impl Sides {
     #[inline(never)]
-    pub(super) fn of(edge: &JoinEdge) -> Sides {
+    pub(super) fn of(edge: &JoinEdge<'_>) -> Sides {
         let mut sides = Sides { first: [u32::MAX; 2], more: [false; 2] };
         for (i, side) in [&edge.left, &edge.right].into_iter().enumerate() {
             let mut count = 0;
@@ -154,7 +159,7 @@ impl Sides {
     /// Whether side `right` of `edge`, whose sides these are, has any
     /// relation of `set`, and whether all its relations are in `set`. A side
     /// of one relation is answered from that relation alone.
-    pub(super) fn meets(self, edge: &JoinEdge, right: usize, set: &[u64]) -> (bool, bool) {
+    pub(super) fn meets(self, edge: &JoinEdge<'_>, right: usize, set: &[u64]) -> (bool, bool) {
         if *at!(self.more, right) {
             return if right == 0 { &edge.left } else { &edge.right }.meets(set);
         }
@@ -165,22 +170,22 @@ impl Sides {
 }
 
 /// The relations of a join region and the joins between them.
-pub struct QueryGraph {
+pub struct QueryGraph<'p> {
     /// The relations, by index.
-    pub relations: SmallVec<Relation>,
+    pub relations: &'p mut SmallVec<Relation>,
     /// The joins between them.
-    pub edges: SmallVec<JoinEdge>,
+    pub edges: &'p mut SmallVec<JoinEdge<'p>>,
     /// The equivalence sets the joins join on, by index.
-    pub equivalences: SmallVec<EquivalenceSet>,
+    pub equivalences: &'p mut SmallVec<EquivalenceSet>,
 }
 
-impl QueryGraph {
+impl<'p> QueryGraph<'p> {
     /// An empty graph.
-    pub fn new(env: &Env) -> Result<QueryGraph, AllocError> {
+    pub fn new(plan_env: &'p QueryPlanEnv<'_>) -> Result<QueryGraph<'p>, AllocError> {
         Ok(QueryGraph {
-            relations: SmallVec::new(env, LIST_MAX)?,
-            edges: SmallVec::new(env, LIST_MAX)?,
-            equivalences: SmallVec::new(env, LIST_MAX)?,
+            relations: SmallVec::new_in(plan_env, LIST_MAX)?,
+            edges: SmallVec::new_in(plan_env, LIST_MAX)?,
+            equivalences: SmallVec::new_in(plan_env, LIST_MAX)?,
         })
     }
 }
@@ -190,20 +195,24 @@ mod tests {
     use super::*;
     use crate::env::Env;
 
-    fn set(relations: &[u32]) -> RelationSet {
-        let mut set = RelationSet::new(Env::current()).unwrap();
+    fn set<'p>(plan_env: &'p QueryPlanEnv<'_>, relations: &[u32]) -> RelationSet<'p> {
+        let mut set = RelationSet::new();
         for &relation in relations {
-            set.insert(relation).unwrap();
+            set.insert(plan_env, relation).unwrap();
         }
         set
     }
 
     #[test]
     fn sets_grow_past_a_word() {
-        let a = set(&[1, 70, 200]);
+        let plan_env = QueryPlanEnv::new(Env::current());
+        let a = set(&plan_env, &[1, 70, 200]);
         assert_eq!((a.words(), a.word(1), a.word(2)), (4, 1 << 6, 0));
-        let b = set(&[1, 70]);
+        let b = set(&plan_env, &[1, 70]);
         assert!(b.meets(&[2, 0]) == (true, false) && b.meets(&[2, 1 << 6]) == (true, true));
-        assert!(set(&[3]) == set(&[3]) && set(&[3]) != set(&[3, 64]));
+        assert!(
+            set(&plan_env, &[3]) == set(&plan_env, &[3])
+                && set(&plan_env, &[3]) != set(&plan_env, &[3, 64])
+        );
     }
 }
