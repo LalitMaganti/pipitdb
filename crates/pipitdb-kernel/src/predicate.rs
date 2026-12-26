@@ -11,7 +11,7 @@ use crate::allocator::AllocError;
 use crate::buffer::Buffer;
 use crate::column::DataType;
 use crate::column::{ColumnView, Form, Forms};
-use crate::containers::{SmallVec, SpillVec};
+use crate::containers::SmallVec;
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
@@ -32,9 +32,6 @@ use crate::string_pool::{Id, StringPool};
 
 /// The most nodes a predicate can have.
 pub const PREDICATE_NODES_MAX: usize = EXPR_NODES_MAX;
-
-/// How many steps' roles and depths a filter finds in place.
-const STEPS_INLINE: usize = 16;
 
 /// An `IN` list of more than `filter::IN_SCAN_MAX` values, kept in a hash
 /// map, as Perfetto keeps one, and made once for each run of a query, as
@@ -89,12 +86,8 @@ impl Transform for Filter {
         // selections narrowing holds at once for it, at most. An `And` wanted
         // true, or an `Or` wanted false, narrows in place; the other way, it
         // holds one while its operands run, for the rows left.
-        let mut held = SpillVec::<([u32; 2], u8), STEPS_INLINE>::filled(
-            env,
-            4 * EXPR_NODES_MAX,
-            steps.len(),
-            ([0; 2], 0),
-        )?;
+        let mut held =
+            SmallVec::fixed_from(env, core::iter::repeat_n(([0_u32; 2], 0_u8), steps.len()))?;
         let found: &mut [([u32; 2], u8)] = &mut held;
         for (i, step) in steps.iter().enumerate() {
             let depth = |operand: u32| at!(found, operand as usize).0;
@@ -342,7 +335,7 @@ pub(crate) fn test(
                 filter::is_null(column, nulls, selection);
                 return Ok(());
             }
-            keep_entries(env, prepared, column, nulls, EntryTest::Null, selection)
+            keep_entries(env, &mut prepared.entries, column, nulls, EntryTest::Null, selection)
         }
         ExprOp::Like => {
             let pattern = literal(literals, i64::from(step.b));
@@ -350,11 +343,11 @@ pub(crate) fn test(
                 let bytes = column.values().strings().bytes();
                 let contains = crate::like::Contains::new(bytes, needle);
                 let holds = |cell: &[u8]| contains.within(cell) == want;
-                return strings(env, prepared, column, want, &holds, selection);
+                return strings(env, &mut prepared.entries, column, want, &holds, selection);
             }
             let like = crate::like::matcher(pattern);
             let holds = |cell: &[u8]| like(cell, pattern) == want;
-            strings(env, prepared, column, want, &holds, selection)
+            strings(env, &mut prepared.entries, column, want, &holds, selection)
         }
         ExprOp::In if column.data_type() == DataType::String => {
             in_strings(env, literals, program, prepared, step, column, want, selection)
@@ -399,7 +392,7 @@ pub(crate) fn test(
                 return Ok(());
             }
             let test = EntryTest::Compare(comparison, string);
-            keep_entries(env, prepared, column, want, test, selection)
+            keep_entries(env, &mut prepared.entries, column, want, test, selection)
         }
     }
 }
@@ -433,20 +426,14 @@ fn in_strings(
         None => &scanned,
     };
     let holds = |cell: &[u8]| listed(cell) == want;
-    if !matches!(column.form(), Form::Dictionary(_)) {
-        filter::keep_strings(column, &holds, selection);
-        return Ok(());
-    }
-    let entries = prepared.entries.find(env, column, want, EntryTest::String(&holds))?;
-    filter::keep_entries(column, entries, selection);
-    Ok(())
+    strings(env, &mut prepared.entries, column, want, &holds, selection)
 }
 
 /// Narrows `selection` to the rows of `column`, a string column, whose string
 /// `holds` is true for, as a test wanted `want`.
 fn strings(
     env: &Env,
-    prepared: &mut Prepared,
+    entries: &mut filter::Entries,
     column: &ColumnView,
     want: bool,
     holds: &dyn Fn(&[u8]) -> bool,
@@ -456,20 +443,20 @@ fn strings(
         filter::keep_strings(column, holds, selection);
         return Ok(());
     }
-    keep_entries(env, prepared, column, want, EntryTest::String(holds), selection)
+    keep_entries(env, entries, column, want, EntryTest::String(holds), selection)
 }
 
 /// Narrows `selection` to the rows of `column`, a dictionary, whose entry
 /// passes a test, wanted `want`, as `Entries::find` tests it.
 fn keep_entries(
     env: &Env,
-    prepared: &mut Prepared,
+    entries: &mut filter::Entries,
     column: &ColumnView,
     want: bool,
     test: EntryTest<'_>,
     selection: &mut Selection,
 ) -> Result<(), AllocError> {
-    let entries = prepared.entries.find(env, column, want, test)?;
+    let entries = entries.find(env, column, want, test)?;
     filter::keep_entries(column, entries, selection);
     Ok(())
 }

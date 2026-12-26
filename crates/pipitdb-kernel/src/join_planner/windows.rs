@@ -44,7 +44,7 @@ pub(super) fn improve<'g>(
 ) -> Result<(), Error> {
     let count = graph.relations.len();
     let words = BitSlice::<u64>::words_for(count);
-    let mut sets = Array::zeroed(env, (tree.nodes.len() + 2) * words)?;
+    let mut sets = Array::zeroed(env, tree.nodes.len() * words)?;
     for (node, found) in tree.nodes.iter().enumerate() {
         match found.kind {
             JoinNode::Relation(relation) => {
@@ -131,13 +131,7 @@ impl Windows<'_, '_, '_, '_> {
         for (rows, &unit) in rows.iter_mut().zip(units) {
             *rows = at!(self.tree.nodes, unit as usize).rows;
         }
-        let (graph, words) = (self.graph, self.words);
-        let Some((sets, sides)) = self.sets.split_at_mut_checked(self.tree.nodes.len() * words)
-        else {
-            failed!()
-        };
-        let sets = &*sets;
-        let mut can_run = |left, right| can_run(graph, sets, words, sides, units, [left, right]);
+        let graph = self.graph;
         // The units that are one relation of at most one row.
         let single = (0..).zip(units).fold(0, |single, (i, &unit)| {
             match at!(self.tree.nodes, unit as usize).kind {
@@ -150,8 +144,7 @@ impl Windows<'_, '_, '_, '_> {
             }
         });
         let (rows, links) = (at!(rows, ..k), &self.links);
-        let solved =
-            exact::solve(self.env, graph, self.estimator, links, rows, single, &mut can_run)?;
+        let solved = exact::solve(self.env, graph, self.estimator, links, rows, single)?;
         let Some(solved) = solved else { return Ok(()) };
         // Its nodes come after their children and its root last, so the new
         // root goes in `root`, the first slot, which is taken last.
@@ -216,29 +209,6 @@ impl Windows<'_, '_, '_, '_> {
         *at_mut!(self.tree.nodes, slot as usize) = Node { kind, rows };
         super::graph::union(&mut self.sets, self.words, slot, [left, right]);
     }
-}
-
-/// Whether the operator can run a join of the window's `units` in `left` and
-/// `right`, as bits. `sets` has each node's relations in `words` words, and
-/// `sides` takes the two sides' relations.
-fn can_run(
-    graph: &QueryGraph,
-    sets: &[u64],
-    words: usize,
-    sides: &mut [u64],
-    units: &[u32],
-    [left, right]: [u64; 2],
-) -> bool {
-    let Some(executable) = graph.executable else { return true };
-    for (side, set) in [left, right].into_iter().enumerate() {
-        for w in 0..words {
-            let word = (0..units.len())
-                .filter(|i| set >> i & 1 != 0)
-                .fold(0, |word, i| word | at!(sets, *at!(units, i) as usize * words + w));
-            *at_mut!(sides, side * words + w) = word;
-        }
-    }
-    executable(graph, at!(sides, ..words), at!(sides, words..))
 }
 
 #[cfg(test)]

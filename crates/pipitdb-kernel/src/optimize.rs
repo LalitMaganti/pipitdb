@@ -5,7 +5,7 @@
 use crate::allocator::AllocError;
 use crate::column::DataType;
 use crate::column::Forms;
-use crate::containers::{Bitmap, SMALL_VEC_MAX, SmallVec, SpillVec};
+use crate::containers::{SMALL_VEC_MAX, SmallVec};
 use crate::env::Env;
 use crate::estimate::Estimate;
 use crate::expression::Exprs;
@@ -128,10 +128,9 @@ fn remove_unreachable_nodes(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(),
     // Each node's new id: the order a walk from the root finishes them, then
     // the unreachable ones'.
     let count = plan.nodes.len();
-    let mut new_ids =
-        SpillVec::<PlanNodeId, NODES_INLINE>::filled(env, PLAN_NODES_MAX, count, PlanNodeId::MAX)?;
+    let mut new_ids = SmallVec::fixed_from(env, core::iter::repeat_n(PlanNodeId::MAX, count))?;
     // Nodes to visit, and, with `DONE`, to number once their children are.
-    let mut pending = SpillVec::<PlanNodeId, NODES_INLINE>::new(env, 2 * PLAN_NODES_MAX);
+    let mut pending = SmallVec::new(env, 2 * PLAN_NODES_MAX)?;
     pending.push(plan.root)?;
     let mut kept = 0;
     while let Some(next) = pending.pop() {
@@ -145,9 +144,9 @@ fn remove_unreachable_nodes(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(),
             kept += 1;
             continue;
         }
-        let children = at!(plan.nodes, id as usize).children.iter().copied();
-        for next in core::iter::once(id | DONE).chain(children) {
-            pending.push(next)?;
+        pending.push(id | DONE)?;
+        for &child in at!(plan.nodes, id as usize).children.iter() {
+            pending.push(child)?;
         }
     }
     let unreachable = new_ids.iter_mut();
@@ -173,10 +172,6 @@ fn remove_unreachable_nodes(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(),
     }
     Ok(())
 }
-
-/// How many nodes' ids and pending visits walking a plan holds in place, as
-/// most plans have no more.
-const NODES_INLINE: usize = 64;
 
 /// Marks a node to visit as having its children visited.
 const DONE: PlanNodeId = 1 << 31;
@@ -262,7 +257,8 @@ fn give_to_scan(
     loop {
         let node = at_mut!(plan.nodes, id as usize);
         if node.op.takes_condition(column) {
-            let conjuncts = SmallVec::fixed_from(env, core::iter::once(condition))?;
+            let mut conjuncts = SmallVec::fixed(env, 1)?;
+            conjuncts.push(condition)?;
             node.op.take_condition(&plan.exprs, env, column, conjuncts)?;
             if !node.op.defers() {
                 return Ok(false);
@@ -272,11 +268,14 @@ fn give_to_scan(
             let shared = at!(plan.nodes, top as usize).op.as_filter();
             if let Some(filter) = shared.filter(|filter| filter.only_bounds(&plan.exprs)) {
                 let mut conjuncts = SmallVec::fixed(env, filter.conjuncts.len() + 1)?;
-                conjuncts.extend_within(filter.conjuncts.iter().copied().chain([condition]));
+                conjuncts.extend_from_slice(&filter.conjuncts)?;
+                conjuncts.push(condition)?;
                 at_mut!(plan.nodes, top as usize).op = DynOp::new(env, FilterOp { conjuncts })?;
                 return Ok(false);
             }
-            let filter = DynOp::new(env, FilterOp::new(env, &plan.exprs, condition)?)?;
+            let mut conjuncts = SmallVec::fixed(env, 1)?;
+            conjuncts.push(condition)?;
+            let filter = DynOp::new(env, FilterOp { conjuncts })?;
             let children = Children::from_slice(&[top])?;
             insert_node(plan, above, PlanNode { op: filter, children })?;
             *at_mut!(at_mut!(plan.nodes, above as usize + 1).children, input as usize) = above;
@@ -370,6 +369,7 @@ pub fn choose_by_estimates(
 
 /// Each node's parent, and which of its children it is; `None` for the
 /// root.
+#[inline(never)]
 fn parents(
     env: &Env,
     plan: &LogicalPlan<'_>,
@@ -506,19 +506,17 @@ pub fn choose_forms(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocEr
     // which change.
     drop((reads, output));
     // One op loads the columns one node made lazy that are loaded at one
-    // place. Each is marked once loaded, so there are as many passes as
-    // places, not columns.
-    let mut grouped = Bitmap::new(env, lazy.len())?;
+    // place. Consumed entries are marked `Load::Never`, which never appears
+    // in `lazy`.
     for i in 0..lazy.len() {
-        if grouped.get(i) {
+        let (maker, load, ..) = *at!(lazy, i);
+        if load == Load::Never {
             continue;
         }
-        let (maker, load, ..) = *at!(lazy, i);
-        let same = |&&(m, l, ..): &&(usize, Load, ColumnId, Forms)| (m, l) == (maker, load);
-        let mut loaded = SmallVec::fixed(env, at!(lazy, i..).iter().filter(same).count())?;
-        for (j, entry) in (i..).zip(at!(lazy, i..)) {
-            if same(&entry) {
-                grouped.set(j);
+        let mut loaded = SmallVec::new(env, SMALL_VEC_MAX)?;
+        for entry in at_mut!(lazy, i..) {
+            if (entry.0, entry.1) == (maker, load) {
+                entry.1 = Load::Never;
                 loaded.push((entry.2, entry.3))?;
             }
         }
@@ -552,6 +550,7 @@ pub fn choose_forms(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocEr
 }
 
 /// Adds `node` to `plan` as node `id`, moving the nodes from `id` on up one.
+#[inline(never)]
 fn insert_node<'c>(
     plan: &mut LogicalPlan<'c>,
     id: PlanNodeId,
