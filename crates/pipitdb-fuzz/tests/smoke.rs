@@ -40,6 +40,7 @@ fn waiting_runs_match_plain_runs() {
         "FROM t |> WHERE id < 20 |> SELECT id |> UNION ALL (FROM t |> WHERE id > 180 |> SELECT id) |> ORDER BY id",
         "FROM t |> WHERE id < 30 |> SELECT id |> INTERSECT DISTINCT (FROM t |> WHERE id >= 15 AND id < 45 |> SELECT id) |> ORDER BY id",
         "FROM t |> WHERE id < 30 |> SELECT id |> EXCEPT DISTINCT (FROM t |> WHERE id >= 15 |> SELECT id) |> ORDER BY id",
+        "FROM t |> WHERE id < 50 |> EXTEND row_number() OVER (PARTITION BY id % 5 ORDER BY id) AS rn, sum(id) OVER (PARTITION BY id % 5 ORDER BY id) AS rs, lag(id, 1, -1) OVER (PARTITION BY id % 5 ORDER BY id) AS prev |> SELECT id, rn, rs, prev |> ORDER BY id",
     ];
     for (seed, pipesql) in queries.iter().enumerate() {
         let case = pipitdb_fuzz::generate::Case {
