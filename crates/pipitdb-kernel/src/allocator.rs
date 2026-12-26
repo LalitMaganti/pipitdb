@@ -258,6 +258,188 @@ pub(crate) const INDICES_BYTES: usize =
 /// validity bitmaps, lazy columns' handles.
 pub(crate) const SMALL_BYTES: usize = 512;
 
+/// Allocates from a base allocator while total allocated bytes stay within
+/// `limit`, tracking current usage and peak.
+pub(crate) struct Budget {
+    base: NonNull<dyn Allocator>,
+    limit: usize,
+    used: Cell<usize>,
+    peak: Cell<usize>,
+}
+
+impl Budget {
+    fn charge(&self, layout: Layout, zeroed: bool) -> Result<NonNull<u8>, AllocError> {
+        let used = self.used.get().checked_add(layout.size()).ok_or(AllocError)?;
+        if used > self.limit {
+            return Err(AllocError);
+        }
+        // SAFETY: `base` lives in the same `SelfAllocation` as this `Budget`.
+        let base = unsafe { self.base.as_ref() };
+        let ptr = if zeroed { base.allocate_zeroed(layout) } else { base.allocate(layout) }?;
+        self.used.set(used);
+        self.peak.set(self.peak.get().max(used));
+        Ok(ptr)
+    }
+
+    pub(crate) fn used(&self) -> usize {
+        self.used.get()
+    }
+
+    pub(crate) fn peak(&self) -> usize {
+        self.peak.get()
+    }
+
+    pub(crate) fn left(&self) -> usize {
+        self.limit.saturating_sub(self.used.get())
+    }
+}
+
+// SAFETY: forwards to the backing allocator in the same `SelfAllocation`.
+unsafe impl Allocator for Budget {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
+        self.charge(layout, false)
+    }
+
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
+        self.charge(layout, true)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: forwarded from the caller; `base` lives as long as `self`.
+        unsafe { self.base.as_ref().deallocate(ptr, layout) };
+        self.used.set(self.used.get() - layout.size());
+    }
+
+    unsafe fn discard(&self, ptr: NonNull<u8>, len: usize) {
+        // SAFETY: forwarded from the caller; `base` lives as long as `self`.
+        unsafe { self.base.as_ref().discard(ptr, len) }
+    }
+}
+
+/// `value`, its `Budget`, and the `base` allocator it was allocated from, in
+/// one pinned allocation. `value` comes first so `NonNull<T>` points directly
+/// to the allocation.
+#[repr(C)]
+struct SelfAllocation<A, T> {
+    value: T,
+    budget: Budget,
+    base: A,
+}
+
+/// Owns a `T` allocated together with a `Budget` and its backing allocator `A`
+/// in a single pinned allocation from `A`.
+pub(crate) struct SelfOwned<T> {
+    value: NonNull<T>,
+    is_idle: fn(&T) -> bool,
+    free: unsafe fn(NonNull<T>),
+}
+
+impl<T> SelfOwned<T> {
+    /// Allocates `T` alongside a `Budget` backed by `base` (up to `limit`
+    /// bytes, including this allocation). Calls `init` with the pinned
+    /// `Budget` and the allocation's byte size.
+    pub(crate) fn new<A: Allocator + 'static>(
+        base: A,
+        limit: usize,
+        init: impl FnOnce(&'static Budget, usize) -> T,
+        is_idle: fn(&T) -> bool,
+    ) -> Result<SelfOwned<T>, AllocError> {
+        let layout = Layout::new::<SelfAllocation<A, T>>();
+        if layout.size() > limit {
+            return Err(AllocError);
+        }
+        let allocation = base.allocate(layout)?.cast::<SelfAllocation<A, T>>();
+        // SAFETY: `allocation` holds a `SelfAllocation<A, T>`, each field is
+        // written before being read, and `budget` lives until `free_self`
+        // drops `value` first and then frees the allocation.
+        unsafe {
+            let at = allocation.as_ptr();
+            (&raw mut (*at).base).write(base);
+            let base_ref: &dyn Allocator = &(*at).base;
+            let budget_ptr = &raw mut (*at).budget;
+            budget_ptr.write(Budget {
+                base: NonNull::from(base_ref),
+                limit,
+                used: Cell::new(layout.size()),
+                peak: Cell::new(layout.size()),
+            });
+            let budget: &'static Budget = &*budget_ptr;
+            (&raw mut (*at).value).write(init(budget, layout.size()));
+        }
+        Ok(SelfOwned { value: allocation.cast(), is_idle, free: free_self::<A, T> })
+    }
+
+    /// Drops and frees the allocation if `is_idle`, or leaks it for good if
+    /// something allocated from it is still held.
+    pub(crate) fn release(self) {
+        if !(self.is_idle)(&self) {
+            core::mem::forget(self);
+        }
+    }
+}
+
+impl<T> core::ops::Deref for SelfOwned<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: `self` owns the live `T` until dropped.
+        unsafe { self.value.as_ref() }
+    }
+}
+
+impl<T> Drop for SelfOwned<T> {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // Checked before freeing so anything still live never dangles.
+        check!((self.is_idle)(self));
+        // SAFETY: `free` matches this allocation and nothing is still held.
+        unsafe { (self.free)(self.value) }
+    }
+}
+
+/// Drops `value` in place and deallocates the enclosing `SelfAllocation<A, T>`
+/// using its `base` allocator.
+///
+/// # Safety
+///
+/// `value` must come from `SelfOwned::new::<A>` with nothing still allocated
+/// from its `Budget`.
+unsafe fn free_self<A: Allocator, T>(value: NonNull<T>) {
+    let allocation = value.cast::<SelfAllocation<A, T>>();
+    // SAFETY: `value` is dropped first (returning any slab memory to `budget`),
+    // then `base` is moved out and frees the allocation.
+    unsafe {
+        (&raw mut (*allocation.as_ptr()).value).drop_in_place();
+        let base = (&raw const (*allocation.as_ptr()).base).read();
+        base.deallocate(allocation.cast(), Layout::new::<SelfAllocation<A, T>>());
+    }
+}
+
+/// Holds a `SelfOwned<T>` in a `thread_local!`, lending `&'static T` while the
+/// thread lives and calling `release` on thread exit.
+#[cfg(test)]
+pub(crate) struct ThreadPinned<T>(core::mem::ManuallyDrop<SelfOwned<T>>);
+
+#[cfg(test)]
+impl<T> ThreadPinned<T> {
+    pub(crate) fn new(owned: SelfOwned<T>) -> ThreadPinned<T> {
+        ThreadPinned(core::mem::ManuallyDrop::new(owned))
+    }
+
+    pub(crate) fn get(&self) -> &'static T {
+        // SAFETY: kept in a thread-local and freed only on thread exit if idle.
+        unsafe { self.0.value.as_ref() }
+    }
+}
+
+#[cfg(test)]
+impl<T> Drop for ThreadPinned<T> {
+    fn drop(&mut self) {
+        // SAFETY: taken once, here.
+        unsafe { core::mem::ManuallyDrop::take(&mut self.0) }.release();
+    }
+}
+
 /// A value whose destruction can be deferred to a `ScopedAllocator`.
 pub trait DeferredDrop: Sized {
     /// Drops a value of `Self` in place.
@@ -545,5 +727,68 @@ mod tests {
         }
         assert_eq!(count.get(), 3);
         assert_eq!(log.get(), [3, 2, 1, 0]);
+    }
+
+    /// A static block, which `Bump` hands out, so what's allocated from it
+    /// can be kept for good without leaking heap memory.
+    #[repr(align(64))]
+    struct Arena {
+        bytes: core::cell::UnsafeCell<[u8; 4096]>,
+        next: core::sync::atomic::AtomicUsize,
+    }
+
+    // SAFETY: each allocation is a distinct part of the block.
+    unsafe impl Sync for Arena {}
+
+    impl Arena {
+        const fn new() -> Arena {
+            Arena {
+                bytes: core::cell::UnsafeCell::new([0; 4096]),
+                next: core::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    /// Hands out an `Arena`, bump by bump, and never takes any back.
+    struct Bump(&'static Arena);
+
+    // SAFETY: each allocation is a distinct part of the arena, which lives
+    // for the program.
+    unsafe impl Allocator for Bump {
+        fn allocate(&self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
+            use core::sync::atomic::Ordering::Relaxed;
+            let start = self.0.next.load(Relaxed).next_multiple_of(layout.align());
+            if start + layout.size() > 4096 {
+                return Err(AllocError);
+            }
+            self.0.next.store(start + layout.size(), Relaxed);
+            // SAFETY: within the block.
+            NonNull::new(unsafe { self.0.bytes.get().cast::<u8>().add(start) }).ok_or(AllocError)
+        }
+
+        unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {}
+    }
+
+    static KEPT: Arena = Arena::new();
+
+    static OUTLIVED: Arena = Arena::new();
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "is_idle"))]
+    #[cfg_attr(not(debug_assertions), should_panic(expected = "check failed"))]
+    fn checks_nothing_outlives_env() {
+        let env = Env::new(crate::env::Memory::new(Bump(&OUTLIVED), usize::MAX)).unwrap();
+        core::mem::forget(Buffer::allocate(&env, 8).unwrap());
+        drop(env);
+    }
+
+    #[test]
+    fn keeps_env_while_something_is_held() {
+        let env = Env::new(crate::env::Memory::new(Bump(&KEPT), usize::MAX)).unwrap();
+        let buffer = Buffer::allocate(&env, 8).unwrap();
+        assert!(!env.holds_nothing());
+        env.release();
+        assert_eq!(buffer.as_slice::<u64>(), [0]);
+        core::mem::forget(buffer);
     }
 }
