@@ -14,7 +14,7 @@ mod tree;
 mod windows;
 
 pub use estimate::Estimator;
-pub use graph::{EquivalenceSet, JoinEdge, QueryGraph, Relation, RelationSet};
+pub use graph::{EquivalenceSet, JoinEdge, QueryGraph, Relation};
 pub(crate) use region::plan_regions;
 pub use tree::{JoinNode, JoinTree};
 
@@ -22,7 +22,7 @@ use crate::error::Error;
 use crate::plan_env::QueryPlanEnv;
 
 /// The most work greedy ordering and windows do, in edges read. The slowest
-/// plan, of 1,000 relations, takes about 1 s; a soft target.
+/// plan, of 64 relations, finishes in milliseconds; a soft target.
 const WORK_MAX: usize = 1 << 27;
 
 /// What a join's hash table costs for each row of its smaller side, where
@@ -34,13 +34,12 @@ pub const BUILD_COST: f64 = 10.0;
 
 /// Plans the joins of `graph`: exactly if exact search can afford it, or
 /// else greedily, improved by windows. `None` keeps the plan as written: for
-/// one or two relations, which have one plan, or if greedy ordering is
-/// stuck, which hyperedges can cause.
+/// fewer than two or more than 64 relations.
 pub fn plan<'p>(
     plan_env: &'p QueryPlanEnv<'_>,
     graph: &QueryGraph<'_>,
 ) -> Result<Option<JoinTree<'p>>, Error> {
-    if graph.relations.len() < 2 {
+    if graph.relations.len() < 2 || graph.relations.len() > graph::RELATIONS_MAX {
         return Ok(None);
     }
     let stamps = plan_env.slice_zeroed(Estimator::stamps(graph.equivalences.len()))?;
@@ -49,9 +48,7 @@ pub fn plan<'p>(
         return Ok(Some(tree));
     }
     let mut work = WORK_MAX;
-    let Some(mut tree) = greedy::plan(plan_env, graph, &mut estimator, &mut work)? else {
-        return Ok(None);
-    };
+    let mut tree = greedy::plan(plan_env, graph, &mut estimator, &mut work)?;
     windows::improve(plan_env, graph, &mut estimator, &mut tree, &mut work)?;
     Ok(Some(tree))
 }

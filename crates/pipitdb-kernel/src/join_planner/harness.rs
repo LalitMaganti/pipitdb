@@ -8,13 +8,10 @@ use std::string::String;
 use std::vec::Vec;
 use std::{format, vec};
 
-use crate::allocator::AllocError;
-use crate::env::Env;
 use crate::error::Error;
 use crate::join_planner::estimate::ROWS_MAX;
 use crate::join_planner::{
     BUILD_COST, EquivalenceSet, Estimator, JoinEdge, JoinNode, JoinTree, QueryGraph, Relation,
-    RelationSet,
 };
 use crate::plan_env::QueryPlanEnv;
 
@@ -114,17 +111,6 @@ fn fail(error: impl Debug) -> String {
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "rounding estimates")]
 fn round(rows: f64) -> u64 {
     rows.round().max(1.0) as u64
-}
-
-fn relation_set<'p>(
-    plan_env: &'p QueryPlanEnv<'_>,
-    relations: impl IntoIterator<Item = u32>,
-) -> Result<RelationSet<'p>, String> {
-    let mut set = RelationSet::new();
-    for relation in relations {
-        set.insert(plan_env, relation).map_err(fail)?;
-    }
-    Ok(set)
 }
 
 /// A graph's name, such as `star-10`.
@@ -251,63 +237,11 @@ pub fn generate<'p>(
         graph.equivalences.push(EquivalenceSet { domain }).map_err(fail)?;
     }
     for (&(i, j), equivalence) in pairs.iter().zip(equivalences) {
-        #[expect(clippy::cast_possible_truncation, reason = "at most 1000")]
-        let (i, j) = (i as u32, j as u32);
-        let (left, right) = (relation_set(plan_env, [i])?, relation_set(plan_env, [j])?);
+        #[expect(clippy::cast_possible_truncation, reason = "at most 64")]
+        let (left, right) = (i as u32, j as u32);
         graph.edges.push(JoinEdge { left, right, equivalence }).map_err(fail)?;
     }
     Ok(graph)
-}
-
-/// Set operations the planner itself doesn't need, for checking its plans.
-pub trait SetOps<'p> {
-    fn contains(&self, relation: u32) -> bool;
-    fn count(&self) -> u32;
-    fn is_subset(&self, of: &RelationSet<'_>) -> bool;
-    /// Whether every relation of `self` is in `a` or `b`.
-    fn is_subset_of_union(&self, a: &RelationSet<'_>, b: &RelationSet<'_>) -> bool;
-    fn overlaps(&self, other: &RelationSet<'_>) -> bool;
-    /// Adds every relation of `other`.
-    fn union_with(
-        &mut self,
-        plan_env: &'p QueryPlanEnv<'_>,
-        other: &RelationSet<'_>,
-    ) -> Result<(), AllocError>;
-}
-
-impl<'p> SetOps<'p> for RelationSet<'p> {
-    fn contains(&self, relation: u32) -> bool {
-        self.word(relation as usize / 64) & 1 << (relation % 64) != 0
-    }
-
-    fn count(&self) -> u32 {
-        (0..self.words()).map(|i| self.word(i).count_ones()).sum()
-    }
-
-    fn is_subset(&self, of: &RelationSet<'_>) -> bool {
-        (0..self.words()).all(|i| self.word(i) & !of.word(i) == 0)
-    }
-
-    fn is_subset_of_union(&self, a: &RelationSet<'_>, b: &RelationSet<'_>) -> bool {
-        (0..self.words()).all(|i| self.word(i) & !(a.word(i) | b.word(i)) == 0)
-    }
-
-    fn overlaps(&self, other: &RelationSet<'_>) -> bool {
-        (0..self.words()).any(|i| self.word(i) & other.word(i) != 0)
-    }
-
-    fn union_with(
-        &mut self,
-        plan_env: &'p QueryPlanEnv<'_>,
-        other: &RelationSet<'_>,
-    ) -> Result<(), AllocError> {
-        for relation in (0..64 * other.words()).filter_map(|r| u32::try_from(r).ok()) {
-            if other.contains(relation) {
-                self.insert(plan_env, relation)?;
-            }
-        }
-        Ok(())
-    }
 }
 
 /// The rows joining `left`, of `left_rows` rows, to `right`, of
@@ -316,14 +250,13 @@ impl<'p> SetOps<'p> for RelationSet<'p> {
 pub fn estimate(
     estimator: &mut Estimator,
     graph: &QueryGraph<'_>,
-    [(left, left_rows), (right, right_rows)]: [(&RelationSet<'_>, f64); 2],
+    [(left, left_rows), (right, right_rows)]: [(u64, f64); 2],
 ) -> (f64, bool) {
     estimator.start(left_rows, right_rows);
     let mut any = false;
-    for edge in graph.edges.iter() {
-        if edge.left.is_subset(left) && edge.right.is_subset(right)
-            || edge.left.is_subset(right) && edge.right.is_subset(left)
-        {
+    for &edge in graph.edges.iter() {
+        let (a, b) = (1_u64 << edge.left, 1_u64 << edge.right);
+        if a & left != 0 && b & right != 0 || a & right != 0 && b & left != 0 {
             any = true;
             estimator.apply(edge);
         }
@@ -333,33 +266,30 @@ pub fn estimate(
 
 /// Whether the edges join every relation to every other, possibly through
 /// others. If not, a plan needs cross products.
-pub fn is_connected(graph: &QueryGraph<'_>) -> Result<bool, String> {
+pub fn is_connected(graph: &QueryGraph<'_>) -> bool {
     if graph.relations.len() < 2 {
-        return Ok(true);
+        return true;
     }
-    let plan_env = QueryPlanEnv::new(Env::current());
-    let mut reached = relation_set(&plan_env, [0])?;
+    let mut reached = 1_u64;
     let mut grew = true;
     while grew {
         grew = false;
         for edge in graph.edges.iter() {
-            let touches = edge.left.overlaps(&reached) || edge.right.overlaps(&reached);
-            if touches && !(edge.left.is_subset(&reached) && edge.right.is_subset(&reached)) {
-                reached.union_with(&plan_env, &edge.left).map_err(fail)?;
-                reached.union_with(&plan_env, &edge.right).map_err(fail)?;
+            let both = (1_u64 << edge.left) | (1_u64 << edge.right);
+            if both & reached != 0 && both & !reached != 0 {
+                reached |= both;
                 grew = true;
             }
         }
     }
-    Ok(reached.count() as usize == graph.relations.len())
+    reached.count_ones() as usize == graph.relations.len()
 }
 
 /// Whether `set` is one relation of at most one row, by its bound, which may
 /// be cross-joined to anything.
-fn one_row(graph: &QueryGraph<'_>, set: &RelationSet<'_>) -> bool {
-    let relations = 0..u32::try_from(graph.relations.len()).unwrap_or(u32::MAX);
-    set.count() == 1
-        && relations.zip(graph.relations.iter()).any(|(i, r)| set.contains(i) && r.max_rows <= 1)
+fn one_row(graph: &QueryGraph<'_>, set: u64) -> bool {
+    set.is_power_of_two()
+        && graph.relations.get(set.trailing_zeros() as usize).is_some_and(|r| r.max_rows <= 1)
 }
 
 /// Why a tree isn't a valid plan for its graph.
@@ -370,9 +300,6 @@ pub enum Invalid {
     Shape,
     /// A relation is missing, repeated, or not in the graph.
     Relations,
-    /// This edge's relations first meet at a join that can't apply it,
-    /// because the join's sides don't split the edge's sides.
-    Edge(u32),
     /// A join has no edge, though the graph is connected, and neither side
     /// is one relation of at most one row.
     CrossProduct,
@@ -386,28 +313,6 @@ pub struct Costed {
     pub cost: f64,
     /// Whether the tree is valid, or why not.
     pub valid: Result<(), Invalid>,
-}
-
-/// Whether joining `left` and `right` is valid: it applies every edge whose
-/// relations it brings together, which needs one side of the edge in each,
-/// and the operator can run it.
-fn check_join(
-    graph: &QueryGraph<'_>,
-    left: &RelationSet<'_>,
-    right: &RelationSet<'_>,
-) -> Result<(), Invalid> {
-    for (index, edge) in (0_u32..).zip(graph.edges.iter()) {
-        let meets = edge.left.is_subset_of_union(left, right)
-            && edge.right.is_subset_of_union(left, right)
-            && !(edge.left.is_subset(left) && edge.right.is_subset(left))
-            && !(edge.left.is_subset(right) && edge.right.is_subset(right));
-        let applies = (edge.left.is_subset(left) && edge.right.is_subset(right))
-            || (edge.left.is_subset(right) && edge.right.is_subset(left));
-        if meets && !applies {
-            return Err(Invalid::Edge(index));
-        }
-    }
-    Ok(())
 }
 
 /// The nodes of `tree` in an order that puts each join after its children,
@@ -447,14 +352,13 @@ fn join_cost(rows: [f64; 2], joined: f64) -> f64 {
 pub fn cost(graph: &QueryGraph<'_>, tree: &JoinTree<'_>) -> Result<Costed, String> {
     let invalid = |why| Ok(Costed { cost: ROWS_MAX, valid: Err(why) });
     let Some(order) = post_order(tree) else { return invalid(Invalid::Shape) };
-    let connected = is_connected(graph)?;
-    let plan_env = QueryPlanEnv::new(Env::current());
+    let connected = is_connected(graph);
     let mut stamps = vec![0; Estimator::stamps(graph.equivalences.len())];
     let mut estimator = Estimator::new(graph, &mut stamps);
     // Each node's relations and rows.
-    let mut sets: Vec<Option<RelationSet<'_>>> = (0..order.len()).map(|_| None).collect();
+    let mut sets = vec![0_u64; order.len()];
     let mut rows = vec![0.0; order.len()];
-    let mut seen = RelationSet::new();
+    let mut seen = 0_u64;
     let (mut total, mut valid) = (0.0_f64, Ok(()));
     for node in order {
         let (set, node_rows) = match tree.nodes.get(node).map(|node| node.kind) {
@@ -462,38 +366,38 @@ pub fn cost(graph: &QueryGraph<'_>, tree: &JoinTree<'_>) -> Result<Costed, Strin
                 let Some(found) = graph.relations.get(relation as usize) else {
                     return invalid(Invalid::Relations);
                 };
-                if seen.contains(relation) {
+                let bit = 1_u64 << relation;
+                if seen & bit != 0 {
                     return invalid(Invalid::Relations);
                 }
-                seen.insert(&plan_env, relation).map_err(fail)?;
+                seen |= bit;
                 #[expect(clippy::cast_precision_loss, reason = "an estimate")]
                 let found = found.rows as f64;
-                (relation_set(&plan_env, [relation])?, found)
+                (bit, found)
             }
             Some(JoinNode::Join { left, right }) => {
                 let (left, right) = (left as usize, right as usize);
-                let (Some(mut set), Some(other)) = (sets[left].take(), sets[right].take()) else {
+                let (set, other) = (sets[left], sets[right]);
+                if set == 0 || other == 0 {
                     return invalid(Invalid::Shape);
-                };
-                let sides = [(&set, rows[left]), (&other, rows[right])];
+                }
+                let sides = [(set, rows[left]), (other, rows[right])];
                 let (joined, any) = estimate(&mut estimator, graph, sides);
                 if valid.is_ok() {
-                    valid = check_join(graph, &set, &other);
-                    let one_row = one_row(graph, &set) || one_row(graph, &other);
-                    if valid.is_ok() && !any && connected && !one_row {
+                    let one_row = one_row(graph, set) || one_row(graph, other);
+                    if !any && connected && !one_row {
                         valid = Err(Invalid::CrossProduct);
                     }
                 }
-                set.union_with(&plan_env, &other).map_err(fail)?;
                 total = (total + join_cost([rows[left], rows[right]], joined)).min(ROWS_MAX);
-                (set, joined)
+                (set | other, joined)
             }
             None => return invalid(Invalid::Shape),
         };
-        sets[node] = Some(set);
+        sets[node] = set;
         rows[node] = node_rows;
     }
-    if seen.count() as usize != graph.relations.len() {
+    if seen.count_ones() as usize != graph.relations.len() {
         return invalid(Invalid::Relations);
     }
     Ok(Costed { cost: total, valid })
@@ -509,22 +413,20 @@ pub fn as_written<'p>(
     let mut stamps = vec![0; Estimator::stamps(graph.equivalences.len())];
     let mut estimator = Estimator::new(graph, &mut stamps);
     let mut tree = JoinTree::new(plan_env, count)?;
-    let (mut joined, mut root, mut rows) = (RelationSet::new(), 0, 0.0);
+    let (mut joined, mut root, mut rows) = (0_u64, 0, 0.0);
     #[expect(clippy::cast_possible_truncation, reason = "at most `u32::MAX`")]
     for relation in 0..count as u32 {
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
         let leaf_rows = graph.relations.get(relation as usize).map_or(0.0, |r| r.rows as f64);
         let leaf = tree.add(JoinNode::Relation(relation), leaf_rows);
-        let mut set = RelationSet::new();
-        set.insert(plan_env, relation)?;
+        let set = 1_u64 << relation;
         (root, rows) = if relation == 0 {
             (leaf, leaf_rows)
         } else {
-            let joined_rows =
-                estimate(&mut estimator, graph, [(&joined, rows), (&set, leaf_rows)]).0;
+            let joined_rows = estimate(&mut estimator, graph, [(joined, rows), (set, leaf_rows)]).0;
             (tree.add(JoinNode::Join { left: root, right: leaf }, joined_rows), joined_rows)
         };
-        joined.union_with(plan_env, &set)?;
+        joined |= set;
     }
     Ok(tree)
 }
@@ -548,11 +450,9 @@ pub fn exhaustive<'p>(
     if count > EXHAUSTIVE_MAX {
         return Err(format!("{count} relations is too many to search"));
     }
-    let connected = is_connected(graph)?;
-    #[expect(clippy::cast_possible_truncation, reason = "at most `EXHAUSTIVE_MAX` relations")]
-    let mask = |set: &RelationSet<'_>| set.word(0) as u32;
-    let edges: Vec<(u32, u32, &JoinEdge<'_>)> =
-        graph.edges.iter().map(|edge| (mask(&edge.left), mask(&edge.right), edge)).collect();
+    let connected = is_connected(graph);
+    let edges: Vec<(u32, u32, JoinEdge)> =
+        graph.edges.iter().map(|&edge| (1_u32 << edge.left, 1_u32 << edge.right, edge)).collect();
     let subsets = 1_usize << count;
     let (mut best, mut rows, mut split) =
         (vec![f64::INFINITY; subsets], vec![0.0_f64; subsets], vec![0_u32; subsets]);
@@ -576,23 +476,21 @@ pub fn exhaustive<'p>(
             if !(best[l] + best[r]).is_finite() {
                 continue;
             }
-            // Every edge between the sides must apply, and one must unless
-            // the graph isn't connected.
             estimator.start(rows[l], rows[r]);
-            let (mut any, mut valid) = (false, true);
+            let mut any = false;
             for &&(l_edge, r_edge, edge) in &within {
-                if l_edge & !left | r_edge & !right == 0 || l_edge & !right | r_edge & !left == 0 {
+                if l_edge & left != 0 && r_edge & right != 0
+                    || l_edge & right != 0 && r_edge & left != 0
+                {
                     any = true;
                     estimator.apply(edge);
-                } else if (l_edge | r_edge) & !left != 0 && (l_edge | r_edge) & !right != 0 {
-                    valid = false;
                 }
             }
             let one_row = |set: u32| {
                 let relation = graph.relations.get(set.trailing_zeros() as usize);
                 set.is_power_of_two() && relation.is_some_and(|relation| relation.max_rows <= 1)
             };
-            if !valid || !any && connected && !one_row(left) && !one_row(right) {
+            if !any && connected && !one_row(left) && !one_row(right) {
                 continue;
             }
             let joined = estimator.finish();
@@ -626,10 +524,10 @@ fn build(tree: &mut JoinTree<'_>, split: &[u32], rows: &[f64], set: usize) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::env::Env;
 
-    /// A fact of 1000 rows, joined to a dimension of 10 on its key, and to
-    /// another of 100 by a condition on both, which also joins the first
-    /// dimension.
+    /// A fact of 1000 rows, joined to a dimension of 10 on its key, which
+    /// also joins another dimension of 100.
     fn star<'p>(plan_env: &'p QueryPlanEnv<'_>) -> QueryGraph<'p> {
         let graph = QueryGraph::new(plan_env).unwrap();
         for rows in [1000, 10, 100] {
@@ -638,12 +536,7 @@ mod tests {
         for domain in [10, 100] {
             graph.equivalences.push(EquivalenceSet { domain }).unwrap();
         }
-        let edges = [(&[0][..], 1, 0), (&[0, 1], 2, 1), (&[1], 2, 1)];
-        for (left, right, equivalence) in edges {
-            let (left, right) = (
-                relation_set(plan_env, left.iter().copied()).unwrap(),
-                relation_set(plan_env, [right]).unwrap(),
-            );
+        for (left, right, equivalence) in [(0, 1, 0), (1, 2, 1)] {
             graph.edges.push(JoinEdge { left, right, equivalence }).unwrap();
         }
         graph
@@ -672,11 +565,6 @@ mod tests {
         // side's 10, then 100, rows at `BUILD_COST` each.
         let cost_of = 2000.0 + BUILD_COST * 110.0;
         assert_eq!(cost(&graph, &written).unwrap(), Costed { cost: cost_of, valid: Ok(()) });
-        // Joining 1 and 2 first leaves no join for the edge from 0 and 1.
-        assert_eq!(
-            cost(&graph, &left_deep(&plan_env, [1, 2, 0])).unwrap().valid,
-            Err(Invalid::Edge(1))
-        );
         assert_eq!(
             cost(&graph, &left_deep(&plan_env, [0, 2, 1])).unwrap().valid,
             Err(Invalid::CrossProduct)
@@ -689,26 +577,6 @@ mod tests {
         let graph = star(&plan_env);
         let (tree, optimum) = exhaustive(&plan_env, &graph).unwrap();
         assert_eq!(cost(&graph, &tree).unwrap(), Costed { cost: optimum, valid: Ok(()) });
-    }
-
-    /// Each relation joined to all those before it by one condition on them
-    /// all: a long graph with few connected sets, so it's planned exactly.
-    fn hyperchain<'p>(plan_env: &'p QueryPlanEnv<'_>, count: u32) -> QueryGraph<'p> {
-        let graph = QueryGraph::new(plan_env).unwrap();
-        for relation in 0..count {
-            let rows = 10 + u64::from(relation * 7919 % 1000);
-            graph.relations.push(Relation { rows, max_rows: rows }).unwrap();
-            graph.equivalences.push(EquivalenceSet { domain: rows }).unwrap();
-            if relation > 0 {
-                let (left, right) = (
-                    relation_set(plan_env, 0..relation).unwrap(),
-                    relation_set(plan_env, [relation]).unwrap(),
-                );
-                let edge = JoinEdge { left, right, equivalence: relation };
-                graph.edges.push(edge).unwrap();
-            }
-        }
-        graph
     }
 
     #[test]
@@ -728,7 +596,7 @@ mod tests {
     fn larger_graphs_get_valid_plans() {
         let plan_env = QueryPlanEnv::new(Env::current());
         for shape in SHAPES {
-            for count in [20, 70] {
+            for count in [20, 64] {
                 let graph = generate(&plan_env, shape, count).unwrap();
                 let planned = cost(&graph, &plan(&plan_env, &graph).unwrap()).unwrap();
                 let written = cost(&graph, &as_written(&plan_env, &graph).unwrap()).unwrap();
@@ -740,20 +608,11 @@ mod tests {
     #[test]
     fn disconnected_graphs_take_cross_products() {
         let plan_env = QueryPlanEnv::new(Env::current());
-        for count in [5, 70] {
+        for count in [5, 63] {
             let graph = generate(&plan_env, Shape::Chain, count).unwrap();
             graph.relations.push(Relation { rows: 3, max_rows: 3 }).unwrap();
             assert!(cost(&graph, &plan(&plan_env, &graph).unwrap()).unwrap().valid.is_ok());
         }
-    }
-
-    #[test]
-    fn long_graphs_with_few_connected_sets_are_planned_exactly() {
-        let plan_env = QueryPlanEnv::new(Env::current());
-        let graph = hyperchain(&plan_env, 50);
-        let planned = cost(&graph, &plan(&plan_env, &graph).unwrap()).unwrap();
-        let written = cost(&graph, &as_written(&plan_env, &graph).unwrap()).unwrap();
-        assert_eq!(planned, written);
     }
 
     /// A fact of 1000 rows with dimensions of 10 and 20 on its keys, and a
@@ -767,11 +626,7 @@ mod tests {
         for &dimension in joined {
             let domain = graph.relations.get(dimension as usize).unwrap().rows;
             graph.equivalences.push(EquivalenceSet { domain }).unwrap();
-            let (left, right) = (
-                relation_set(plan_env, [0]).unwrap(),
-                relation_set(plan_env, [dimension]).unwrap(),
-            );
-            let edge = JoinEdge { left, right, equivalence: dimension - 1 };
+            let edge = JoinEdge { left: 0, right: dimension, equivalence: dimension - 1 };
             graph.edges.push(edge).unwrap();
         }
         graph

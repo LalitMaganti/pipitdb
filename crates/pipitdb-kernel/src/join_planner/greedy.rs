@@ -3,13 +3,13 @@
 //! pair of trees whose join makes the fewest rows, until one tree is left.
 
 use super::estimate::Estimator;
-use super::graph::{QueryGraph, Sides};
+use super::graph::QueryGraph;
 use super::tree::{JoinNode, JoinTree};
-use crate::containers::{BitSlice, SmallVec};
+use crate::containers::SmallVec;
 use crate::error::Error;
 use crate::plan_env::QueryPlanEnv;
 
-/// No node, tree or edge.
+/// No node or tree.
 const NONE: u32 = u32::MAX;
 
 /// How many pairs of trees each join prices by all the edges between them.
@@ -31,119 +31,63 @@ struct Node {
     place: u32,
 }
 
-/// What it reads of the graph's edge of the same index.
-#[derive(Clone, Copy)]
-struct Edge {
-    /// Its sides' first relations, and whether they have more.
-    sides: Sides,
-    /// For a hyperedge in the list that starts at `Greedy::hypers`, the next
-    /// one, or `NONE`.
-    next: u32,
-    /// How many nodes there were when joining its two trees was found to be
-    /// invalid. While both trees are older than that, they still can't be
-    /// joined.
-    dead: u32,
-}
-
 /// The forest as it's joined, and what it reads of the graph.
 struct Greedy<'p, 'g, 'q, 'e> {
     /// The graph being planned.
     graph: &'g QueryGraph<'q>,
     /// Estimates the rows of the joins it tries.
     estimator: &'e mut Estimator<'g>,
-    /// How many words a set of relations takes.
-    words: usize,
     /// The forest's nodes.
     nodes: &'p mut SmallVec<Node>,
-    /// Each node's relations, `words` words a node.
+    /// Each node's relations, as bits.
     sets: &'p mut [u64],
-    /// The graph's edges.
-    edges: &'p mut SmallVec<Edge>,
-    /// The first of the hyperedges, linked through `Edge::next`, or `NONE`.
-    /// A hyperedge with the same sides as the one linked before it is left
-    /// out, as it can't change whether a join is valid.
-    hypers: u32,
 }
 
 /// Plans `graph` greedily, drawing on `work`: once it's spent, the first
-/// valid pair is joined. `None` if no valid pair is left in a connected
-/// graph, which hyperedges can cause.
+/// pair is joined.
 pub(super) fn plan<'p, 'g>(
     plan_env: &'p QueryPlanEnv<'_>,
     graph: &'g QueryGraph<'_>,
     estimator: &mut Estimator<'g>,
     work: &mut usize,
-) -> Result<Option<JoinTree<'p>>, Error> {
+) -> Result<JoinTree<'p>, Error> {
     let count = graph.relations.len();
-    let words = BitSlice::<u64>::words_for(count);
     let mut greedy = Greedy {
         graph,
         estimator,
-        words,
         nodes: SmallVec::fixed_in(plan_env, 2 * count - 1)?,
-        sets: plan_env.slice_zeroed((2 * count - 1) * words)?,
-        edges: SmallVec::fixed_in(plan_env, graph.edges.len())?,
-        hypers: NONE,
+        sets: plan_env.slice_zeroed(2 * count - 1)?,
     };
-    #[expect(clippy::cast_possible_truncation, reason = "at most `2 * LIST_MAX`")]
+    #[expect(clippy::cast_possible_truncation, reason = "at most `2 * RELATIONS_MAX`")]
     for node in 0..2 * count as u32 - 1 {
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
         let rows = graph.relations.get(node as usize).map_or(0.0, |found| found.rows as f64);
         greedy.nodes.push(Node { left: NONE, right: NONE, rows, place: node })?;
     }
     for relation in 0..count {
-        BitSlice::of_mut(at_mut!(greedy.sets, relation * words..)).set(relation);
+        *at_mut!(greedy.sets, relation) = 1_u64 << relation;
     }
-    // Each hyperedge is linked in front of those before it, unless it has
-    // the same sides as the last one linked.
-    #[expect(clippy::cast_possible_truncation, reason = "at most `LIST_MAX`")]
-    for (e, edge) in (0..graph.edges.len() as u32).zip(graph.edges.iter()) {
-        let (sides, next) = (Sides::of(edge), greedy.hypers);
-        let last = graph.edges.get(greedy.hypers as usize);
-        if sides.more.contains(&true)
-            && !last.is_some_and(|last| last.left == edge.left && last.right == edge.right)
-        {
-            greedy.hypers = e;
-        }
-        greedy.edges.push(Edge { sides, next, dead: 0 })?;
-    }
-    if !greedy.join_all(work) {
-        return Ok(None);
-    }
+    greedy.join_all(work);
     let mut tree = JoinTree::new(plan_env, count)?;
-    #[expect(clippy::cast_possible_truncation, reason = "at most `2 * LIST_MAX`")]
+    #[expect(clippy::cast_possible_truncation, reason = "at most `2 * RELATIONS_MAX`")]
     for (index, node) in (0..greedy.nodes.len() as u32).zip(greedy.nodes.iter()) {
         match node.right {
             NONE => tree.add(JoinNode::Relation(index), node.rows),
             right => tree.add(JoinNode::Join { left: node.left, right }, node.rows),
         };
     }
-    Ok(Some(tree))
+    Ok(tree)
 }
 
 impl Greedy<'_, '_, '_, '_> {
     /// Sets the place of each relation of node `node` to `value`.
     #[inline(never)]
     fn mark(&mut self, node: u32, value: u32) {
-        for i in 0..self.words {
-            let mut word = *at!(self.sets, node as usize * self.words + i);
-            while word != 0 {
-                at_mut!(self.nodes, i * 64 + word.trailing_zeros() as usize).place = value;
-                word &= word - 1;
-            }
+        let mut word = *at!(self.sets, node as usize);
+        while word != 0 {
+            at_mut!(self.nodes, word.trailing_zeros() as usize).place = value;
+            word &= word - 1;
         }
-    }
-
-    /// Whether side `right` of edge `e` has any relation of `set`, and
-    /// whether all its relations are in `set`.
-    fn meets(&self, e: usize, right: usize, set: &[u64]) -> (bool, bool) {
-        at!(self.edges, e).sides.meets(at!(self.graph.edges, e), right, set)
-    }
-
-    /// The relations of node `node`.
-    #[inline(never)]
-    fn set(&self, node: u32) -> &[u64] {
-        at!(self.sets, node as usize * self.words..(node as usize + 1) * self.words)
     }
 
     /// The rows node `node` makes.
@@ -156,126 +100,69 @@ impl Greedy<'_, '_, '_, '_> {
     #[inline(never)]
     fn join(&mut self, slot: u32, left: u32, right: u32, rows: f64) {
         *at_mut!(self.nodes, slot as usize) = Node { left, right, rows, place: NONE };
-        super::graph::union(self.sets, self.words, slot, [left, right]);
+        *at_mut!(self.sets, slot as usize) =
+            *at!(self.sets, left as usize) | *at!(self.sets, right as usize);
     }
 
-    /// The trees that hold all of each side of edge `e`. A side whose
-    /// relations are in more than one tree has `NONE`.
-    #[inline(never)]
+    /// The trees that hold each side of edge `e`.
     fn trees(&self, e: usize) -> [u32; 2] {
-        let edge = at!(self.edges, e);
-        let mut trees = [NONE; 2];
-        for (right, tree) in trees.iter_mut().enumerate() {
-            let owner = at!(self.nodes, *at!(edge.sides.first, right) as usize).place;
-            if self.meets(e, right, self.set(owner)).1 {
-                *tree = owner;
-            }
-        }
-        trees
-    }
-
-    /// Whether joining trees `a` and `b` is valid, drawing on `work`. A join
-    /// that brings together relations of both sides of a hyperedge must
-    /// apply it, unless one of the trees already has, or the hyperedge could
-    /// never apply above it. And the operator must be able to run it.
-    fn valid(&self, a: u32, b: u32, work: &mut usize) -> bool {
-        let (a, b) = (self.set(a), self.set(b));
-        let (mut e, mut fits) = (self.hypers as usize, true);
-        while fits && let Some(edge) = self.edges.get(e) {
-            // The right side first: it's often one relation, in neither tree.
-            *work = work.saturating_sub(1);
-            let ((right_a, right_in_a), (right_b, right_in_b)) =
-                (self.meets(e, 1, a), self.meets(e, 1, b));
-            if right_a || right_b {
-                // Reading a side of more than one relation costs a step a word.
-                *work = work.saturating_sub(self.words);
-                let ((left_a, left_in_a), (left_b, left_in_b)) =
-                    (self.meets(e, 0, a), self.meets(e, 0, b));
-                let applies = left_in_a && right_in_b || left_in_b && right_in_a;
-                fits &= applies || !(left_a || left_b) || left_a && right_a || left_b && right_b;
-            }
-            e = edge.next as usize;
-        }
-        fits
-    }
-
-    /// The work that reading an edge takes: 4 steps, and with hyperedges a
-    /// step more for each word of a set.
-    fn read_cost(&self) -> usize {
-        if self.hypers == NONE { 4 } else { 4 + self.words }
+        let edge = at!(self.graph.edges, e);
+        [at!(self.nodes, edge.left as usize).place, at!(self.nodes, edge.right as usize).place]
     }
 
     /// Joins trees until one is left, drawing on `work`. Each join reads a
     /// window of the edges, starting where the last one stopped, and reads
     /// on if it finds no pair of trees in it. Of the pairs it finds, the
     /// `TOP` whose single edges make the fewest rows are priced by all their
-    /// edges, and the cheapest that can be joined is. Returns false if it's
-    /// stuck in a connected graph.
+    /// edges, and the cheapest is joined.
     #[inline(never)]
-    fn join_all(&mut self, work: &mut usize) -> bool {
-        let (graph, count) = (self.graph, self.edges.len());
+    fn join_all(&mut self, work: &mut usize) {
+        let (graph, count) = (self.graph, self.graph.edges.len());
         let relations = graph.relations.len();
         // A quarter of the work, spread over the joins, for a read of each
         // edge in the window and the rows of the pairs found.
-        let wide = (*work / (4 * self.read_cost() * relations)).clamp(1, count.max(1));
+        let wide = (*work / (16 * relations)).clamp(1, count.max(1));
         let mut at = 0;
-        #[expect(clippy::cast_possible_truncation, reason = "at most `2 * LIST_MAX`")]
+        #[expect(clippy::cast_possible_truncation, reason = "at most `2 * RELATIONS_MAX`")]
         for made in relations as u32..2 * relations as u32 - 1 {
-            // Once the work is spent, the first pair that can be joined is.
+            // Once the work is spent, the first pair is joined.
             let window = if *work == 0 { 1 } else { wide };
-            let (mut best, mut a, mut b, mut spanning) = (f64::INFINITY, NONE, NONE, false);
-            while a == NONE {
-                // The edges whose own rows are fewest, fewest first.
-                let mut top = [(f64::INFINITY, 0); TOP];
-                let mut read = 0;
-                while read < count && (read < window || at!(top, 0).0 == f64::INFINITY) {
-                    let (e, edge) = (at, at!(graph.edges, at));
-                    (at, read) = (if at + 1 == count { 0 } else { at + 1 }, read + 1);
-                    let [left, right] = self.trees(e);
-                    if left == right && left != NONE {
-                        continue;
-                    }
-                    spanning = true;
-                    if left == NONE || right == NONE || left.max(right) < at!(self.edges, e).dead {
-                        continue;
-                    }
-                    self.estimator.start(self.rows(left), self.rows(right));
-                    self.estimator.apply(edge);
-                    let (rows, mut i) = (self.estimator.finish(), TOP - 1);
-                    if rows < at!(top, i).0 {
-                        *at_mut!(top, i) = (rows, e);
-                    }
-                    while i > 0 && at!(top, i).0 < at!(top, i - 1).0 {
-                        top.swap(i, i - 1);
-                        i -= 1;
-                    }
+            let (mut best, mut a, mut b) = (f64::INFINITY, NONE, NONE);
+            // The edges whose own rows are fewest, fewest first.
+            let mut top = [(f64::INFINITY, 0); TOP];
+            let mut read = 0;
+            while read < count && (read < window || at!(top, 0).0 == f64::INFINITY) {
+                let (e, edge) = (at, *at!(graph.edges, at));
+                (at, read) = (if at + 1 == count { 0 } else { at + 1 }, read + 1);
+                let [left, right] = self.trees(e);
+                if left == right {
+                    continue;
                 }
-                *work = work.saturating_sub(self.read_cost() * read);
-                if at!(top, 0).0 == f64::INFINITY {
+                self.estimator.start(self.rows(left), self.rows(right));
+                self.estimator.apply(edge);
+                let (rows, mut i) = (self.estimator.finish(), TOP - 1);
+                if rows < at!(top, i).0 {
+                    *at_mut!(top, i) = (rows, e);
+                }
+                while i > 0 && at!(top, i).0 < at!(top, i - 1).0 {
+                    top.swap(i, i - 1);
+                    i -= 1;
+                }
+            }
+            *work = work.saturating_sub(4 * read);
+            // Of their pairs, the one whose edges together make the fewest rows.
+            for &(rows, e) in &top {
+                if rows == f64::INFINITY {
                     break;
                 }
-                // Of their pairs, the one whose edges together make the fewest
-                // rows, of those that can be joined.
-                for &(rows, e) in &top {
-                    if rows == f64::INFINITY {
-                        break;
-                    }
-                    let [left, right] = self.trees(e);
-                    if !self.valid(left, right, work) {
-                        at_mut!(self.edges, e).dead = made;
-                        continue;
-                    }
-                    let rows = self.rows_of(left, right, [e, window], work);
-                    if rows < best {
-                        (best, a, b) = (rows, left, right);
-                    }
+                let [left, right] = self.trees(e);
+                let rows = self.rows_of(left, right, [e, window], work);
+                if rows < best {
+                    (best, a, b) = (rows, left, right);
                 }
             }
             (best, a, b) = self.single((best, a, b), work);
             if a == NONE {
-                if spanning {
-                    return false;
-                }
                 // The graph isn't connected: join the two trees whose cross
                 // product is smallest, those of fewest rows.
                 a = self.smallest(NONE, work);
@@ -285,7 +172,6 @@ impl Greedy<'_, '_, '_, '_> {
             self.join(made, a, b, best);
             self.mark(made, made);
         }
-        true
     }
 
     /// The cheaper of `best`, a join's rows and its trees, and the join of a
@@ -301,9 +187,6 @@ impl Greedy<'_, '_, '_, '_> {
                 continue;
             }
             let tree = self.smallest(single, work);
-            if !self.valid(single, tree, work) {
-                continue;
-            }
             self.estimator.start(self.rows(single), self.rows(tree));
             let rows = self.estimator.finish();
             if rows < best.0 {
@@ -338,7 +221,7 @@ impl Greedy<'_, '_, '_, '_> {
         for _ in 0..count {
             let [left, right] = self.trees(e);
             if left == a && right == b || left == b && right == a {
-                self.estimator.apply(at!(graph.edges, e));
+                self.estimator.apply(*at!(graph.edges, e));
             }
             e = if e + 1 == graph.edges.len() { 0 } else { e + 1 };
         }
@@ -350,7 +233,7 @@ impl Greedy<'_, '_, '_, '_> {
 mod tests {
     use super::*;
     use crate::env::Env;
-    use crate::join_planner::{EquivalenceSet, JoinEdge, JoinNode, Relation, RelationSet};
+    use crate::join_planner::{EquivalenceSet, JoinEdge, JoinNode, Relation};
 
     /// A graph of relations of `rows`, each a pair of rows and the most rows,
     /// and inner joins between pairs of relations on domains of `edges`.
@@ -365,10 +248,6 @@ mod tests {
         }
         for (equivalence, &(left, right, domain)) in (0..).zip(edges) {
             graph.equivalences.push(EquivalenceSet { domain }).unwrap();
-            let (mut left_set, mut right_set) = (RelationSet::new(), RelationSet::new());
-            left_set.insert(plan_env, left).unwrap();
-            right_set.insert(plan_env, right).unwrap();
-            let (left, right) = (left_set, right_set);
             graph.edges.push(JoinEdge { left, right, equivalence }).unwrap();
         }
         graph
@@ -378,7 +257,7 @@ mod tests {
     fn first_join(plan_env: &QueryPlanEnv<'_>, graph: &QueryGraph<'_>) -> JoinNode {
         let mut estimator = Estimator::new(graph, &mut []);
         let mut work = 1 << 20;
-        let tree = plan(plan_env, graph, &mut estimator, &mut work).unwrap().unwrap();
+        let tree = plan(plan_env, graph, &mut estimator, &mut work).unwrap();
         at!(tree.nodes, graph.relations.len()).kind
     }
 

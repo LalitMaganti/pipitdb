@@ -2,7 +2,7 @@
 //! equivalence sets it joins on. `docs/join-planner.md` gives each rule's
 //! source.
 
-use super::graph::{EquivalenceSet, JoinEdge, QueryGraph, Relation, RelationSet};
+use super::graph::{EquivalenceSet, JoinEdge, QueryGraph, Relation};
 
 /// The most rows an estimate reaches.
 #[expect(clippy::cast_precision_loss, reason = "a limit, not a count")]
@@ -80,7 +80,7 @@ impl<'a> Estimator<'a> {
     }
 
     /// Applies `edge` to the join.
-    pub fn apply(&mut self, edge: &JoinEdge<'_>) {
+    pub fn apply(&mut self, edge: JoinEdge) {
         let domain = at!(self.equivalences, edge.equivalence as usize).domain;
         #[expect(clippy::cast_precision_loss, reason = "an estimate")]
         let domain = domain.max(1) as f64;
@@ -99,14 +99,9 @@ impl<'a> Estimator<'a> {
         }
     }
 
-    /// Records that the join divided by `domain` for `edge`, if it's between
-    /// two single relations.
-    fn add_to_pair(&mut self, edge: &JoinEdge<'_>, domain: f64) {
-        let single = |set: &RelationSet<'_>| {
-            let alone = set.word(0).is_power_of_two() && (1..set.words()).all(|i| set.word(i) == 0);
-            alone.then(|| set.word(0).trailing_zeros())
-        };
-        let (Some(a), Some(b)) = (single(&edge.left), single(&edge.right)) else { return };
+    /// Records that the join divided by `domain` for `edge`.
+    fn add_to_pair(&mut self, edge: JoinEdge, domain: f64) {
+        let (a, b) = (edge.left, edge.right);
         let relations = [a.min(b), a.max(b)];
         let pairs = at_mut!(self.pairs, ..self.pairs_len);
         if let Some(pair) = pairs.iter_mut().find(|pair| pair.relations == relations) {
@@ -142,7 +137,7 @@ impl<'a> Estimator<'a> {
 mod tests {
     use super::*;
     use crate::env::Env;
-    use crate::join_planner::{QueryGraph, RelationSet};
+    use crate::join_planner::QueryGraph;
     use crate::plan_env::QueryPlanEnv;
 
     /// A graph with equivalence sets of domains 10 and 100, and an edge on
@@ -152,8 +147,9 @@ mod tests {
         for domain in [10, 100] {
             graph.equivalences.push(EquivalenceSet { domain }).unwrap();
         }
-        for equivalence in [0, 1] {
-            let (left, right) = (RelationSet::new(), RelationSet::new());
+        for (equivalence, (left, right)) in [(0, 1), (1, 2)].into_iter().enumerate() {
+            #[expect(clippy::cast_possible_truncation, reason = "two edges")]
+            let equivalence = equivalence as u32;
             graph.edges.push(JoinEdge { left, right, equivalence }).unwrap();
         }
         graph
@@ -166,7 +162,7 @@ mod tests {
         let mut estimator = Estimator::new(&graph, &mut []);
         estimator.start(1000.0, 4.0);
         for &edge in edges {
-            estimator.apply(at!(graph.edges, edge));
+            estimator.apply(*at!(graph.edges, edge));
         }
         estimator.finish()
     }
@@ -189,14 +185,11 @@ mod tests {
         }
         for (equivalence, domain) in (0..).zip(domains) {
             graph.equivalences.push(EquivalenceSet { domain }).unwrap();
-            let (mut left, mut right) = (RelationSet::new(), RelationSet::new());
-            left.insert(&plan_env, 0).unwrap();
-            right.insert(&plan_env, 1).unwrap();
-            graph.edges.push(JoinEdge { left, right, equivalence }).unwrap();
+            graph.edges.push(JoinEdge { left: 0, right: 1, equivalence }).unwrap();
         }
         let mut estimator = Estimator::new(&graph, &mut []);
         estimator.start(6000.0, 800.0);
-        for edge in graph.edges.iter() {
+        for &edge in graph.edges.iter() {
             estimator.apply(edge);
         }
         estimator.finish()
