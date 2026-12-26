@@ -8,7 +8,7 @@ use crate::error::Error;
 use crate::estimate::Estimate;
 use crate::expression::{Expr, Exprs};
 use crate::join::{JoinKind as Kind, JoinOp, equality};
-use crate::plan::{ColumnId, DynOp, LogicalPlan, PLAN_NODES_MAX, PlanNodeId};
+use crate::plan::{ColumnId, DynOp, FilterOp, LogicalPlan, PLAN_NODES_MAX, PlanNodeId};
 use crate::scannable::Key;
 
 use super::{EquivalenceSet, JoinEdge, JoinNode, JoinTree, QueryGraph, Relation, RelationSet};
@@ -61,13 +61,23 @@ pub(crate) fn plan_regions(
         let id = id as PlanNodeId;
         let parent = *at!(parents, id as usize);
         let is_plannable = |id| plannable(&plan.exprs, &at!(plan.nodes, id as usize).op);
-        // A region is planned from its root, which no plannable join reads.
-        if is_plannable(id) && (parent == NONE || !is_plannable(parent)) {
-            changed |= plan_region(env, plan, estimates, id, parent)?;
+        // A region is planned from its root, which no plannable join reads
+        // (even through intervening filters).
+        let ancestor = above_filters(plan, &parents, parent);
+        if is_plannable(id) && (ancestor == NONE || !is_plannable(ancestor)) {
+            changed |= plan_region(env, plan, estimates, &parents, id, parent)?;
         }
     }
     // Pruning next orders the nodes again, inputs first.
     Ok(changed)
+}
+
+/// Walks up through any `FilterOp` chain to the first non-filter ancestor.
+fn above_filters(plan: &LogicalPlan<'_>, parents: &[u32], mut id: PlanNodeId) -> PlanNodeId {
+    while id != NONE && at!(plan.nodes, id as usize).op.as_filter().is_some() {
+        id = *at!(parents, id as usize);
+    }
+    id
 }
 
 /// Whether `op` is a join the planner can reorder: an inner join on
@@ -78,33 +88,57 @@ fn plannable(exprs: &Exprs, op: &DynOp<'_>) -> bool {
         && join.conjuncts().iter().all(|&conjunct| equality(exprs.nodes(conjunct)).is_some())
 }
 
-/// Plans the region whose root is join `root`, and rebuilds it if planning
-/// finds a plan. Returns whether it did.
+/// Plans the region whose root is join `root`, absorbing equalities from
+/// filters directly above it or between its inner joins, and rebuilds it if
+/// planning finds a plan. Returns whether it did.
+#[expect(clippy::too_many_lines, reason = "gathers region, filter equalities, plans, and rewires")]
 fn plan_region(
     env: &Env,
     plan: &mut LogicalPlan<'_>,
     estimates: &[Estimate],
+    parents: &[u32],
     root: PlanNodeId,
     parent: PlanNodeId,
 ) -> Result<bool, AllocError> {
-    // Its joins, and its relations: the children of its joins that aren't
-    // joins of it.
+    // Its joins, leaves, and filters (above `root` or between its joins).
     let mut joins = SmallVec::new(env, crate::plan::PLAN_NODES_MAX)?;
     let mut leaves = SmallVec::new(env, crate::plan::PLAN_NODES_MAX)?;
+    let mut filters = [NONE; 16];
+    let mut filter_count = 0usize;
+    let mut top_filter = NONE;
+    let mut above = parent;
+    while above != NONE
+        && filter_count < filters.len()
+        && at!(plan.nodes, above as usize).op.as_filter().is_some()
+    {
+        top_filter = above;
+        *at_mut!(filters, filter_count) = above;
+        filter_count += 1;
+        above = *at!(parents, above as usize);
+    }
     let mut pending = SmallVec::new(env, crate::plan::PLAN_NODES_MAX)?;
     pending.push(root)?;
     while let Some(id) = pending.pop() {
         joins.push(id)?;
         for &child in at!(plan.nodes, id as usize).children.iter() {
-            let child_op = &at!(plan.nodes, child as usize).op;
-            if plannable(&plan.exprs, child_op) {
-                pending.push(child)?;
+            let start = filter_count;
+            let mut cur = child;
+            while filter_count < filters.len()
+                && at!(plan.nodes, cur as usize).op.as_filter().is_some()
+            {
+                *at_mut!(filters, filter_count) = cur;
+                filter_count += 1;
+                cur = *at!(at!(plan.nodes, cur as usize).children, 0);
+            }
+            if plannable(&plan.exprs, &at!(plan.nodes, cur as usize).op) {
+                pending.push(cur)?;
             } else {
+                filter_count = start;
                 leaves.push(child)?;
             }
         }
     }
-    if leaves.len() <= 2 || leaves.len() > RELATIONS_MAX {
+    if leaves.len() < 2 || leaves.len() > RELATIONS_MAX {
         return Ok(false);
     }
     // Each column's relation, by the joins' lists of each child's columns.
@@ -121,21 +155,24 @@ fn plan_region(
             }
         }
     }
-    // The equalities the region's joins require.
-    let mut equalities = SmallVec::new(env, crate::expression::EXPR_NODES_MAX)?;
-    let mut unplaced = false;
+    // The equalities the region's joins require, plus equalities absorbed from
+    // filters above `root` or between its joins.
+    let mut equalities = SmallVec::<Equality>::new(env, crate::expression::EXPR_NODES_MAX)?;
     for &id in joins.iter() {
         let Some(join) = at!(plan.nodes, id as usize).op.as_join() else { failed!() };
         for &conjunct in join.conjuncts() {
-            let Some(columns) = equality(plan.exprs.nodes(conjunct)) else { failed!() };
-            let relations = columns.map(|column| *at!(relation_of, column as usize));
-            // A column of no relation, or both of one, isn't a join's.
-            let [a, b] = relations;
-            unplaced |= a == NONE || b == NONE || a == b;
-            equalities.push(Equality { conjunct, columns, relations })?;
+            if !add_equality(&plan.exprs, &relation_of, &mut equalities, conjunct)? {
+                return Ok(false);
+            }
         }
     }
-    if unplaced {
+    let filters = at!(filters, ..filter_count);
+    let (from_filter, remaining) = if filters.is_empty() {
+        (false, None)
+    } else {
+        gather_filter_equalities(env, plan, filters, &relation_of, &mut equalities)?
+    };
+    if leaves.len() == 2 && !from_filter {
         return Ok(false);
     }
     let graph = graph(env, plan.columns.len(), estimates, &leaves, &equalities)?;
@@ -145,17 +182,77 @@ fn plan_region(
         Err(_) => return Err(AllocError),
     };
     let new_root = rebuild(env, plan, &joins, &leaves, &equalities, &relation_of, &tree)?;
-    // The new root takes the old one's place: its first join's.
-    match parent {
-        NONE => plan.root = new_root,
+    let top = match remaining {
+        None => new_root,
+        Some(op) => {
+            let filter_slot = *at!(filters, 0);
+            let node = at_mut!(plan.nodes, filter_slot as usize);
+            node.op = op;
+            *at_mut!(node.children, 0) = new_root;
+            filter_slot
+        }
+    };
+    let replaced = if top_filter == NONE { root } else { top_filter };
+    match above {
+        NONE => plan.root = top,
         parent => {
             let children = &mut at_mut!(plan.nodes, parent as usize).children;
-            for child in children.iter_mut().filter(|child| **child == root) {
-                *child = new_root;
+            for child in children.iter_mut().filter(|child| **child == replaced) {
+                *child = top;
             }
         }
     }
     Ok(true)
+}
+
+/// Adds `conjunct` to `equalities` if it is a cross-relation column equality
+/// within the region. Returns whether it was a cross-relation equality.
+#[inline(never)]
+fn add_equality(
+    exprs: &Exprs,
+    relation_of: &[u32],
+    equalities: &mut SmallVec<Equality>,
+    conjunct: Expr,
+) -> Result<bool, AllocError> {
+    let Some(cols) = equality(exprs.nodes(conjunct)) else { return Ok(false) };
+    let columns = [cols[0].min(cols[1]), cols[0].max(cols[1])];
+    let relations = columns.map(|c| *at!(relation_of, c as usize));
+    if relations[0] == NONE || relations[1] == NONE || relations[0] == relations[1] {
+        return Ok(false);
+    }
+    if !equalities.iter().any(|e| e.columns == columns) {
+        equalities.push(Equality { conjunct, columns, relations })?;
+    }
+    Ok(true)
+}
+
+/// Gathers cross-relation equalities from `filters`, returning whether any
+/// equality was absorbed along with a `FilterOp` for any remaining conjuncts.
+fn gather_filter_equalities<'c>(
+    env: &Env,
+    plan: &LogicalPlan<'_>,
+    filters: &[PlanNodeId],
+    relation_of: &[u32],
+    equalities: &mut SmallVec<Equality>,
+) -> Result<(bool, Option<DynOp<'c>>), AllocError> {
+    let mut from_filter = false;
+    let mut remaining = SmallVec::new(env, crate::expression::EXPR_NODES_MAX)?;
+    for &filter_id in filters {
+        let Some(filter) = at!(plan.nodes, filter_id as usize).op.as_filter() else { failed!() };
+        for &conjunct in filter.conjuncts.iter() {
+            if add_equality(&plan.exprs, relation_of, equalities, conjunct)? {
+                from_filter = true;
+            } else {
+                remaining.push(conjunct)?;
+            }
+        }
+    }
+    let op = if remaining.is_empty() {
+        None
+    } else {
+        Some(DynOp::new(env, FilterOp { conjuncts: remaining })?)
+    };
+    Ok((from_filter, op))
 }
 
 /// The query graph of a region's relations, whose estimates are those of
@@ -449,5 +546,66 @@ mod tests {
         // smaller side has rows.
         assert_eq!(order(false), "((1000 500) 2000)");
         assert_eq!(order(true), "((2000 500) 1000)");
+    }
+
+    #[test]
+    fn plans_cross_joins_with_where_equalities_as_one_region() {
+        let env = Env::current();
+        let table =
+            |rows| DynScannable::new(env, Summarized { rows, bounds: [None, None] }).unwrap();
+        let tables = [table(10_000), table(100), table(50)];
+        let mut plan = LogicalPlan::new(env).unwrap();
+        let mut root: Option<(PlanNodeId, SmallVec<ColumnId>)> = None;
+        let mut cols = alloc::vec::Vec::new();
+        for t in &tables {
+            let a = plan.add_column("a", DataType::Int64, false).unwrap();
+            let b = plan.add_column("b", DataType::Int64, false).unwrap();
+            let scanned = [a, b].into_iter().zip(0..2).map(|(binding, column)| ScanColumn {
+                column,
+                binding: binding.column.0,
+                forms: Forms::FLAT,
+            });
+            let scan = DynOp::new(env, ScanOp::new(t, SmallVec::fixed_from(env, scanned).unwrap()))
+                .unwrap();
+            let scan = plan.add_node(scan, &[]).unwrap();
+            plan.output.push(a).unwrap();
+            cols.push((a.column.0, b.column.0));
+            let Some((left, left_columns)) = root.take() else {
+                root = Some((
+                    scan,
+                    SmallVec::fixed_from(env, [a.column.0, b.column.0].into_iter()).unwrap(),
+                ));
+                continue;
+            };
+            let mut all = SmallVec::new(env, crate::containers::SMALL_VEC_MAX).unwrap();
+            for &c in left_columns.iter().chain(&[a.column.0, b.column.0]) {
+                all.push(c).unwrap();
+            }
+            let right = SmallVec::fixed_from(env, [a.column.0, b.column.0].into_iter()).unwrap();
+            let empty = SmallVec::fixed(env, 0).unwrap();
+            let join = JoinOp::new(env, Kind::Inner, empty, [left_columns, right]).unwrap();
+            let join = plan.add_node(DynOp::new(env, join).unwrap(), &[left, scan]).unwrap();
+            root = Some((join, all));
+        }
+        let (join_root, _) = root.unwrap();
+        let col = |id| ExprStep::new(ExprOp::Column, id, 0, 0);
+        // WHERE t0.b = t1.a AND t1.b = t2.a
+        let steps = [
+            col(cols[0].1),
+            col(cols[1].0),
+            ExprStep::new(ExprOp::Eq, 0, 1, 0),
+            col(cols[1].1),
+            col(cols[2].0),
+            ExprStep::new(ExprOp::Eq, 3, 4, 0),
+            ExprStep::new(ExprOp::And, 2, 5, 0),
+        ];
+        let cond = plan.exprs.add(&steps).unwrap();
+        let filter = FilterOp::new(env, &plan.exprs, cond).unwrap();
+        plan.root = plan.add_node(DynOp::new(env, filter).unwrap(), &[join_root]).unwrap();
+        crate::optimize::optimize(env, &mut plan).unwrap();
+        // Both equalities absorbed into joins (no FilterOp left) and reordered
+        // to join the smaller tables (100, 50) before 10000.
+        assert!(at!(plan.nodes, plan.root as usize).op.as_filter().is_none());
+        assert_eq!(shape(&plan, plan.root), "((100 50) 10000)");
     }
 }
