@@ -71,7 +71,7 @@ fn correlated(compiler: &Compiler<'_, '_>, error: Error) -> Error {
 /// slot before the outer relation runs.
 pub fn add_scalar(compiler: &mut Compiler<'_, '_>, query: Node) -> Result<Added, Error> {
     let subquery = compiler.compile_subquery(query)?;
-    let &[value] = &*subquery.columns else {
+    let &[value] = &subquery.columns[..] else {
         return Err(Error::unsupported(Unsupported::Subquery, compiler.span(query)));
     };
     let rows = compiler.rows();
@@ -104,7 +104,7 @@ pub fn add_mark(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Added, Er
     let mut condition = None;
     if let Some(x) = x {
         // Hashed by `x` and its one column, which must be of one type.
-        let &[value] = &*subquery.columns else {
+        let &[value] = &subquery.columns[..] else {
             return Err(Error::unsupported(Unsupported::Subquery, compiler.span(query)));
         };
         if compiler.builder.column_type(x) != compiler.builder.column_type(value.column) {
@@ -119,7 +119,7 @@ pub fn add_mark(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Added, Er
         let one = compiler.builder.expr()?;
         subquery.rows = compiler.builder.limit(subquery.rows, one, None)?;
     }
-    let joining = compiler.join_rows(JoinKind::Mark, subquery.rows, &subquery.columns)?;
+    let joining = compiler.join_rows(JoinKind::Mark, subquery.rows, subquery.columns)?;
     let Some(mark) = joining.mark() else { failed!() };
     let joined = compiler.builder.joined(joining, condition).map_err(|e| compiler.at(e, node))?;
     compiler.set_rows(joined);

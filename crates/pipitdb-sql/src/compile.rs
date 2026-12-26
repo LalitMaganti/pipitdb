@@ -76,7 +76,7 @@ fn compile_from(compiler: &mut Compiler<'_, '_>, from: Node, select: Node) -> Re
     let (source, alias) = source_of(compiler, compiler.child(from, 0));
     let relation = compiler.compile_relation(source)?;
     if let Some(alias) = alias {
-        compiler.add_alias(alias, &relation.columns, relation.table)?;
+        compiler.add_alias(alias, relation.columns, relation.table)?;
     }
     compiler.scope = relation.columns;
     compiler.set_rows(relation.rows);
@@ -99,11 +99,11 @@ fn compile_join(compiler: &mut Compiler<'_, '_>, item: Node) -> Result<(), Error
     let using = compiler.child(item, 3);
     let build = compiler.compile_relation(table)?;
     if let Some(alias) = alias {
-        compiler.add_alias(alias, &build.columns, build.table)?;
+        compiler.add_alias(alias, build.columns, build.table)?;
     }
     let joining = match kind {
-        SqlJoinKind::Inner => compiler.join_rows(JoinKind::Inner, build.rows, &build.columns)?,
-        SqlJoinKind::Left => compiler.join_rows(JoinKind::Left, build.rows, &build.columns)?,
+        SqlJoinKind::Inner => compiler.join_rows(JoinKind::Inner, build.rows, build.columns)?,
+        SqlJoinKind::Left => compiler.join_rows(JoinKind::Left, build.rows, build.columns)?,
         SqlJoinKind::Right => {
             let so_far = compiler.rows();
             let carried = compiler.builder.columns(&so_far)?;
@@ -112,12 +112,12 @@ fn compile_join(compiler: &mut Compiler<'_, '_>, item: Node) -> Result<(), Error
         }
     };
     let (condition, node) = if using.child_count() > 0 {
-        (Some(compiler.compile_using(&build.columns, using, kind == SqlJoinKind::Right)?), using)
+        (Some(compiler.compile_using(build.columns, using, kind == SqlJoinKind::Right)?), using)
     } else if !on.is_empty() {
-        compiler.scope.extend_from_slice(&build.columns)?;
+        compiler.scope.extend_from_slice(build.columns)?;
         (Some(compile_expr(compiler, on)?), on)
     } else {
-        compiler.scope.extend_from_slice(&build.columns)?;
+        compiler.scope.extend_from_slice(build.columns)?;
         (None, table)
     };
     let joined = compiler.builder.joined(joining, condition).map_err(|e| compiler.at(e, node))?;
@@ -133,16 +133,16 @@ fn compile_plain(
 ) -> Result<(), Error> {
     let distinct = !compiler.child(select, 0).is_empty();
     let select_list = compiler.child(select, 1);
-    let mut scope = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
+    let scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
     let mut extension = compiler.builder.extend(select_list.child_count() as usize)?;
     for i in 0..select_list.child_count() {
-        project_item(compiler, compiler.child(select_list, i), &mut scope, &mut extension)?;
+        project_item(compiler, compiler.child(select_list, i), scope, &mut extension)?;
     }
     let rows = compiler.rows();
     let rows = compiler.builder.extended(rows, extension)?;
     compiler.set_rows(rows);
     if distinct {
-        compiler.apply_distinct(&scope)?;
+        compiler.apply_distinct(scope)?;
         compiler.scope = scope;
         compiler.clear_aliases();
         return compile_trailing(compiler, trailing);
@@ -153,7 +153,7 @@ fn compile_plain(
     } else {
         let order_by = compiler.child(trailing, 0);
         if order_by.child_count() > 0 {
-            compiler.apply_order_by(order_by, Some(&scope))?;
+            compiler.apply_order_by(order_by, Some(scope))?;
         }
         compiler.scope = scope;
         compiler.clear_aliases();
@@ -174,14 +174,13 @@ fn compile_grouped(
     let having = compiler.child(select, 5);
     let order_by = if trailing.is_empty() { Node::empty() } else { compiler.child(trailing, 0) };
 
-    let env = compiler.env();
     let key_count = group_by.child_count() as usize;
     let agg_count = count_aggregates(compiler, select_list)
         + if having.is_empty() { 0 } else { count_aggregates(compiler, having) }
         + if order_by.is_empty() { 0 } else { count_aggregates(compiler, order_by) };
     let mut grouping = compiler.builder.group(key_count, agg_count)?;
     let mut pre_ext = compiler.builder.extend(key_count + agg_count)?;
-    let mut group_keys = SmallVec::<GroupKey>::new(env, SMALL_VEC_MAX)?;
+    let group_keys = SmallVec::<GroupKey>::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
 
     for i in 0..group_by.child_count() {
         let key_node = resolve_group_key(compiler, compiler.child(group_by, i), select_list)?;
@@ -190,20 +189,20 @@ fn compile_grouped(
         group_keys.push(GroupKey { node: key_node, input_column: input_col, column: col })?;
     }
 
-    let mut subs = SmallVec::<(Node, Column)>::new(env, SMALL_VEC_MAX)?;
-    collect_post_agg(compiler, select_list, &group_keys, &mut pre_ext, &mut grouping, &mut subs)?;
+    let subs = SmallVec::<(Node, Column)>::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    collect_post_agg(compiler, select_list, group_keys, &mut pre_ext, &mut grouping, subs)?;
     if !having.is_empty() {
-        collect_post_agg(compiler, having, &group_keys, &mut pre_ext, &mut grouping, &mut subs)?;
+        collect_post_agg(compiler, having, group_keys, &mut pre_ext, &mut grouping, subs)?;
     }
     if !order_by.is_empty() {
-        collect_post_agg(compiler, order_by, &group_keys, &mut pre_ext, &mut grouping, &mut subs)?;
+        collect_post_agg(compiler, order_by, group_keys, &mut pre_ext, &mut grouping, subs)?;
     }
 
     let rows = compiler.rows();
     let rows = compiler.builder.extended(rows, pre_ext)?;
     let rows = compiler.builder.grouped(rows, grouping)?;
     compiler.set_rows(rows);
-    compiler.scope = SmallVec::new(env, SMALL_VEC_MAX)?;
+    compiler.scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
     compiler.clear_aliases();
 
     compiler.substitutions = subs;
@@ -213,16 +212,16 @@ fn compile_grouped(
         let rows = compiler.builder.filter(rows, cond).map_err(|e| compiler.at(e, having))?;
         compiler.set_rows(rows);
     }
-    let mut scope = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
+    let scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
     let mut post_ext = compiler.builder.extend(select_list.child_count() as usize)?;
     for i in 0..select_list.child_count() {
-        project_grouped_item(compiler, compiler.child(select_list, i), &mut scope, &mut post_ext)?;
+        project_grouped_item(compiler, compiler.child(select_list, i), scope, &mut post_ext)?;
     }
     let rows = compiler.rows();
     let rows = compiler.builder.extended(rows, post_ext)?;
     compiler.set_rows(rows);
     if distinct {
-        compiler.apply_distinct(&scope)?;
+        compiler.apply_distinct(scope)?;
     }
     compiler.scope = scope;
     if !order_by.is_empty() && order_by.child_count() > 0 {
@@ -281,7 +280,7 @@ fn project_item(
     extension: &mut Extension,
 ) -> Result<(), Error> {
     if item.tag() == Tag::Star {
-        scope.extend_from_slice(&compiler.scope)?;
+        scope.extend_from_slice(compiler.scope)?;
         return Ok(());
     }
     if item.tag() == Tag::Qualified && compiler.child(item, 1).tag() == Tag::Star {
@@ -399,16 +398,16 @@ fn compile_branch(compiler: &mut Compiler<'_, '_>, branch: Node) -> Result<(), E
 }
 
 /// Compiles the right branch of a set operation in an isolated scope.
-fn compile_right_branch<'c>(
-    compiler: &mut Compiler<'_, 'c>,
+fn compile_right_branch<'q, 'c>(
+    compiler: &mut Compiler<'q, 'c>,
     branch: Node,
-) -> Result<pipit_syntax::compile::Scanned<'c>, Error> {
+) -> Result<pipit_syntax::compile::Scanned<'q, 'c>, Error> {
     if branch.tag() == Tag::Query {
         return compiler.compile_subquery(branch);
     }
     let rows = compiler.rows();
-    let env = compiler.env();
-    let scope = core::mem::replace(&mut compiler.scope, SmallVec::new(env, SMALL_VEC_MAX)?);
+    let fresh = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    let scope = core::mem::replace(&mut compiler.scope, fresh);
     let result = compile_sql(compiler, branch);
     let right_scope = core::mem::replace(&mut compiler.scope, scope);
     let right_rows = if result.is_ok() { Some(compiler.rows()) } else { None };

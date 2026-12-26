@@ -41,15 +41,15 @@ fn bind(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<DynFunction, Comp
         CompileError::new(ErrorCode::InvalidArgument, compiler.span(argument(compiler, i)))
     };
     let pattern = compiler.string_literal(argument(compiler, 2))?;
-    let Some(pattern) = pattern.as_deref().and_then(engine::compile) else {
+    let Some(pattern) = pattern.and_then(engine::compile) else {
         return Err(invalid(compiler, 2));
     };
-    let env = compiler.env();
     let Some(replacement) = compiler.string_literal(argument(compiler, 3))? else {
         return Err(invalid(compiler, 3));
     };
     let groups = replacement.contains(&b'\\');
-    Ok(DynFunction::new(env, Replace { pattern, replacement, groups })?)
+    let replacement = compiler.copy_bytes(replacement)?;
+    Ok(compiler.function(Replace { pattern, replacement, groups })?)
 }
 
 impl Function for Replace {

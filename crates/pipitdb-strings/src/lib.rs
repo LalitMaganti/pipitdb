@@ -16,8 +16,8 @@ use pipit_kernel::column::{ColumnView, DataType};
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::context::Context;
 use pipit_kernel::error::Error;
+use pipit_kernel::function::Function;
 use pipit_kernel::function::validity_of;
-use pipit_kernel::function::{DynFunction, Function};
 use pipit_kernel::query::{SMALL_VEC_MAX, Value};
 use pipit_pipesql::ast::Node;
 use pipit_pipesql::compile::Compiler;
@@ -32,21 +32,21 @@ pub const STRING_FUNCTIONS: &[FunctionRule] = &[
     FunctionRule {
         name: "octet_length",
         compile: |compiler, node, depth| {
-            let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Length { bytes: true })?);
+            let bind: Bind = |c, _| Ok(c.function(Length { bytes: true })?);
             call_bound(compiler, (node, depth), STRING_TO_INT, bind)
         },
     },
     FunctionRule {
         name: "lower",
         compile: |compiler, node, depth| {
-            let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Strings(lower))?);
+            let bind: Bind = |c, _| Ok(c.function(Strings(lower))?);
             call_bound(compiler, (node, depth), (&[DataType::String], DataType::String), bind)
         },
     },
     FunctionRule {
         name: "upper",
         compile: |compiler, node, depth| {
-            let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Strings(upper))?);
+            let bind: Bind = |c, _| Ok(c.function(Strings(upper))?);
             call_bound(compiler, (node, depth), (&[DataType::String], DataType::String), bind)
         },
     },
@@ -57,21 +57,21 @@ pub const STRING_FUNCTIONS: &[FunctionRule] = &[
     FunctionRule {
         name: "ltrim",
         compile: |compiler, node, depth| {
-            let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Strings(ltrim))?);
+            let bind: Bind = |c, _| Ok(c.function(Strings(ltrim))?);
             call_bound(compiler, (node, depth), (trimmed(node), DataType::String), bind)
         },
     },
     FunctionRule {
         name: "rtrim",
         compile: |compiler, node, depth| {
-            let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Strings(rtrim))?);
+            let bind: Bind = |c, _| Ok(c.function(Strings(rtrim))?);
             call_bound(compiler, (node, depth), (trimmed(node), DataType::String), bind)
         },
     },
     FunctionRule {
         name: "replace",
         compile: |compiler, node, depth| {
-            let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Strings(replace))?);
+            let bind: Bind = |c, _| Ok(c.function(Strings(replace))?);
             call_bound(compiler, (node, depth), (&[DataType::String; 3], DataType::String), bind)
         },
     },
@@ -86,7 +86,7 @@ fn length(
     node: Node,
     depth: usize,
 ) -> Result<Value, CompileError> {
-    let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Length { bytes: false })?);
+    let bind: Bind = |c, _| Ok(c.function(Length { bytes: false })?);
     call_bound(compiler, (node, depth), STRING_TO_INT, bind)
 }
 
@@ -97,7 +97,7 @@ fn substr_call(
     node: Node,
     depth: usize,
 ) -> Result<Value, CompileError> {
-    let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Strings(substr))?);
+    let bind: Bind = |c, _| Ok(c.function(Strings(substr))?);
     let types: &[DataType] = if node.child_count() == 3 {
         &[DataType::String, DataType::Int64]
     } else {
@@ -111,7 +111,7 @@ fn trim_call(
     node: Node,
     depth: usize,
 ) -> Result<Value, CompileError> {
-    let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Strings(trim))?);
+    let bind: Bind = |c, _| Ok(c.function(Strings(trim))?);
     call_bound(compiler, (node, depth), (trimmed(node), DataType::String), bind)
 }
 
@@ -122,7 +122,7 @@ fn trimmed(node: Node) -> &'static [DataType] {
 }
 
 fn instr(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, CompileError> {
-    let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Instr)?);
+    let bind: Bind = |c, _| Ok(c.function(Instr)?);
     call_bound(compiler, (node, depth), (&[DataType::String; 2], DataType::Int64), bind)
 }
 
@@ -137,12 +137,12 @@ fn concat_call(
     if values.is_empty() {
         return Ok(compiler.builder.string(b"")?);
     }
-    let function = DynFunction::new(compiler.env(), Concat)?;
-    let mut typed = SmallVec::fixed(compiler.env(), values.len())?;
-    for &value in values.iter() {
+    let function = compiler.function(Concat)?;
+    let typed = SmallVec::fixed_in(compiler.plan_env(), values.len())?;
+    for &value in values {
         typed.push((value, DataType::String))?;
     }
-    Ok(compiler.builder.call(function, &typed, DataType::String)?)
+    Ok(compiler.builder.call(function, typed, DataType::String)?)
 }
 
 /// `a || b`: returns `NULL` if either operand is `NULL`.
@@ -151,7 +151,7 @@ fn concat_op(
     node: Node,
     depth: usize,
 ) -> Result<Value, CompileError> {
-    let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Strings(concat_pair))?);
+    let bind: Bind = |c, _| Ok(c.function(Strings(concat_pair))?);
     call_bound(compiler, (node, depth), (&[DataType::String; 2], DataType::String), bind)
 }
 

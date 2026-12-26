@@ -15,8 +15,8 @@ mod float;
 use pipit_kernel::column::{ColumnView, DataType};
 use pipit_kernel::context::Context;
 use pipit_kernel::error::Error;
+use pipit_kernel::function::Function;
 use pipit_kernel::function::validity_of;
-use pipit_kernel::function::{DynFunction, Function};
 use pipit_kernel::query::{Binary, Unary, Value};
 use pipit_pipesql::ast::Node;
 use pipit_pipesql::compile::Compiler;
@@ -30,7 +30,7 @@ macro_rules! unary {
         FunctionRule {
             name: $name,
             compile: |compiler, node, depth| {
-                let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Map($f))?);
+                let bind: Bind = |c, _| Ok(c.function(Map($f))?);
                 call_bound(compiler, (node, depth), DOUBLE, bind)
             },
         }
@@ -43,7 +43,7 @@ macro_rules! binary {
         FunctionRule {
             name: $name,
             compile: |compiler, node, depth| {
-                let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Zip($f))?);
+                let bind: Bind = |c, _| Ok(c.function(Zip($f))?);
                 call_bound(compiler, (node, depth), DOUBLES, bind)
             },
         }
@@ -61,10 +61,10 @@ pub const MATH_FUNCTIONS: &[FunctionRule] = &[
         name: "round",
         compile: |compiler, node, depth| {
             if node.child_count() == 2 {
-                let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Map(float::round))?);
+                let bind: Bind = |c, _| Ok(c.function(Map(float::round))?);
                 return call_bound(compiler, (node, depth), DOUBLE, bind);
             }
-            let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Zip(float::round_to))?);
+            let bind: Bind = |c, _| Ok(c.function(Zip(float::round_to))?);
             call_bound(compiler, (node, depth), DOUBLES, bind)
         },
     },
@@ -72,10 +72,10 @@ pub const MATH_FUNCTIONS: &[FunctionRule] = &[
         name: "trunc",
         compile: |compiler, node, depth| {
             if node.child_count() == 2 {
-                let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Map(float::trunc))?);
+                let bind: Bind = |c, _| Ok(c.function(Map(float::trunc))?);
                 return call_bound(compiler, (node, depth), DOUBLE, bind);
             }
-            let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Zip(float::trunc_to))?);
+            let bind: Bind = |c, _| Ok(c.function(Zip(float::trunc_to))?);
             call_bound(compiler, (node, depth), DOUBLES, bind)
         },
     },
@@ -90,10 +90,10 @@ pub const MATH_FUNCTIONS: &[FunctionRule] = &[
         name: "log",
         compile: |compiler, node, depth| {
             if node.child_count() == 2 {
-                let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Map(float::log10))?);
+                let bind: Bind = |c, _| Ok(c.function(Map(float::log10))?);
                 return call_bound(compiler, (node, depth), DOUBLE, bind);
             }
-            let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Zip(log))?);
+            let bind: Bind = |c, _| Ok(c.function(Zip(log))?);
             call_bound(compiler, (node, depth), DOUBLES, bind)
         },
     },
