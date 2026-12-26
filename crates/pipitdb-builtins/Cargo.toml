@@ -1,6 +1,6 @@
 [package]
-name = "pipitdb-strings"
-description = "String functions for pipitdb's expressions."
+name = "pipitdb-builtins"
+description = "Built-in functions and extensions for pipitdb."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,21 +8,30 @@ repository.workspace = true
 rust-version.workspace = true
 
 [lib]
-name = "pipit_strings"
+name = "pipit_builtins"
 
 [dependencies]
+libm = { version = "0.2.16", optional = true }
 pipitdb-kernel = { path = "../pipitdb-kernel" }
-pipitdb-pipesql = { path = "../pipitdb-pipesql" }
+pipitdb-syntax = { path = "../pipitdb-syntax" }
 regex = { version = "1.13", optional = true }
 regex-lite = { version = "0.1.9", optional = true }
 
 [features]
+default = ["dates", "math", "strings"]
+# Date and time functions.
+dates = []
+# Math functions, built on `libm`.
+math = ["dep:libm"]
+# String functions.
+strings = []
 # Regular expressions, with an engine: `regex-lite`, which is small, or with
 # `regex-full`, `regex`, which is fast and wins if both are on.
-regex = ["dep:regex-lite"]
-regex-full = ["dep:regex"]
+regex = ["strings", "dep:regex-lite"]
+regex-full = ["strings", "dep:regex"]
 
 [dev-dependencies]
+pipitdb-pipesql = { path = "../pipitdb-pipesql" }
 # Tests use each thread's `Env`.
 pipitdb-testing = { path = "../pipitdb-testing" }
 

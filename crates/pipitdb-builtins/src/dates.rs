@@ -15,19 +15,17 @@
 //! - `date(t, encoding)` and `datetime(t, encoding)`: `t` as
 //!   `YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`, as SQLite's.
 
-#![no_std]
-
 use pipit_kernel::column::{ColumnView, DataType, StringsBuilder};
 use pipit_kernel::context::Context;
 use pipit_kernel::error::Error;
 use pipit_kernel::function::validity_of;
 use pipit_kernel::function::{DynFunction, Function};
 use pipit_kernel::query::{Binary, Value};
-use pipit_pipesql::ast::Node;
-use pipit_pipesql::compile::Compiler;
-use pipit_pipesql::error::{Error as CompileError, ErrorCode};
-use pipit_pipesql::expression::{Bind, call_bound, compile_arguments};
-use pipit_pipesql::registry::FunctionRule;
+use pipit_syntax::ast::Node;
+use pipit_syntax::compile::Compiler;
+use pipit_syntax::error::{Error as CompileError, ErrorCode};
+use pipit_syntax::expression::{Bind, call_bound, compile_arguments};
+use pipit_syntax::registry::FunctionRule;
 
 pub const DATE_FUNCTIONS: &[FunctionRule] = &[
     FunctionRule {

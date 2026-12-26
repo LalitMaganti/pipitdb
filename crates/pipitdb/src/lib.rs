@@ -81,11 +81,11 @@ static REGISTRY: Registry = Registry::new(&[
 ])
 .with_functions(&[
     pipit_pipesql::choices::CHOICES,
-    pipit_strings::STRING_FUNCTIONS,
+    pipit_builtins::STRING_FUNCTIONS,
     #[cfg(feature = "dates")]
-    pipit_dates::DATE_FUNCTIONS,
+    pipit_builtins::DATE_FUNCTIONS,
     #[cfg(feature = "math")]
-    pipit_math::MATH_FUNCTIONS,
+    pipit_builtins::MATH_FUNCTIONS,
 ]);
 
 /// Why something failed, which it says in words when displayed.

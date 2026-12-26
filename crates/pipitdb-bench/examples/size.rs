@@ -35,11 +35,11 @@ static REGISTRY: Registry = Registry::new(&[
 .with_functions(&[
     CHOICES,
     #[cfg(feature = "strings")]
-    pipit_strings::STRING_FUNCTIONS,
+    pipit_builtins::STRING_FUNCTIONS,
     #[cfg(feature = "math")]
-    pipit_math::MATH_FUNCTIONS,
+    pipit_builtins::MATH_FUNCTIONS,
     #[cfg(feature = "dates")]
-    pipit_dates::DATE_FUNCTIONS,
+    pipit_builtins::DATE_FUNCTIONS,
 ]);
 
 /// A table a query can read: its name, and its Parquet file.
