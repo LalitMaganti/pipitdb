@@ -2,14 +2,18 @@
 //! Each stage's rule compiles it, so a stage an extension adds compiles
 //! the same way.
 
+use pipit_kernel::allocator::AllocError;
 use pipit_kernel::column::DataType;
-use pipit_kernel::containers::{Array, SmallVec, SpillVec};
+use pipit_kernel::containers::{SmallVec, SpillVec};
+use pipit_kernel::env::Env;
+use pipit_kernel::function::{DynFunction, Function};
 use pipit_kernel::names::Name;
 use pipit_kernel::ops::aggregates::{Max, Min};
 use pipit_kernel::ops::{
     Aggregate, Compute, DynAggregate, Filter, Join, JoinKind, Joining, Limit, Nulls, Order, Scan,
     Sort, Union,
 };
+use pipit_kernel::plan_env::QueryPlanEnv;
 pub use pipit_kernel::query::Named;
 use pipit_kernel::query::{Binary, Builder, Column, Expr, Query, Relation};
 use pipit_kernel::query::{PLAN_NODES_MAX, SMALL_VEC_MAX};
@@ -21,7 +25,6 @@ use crate::expression::{compile_expr, finish_expr};
 use crate::keywords::{hash, same_word};
 use crate::parser::{QUERIES_NESTED_MAX, parse_query};
 use crate::registry::Registry;
-use pipit_kernel::env::Env;
 
 /// Which set operation combines two relations.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,9 +39,9 @@ pub enum SetOp {
 
 /// What a query reads rows from, compiled: its rows, and its columns, by
 /// name.
-pub struct Scanned<'c> {
+pub struct Scanned<'q, 'c> {
     pub rows: Relation,
-    pub columns: SmallVec<Named>,
+    pub columns: &'q mut SmallVec<Named>,
     pub table: Option<&'c DynScannable<'c>>,
 }
 
@@ -72,16 +75,18 @@ pub struct Compiler<'q, 'c> {
     registry: &'q Registry,
     /// What the plan's memory comes from.
     env: &'q Env,
+    /// Temporary planning allocations, freed when compilation finishes.
+    plan_env: &'q QueryPlanEnv<'q>,
     /// What builds the query.
     pub builder: Builder<'c>,
     /// The rows the stages so far make, once `FROM` has made some.
     rows: Option<Relation>,
     /// The columns the stages so far make, by name.
-    pub scope: SmallVec<Named>,
+    pub scope: &'q mut SmallVec<Named>,
     /// The aliases `t.x` can name columns by.
     aliases: SpillVec<'q, TableAlias<'c>, ALIASES_INLINE>,
     /// The columns of `aliases`, each alias's after the one before's.
-    alias_columns: SmallVec<Named>,
+    alias_columns: &'q mut SmallVec<Named>,
     /// The first of `aliases` the query being compiled has: those before are
     /// the queries' it's within, which it can't name.
     aliases_start: usize,
@@ -104,7 +109,7 @@ pub struct Compiler<'q, 'c> {
     pub(crate) expr_depth: usize,
     /// AST nodes mapped directly to pre-computed columns (such as aggregates
     /// and group keys during post-aggregate compilation).
-    pub substitutions: SmallVec<(Node, Column)>,
+    pub substitutions: &'q mut SmallVec<(Node, Column)>,
 }
 
 impl<'q, 'c> Compiler<'q, 'c> {
@@ -164,7 +169,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
 
     /// The bytes of `node`, if it's a string literal: as a function's
     /// binding reads a pattern.
-    pub fn string_literal(&self, node: Node) -> Result<Option<SmallVec<u8>>, Error> {
+    pub fn string_literal(&self, node: Node) -> Result<Option<&'q [u8]>, Error> {
         if node.tag() != Tag::String {
             return Ok(None);
         }
@@ -176,9 +181,20 @@ impl<'q, 'c> Compiler<'q, 'c> {
         self.registry
     }
 
-    /// What to make plan nodes with.
-    pub fn env(&self) -> &'q Env {
-        self.env
+    /// Allocates a function instance that lives with the compiled query.
+    pub fn function<F: Function + 'static>(&self, function: F) -> Result<DynFunction, AllocError> {
+        DynFunction::new(self.env, function)
+    }
+
+    /// Copies `bytes` into an owned buffer that lives with the compiled query
+    /// (for function bindings such as regex replacements).
+    pub fn copy_bytes(&self, bytes: &[u8]) -> Result<SmallVec<u8>, AllocError> {
+        SmallVec::fixed_from(self.env, bytes.iter().copied())
+    }
+
+    /// Temporary planning allocations, freed when compilation finishes.
+    pub fn plan_env(&self) -> &'q QueryPlanEnv<'q> {
+        self.plan_env
     }
 
     /// Whether two of `columns` have one name, ignoring case: a relation's
@@ -189,7 +205,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         let names = self.builder.names();
         let mask = (columns.len() * 2).next_power_of_two() - 1;
         // Each slot holds one more than a column's index, or 0 if empty.
-        let mut slots = Array::<u32>::zeroed(self.env, mask + 1)?;
+        let slots = self.plan_env.slice_zeroed::<u32>(mask + 1)?;
         for (i, column) in (1..).zip(columns) {
             let word = names.get(column.name).as_bytes();
             let mut slot = hash(word) as usize;
@@ -245,7 +261,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
             return Err(Error::new(ErrorCode::UnknownColumn, self.name_span(name)));
         }
         if name.tag() != Tag::Qualified {
-            return self.find_named(&self.scope, self.bytes(name.span()), name.span());
+            return self.find_named(self.scope, self.bytes(name.span()), name.span());
         }
         let span = self.name_span(name);
         let column = self.child(name, 1);
@@ -290,7 +306,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// column names.
     pub fn apply_set_op(
         &mut self,
-        right: Scanned<'_>,
+        right: Scanned<'_, '_>,
         kind: SetOp,
         span_node: Node,
     ) -> Result<(), Error> {
@@ -300,7 +316,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         }
         let tagged = matches!(kind, SetOp::Intersect | SetOp::Except);
         let stride = n + usize::from(tagged);
-        let mut cols = SmallVec::new(self.env, SMALL_VEC_MAX)?;
+        let cols = SmallVec::new_in(self.plan_env, SMALL_VEC_MAX)?;
         let (mut left_rows, mut right_rows) = (self.rows(), right.rows);
         for named in self.scope.iter() {
             cols.push(named.column)?;
@@ -405,7 +421,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
             let key = self.child(list, i);
             let value = self.child(key, 0);
             let column = if value.tag() == Tag::Integer {
-                let ord_scope = output_scope.unwrap_or(&self.scope);
+                let ord_scope = output_scope.unwrap_or(self.scope);
                 let pos = self.integer(value)?;
                 let Some(named) = pos
                     .checked_sub(1)
@@ -476,10 +492,9 @@ impl<'q, 'c> Compiler<'q, 'c> {
         using: Node,
         right_outer: bool,
     ) -> Result<Expr, Error> {
-        let env = self.env;
-        let mut scope = SmallVec::new(env, SMALL_VEC_MAX)?;
-        let mut joined_left = SmallVec::new(env, SMALL_VEC_MAX)?;
-        let mut joined_right = SmallVec::new(env, SMALL_VEC_MAX)?;
+        let scope = SmallVec::new_in(self.plan_env, SMALL_VEC_MAX)?;
+        let joined_left = SmallVec::new_in(self.plan_env, SMALL_VEC_MAX)?;
+        let joined_right = SmallVec::new_in(self.plan_env, SMALL_VEC_MAX)?;
         let mut before = None;
         for i in 0..using.child_count() {
             let name = self.child(using, i);
@@ -566,7 +581,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// table in the catalog, scanned. Every source of rows is compiled
     /// through this, as Perfetto's pipe sources are.
     #[inline]
-    pub fn compile_relation(&mut self, source: Node) -> Result<Scanned<'c>, Error> {
+    pub fn compile_relation(&mut self, source: Node) -> Result<Scanned<'q, 'c>, Error> {
         if source.tag() == Tag::Query {
             return self.compile_subquery(source);
         }
@@ -586,14 +601,14 @@ impl<'q, 'c> Compiler<'q, 'c> {
             return Err(Error::new(ErrorCode::UnknownTable, span));
         };
         let (relation, made) = self.builder.scan(table)?;
-        let mut columns = SmallVec::new(self.env, SMALL_VEC_MAX)?;
+        let columns = SmallVec::new_in(self.plan_env, SMALL_VEC_MAX)?;
         for (i, column) in (0..).zip(made.iter()) {
             columns.push(Named {
                 name: self.builder.names_mut().add(table.column_name(i))?,
                 column,
             })?;
         }
-        if self.repeats_a_name(&columns)? {
+        if self.repeats_a_name(columns)? {
             return Err(Error::new(ErrorCode::DuplicateColumn, span));
         }
         Ok(Scanned { rows: relation, columns, table: Some(table) })
@@ -614,18 +629,21 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// The query `query`, a `Query`, compiled into the plan in a scope of its
     /// own, as Perfetto's `CompileSubpipeline` does: its root and its columns.
     #[inline(never)]
-    pub fn compile_subquery(&mut self, query: Node) -> Result<Scanned<'c>, Error> {
+    pub fn compile_subquery(&mut self, query: Node) -> Result<Scanned<'q, 'c>, Error> {
         if self.depth == QUERIES_NESTED_MAX {
             return Err(Error::new(ErrorCode::NestingTooDeep, self.span(query)));
         }
         let rows = self.rows.take();
-        let scope = core::mem::replace(&mut self.scope, SmallVec::new(self.env, SMALL_VEC_MAX)?);
+        let scope =
+            core::mem::replace(&mut self.scope, SmallVec::new_in(self.plan_env, SMALL_VEC_MAX)?);
         // Its aliases go after the ones in scope, which it can't see, and
         // are dropped once it's compiled.
         let start = core::mem::replace(&mut self.aliases_start, self.aliases.len());
         let hidden = core::mem::replace(&mut self.scope_hidden, false);
-        let subs =
-            core::mem::replace(&mut self.substitutions, SmallVec::new(self.env, SMALL_VEC_MAX)?);
+        let subs = core::mem::replace(
+            &mut self.substitutions,
+            SmallVec::new_in(self.plan_env, SMALL_VEC_MAX)?,
+        );
         self.depth += 1;
         let compiled = self.compile_query(query);
         self.depth -= 1;
@@ -636,7 +654,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         let columns = core::mem::replace(&mut self.scope, scope);
         let made = core::mem::replace(&mut self.rows, rows);
         compiled?;
-        if self.repeats_a_name(&columns)? {
+        if self.repeats_a_name(columns)? {
             return Err(Error::new(ErrorCode::DuplicateColumn, self.span(query)));
         }
         let Some(made) = made else { failed!() };
@@ -743,16 +761,19 @@ pub fn compile<'e>(
         let past = ast.node(named.first_child() + 64);
         return Err(Error::new(ErrorCode::ListTooLong, ast.node(past.first_child() + 1).span()));
     }
+    let plan_env = QueryPlanEnv::new(env);
     let mut compiler = Compiler {
         source,
         ast: &ast,
         catalog,
         registry,
+        env,
+        plan_env: &plan_env,
         builder: Builder::new(env)?,
         rows: None,
-        scope: SmallVec::new(env, SMALL_VEC_MAX)?,
+        scope: SmallVec::new_in(&plan_env, SMALL_VEC_MAX)?,
         aliases: SpillVec::new(env, ALIASES_MAX),
-        alias_columns: SmallVec::new(env, SMALL_VEC_MAX)?,
+        alias_columns: SmallVec::new_in(&plan_env, SMALL_VEC_MAX)?,
         aliases_start: 0,
         scope_hidden: false,
         named,
@@ -760,11 +781,11 @@ pub fn compile<'e>(
         named_read: 0,
         depth: 0,
         expr_depth: 0,
-        substitutions: SmallVec::new(env, SMALL_VEC_MAX)?,
-        env,
+        substitutions: SmallVec::new_in(&plan_env, SMALL_VEC_MAX)?,
     };
     compiler.compile_query(query)?;
     let rows = compiler.rows();
     let Compiler { builder, scope, .. } = compiler;
-    Ok(builder.finish(rows, scope)?)
+    let output = SmallVec::fixed_from(env, scope.iter().copied())?;
+    Ok(builder.finish(rows, output)?)
 }

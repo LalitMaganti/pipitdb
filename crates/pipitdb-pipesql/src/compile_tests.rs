@@ -14,8 +14,8 @@ use pipit_kernel::selection::Kept;
 use pipit_kernel::session::{Prepared, Session};
 use pipit_kernel::table::Table;
 
+use pipit_kernel::function::Function;
 use pipit_kernel::function::validity_of;
-use pipit_kernel::function::{DynFunction, Function};
 
 use crate::choices::CHOICES;
 use crate::error::ErrorCode;
@@ -32,7 +32,7 @@ static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[CHOICES,
 const HALF: &[FunctionRule] = &[FunctionRule {
     name: "half",
     compile: |compiler, node, depth| {
-        let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Half)?);
+        let bind: Bind = |c, _| Ok(c.function(Half)?);
         let signature = (&[DataType::Float64][..], DataType::Float64);
         call_bound(compiler, (node, depth), signature, bind)
     },
@@ -58,7 +58,7 @@ impl Function for Half {
 const TOTAL: &[FunctionRule] = &[FunctionRule {
     name: "total",
     compile: |compiler, node, depth| {
-        let bind: Bind = |c, _| Ok(DynFunction::new(c.env(), Total)?);
+        let bind: Bind = |c, _| Ok(c.function(Total)?);
         let signature = (&[DataType::Float64; 20][..], DataType::Float64);
         call_bound(compiler, (node, depth), signature, bind)
     },

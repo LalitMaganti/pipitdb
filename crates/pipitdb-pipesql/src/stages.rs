@@ -175,7 +175,7 @@ fn compile_from(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Erro
     let (source, alias) = source_of(compiler, compiler.child(list, 0));
     let relation = compiler.compile_relation(source)?;
     if let Some(alias) = alias {
-        compiler.add_alias(alias, &relation.columns, relation.table)?;
+        compiler.add_alias(alias, relation.columns, relation.table)?;
     }
     compiler.scope = relation.columns;
     compiler.set_rows(relation.rows);
@@ -234,9 +234,9 @@ fn compile_except(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Er
 /// `AS a`: the columns in scope, named by alias `a`, the only one.
 fn compile_as(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
     compiler.clear_aliases();
-    let mut scope = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
-    scope.extend_from_slice(&compiler.scope)?;
-    compiler.add_alias(compiler.child(stage, 0), &scope, None)
+    let scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    scope.extend_from_slice(compiler.scope)?;
+    compiler.add_alias(compiler.child(stage, 0), scope, None)
 }
 
 /// Unpacks a `Shared::Source` node into the source and its alias: the `AS`
@@ -310,9 +310,9 @@ fn join_source(
     let (table, alias) = source_of(compiler, source);
     let build = compiler.compile_relation(table)?;
     if let Some(alias) = alias {
-        compiler.add_alias(alias, &build.columns, build.table)?;
+        compiler.add_alias(alias, build.columns, build.table)?;
     }
-    let joining = compiler.join_rows(kind, build.rows, &build.columns)?;
+    let joining = compiler.join_rows(kind, build.rows, build.columns)?;
     // The condition, and the node it's of, which a type error is about.
     let (condition, node) = match condition {
         Some((on, using)) if on.child_count() == 0 && using.child_count() == 0 => {
@@ -322,15 +322,15 @@ fn join_source(
             return Err(Error::new(ErrorCode::UnexpectedToken, compiler.span(using)));
         }
         Some((_, using)) if using.child_count() != 0 => {
-            (Some(compiler.compile_using(&build.columns, using, false)?), using)
+            (Some(compiler.compile_using(build.columns, using, false)?), using)
         }
         Some((on, _)) => {
-            compiler.scope.extend_from_slice(&build.columns)?;
+            compiler.scope.extend_from_slice(build.columns)?;
             let on = only(compiler, on)?;
             (Some(compile_expr(compiler, on)?), on)
         }
         None => {
-            compiler.scope.extend_from_slice(&build.columns)?;
+            compiler.scope.extend_from_slice(build.columns)?;
             (None, table)
         }
     };
@@ -366,16 +366,16 @@ fn compile_extend(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Er
 /// The column of each item of `stage`'s list, under its alias if it has
 /// one, after the scope's columns if `extend`, are the new scope.
 fn project(compiler: &mut Compiler<'_, '_>, stage: Node, extend: bool) -> Result<(), Error> {
-    let mut scope = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
+    let scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
     if extend {
-        scope.extend_from_slice(&compiler.scope)?;
+        scope.extend_from_slice(compiler.scope)?;
     }
     let list = compiler.child(stage, 0);
     let mut extension = compiler.builder.extend(list.child_count() as usize)?;
     for i in 0..list.child_count() {
         let item = compiler.child(list, i);
         if !extend && item.tag() == Tag::Star {
-            scope.extend_from_slice(&compiler.scope)?;
+            scope.extend_from_slice(compiler.scope)?;
             continue;
         }
         let (value, alias) = unalias(compiler, item);
@@ -410,8 +410,8 @@ fn name_of(compiler: &mut Compiler<'_, '_>, alias: Option<Node>) -> Result<Optio
 /// `DROP a, b`: removes every column named `a` or `b`. One must be left.
 fn compile_drop(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
     let list = compiler.child(stage, 0);
-    let mut scope = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
-    scope.extend_from_slice(&compiler.scope)?;
+    let scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    scope.extend_from_slice(compiler.scope)?;
     for i in 0..list.child_count() {
         let name = listed_once(compiler, list, i, 0)?;
         let text = compiler.bytes(compiler.name_span(name));
@@ -458,8 +458,8 @@ fn change_in_place(
     renames: bool,
 ) -> Result<(), Error> {
     let list = compiler.child(stage, 0);
-    let mut scope = SmallVec::new(compiler.env(), SMALL_VEC_MAX)?;
-    scope.extend_from_slice(&compiler.scope)?;
+    let scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
+    scope.extend_from_slice(compiler.scope)?;
     let mut extension = compiler.builder.extend(list.child_count() as usize)?;
     let target = u32::from(!renames);
     for i in 0..list.child_count() {
@@ -559,10 +559,9 @@ fn compile_limit(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Err
 fn compile_aggregate(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
     let list = compiler.child(stage, 0);
     let by = compiler.child(stage, 1);
-    let env = compiler.env();
     let (keys, aggregates) = (by.child_count() as usize, list.child_count() as usize);
     let mut grouping = compiler.builder.group(keys, aggregates)?;
-    let mut scope = SmallVec::new(env, SMALL_VEC_MAX)?;
+    let scope = SmallVec::new_in(compiler.plan_env(), SMALL_VEC_MAX)?;
     let mut extension = compiler.builder.extend(keys + aggregates)?;
     for i in 0..by.child_count() {
         let (key, alias) = unalias(compiler, compiler.child(by, i));

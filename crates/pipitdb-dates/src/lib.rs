@@ -147,7 +147,7 @@ fn named<T: Copy>(
     let argument = compiler.node(node.first_child() + i);
     let name = compiler.string_literal(argument)?;
     let found = name.and_then(|name| {
-        table.iter().find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(&name)).map(|&(_, t)| t)
+        table.iter().find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(name)).map(|&(_, t)| t)
     });
     found.ok_or_else(|| CompileError::new(ErrorCode::InvalidArgument, compiler.span(argument)))
 }
@@ -196,7 +196,7 @@ fn bind_of(
 ) -> Result<DynFunction, CompileError> {
     let of = named(compiler, node, 1, table)?;
     let encoding = named(compiler, node, 3, &ENCODINGS)?;
-    Ok(DynFunction::new(compiler.env(), Compute { encoding, of })?)
+    Ok(compiler.function(Compute { encoding, of })?)
 }
 
 fn bind_format(
@@ -205,7 +205,7 @@ fn bind_format(
     time: bool,
 ) -> Result<DynFunction, CompileError> {
     let encoding = named(compiler, node, 2, &ENCODINGS)?;
-    Ok(DynFunction::new(compiler.env(), Format { encoding, time })?)
+    Ok(compiler.function(Format { encoding, time })?)
 }
 
 /// `add_days(t, n, encoding)`: `t + n * per_day`, which the kernel computes,

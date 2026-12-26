@@ -51,7 +51,7 @@ fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<
         let added = match literal {
             Literal::Int(value) => compiler.builder.list_int(&mut listed, value),
             Literal::Double(value) => compiler.builder.list_double(&mut listed, value),
-            Literal::String(value) => compiler.builder.list_string(&mut listed, &value),
+            Literal::String(value) => compiler.builder.list_string(&mut listed, value),
         };
         added.map_err(|e| compiler.at(e, item))?;
     }
@@ -135,7 +135,7 @@ fn compile_like(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
     }
     let a = compile(compiler, compiler.child(node, 0), depth + 1)?;
     let pattern = unquoted(compiler, pattern)?;
-    Ok(compiler.builder.like(a, &pattern)?)
+    Ok(compiler.builder.like(a, pattern)?)
 }
 
 /// Compiles a function call (or `CAST` when the `cast` feature is enabled),
@@ -207,15 +207,16 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
 }
 
 /// A literal number or string's value.
-enum Literal {
+#[derive(Clone, Copy)]
+enum Literal<'q> {
     Int(i64),
     Double(f64),
-    String(SmallVec<u8>),
+    String(&'q [u8]),
 }
 
 /// The value of `node` if it's a literal number or string, or a number's
 /// negation, read as negative so the smallest integer can be written.
-fn literal(compiler: &Compiler<'_, '_>, mut node: Node) -> Result<Option<Literal>, Error> {
+fn literal<'q>(compiler: &Compiler<'q, '_>, mut node: Node) -> Result<Option<Literal<'q>>, Error> {
     let negative = node.tag() == Tag::Unary && node.operator() == Operator::Negate;
     if negative {
         node = compiler.child(node, 0);
@@ -229,11 +230,11 @@ fn literal(compiler: &Compiler<'_, '_>, mut node: Node) -> Result<Option<Literal
 }
 
 /// The value of `literal`.
-fn constant(compiler: &mut Compiler<'_, '_>, literal: Literal) -> Result<Value, Error> {
+fn constant(compiler: &mut Compiler<'_, '_>, literal: Literal<'_>) -> Result<Value, Error> {
     Ok(match literal {
         Literal::Int(value) => compiler.builder.int(value)?,
         Literal::Double(value) => compiler.builder.double(value)?,
-        Literal::String(value) => compiler.builder.string(&value)?,
+        Literal::String(value) => compiler.builder.string(value)?,
     })
 }
 
@@ -301,17 +302,17 @@ pub(crate) fn call_function(
 
 /// Builds each argument of the call `node`, `depth` deep, if it has from
 /// `fewest` to `most`, and returns their values.
-pub fn compile_arguments(
-    compiler: &mut Compiler<'_, '_>,
+pub fn compile_arguments<'q>(
+    compiler: &mut Compiler<'q, '_>,
     (node, depth): (Node, usize),
     fewest: u32,
     most: u32,
-) -> Result<SmallVec<Value>, Error> {
+) -> Result<&'q [Value], Error> {
     let count = node.child_count() - 1;
     if count < fewest || count > most {
         return Err(Error::new(ErrorCode::ArgumentCount, compiler.span(node)));
     }
-    let mut values = SmallVec::fixed(compiler.env(), count as usize)?;
+    let values = SmallVec::fixed_in(compiler.plan_env(), count as usize)?;
     for i in 1..=count {
         values.push(compile(compiler, compiler.child(node, i), depth + 1)?)?;
     }
@@ -336,11 +337,11 @@ pub fn call_bound(
     let Ok(count) = u32::try_from(arguments.len()) else { failed!() };
     let values = compile_arguments(compiler, (node, depth), count, count)?;
     let function = bind(compiler, node)?;
-    let mut typed = SmallVec::fixed(compiler.env(), arguments.len())?;
+    let typed = SmallVec::fixed_in(compiler.plan_env(), arguments.len())?;
     for (&value, &data_type) in values.iter().zip(arguments) {
         typed.push((value, data_type))?;
     }
-    Ok(compiler.builder.call(function, &typed, result)?)
+    Ok(compiler.builder.call(function, typed, result)?)
 }
 
 /// Builds the `CASE` `node`, `depth` deep. No `ELSE` is `NULL`, and
@@ -351,7 +352,7 @@ fn case(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Val
     let subject =
         if subject.is_empty() { None } else { Some(compile(compiler, subject, depth + 1)?) };
     // Each `WHEN`'s condition and value.
-    let mut branches = SmallVec::fixed(compiler.env(), (count as usize - 2) / 2)?;
+    let branches = SmallVec::fixed_in(compiler.plan_env(), (count as usize - 2) / 2)?;
     for i in (1..count - 1).step_by(2) {
         let mut condition = compile(compiler, compiler.child(node, i), depth + 1)?;
         if let Some(subject) = subject {
@@ -366,7 +367,7 @@ fn case(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Val
     } else {
         compile(compiler, otherwise, depth + 1)?
     };
-    Ok(compiler.builder.case(&branches, otherwise)?)
+    Ok(compiler.builder.case(branches, otherwise)?)
 }
 
 /// The value of `node`, an `Integer`, negated if `negative`.
@@ -404,11 +405,11 @@ fn double(compiler: &Compiler<'_, '_>, node: Node, negative: bool) -> Result<f64
 }
 
 /// The bytes of `node`, a string literal, a quote for each `''`.
-pub fn unquoted(compiler: &Compiler<'_, '_>, node: Node) -> Result<SmallVec<u8>, Error> {
+pub fn unquoted<'q>(compiler: &Compiler<'q, '_>, node: Node) -> Result<&'q [u8], Error> {
     let quoted = compiler.bytes(node.span());
     // Between its quotes, which the lexer checked are there.
     let inside = at!(quoted, 1..quoted.len() - 1);
-    let mut unquoted = SmallVec::fixed(compiler.env(), inside.len())?;
+    let unquoted = SmallVec::fixed_in(compiler.plan_env(), inside.len())?;
     let mut quote = false;
     for &byte in inside {
         // The second quote of each `''` is the one kept.
