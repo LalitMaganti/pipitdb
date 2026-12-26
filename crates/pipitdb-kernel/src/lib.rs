@@ -29,7 +29,6 @@ pub mod function;
 mod group_table;
 pub(crate) mod join;
 pub(crate) mod join_planner;
-mod key_set;
 pub(crate) mod like;
 pub(crate) mod limit;
 pub(crate) mod lower;
