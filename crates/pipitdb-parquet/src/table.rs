@@ -17,9 +17,6 @@ use crate::chunk::ChunkReader;
 use crate::footer::ParquetFile;
 use crate::{Codec, Error, bounds};
 
-/// The most files a table can have.
-const FILES_MAX: usize = 1 << 16;
-
 /// A batch keeps few rows if fewer than one in this many: then `load`
 /// decodes only those.
 const KEPT_FEW: usize = 8;
@@ -316,46 +313,22 @@ impl<'a> ParquetTable<'a> {
         if files.is_empty() {
             return Err(Error::Unsupported);
         }
-        let specs = SmallVec::from_slice(env, files)?;
+        let mut specs = SmallVec::fixed(env, files.len())?;
+        for &(id, len) in files {
+            specs.push(ByteRange { offset: u64::from(id), len })?;
+        }
         let opened = SmallVec::fixed(env, files.len())?;
         Ok(ParquetOpen {
             env,
             codecs,
             specs,
-            opened,
+            opened: Some(opened),
             index: 0,
-            phase: OpenPhase::Tail,
             tail: [0; 8],
-            footer_buf: None,
-            footer_offset: 0,
+            footer: None,
             filled: false,
         })
     }
-
-    /// A sans-I/O table from pre-parsed `(file_id, ParquetFile)` footers.
-    pub fn from_footers(
-        env: &Env,
-        codecs: &'a dyn Codec,
-        footers: impl IntoIterator<Item = (u32, ParquetFile)>,
-    ) -> Result<ParquetTable<'a>, Error> {
-        let mut files: SmallVec<File> = SmallVec::new(env, FILES_MAX)?;
-        for (id, footer) in footers {
-            if let Some(first) = files.first() {
-                check_same_columns(&first.footer, &footer)?;
-            }
-            files.push(File { id, footer }).map_err(|_| Error::OutOfMemory)?;
-        }
-        if files.is_empty() {
-            return Err(Error::Unsupported);
-        }
-        Ok(ParquetTable { files, codecs })
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OpenPhase {
-    Tail,
-    Footer,
 }
 
 /// Sans-I/O state machine for reading Parquet file footers and opening a
@@ -363,13 +336,11 @@ enum OpenPhase {
 pub struct ParquetOpen<'e, 'a> {
     env: &'e Env,
     codecs: &'a dyn Codec,
-    specs: SmallVec<(u32, u64)>,
-    opened: SmallVec<File>,
+    specs: SmallVec<ByteRange>,
+    opened: Option<SmallVec<File>>,
     index: usize,
-    phase: OpenPhase,
     tail: [u8; 8],
-    footer_buf: Option<Buffer>,
-    footer_offset: u64,
+    footer: Option<(u64, Buffer)>,
     filled: bool,
 }
 
@@ -378,42 +349,37 @@ impl<'a> ParquetOpen<'_, 'a> {
     /// [`ReadStep::Done`].
     pub fn step(&mut self) -> Result<ReadStep<'_, ParquetTable<'a>>, Error> {
         loop {
-            if self.index == self.specs.len() {
-                let files = core::mem::replace(&mut self.opened, SmallVec::fixed(self.env, 0)?);
+            let Some(&ByteRange { offset: id, len }) = self.specs.get(self.index) else {
+                let Some(files) = self.opened.take() else { pipit_kernel::failed!() };
                 return Ok(ReadStep::Done(ParquetTable { files, codecs: self.codecs }));
-            }
-            let (id, len) = *at!(self.specs, self.index);
+            };
+            #[expect(clippy::cast_possible_truncation, reason = "stored from u32 file id")]
+            let id = id as u32;
             if len < 12 {
                 return Err(Error::Corrupt);
             }
             if !self.filled {
-                let (offset, dst) = match self.phase {
-                    OpenPhase::Tail => (len - 8, self.tail.as_mut_slice()),
-                    OpenPhase::Footer => {
-                        let Some(buf) = self.footer_buf.as_mut() else { pipit_kernel::failed!() };
-                        (self.footer_offset, buf.as_mut_slice::<u8>())
-                    }
+                let (offset, dst) = match &mut self.footer {
+                    None => (len - 8, self.tail.as_mut_slice()),
+                    Some((offset, buf)) => (*offset, buf.as_mut_slice::<u8>()),
                 };
                 return Ok(ReadStep::NeedBytes(NeedBytes::new(id, offset, dst, &mut self.filled)));
             }
             self.filled = false;
-            match self.phase {
-                OpenPhase::Tail => {
-                    let size = ParquetFile::parse_tail(&self.tail, len)?;
+            match self.footer.take() {
+                None => {
+                    let size = ParquetFile::parse_tail(self.tail, len)?;
                     let start = len.checked_sub(8 + size as u64).ok_or(Error::Corrupt)?;
-                    self.footer_buf = Some(Buffer::allocate(self.env, size)?);
-                    self.footer_offset = start;
-                    self.phase = OpenPhase::Footer;
+                    self.footer = Some((start, Buffer::allocate(self.env, size)?));
                 }
-                OpenPhase::Footer => {
-                    let Some(buf) = self.footer_buf.take() else { pipit_kernel::failed!() };
+                Some((_, buf)) => {
                     let footer = ParquetFile::from_footer(self.env, buf.as_slice::<u8>())?;
-                    if let Some(first) = self.opened.first() {
+                    let Some(opened) = self.opened.as_mut() else { pipit_kernel::failed!() };
+                    if let Some(first) = opened.first() {
                         check_same_columns(&first.footer, &footer)?;
                     }
-                    self.opened.push(File { id, footer }).map_err(|_| Error::OutOfMemory)?;
+                    opened.push(File { id, footer }).map_err(|_| Error::OutOfMemory)?;
                     self.index += 1;
-                    self.phase = OpenPhase::Tail;
                 }
             }
         }
@@ -683,11 +649,15 @@ mod tests {
     const NULLS: &[u8] = include_bytes!("../tests/data/nulls.parquet");
 
     fn open_slices<'a>(env: &Env, slices: &[&[u8]]) -> Result<ParquetTable<'a>, Error> {
-        let mut footers = Vec::with_capacity(slices.len());
-        for (i, bytes) in slices.iter().enumerate() {
-            footers.push((u32::try_from(i).unwrap(), ParquetFile::from_slice(env, bytes)?));
-        }
-        ParquetTable::from_footers(env, &Uncompressed, footers)
+        let specs: Vec<(u32, u64)> = slices
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (u32::try_from(i).unwrap(), s.len() as u64))
+            .collect();
+        let open = ParquetTable::open(env, &Uncompressed, &specs)?;
+        pipit_kernel::bytes::drive(open, ParquetOpen::step, |req| {
+            if req.copy_from(slices[req.file() as usize]) { Ok(()) } else { Err(Error::Io) }
+        })
     }
 
     fn drive<T>(
@@ -1122,13 +1092,12 @@ mod tests {
         use pipit_kernel::session::{Session, Step as RunStep};
 
         let env = pipit_testing::env();
-        let footer_len =
-            u32::from_le_bytes(SMALL[SMALL.len() - 8..SMALL.len() - 4].try_into().unwrap())
-                as usize;
-        let footer =
-            ParquetFile::from_footer(env, &SMALL[SMALL.len() - 8 - footer_len..SMALL.len() - 8])
-                .unwrap();
-        let table = ParquetTable::from_footers(env, &Uncompressed, [(7, footer)]).unwrap();
+        let open = ParquetTable::open(env, &Uncompressed, &[(7, SMALL.len() as u64)]).unwrap();
+        let table = pipit_kernel::bytes::drive(open, ParquetOpen::step, |req| {
+            assert_eq!(req.file(), 7);
+            if req.copy_from(SMALL) { Ok(()) } else { Err(Error::Io) }
+        })
+        .unwrap();
         let dyn_table = DynScannable::new(env, table).unwrap();
 
         // Filter `id >= 4998` and project `(id, name)` so `name` is materialized lazily.

@@ -15,9 +15,7 @@ use pipit_kernel::context::Context;
 use pipit_kernel::env::{Env, Memory};
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::session::{Session, Step};
-use pipit_parquet::Uncompressed;
-use pipit_parquet::footer::ParquetFile;
-use pipit_parquet::table::ParquetTable;
+use pipit_parquet::{ParquetOpen, ParquetTable, Uncompressed};
 use pipit_pipesql::choices::CHOICES;
 use pipit_pipesql::compile::compile;
 use pipit_pipesql::registry::Registry;
@@ -101,8 +99,11 @@ fn open_table<'e>(env: &'e Env, id: u32, source: &[u8]) -> Option<DynScannable<'
         .ok()?;
         return DynScannable::new(env, table).ok();
     }
-    let footer = ParquetFile::from_slice(env, source).ok()?;
-    let table = ParquetTable::from_footers(env, &Uncompressed, [(id, footer)]).ok()?;
+    let open = ParquetTable::open(env, &Uncompressed, &[(id, source.len() as u64)]).ok()?;
+    let table = pipit_kernel::bytes::drive(open, ParquetOpen::step, |req| {
+        if req.copy_from(source) { Ok(()) } else { Err(pipit_parquet::Error::Io) }
+    })
+    .ok()?;
     DynScannable::new(env, table).ok()
 }
 

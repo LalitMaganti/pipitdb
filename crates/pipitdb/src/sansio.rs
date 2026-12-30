@@ -109,7 +109,7 @@ impl<'e> Database<'e> {
             }
             #[cfg(feature = "parquet")]
             Format::Parquet => {
-                let codecs = &pipit_parquet::codecs::Codecs;
+                let codecs = &pipit_parquet::Codecs;
                 let specs: Vec<(u32, u64)> = file_sizes
                     .iter()
                     .enumerate()
@@ -118,7 +118,7 @@ impl<'e> Database<'e> {
                         (first_id + i as u32, len)
                     })
                     .collect();
-                let open = pipit_parquet::table::ParquetTable::open(self.env, codecs, &specs)
+                let open = pipit_parquet::ParquetTable::open(self.env, codecs, &specs)
                     .map_err(|e| parquet_error(name, e))?;
                 OpenMode::Parquet(open)
             }
@@ -181,7 +181,7 @@ fn csv_error(name: &str, error: pipit_csv::Error) -> Error {
 
 enum OpenMode<'e> {
     #[cfg(feature = "parquet")]
-    Parquet(pipit_parquet::table::ParquetOpen<'e, 'static>),
+    Parquet(pipit_parquet::ParquetOpen<'e, 'static>),
     #[cfg(feature = "csv")]
     Csv(pipit_csv::CsvOpen<'e, 'static>),
     #[cfg(not(any(feature = "parquet", feature = "csv")))]
@@ -219,7 +219,7 @@ impl OpenTable<'_, '_> {
                     ReadStep::NeedBytes(req) => Ok(ReadStep::NeedBytes(req)),
                     ReadStep::Done(table) => {
                         if let Some((file, codec)) = table.missing_codec() {
-                            let codec = pipit_parquet::footer::codec_name(codec);
+                            let codec = pipit_parquet::codec_name(codec);
                             return Err(Error::Open(format!(
                                 "{}: file {file} is compressed with {codec}, which this build can't \
                              decompress",

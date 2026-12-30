@@ -95,7 +95,19 @@ mod tests {
 
     use super::*;
     use crate::Uncompressed;
-    use crate::table::ParquetTable;
+    use crate::table::{ParquetOpen, ParquetTable};
+
+    fn open_slice<'a>(
+        env: &pipit_kernel::env::Env,
+        codecs: &'a dyn Codec,
+        bytes: &[u8],
+    ) -> ParquetTable<'a> {
+        let open = ParquetTable::open(env, codecs, &[(0, bytes.len() as u64)]).unwrap();
+        pipit_kernel::bytes::drive(open, ParquetOpen::step, |req| {
+            if req.copy_from(bytes) { Ok(()) } else { Err(Error::Io) }
+        })
+        .unwrap()
+    }
 
     /// 5000 rows: `id` is the row, null every 7th from the 3rd, and `name`
     /// "name" and the row mod 13, null every 11th from the 2nd, compressed
@@ -106,8 +118,7 @@ mod tests {
     #[cfg(feature = "snappy")]
     fn reads_snappy_pages() {
         let env = pipit_testing::env();
-        let footer = crate::footer::ParquetFile::from_slice(env, SNAPPY_FILE).unwrap();
-        let table = ParquetTable::from_footers(env, &Codecs, [(0, footer)]).unwrap();
+        let table = open_slice(env, &Codecs, SNAPPY_FILE);
         let mut context = Context::new(env, None);
         let columns = [(0, Forms::FLAT), (1, Forms::FLAT)];
         let mut state = table.open(&mut context, &columns).unwrap();
@@ -149,8 +160,7 @@ mod tests {
     #[test]
     fn needs_codecs_for_compressed_pages() {
         let env = pipit_testing::env();
-        let footer = crate::footer::ParquetFile::from_slice(env, SNAPPY_FILE).unwrap();
-        let table = ParquetTable::from_footers(env, &Uncompressed, [(0, footer)]).unwrap();
+        let table = open_slice(env, &Uncompressed, SNAPPY_FILE);
         let mut context = Context::new(env, None);
         let columns = [(0, Forms::FLAT)];
         let mut state = table.open(&mut context, &columns).unwrap();
@@ -175,9 +185,8 @@ mod tests {
     fn reads_zstd_pages() {
         const ZSTD_FILE: &[u8] = include_bytes!("../tests/data/zstd.parquet");
         let env = pipit_testing::env();
-        let footer = crate::footer::ParquetFile::from_slice(env, ZSTD_FILE).unwrap();
         assert!(Codecs.has(ZSTD));
-        let table = ParquetTable::from_footers(env, &Codecs, [(0, footer)]).unwrap();
+        let table = open_slice(env, &Codecs, ZSTD_FILE);
         let mut context = Context::new(env, None);
         let columns = [(0, Forms::FLAT)];
         let mut state = table.open(&mut context, &columns).unwrap();

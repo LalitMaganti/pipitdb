@@ -173,10 +173,10 @@ pub fn open_parquet<'a>(
     env: &Env,
     codecs: &'a dyn pipit_parquet::Codec,
     files: &[(u32, &dyn pipitdb::io::Source)],
-) -> Result<pipit_parquet::table::ParquetTable<'a>, pipit_parquet::Error> {
+) -> Result<pipit_parquet::ParquetTable<'a>, pipit_parquet::Error> {
     let specs: Vec<(u32, u64)> = files.iter().map(|&(id, s)| (id, s.len())).collect();
-    let open = pipit_parquet::table::ParquetTable::open(env, codecs, &specs)?;
-    let table = pipit_kernel::bytes::drive(open, pipit_parquet::table::ParquetOpen::step, |req| {
+    let open = pipit_parquet::ParquetTable::open(env, codecs, &specs)?;
+    let table = pipit_kernel::bytes::drive(open, pipit_parquet::ParquetOpen::step, |req| {
         let &(_, source) =
             files.iter().find(|&&(id, _)| id == req.file()).ok_or(pipit_parquet::Error::Io)?;
         source.read(req.offset(), req.dst()).map_err(|_| pipit_parquet::Error::Io)
@@ -464,8 +464,6 @@ impl Catalog for One {
 #[cfg(test)]
 mod tests {
     use pipit_parquet::Uncompressed;
-    use pipit_parquet::footer::ParquetFile;
-    use pipit_parquet::table::ParquetTable;
 
     use super::*;
 
@@ -484,8 +482,7 @@ mod tests {
 
     #[test]
     fn sorts_by_columns_it_then_drops() {
-        let footer = ParquetFile::from_slice(env(), NULLS).unwrap();
-        let table = ParquetTable::from_footers(env(), &Uncompressed, [(0, footer)]).unwrap();
+        let table = open_parquet(env(), &Uncompressed, &[(0, &NULLS)]).unwrap();
         let catalog = Box::leak(Box::new(Lazy(DynScannable::new(env(), table).unwrap())));
         // A sort's columns are loaded before it, even ones only above it
         // reads: a top-k can't carry lazy columns through.
@@ -504,11 +501,10 @@ mod tests {
     /// Arrow's group of 2 and NaN, whose max is 2.
     #[test]
     fn finds_doubles_in_row_groups_their_statistics_keep() {
-        let f0 = ParquetFile::from_slice(env(), DOUBLES).unwrap();
-        let f1 = ParquetFile::from_slice(env(), DOUBLES_ARROW).unwrap();
-        let table = ParquetTable::from_footers(env(), &Uncompressed, [(0, f0), (1, f1)]).unwrap();
-        let catalog = Box::leak(Box::new(Lazy(DynScannable::new(env(), table).unwrap())));
         let files: [&dyn pipitdb::io::Source; 2] = [&DOUBLES, &DOUBLES_ARROW];
+        let table =
+            open_parquet(env(), &Uncompressed, &[(0, &DOUBLES), (1, &DOUBLES_ARROW)]).unwrap();
+        let catalog = Box::leak(Box::new(Lazy(DynScannable::new(env(), table).unwrap())));
         let count = |condition| {
             plan_and_run_with_files(catalog, &files, &format!("FROM t |> WHERE {condition}"))
         };

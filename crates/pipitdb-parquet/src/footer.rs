@@ -86,8 +86,6 @@ pub struct Chunk {
     pub len: u64,
     /// Parquet's number for how its pages are compressed: 0 for none.
     pub codec: u8,
-    /// How many values it has, nulls included.
-    pub values: u64,
     /// The smallest value, for integer columns that record it, or for a
     /// double column, the smallest `float_key`.
     pub min: Option<i64>,
@@ -130,7 +128,7 @@ const MAGIC: &[u8; 4] = b"PAR1";
 impl ParquetFile {
     /// Parses the 8-byte Parquet file trailer (`footer_len` + `PAR1`) for a
     /// file of `len` bytes, returning the footer length in bytes.
-    pub fn parse_tail(tail: &[u8; 8], len: u64) -> Result<usize, Error> {
+    pub fn parse_tail(tail: [u8; 8], len: u64) -> Result<usize, Error> {
         let footer_len = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
         if &tail[4..] != MAGIC || footer_len + 12 > len {
             return Err(Error::Corrupt);
@@ -142,15 +140,6 @@ impl ParquetFile {
     /// `env`.
     pub fn from_footer(env: &Env, footer: &[u8]) -> Result<ParquetFile, Error> {
         parse(env, footer).ok_or(Error::Corrupt)?
-    }
-
-    /// Parses a Parquet file's footer from an in-memory byte slice.
-    pub fn from_slice(env: &Env, bytes: &[u8]) -> Result<ParquetFile, Error> {
-        let len = bytes.len() as u64;
-        let tail_at = bytes.len().checked_sub(8).ok_or(Error::Corrupt)?;
-        let tail: &[u8; 8] = at!(bytes, tail_at..).try_into().map_err(|_| Error::Corrupt)?;
-        let footer_len = Self::parse_tail(tail, len)?;
-        Self::from_footer(env, at!(bytes, tail_at - footer_len..tail_at))
     }
 
     pub fn columns(&self) -> &[Column] {
@@ -452,7 +441,6 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
         start,
         len: unsigned(meta[2])?,
         codec: u8::try_from(meta[0].unwrap_or(0)).ok()?,
-        values: unsigned(meta[1]).unwrap_or(0),
         min,
         max,
         nulls,
@@ -505,9 +493,17 @@ mod tests {
     /// 2048, uncompressed, as DuckDB writes them.
     const SMALL: &[u8] = include_bytes!("../tests/data/small.parquet");
 
+    fn from_slice(env: &Env, bytes: &[u8]) -> Result<ParquetFile, Error> {
+        let len = bytes.len() as u64;
+        let tail_at = bytes.len().checked_sub(8).ok_or(Error::Corrupt)?;
+        let tail: [u8; 8] = at!(bytes, tail_at..).try_into().map_err(|_| Error::Corrupt)?;
+        let footer_len = ParquetFile::parse_tail(tail, len)?;
+        ParquetFile::from_footer(env, at!(bytes, tail_at - footer_len..tail_at))
+    }
+
     fn small() -> ParquetFile {
         let env = pipit_testing::env();
-        ParquetFile::from_slice(env, SMALL).unwrap()
+        from_slice(env, SMALL).unwrap()
     }
 
     extern crate std;
@@ -556,7 +552,7 @@ mod tests {
         let mut failed = false;
         for limit in (64..1 << 16).step_by(64) {
             let Ok(env) = Env::new(Memory::new(Heap, limit)) else { continue };
-            match ParquetFile::from_slice(&env, &bytes) {
+            match from_slice(&env, &bytes) {
                 Ok(_) => {}
                 Err(error) => {
                     assert_eq!(error, Error::OutOfMemory, "at {limit} bytes");
@@ -582,7 +578,7 @@ mod tests {
         for at in (footer..bytes.len() - 8).filter(|&at| bytes[at] == 0x19) {
             let mut changed = bytes.clone();
             changed[at] = 0x29;
-            if let Ok(file) = ParquetFile::from_slice(env, &changed) {
+            if let Ok(file) = from_slice(env, &changed) {
                 for group in 0..file.row_groups() {
                     for column in 0..file.columns().len() {
                         let _ = file.chunk(group, column);
@@ -596,6 +592,6 @@ mod tests {
     fn rejects_what_isnt_parquet() {
         let env = pipit_testing::env();
         let bytes: &[u8] = b"not parquet at all";
-        assert_eq!(ParquetFile::from_slice(env, bytes).err(), Some(Error::Corrupt));
+        assert_eq!(from_slice(env, bytes).err(), Some(Error::Corrupt));
     }
 }

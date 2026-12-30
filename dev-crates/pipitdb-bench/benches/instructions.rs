@@ -9,7 +9,7 @@ use std::hint::black_box;
 
 use gungraun::prelude::*;
 use pipit_kernel::scannable::{Catalog, DynScannable};
-use pipit_parquet::codecs::Codecs;
+use pipit_parquet::Codecs;
 use pipitdb::io::Source;
 use pipitdb::io::file::FileSource;
 use pipitdb_bench::Ready;
