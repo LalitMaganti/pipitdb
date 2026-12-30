@@ -1087,7 +1087,7 @@ mod tests {
     use super::*;
     use crate::ast::Tag;
     use crate::error::ErrorCode;
-    use pipit_kernel::allocator::Heap;
+    use pipit_kernel::env::Heap;
 
     /// Renders the tree as an s-expression.
     fn render(source: &str, ast: &Ast, index: u32) -> String {

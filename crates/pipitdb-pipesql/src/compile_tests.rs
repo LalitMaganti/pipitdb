@@ -9,10 +9,10 @@ use pipit_kernel::buffer::Buffer;
 use pipit_kernel::column::{ColumnView, DataType};
 use pipit_kernel::context::Context;
 
+use pipit_kernel::row_batch::Kept;
 use pipit_kernel::scannable::DynScannable;
-use pipit_kernel::selection::Kept;
+use pipit_kernel::scannable::Table;
 use pipit_kernel::session::{Prepared, Session};
-use pipit_kernel::table::Table;
 
 use pipit_kernel::function::Function;
 use pipit_kernel::function::validity_of;

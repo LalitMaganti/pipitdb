@@ -4,7 +4,7 @@
 
 #![allow(unsafe_code)]
 
-use pipit_kernel::allocator::Heap;
+use pipit_kernel::env::Heap;
 use pipit_kernel::env::{Env, Memory, OwnedEnv};
 
 /// This thread's `Env`, made the first time it's asked for, and freed when

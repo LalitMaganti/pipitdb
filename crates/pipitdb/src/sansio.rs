@@ -17,8 +17,8 @@ pub use pipit_kernel::bytes::{ByteRange, NeedBytes, ReadStep, drive};
 use pipit_kernel::env::Env;
 #[cfg(feature = "parquet")]
 use pipit_kernel::error::Error as KernelError;
+use pipit_kernel::row_batch::Kept;
 use pipit_kernel::scannable::{Catalog, DynScannable, Scannable};
-use pipit_kernel::selection::Kept;
 use pipit_kernel::session::{self, OutputColumn, Prepared as KernelPrepared, Session};
 use pipit_syntax::compile::{compile, compile_next};
 
@@ -379,7 +379,7 @@ impl Run<'_> {
 
 #[cfg(test)]
 mod tests {
-    use pipit_kernel::allocator::Heap;
+    use pipit_kernel::env::Heap;
     use pipit_kernel::env::Memory;
 
     use super::*;

@@ -295,7 +295,7 @@ mod tests {
         use std::vec::Vec;
 
         use super::super::Source;
-        use pipit_kernel::allocator::Heap;
+        use pipit_kernel::env::Heap;
         use pipit_kernel::env::Memory;
 
         let env = Env::new(Memory::new(Heap, 64 << 20)).unwrap();

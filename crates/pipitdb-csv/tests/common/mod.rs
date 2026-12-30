@@ -4,10 +4,10 @@
 use std::fmt::Write as _;
 
 use pipit_csv::{CsvFile, CsvOpen, CsvTable, Error, Options};
-use pipit_kernel::allocator::Heap;
 use pipit_kernel::bytes::drive;
 use pipit_kernel::column::{DataType, Forms};
 use pipit_kernel::context::Context;
+use pipit_kernel::env::Heap;
 use pipit_kernel::env::{Env, Memory};
 use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::row_batch::RowBatch;

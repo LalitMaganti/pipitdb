@@ -2,11 +2,11 @@
 //! group's size and column chunks.
 
 use pipit_kernel::column::DataType;
-use pipit_kernel::condition::{float_key, string_key};
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::env::Env;
 use pipit_kernel::names::{Name, Names};
 use pipit_kernel::scannable::Unreadable;
+use pipit_kernel::scannable::{float_key, string_key};
 
 use crate::Error;
 use crate::thrift::{Cursor, LIST, STRUCT, Value};
@@ -484,7 +484,7 @@ fn integer(bytes: &[u8], column: Column) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use pipit_kernel::allocator::Heap;
+    use pipit_kernel::env::Heap;
     use pipit_kernel::env::Memory;
 
     use super::*;

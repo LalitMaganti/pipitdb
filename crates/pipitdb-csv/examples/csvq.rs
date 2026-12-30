@@ -11,10 +11,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use pipit_csv::{CsvFile, CsvTable};
-use pipit_kernel::allocator::Heap;
 use pipit_kernel::bytes::drive;
 use pipit_kernel::column::{ColumnView, DataType, Forms};
 use pipit_kernel::context::Context;
+use pipit_kernel::env::Heap;
 use pipit_kernel::env::{Env, Memory};
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::session::{Session, Step};

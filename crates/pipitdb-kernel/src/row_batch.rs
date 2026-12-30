@@ -6,7 +6,7 @@ use crate::allocator::AllocError;
 use crate::column::ColumnView;
 use crate::containers::SmallVec;
 use crate::env::Env;
-use crate::selection::Selection;
+pub use crate::selection::{Kept, Selection};
 
 pub const BATCH_ROWS_MAX: u32 = 2048;
 

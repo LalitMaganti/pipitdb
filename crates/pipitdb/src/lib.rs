@@ -50,10 +50,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
-#[cfg(feature = "std")]
-use pipit_kernel::allocator::Heap;
 use pipit_kernel::column::{ColumnView, DataType, Form};
 use pipit_kernel::env::Env;
+#[cfg(feature = "std")]
+use pipit_kernel::env::Heap;
 #[cfg(feature = "std")]
 use pipit_kernel::env::Memory;
 use pipit_kernel::error::Error as KernelError;
@@ -276,8 +276,8 @@ impl From<KernelError> for Error {
     }
 }
 
-impl From<pipit_kernel::allocator::AllocError> for Error {
-    fn from(_: pipit_kernel::allocator::AllocError) -> Error {
+impl From<pipit_kernel::env::AllocError> for Error {
+    fn from(_: pipit_kernel::env::AllocError) -> Error {
         Error::Run(RunError::OutOfMemory)
     }
 }
@@ -786,11 +786,11 @@ mod tests {
     use alloc::borrow::ToOwned;
     use alloc::string::ToString;
 
-    use pipit_kernel::allocator::Heap;
     use pipit_kernel::buffer::Buffer;
     use pipit_kernel::context::Context;
+    use pipit_kernel::env::Heap;
     use pipit_kernel::env::Memory;
-    use pipit_kernel::table::Table;
+    use pipit_kernel::scannable::Table;
 
     use super::*;
 

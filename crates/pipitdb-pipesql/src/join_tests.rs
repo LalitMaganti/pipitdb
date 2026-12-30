@@ -13,9 +13,9 @@ use pipit_kernel::column::{ColumnView, DataType};
 use pipit_kernel::containers::BitSlice;
 use pipit_kernel::context::Context;
 use pipit_kernel::row_batch::BATCH_ROWS_MAX;
+use pipit_kernel::scannable::Table;
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::session::Session;
-use pipit_kernel::table::Table;
 
 use crate::stages::{AGGREGATION, JOINS, RELATIONAL};
 use pipit_syntax::compile::compile;
