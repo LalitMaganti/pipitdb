@@ -125,7 +125,7 @@ pub fn collect_post_agg(
 /// Binds an aggregate call (`count(*)`, `sum(DISTINCT x + 1)`, etc.), computing
 /// its argument into `pre_ext` if needed.
 #[inline(never)]
-pub fn bind_aggregate_call(
+pub(crate) fn bind_aggregate_call(
     compiler: &mut Compiler<'_, '_>,
     call: Node,
     function_name: &'static str,
@@ -210,7 +210,7 @@ pub fn count_aggregates(compiler: &Compiler<'_, '_>, node: Node) -> usize {
 }
 
 /// Structural equality of two AST expressions (ignoring ASCII case on names).
-pub fn nodes_equal(compiler: &Compiler<'_, '_>, a: Node, b: Node) -> bool {
+pub(crate) fn nodes_equal(compiler: &Compiler<'_, '_>, a: Node, b: Node) -> bool {
     if a.tag() != b.tag() {
         return false;
     }
@@ -230,7 +230,7 @@ pub fn nodes_equal(compiler: &Compiler<'_, '_>, a: Node, b: Node) -> bool {
 
 /// Number of children of `node` (0 for leaves and opaque frontend/query nodes).
 #[inline(never)]
-pub fn child_count_of(node: Node) -> u32 {
+pub(crate) fn child_count_of(node: Node) -> u32 {
     match node.tag() {
         Tag::Unary | Tag::SortKey => 1,
         Tag::Binary | Tag::Named | Tag::Qualified => 2,

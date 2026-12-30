@@ -64,7 +64,7 @@ pub enum Tag {
 
 impl Tag {
     /// The tag whose value is `value`, if any.
-    pub const fn from_u8(value: u8) -> Option<Tag> {
+    pub(crate) const fn from_u8(value: u8) -> Option<Tag> {
         Some(match value {
             0 => Tag::Name,
             1 => Tag::Integer,
@@ -155,7 +155,7 @@ pub enum Operator {
 
 impl Operator {
     /// The operator whose value is `value`, if any.
-    pub const fn from_u8(value: u8) -> Option<Operator> {
+    pub(crate) const fn from_u8(value: u8) -> Option<Operator> {
         Some(match value {
             0 => Operator::Negate,
             1 => Operator::Not,
@@ -232,7 +232,7 @@ const _: () = assert!(
 
 /// The longest token a leaf can hold, and the most children a `Call` can
 /// have, as both are stored in 24 bits.
-pub const DATA_MAX: u32 = (1 << 24) - 1;
+pub(crate) const DATA_MAX: u32 = (1 << 24) - 1;
 
 impl Node {
     pub fn leaf(tag: Tag, span: Span) -> Node {
@@ -268,7 +268,7 @@ impl Node {
         Node { tag: tag as u8, data: [a, b, c], payload: first_child }
     }
 
-    pub fn sort_key(descending: bool, nulls_first: bool, first_child: u32) -> Node {
+    pub(crate) fn sort_key(descending: bool, nulls_first: bool, first_child: u32) -> Node {
         Node {
             tag: Tag::SortKey as u8,
             data: [u8::from(descending), u8::from(nulls_first), 0],
@@ -291,7 +291,7 @@ impl Node {
         operator
     }
 
-    pub fn is_leaf(self) -> bool {
+    pub(crate) fn is_leaf(self) -> bool {
         self.tag() < Tag::Unary
     }
 
@@ -355,7 +355,7 @@ impl Ast {
         Ast { nodes, has_window }
     }
 
-    pub fn has_window(&self) -> bool {
+    pub(crate) fn has_window(&self) -> bool {
         self.has_window
     }
 

@@ -50,7 +50,7 @@ pub fn parse_query<'a>(
 /// `offset`, skipping any empty statements. Returns `Ok(None)` when no more
 /// statements remain, or `Ok(Some((ast, next_offset)))` where all spans in
 /// `ast` (and any error) are byte offsets into the full `source`.
-pub fn parse_next_query<'a>(
+pub(crate) fn parse_next_query<'a>(
     env: &'a Env,
     registry: &'a Registry,
     source: &'a [u8],
@@ -158,7 +158,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Where the token before `current` ended in `source`.
-    pub fn previous_end(&self) -> u32 {
+    pub(crate) fn previous_end(&self) -> u32 {
         self.lexer.previous_end()
     }
 

@@ -210,7 +210,7 @@ pub struct Compiler<'q, 'c> {
 
 impl<'q, 'c> Compiler<'q, 'c> {
     /// Whether the parsed AST contains any `OVER (...)` window expression.
-    pub fn has_window(&self) -> bool {
+    pub(crate) fn has_window(&self) -> bool {
         self.ast.has_window()
     }
 
@@ -221,7 +221,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
     }
 
     /// Whether the stages so far make rows the next stage hasn't taken.
-    pub fn has_rows(&self) -> bool {
+    pub(crate) fn has_rows(&self) -> bool {
         self.rows.is_some()
     }
 
@@ -323,19 +323,6 @@ impl<'q, 'c> Compiler<'q, 'c> {
             }
         }
         Ok(false)
-    }
-
-    /// Runs `f` with the current columns and table aliases hidden, so any
-    /// column reference fails with `UnknownColumn` while uncorrelated scalar
-    /// subqueries can still join onto the current rows.
-    pub fn without_columns<T>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let hidden = core::mem::replace(&mut self.scope_hidden, true);
-        let result = f(self);
-        self.scope_hidden = hidden;
-        result
     }
 
     /// The columns of table alias `name`, ignoring case, for `t.x` and `t.*`.
@@ -665,7 +652,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// Unpacks a table/subquery source node into `(source, alias)`: the `AS`
     /// name if `Named`, the table name itself if `Name`, or `None` for an
     /// unaliased subquery.
-    pub fn source_of(&self, node: Node) -> (Node, Option<Node>) {
+    pub(crate) fn source_of(&self, node: Node) -> (Node, Option<Node>) {
         match node.tag() {
             Tag::Named => (self.child(node, 0), Some(self.child(node, 1))),
             Tag::Name => (node, Some(node)),
@@ -703,7 +690,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
 
     /// Compiles an `Int64` count/offset expression with outer columns hidden.
     #[inline(never)]
-    pub fn compile_count_expr(&mut self, node: Node) -> Result<Expr, Error> {
+    pub(crate) fn compile_count_expr(&mut self, node: Node) -> Result<Expr, Error> {
         let hidden = core::mem::replace(&mut self.scope_hidden, true);
         let result = compile_expr(self, node);
         self.scope_hidden = hidden;
@@ -717,7 +704,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// Compiles `JOIN ... USING (k1, ...)` against `build`, updating
     /// `self.scope` to put joined keys first (from `build` when `right_outer`).
     #[inline(never)]
-    pub fn compile_using(
+    pub(crate) fn compile_using(
         &mut self,
         build: &[Named],
         using: Node,
@@ -771,7 +758,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
     }
 
     /// The one column of `columns` that `name` names, ignoring case.
-    pub fn find_in(&self, columns: &[Named], name: Node) -> Result<Named, Error> {
+    pub(crate) fn find_in(&self, columns: &[Named], name: Node) -> Result<Named, Error> {
         self.find_named(columns, self.bytes(name.span()), name.span())
     }
 
@@ -836,7 +823,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// name, of a query `WITH` named, compiled where it's read, or else of a
     /// table in the catalog, scanned. Every source of rows is compiled
     /// through this, as Perfetto's pipe sources are.
-    pub fn compile_relation(&mut self, source: Node) -> Result<Scanned<'q, 'c>, Error> {
+    pub(crate) fn compile_relation(&mut self, source: Node) -> Result<Scanned<'q, 'c>, Error> {
         if source.tag() == Tag::Query {
             return self.compile_subquery(source);
         }
@@ -948,7 +935,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// have, named or not, such as a subquery's value or a sort key, with
     /// `rows`, whose columns are `columns`.
     #[inline(never)]
-    pub fn join_rows(
+    pub(crate) fn join_rows(
         &mut self,
         kind: JoinKind,
         rows: Relation,
