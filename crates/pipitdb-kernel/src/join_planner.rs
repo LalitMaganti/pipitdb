@@ -1,5 +1,5 @@
 //! The join planner: it chooses the order a join region's relations are
-//! joined in. `docs/join-planner.md` describes its stages.
+//! joined in.
 
 pub use estimate::Estimator;
 pub use graph::{EquivalenceSet, JoinEdge, QueryGraph, Relation};
@@ -42,8 +42,7 @@ pub fn plan<'p>(
 }
 
 /// Estimates a join's rows from its inputs' rows and the domains of the
-/// equivalence sets it joins on. `docs/join-planner.md` gives each rule's
-/// source.
+/// equivalence sets it joins on.
 mod estimate {
     use super::graph::{EquivalenceSet, JoinEdge, QueryGraph, Relation};
 
