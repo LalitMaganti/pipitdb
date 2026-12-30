@@ -23,7 +23,7 @@ use crate::ast::{Ast, Node, Tag};
 use crate::error::{Error, ErrorCode, Span};
 use crate::expression::{compile_expr, finish_expr};
 use crate::keywords::{hash, same_word};
-use crate::parser::{QUERIES_NESTED_MAX, parse_query};
+use crate::parser::{QUERIES_NESTED_MAX, parse_next_query, parse_query};
 use crate::registry::Registry;
 
 /// Which set operation combines two relations.
@@ -1074,11 +1074,39 @@ pub fn compile<'e>(
     source: &[u8],
 ) -> Result<Query<'e>, Error> {
     let ast = parse_query(env, registry, source)?;
+    compile_ast(env, registry, catalog, source, &ast)
+}
+
+/// Parses and compiles the next semicolon-delimited query in `source`
+/// starting at byte `offset`, skipping empty statements. Returns `Ok(None)`
+/// when no statements remain, or `Ok(Some((query, next_offset)))` with all
+/// error spans relative to the full `source`.
+pub fn compile_next<'e>(
+    env: &'e Env,
+    registry: &Registry,
+    catalog: &'e dyn Catalog,
+    source: &[u8],
+    offset: u32,
+) -> Result<Option<(Query<'e>, u32)>, Error> {
+    let Some((ast, next_offset)) = parse_next_query(env, registry, source, offset)? else {
+        return Ok(None);
+    };
+    let query = compile_ast(env, registry, catalog, source, &ast)?;
+    Ok(Some((query, next_offset)))
+}
+
+fn compile_ast<'e>(
+    env: &'e Env,
+    registry: &Registry,
+    catalog: &'e dyn Catalog,
+    source: &[u8],
+    ast: &Ast,
+) -> Result<Query<'e>, Error> {
     let root = ast.node(ast.root());
     let scoped = ScopedAllocator::new(env);
     let mut compiler = Compiler {
         source,
-        ast: &ast,
+        ast,
         catalog,
         registry,
         env,

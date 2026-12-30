@@ -46,6 +46,36 @@ pub fn parse_query<'a>(
     parser.finish(root)
 }
 
+/// Parses the next semicolon-delimited query in `source` starting at byte
+/// `offset`, skipping any empty statements. Returns `Ok(None)` when no more
+/// statements remain, or `Ok(Some((ast, next_offset)))` where all spans in
+/// `ast` (and any error) are byte offsets into the full `source`.
+pub fn parse_next_query<'a>(
+    env: &'a Env,
+    registry: &'a Registry,
+    source: &'a [u8],
+    offset: u32,
+) -> Result<Option<(Ast, u32)>, Error> {
+    let mut parser = Parser::new_at(env, source, offset)?;
+    parser.registry = Some(registry);
+    while parser.current().kind == TokenKind::Semicolon {
+        parser.advance()?;
+    }
+    if parser.current().kind == TokenKind::End {
+        return Ok(None);
+    }
+    let root = parser.query()?;
+    let next_offset = match parser.current().kind {
+        // Stop at `;` without lexing past it so a lex error in a later
+        // statement doesn't fail this one.
+        TokenKind::Semicolon => parser.current().span.start + parser.current().span.len,
+        TokenKind::End => parser.current().span.start,
+        _ => return Err(Error::new(ErrorCode::UnexpectedToken, parser.current().span)),
+    };
+    let ast = parser.finish(Ok(root))?;
+    Ok(Some((ast, next_offset)))
+}
+
 /// Parses `source` as a single expression.
 pub fn parse_expression(env: &Env, source: &[u8]) -> Result<Ast, Error> {
     let mut parser = Parser::new(env, source)?;
@@ -76,7 +106,11 @@ pub struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     pub(crate) fn new(env: &'a Env, source: &'a [u8]) -> Result<Parser<'a>, Error> {
-        let mut lexer = Lexer::new(source)?;
+        Parser::new_at(env, source, 0)
+    }
+
+    pub(crate) fn new_at(env: &'a Env, source: &'a [u8], offset: u32) -> Result<Parser<'a>, Error> {
+        let mut lexer = Lexer::new_at(source, offset)?;
         let current = lexer.next_token()?;
         let nodes = Nodes::new(env)
             .map_err(|_| Error::new(ErrorCode::OutOfMemory, Span { start: 0, len: 1 }))?;
