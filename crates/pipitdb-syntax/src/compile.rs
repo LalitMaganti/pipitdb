@@ -926,13 +926,22 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(Scanned { rows: made, columns, table: None })
     }
 
-    /// Compiles `query`, a `Tag::Query`, using the `Frontend` that parsed it,
-    /// restoring the CTE scope afterwards so `|> WITH` stays local to it.
+    /// Compiles `query`, a `Tag::Query`, pushing any leading `WITH` CTEs,
+    /// running the `Frontend` that parsed it, and restoring the CTE scope
+    /// afterwards so `WITH` and `|> WITH` stay local to it.
     fn compile_query(&mut self, query: Node) -> Result<(), Error> {
         let mark = self.ctes.mark();
-        let result = self.registry.frontend(query.frontend()).compile(self, self.child(query, 0));
+        let result = self.compile_query_body(query);
         self.ctes.restore(mark);
         result
+    }
+
+    fn compile_query_body(&mut self, query: Node) -> Result<(), Error> {
+        let with = self.child(query, 1);
+        if !with.is_empty() {
+            self.push_ctes(with)?;
+        }
+        self.registry.frontend(query.frontend()).compile(self, self.child(query, 0))
     }
 
     /// Starts a join by `kind` of the rows so far, of every column they
@@ -1066,10 +1075,6 @@ pub fn compile<'e>(
 ) -> Result<Query<'e>, Error> {
     let ast = parse_query(env, registry, source)?;
     let root = ast.node(ast.root());
-    let (named, query) = match root.tag() {
-        Tag::With => (Some(ast.node(root.first_child())), ast.node(root.first_child() + 1)),
-        _ => (None, root),
-    };
     let scoped = ScopedAllocator::new(env);
     let mut compiler = Compiler {
         source,
@@ -1090,10 +1095,7 @@ pub fn compile<'e>(
         expr_depth: 0,
         substitutions: SmallVec::new_in(&scoped, SMALL_VEC_MAX)?,
     };
-    if let Some(named) = named {
-        compiler.push_ctes(named)?;
-    }
-    compiler.compile_query(query)?;
+    compiler.compile_query(root)?;
     let rows = compiler.rows();
     let Compiler { builder, scope, .. } = compiler;
     let output = SmallVec::from_slice(env, scope)?;
