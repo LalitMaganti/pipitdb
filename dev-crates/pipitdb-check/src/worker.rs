@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
-use pipit_kernel::allocator::Heap;
+use pipit_kernel::env::Heap;
 use pipit_kernel::env::{Env, Memory};
 use pipit_syntax::error::ErrorKind;
 use pipit_syntax::parser::parse_next_query;
@@ -26,7 +26,7 @@ static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
 ]);
 
 static REGISTRY: Registry = Registry::new(&[&PIPESQL, &pipit_sql::SQL]).with_functions(&[
-    pipit_syntax::choices::CHOICES,
+    pipit_syntax::registry::CHOICES,
     pipit_builtins::STRING_FUNCTIONS,
     pipit_builtins::DATE_FUNCTIONS,
     pipit_builtins::MATH_FUNCTIONS,

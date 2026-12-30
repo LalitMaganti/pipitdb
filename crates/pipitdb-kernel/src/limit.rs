@@ -215,7 +215,7 @@ mod tests {
         )
         .unwrap();
         assert!(steps.push(Step::Operator(limit)).is_ok());
-        let pipeline = Pipeline::new(source, steps);
+        let pipeline = Pipeline::with_dependencies(source, steps, SmallVec::fixed(env, 0).unwrap());
         let query = Env::current();
         let mut execution = pipeline.start(query, None).unwrap();
         let mut batch = RowBatch::new();

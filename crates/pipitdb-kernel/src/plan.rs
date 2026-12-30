@@ -588,7 +588,8 @@ pub struct ScanOp<'c> {
     columns: SmallVec<ScanColumn>,
     /// Conditions the plan pushed down from filters above, if any, which the
     /// scannable may use to skip: the filters still test every row.
-    conditions: Option<SmallVec<Condition>>,
+    conditions: core::cell::Cell<Option<SmallVec<Condition>>>,
+    has_conditions: bool,
     /// Whether `columns` are in the order of their bindings, as a builder's
     /// are.
     sorted: bool,
@@ -597,7 +598,13 @@ pub struct ScanOp<'c> {
 impl<'c> ScanOp<'c> {
     pub fn new(scannable: &'c DynScannable<'c>, columns: SmallVec<ScanColumn>) -> ScanOp<'c> {
         let sorted = columns.windows(2).all(|pair| at!(pair, 0).binding < at!(pair, 1).binding);
-        ScanOp { scannable, columns, conditions: None, sorted }
+        ScanOp {
+            scannable,
+            columns,
+            conditions: core::cell::Cell::new(None),
+            has_conditions: false,
+            sorted,
+        }
     }
 
     /// Where the column bound to `column` is among those it reads: by
@@ -681,11 +688,12 @@ impl<'c> Op<'c> for ScanOp<'c> {
             else {
                 continue;
             };
-            let conditions = match &mut self.conditions {
+            let conditions = match self.conditions.get_mut() {
                 Some(conditions) => conditions,
-                None => self.conditions.insert(SmallVec::new(env, CONDITIONS_MAX)?),
+                None => self.conditions.get_mut().insert(SmallVec::new(env, CONDITIONS_MAX)?),
             };
             conditions.push(condition).map_err(|_| AllocError)?;
+            self.has_conditions = true;
         }
         Ok(())
     }
@@ -723,7 +731,7 @@ impl<'c> Op<'c> for ScanOp<'c> {
                 out.add_bounds(scanned.binding, bounds);
             }
         }
-        if self.conditions.as_ref().is_some_and(|conditions| !conditions.is_empty()) {
+        if self.has_conditions {
             out.demote_ids();
         }
         Some(out)
@@ -765,7 +773,10 @@ impl<'c> Op<'c> for ScanOp<'c> {
         lowering: &mut Lowering<'_, '_, 'c>,
     ) -> Result<(), LowerError> {
         let read = self.columns.iter().map(|column| (column.column, column.forms));
-        let conditions = self.conditions.as_deref().unwrap_or(&[]);
+        let conditions = match self.conditions.take() {
+            Some(conditions) => conditions,
+            None => SmallVec::fixed(lowering.env(), 0)?,
+        };
         let source = self.scannable.scan(lowering.env(), read, conditions)?;
         lowering.set_source(source);
         Ok(())

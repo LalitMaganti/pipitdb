@@ -59,11 +59,6 @@ pub struct Pipeline<'a> {
 }
 
 impl<'a> Pipeline<'a> {
-    pub fn new(source: DynSource<'a>, steps: SmallVec<Step<'a>>) -> Pipeline<'a> {
-        let operators = steps.iter().filter(|step| matches!(step, Step::Operator(_))).count();
-        Pipeline { source, steps, segment_count: operators + 1, dependencies: None }
-    }
-
     pub(crate) fn with_dependencies(
         source: DynSource<'a>,
         steps: SmallVec<Step<'a>>,
@@ -823,7 +818,7 @@ pub(crate) mod tests {
         let breaker = sinks.add_breaker(input, sink).unwrap();
         let served = DynSource::new(env, Served(breaker)).unwrap();
         let steps = SmallVec::fixed_from(env, after.into_iter()).unwrap();
-        (sinks, Pipeline::new(served, steps))
+        (sinks, Pipeline::with_dependencies(served, steps, SmallVec::fixed(env, 0).unwrap()))
     }
 
     fn int64s(values: &[i64]) -> ColumnView {
@@ -1334,7 +1329,7 @@ pub(crate) mod tests {
         for step in steps {
             assert!(owned.push(step).is_ok());
         }
-        Pipeline::new(source, owned)
+        Pipeline::with_dependencies(source, owned, SmallVec::fixed(env, 0).unwrap())
     }
 
     #[test]

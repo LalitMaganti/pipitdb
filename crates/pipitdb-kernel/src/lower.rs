@@ -481,7 +481,6 @@ mod tests {
     }
 
     use super::*;
-    use crate::allocator::AllocError;
     use crate::buffer::Buffer;
     use crate::column::Bounds;
     use crate::column::{ColumnView, DataType, Forms};
@@ -499,7 +498,6 @@ mod tests {
     use crate::row_batch::RowBatch;
     use crate::scannable::{DynScannable, Scannable, Summary};
     use crate::selection::{Kept, Selection};
-    use crate::step::DynSource;
 
     /// How `plan` runs, as it explains it.
     fn explained(plan: &PhysicalPlan<'_>) -> alloc::string::String {
@@ -1138,18 +1136,18 @@ mod tests {
         }
 
         /// Notes them, and reads with `open`.
-        fn scan_within<'s>(
-            &'s self,
-            _: &Env,
-            _: &[(u32, Forms)],
+        fn open_within(
+            &self,
+            context: &mut Context,
+            columns: &[(u32, Forms)],
             conditions: &[Condition],
-        ) -> Result<Option<DynSource<'s>>, AllocError> {
-            let columns =
+        ) -> Result<u8, Error> {
+            let columns_hit =
                 conditions.iter().filter(|c| c.dynamic().is_none()).map(Condition::column);
-            let columns = columns.collect();
+            let columns_hit = columns_hit.collect();
             let cutoff = conditions.iter().find_map(Condition::dynamic).map(|cutoff| cutoff.column);
-            self.conditions.borrow_mut().push((columns, cutoff));
-            Ok(None)
+            self.conditions.borrow_mut().push((columns_hit, cutoff));
+            self.open(context, columns)
         }
 
         fn forms(&self, _: u32) -> Forms {
@@ -1351,7 +1349,12 @@ mod tests {
         assert!(plan.output.push(a).is_ok());
         let scoped = crate::allocator::ScopedAllocator::new(env);
         crate::optimize::optimize(&scoped, env, &mut plan).unwrap();
-        lower_planned(&mut plan).unwrap();
+        let physical = lower_planned(&mut plan).unwrap();
+        let mut memory = crate::containers::Array::zeroed(env, 0).unwrap();
+        let mut exec = physical.start(env, &mut memory, &[]).unwrap();
+        let _ = exec.next(&mut RowBatch::new());
+        drop(exec);
+        drop(physical);
         drop(plan);
         conditions.borrow().clone()
     }
@@ -1431,15 +1434,15 @@ mod tests {
             Ok(true)
         }
 
-        fn scan_within<'s>(
-            &'s self,
-            _: &Env,
-            _: &[(u32, Forms)],
+        fn open_within(
+            &self,
+            context: &mut Context,
+            columns: &[(u32, Forms)],
             conditions: &[Condition],
-        ) -> Result<Option<DynSource<'s>>, AllocError> {
+        ) -> Result<u32, Error> {
             let cutoff = conditions.iter().find_map(Condition::dynamic);
             self.slot.set(cutoff.map(|cutoff| cutoff.slot));
-            Ok(None)
+            self.open(context, columns)
         }
     }
 

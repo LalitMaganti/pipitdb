@@ -9,8 +9,7 @@ use pipit_kernel::env::AllocError;
 use pipit_kernel::env::Env;
 use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use pipit_kernel::row_batch::{Kept, Selection};
-use pipit_kernel::scannable::{CONDITIONS_MAX, Condition, Dynamic};
-use pipit_kernel::scannable::{DynSource, Scannable, Source, Summary, Unreadable};
+use pipit_kernel::scannable::{CONDITIONS_MAX, Condition, Dynamic, Scannable, Summary, Unreadable};
 
 use crate::chunk::ChunkReader;
 use crate::footer::ParquetFile;
@@ -54,11 +53,17 @@ impl File {
     }
 }
 
-/// Where a scan is: the columns read, the next file and row group in it,
-/// and the rows of the one started.
+/// Which row groups a scan reads next: every row group in order, or only
+/// those whose statistics don't rule out the scan's conditions.
+enum Cursor {
+    All { file: usize, group: usize },
+    Pruned { groups: SmallVec<(usize, usize)>, dynamic: SmallVec<Dynamic>, started: usize },
+}
+
+/// Where a scan is: the next file and row group, and the rows of the one
+/// started.
 pub struct ScanState<'a> {
-    file: usize,
-    group: usize,
+    cursor: Cursor,
     rows: Rows<'a>,
 }
 
@@ -188,103 +193,7 @@ impl<'a> Rows<'a> {
     }
 }
 
-/// A scan of a `ParquetTable` that reads only `groups`, by file and row
-/// group in it: those whose statistics don't rule out the values kept.
-struct Pruned<'p, 'a> {
-    /// The table it scans.
-    table: &'p ParquetTable<'a>,
-    /// The columns it reads, and the forms each may take.
-    columns: SmallVec<(u32, Forms)>,
-    /// The row groups it reads, as a file and a row group in it.
-    groups: SmallVec<(usize, usize)>,
-    /// The `Bound`s steps above publish as the run goes on: a row group
-    /// whose statistics rule one out is skipped as it's reached.
-    dynamic: SmallVec<Dynamic>,
-}
-
-impl<'p> Source for Pruned<'p, '_> {
-    const NAME: &'static str = "Pruned";
-    /// How many of `groups` are started, and the rows of the last.
-    type State = (usize, Rows<'p>);
-
-    fn new_state(&self, context: &mut Context) -> Result<(usize, Rows<'p>), Error> {
-        Ok((0, Rows::new(context.env(), self.columns.len())?))
-    }
-
-    fn next<'s>(
-        &'s self,
-        context: &mut Context,
-        (started, rows): &mut (usize, Rows<'p>),
-        batch: &mut RowBatch<'s>,
-    ) -> Result<bool, Error> {
-        loop {
-            if !rows.started {
-                let Some(&(file, group)) = self.groups.get(*started) else { return Ok(false) };
-                *started += 1;
-                let footer = &at!(self.table.files, file).footer;
-                let may_keep = |dynamic: &Dynamic| {
-                    let c = dynamic.column as usize;
-                    let chunk = footer.chunk(group, c);
-                    let bounds =
-                        bounds::of_keys(footer.ordered(), *at!(footer.columns(), c), chunk);
-                    dynamic.may_keep(context, bounds, chunk.nulls, footer.group_rows(group))
-                };
-                if !self.dynamic.iter().all(may_keep) {
-                    continue;
-                }
-                let rest = at!(self.groups, *started..).iter();
-                let mut upcoming = rest.take_while(|&&(f, _)| f == file).map(|&(_, g)| g);
-                let env = context.env();
-                rows.start(env, self.table, &self.columns, (file, group), &mut upcoming)?;
-            }
-            if rows.next(context, &self.columns, batch)? {
-                return Ok(true);
-            }
-        }
-    }
-}
-
 impl<'a> ParquetTable<'a> {
-    /// What `make` makes of the scan `scan_within` makes, or `None` if it
-    /// would skip nothing.
-    fn pruned<'s, T>(
-        &'s self,
-        env: &Env,
-        columns: &[(u32, Forms)],
-        conditions: &[Condition],
-        make: impl FnOnce(Pruned<'s, 'a>) -> Result<T, AllocError>,
-    ) -> Result<Option<T>, AllocError> {
-        let may_keep = |file: &File, group: usize| {
-            conditions.iter().all(|condition| {
-                let c = condition.column() as usize;
-                let chunk = file.footer.chunk(group, c);
-                let column = *at!(file.footer.columns(), c);
-                let bounds = bounds::of_keys(file.footer.ordered(), column, chunk);
-                condition.may_keep(bounds, chunk.nulls, file.footer.group_rows(group))
-            })
-        };
-        let mut groups = SmallVec::new(env, ROW_GROUPS_MAX)?;
-        let mut skipped = false;
-        for (f, file) in self.files.iter().enumerate() {
-            for group in 0..file.footer.row_groups() {
-                if may_keep(file, group) {
-                    groups.push((f, group))?;
-                } else {
-                    skipped = true;
-                }
-            }
-        }
-        let mut dynamic = SmallVec::new(env, CONDITIONS_MAX)?;
-        for found in conditions.iter().filter_map(Condition::dynamic) {
-            dynamic.push(found)?;
-        }
-        if !skipped && dynamic.is_empty() {
-            return Ok(None);
-        }
-        let columns = SmallVec::from_slice(env, columns)?;
-        Ok(Some(make(Pruned { table: self, columns, groups, dynamic })?))
-    }
-
     /// The first of its files, by index, with a chunk compressed by a codec
     /// its codecs don't have, and that codec: reading that chunk would fail.
     pub fn missing_codec(&self) -> Option<(usize, u8)> {
@@ -568,7 +477,50 @@ impl Scannable for ParquetTable<'_> {
     ) -> Result<ScanState<'s>, Error> {
         check!(columns.iter().all(|&(column, _)| column < self.column_count()));
         let rows = Rows::new(context.env(), columns.len())?;
-        Ok(ScanState { file: 0, group: 0, rows })
+        Ok(ScanState { cursor: Cursor::All { file: 0, group: 0 }, rows })
+    }
+
+    /// Skips the row groups whose footer statistics rule out a condition:
+    /// a static one's from the start, and a `Bound`'s as it reaches them.
+    fn open_within<'s>(
+        &'s self,
+        context: &mut Context,
+        columns: &[(u32, Forms)],
+        conditions: &[Condition],
+    ) -> Result<ScanState<'s>, Error> {
+        check!(columns.iter().all(|&(column, _)| column < self.column_count()));
+        let env = context.env();
+        let may_keep = |file: &File, group: usize| {
+            conditions.iter().all(|condition| {
+                let c = condition.column() as usize;
+                let chunk = file.footer.chunk(group, c);
+                let column = *at!(file.footer.columns(), c);
+                let bounds = bounds::of_keys(file.footer.ordered(), column, chunk);
+                condition.may_keep(bounds, chunk.nulls, file.footer.group_rows(group))
+            })
+        };
+        let mut groups = SmallVec::new(env, ROW_GROUPS_MAX)?;
+        let mut skipped = false;
+        for (f, file) in self.files.iter().enumerate() {
+            for group in 0..file.footer.row_groups() {
+                if may_keep(file, group) {
+                    groups.push((f, group))?;
+                } else {
+                    skipped = true;
+                }
+            }
+        }
+        let mut dynamic = SmallVec::new(env, CONDITIONS_MAX)?;
+        for found in conditions.iter().filter_map(Condition::dynamic) {
+            dynamic.push(found)?;
+        }
+        let cursor = if !skipped && dynamic.is_empty() {
+            Cursor::All { file: 0, group: 0 }
+        } else {
+            Cursor::Pruned { groups, dynamic, started: 0 }
+        };
+        let rows = Rows::new(env, columns.len())?;
+        Ok(ScanState { cursor, rows })
     }
 
     fn next<'s>(
@@ -580,15 +532,43 @@ impl Scannable for ParquetTable<'_> {
     ) -> Result<bool, Error> {
         loop {
             if !state.rows.started {
-                let Some(file) = self.files.get(state.file) else { return Ok(false) };
-                if state.group == file.footer.row_groups() {
-                    (state.file, state.group) = (state.file + 1, 0);
-                    continue;
+                match &mut state.cursor {
+                    Cursor::All { file, group } => {
+                        let Some(f) = self.files.get(*file) else { return Ok(false) };
+                        if *group == f.footer.row_groups() {
+                            (*file, *group) = (*file + 1, 0);
+                            continue;
+                        }
+                        let mut upcoming = *group + 1..f.footer.row_groups();
+                        let at = (*file, *group);
+                        state.rows.start(context.env(), self, columns, at, &mut upcoming)?;
+                        *group += 1;
+                    }
+                    Cursor::Pruned { groups, dynamic, started } => {
+                        let Some(&(file, group)) = groups.get(*started) else { return Ok(false) };
+                        *started += 1;
+                        let footer = &at!(self.files, file).footer;
+                        let may_keep = |d: &Dynamic| {
+                            let c = d.column as usize;
+                            let chunk = footer.chunk(group, c);
+                            let bounds =
+                                bounds::of_keys(footer.ordered(), *at!(footer.columns(), c), chunk);
+                            d.may_keep(context, bounds, chunk.nulls, footer.group_rows(group))
+                        };
+                        if !dynamic.iter().all(may_keep) {
+                            continue;
+                        }
+                        let rest = at!(groups, *started..).iter();
+                        let mut upcoming = rest.take_while(|&&(f, _)| f == file).map(|&(_, g)| g);
+                        state.rows.start(
+                            context.env(),
+                            self,
+                            columns,
+                            (file, group),
+                            &mut upcoming,
+                        )?;
+                    }
                 }
-                let mut upcoming = state.group + 1..file.footer.row_groups();
-                let at = (state.file, state.group);
-                state.rows.start(context.env(), self, columns, at, &mut upcoming)?;
-                state.group += 1;
             }
             if state.rows.next(context, columns, batch)? {
                 return Ok(true);
@@ -617,17 +597,6 @@ impl Scannable for ParquetTable<'_> {
             }
         }
         Some(Summary { rows, bounds })
-    }
-
-    /// Skips the row groups whose footer statistics rule out a condition:
-    /// a static one's from the start, and a `Bound`'s as it reaches them.
-    fn scan_within<'s>(
-        &'s self,
-        env: &Env,
-        columns: &[(u32, Forms)],
-        conditions: &[Condition],
-    ) -> Result<Option<DynSource<'s>>, AllocError> {
-        self.pruned(env, columns, conditions, |pruned| DynSource::new(env, pruned))
     }
 }
 
@@ -942,22 +911,26 @@ mod tests {
         assert_eq!(opened.err(), Some(Error::Unsupported));
     }
 
-    /// The `id`s `pruned` keeps, as the first column it reads. After each
-    /// batch, `after` is given the context and how many rows were read.
+    /// The `id`s `table` keeps under `conditions`, as the first column it reads.
+    /// After each batch, `after` is given the context and how many rows were read.
     fn kept(
-        pruned: &Pruned<'_, '_>,
+        table: &ParquetTable<'_>,
+        conditions: &[Condition],
         files: &[&[u8]],
         mut after: impl FnMut(&mut Context, usize),
     ) -> Vec<i64> {
+        let read = [(0, Forms::FLAT)];
         let mut context = Context::new(pipit_testing::env(), None);
-        let mut state = pruned.new_state(&mut context).unwrap();
-        let (mut batch, mut ids, mut read) = (RowBatch::new(), Vec::new(), 0);
-        while drive(&mut context, files, |ctx| pruned.next(ctx, &mut state, &mut batch)).unwrap() {
+        let mut state = table.open_within(&mut context, &read, conditions).unwrap();
+        let (mut batch, mut ids, mut read_rows) = (RowBatch::new(), Vec::new(), 0);
+        while drive(&mut context, files, |ctx| table.next(ctx, &read, &mut state, &mut batch))
+            .unwrap()
+        {
             let (selection, column) = (batch.selection(), batch.column(0));
             let rows = (0..selection.len()).map(|i| selection.kept().row(i) as usize);
             ids.extend(rows.map(|row| column.int64s()[row]));
-            read += batch.row_count() as usize;
-            after(&mut context, read);
+            read_rows += batch.row_count() as usize;
+            after(&mut context, read_rows);
         }
         ids
     }
@@ -970,15 +943,14 @@ mod tests {
         // Each file's row groups have `id`s 0 to 2047, 2048 to 4095 and 4096
         // to 4999.
         let ids = |min, max| {
-            // Not exact: it only skips.
             let conditions = [Condition::between(0, min, max)];
-            let pruned = table.pruned(env, &[(0, Forms::FLAT)], &conditions, Ok).unwrap();
-            pruned.map(|pruned| kept(&pruned, &files, |_, _| {}))
+            kept(&table, &conditions, &files, |_, _| {})
         };
         let middle: Vec<i64> = (2048..4096).collect();
-        assert_eq!(ids(3000, 3000), Some([&middle[..], &middle[..]].concat()));
-        assert_eq!(ids(5000, i64::MAX), Some(Vec::new()));
-        assert_eq!(ids(0, 4999), None);
+        let all: Vec<i64> = (0..5000).collect();
+        assert_eq!(ids(3000, 3000), [&middle[..], &middle[..]].concat());
+        assert_eq!(ids(5000, i64::MAX), Vec::new());
+        assert_eq!(ids(0, 4999), [&all[..], &all[..]].concat());
     }
 
     /// A double `x` in row groups of -1 and -0, 0 and 1, 2 and NaN, and 3:
@@ -993,11 +965,11 @@ mod tests {
         let files = [DOUBLES, DOUBLES_ARROW];
         let table = open_slices(env, &files).unwrap();
         let read = |conditions: &[Condition]| {
-            let pruned = table.pruned(env, &[(0, Forms::FLAT)], conditions, Ok).unwrap();
-            let (mut context, pruned) = (Context::new(env, None), pruned.unwrap());
-            let mut state = pruned.new_state(&mut context).unwrap();
+            let cols = [(0, Forms::FLAT)];
+            let mut context = Context::new(env, None);
+            let mut state = table.open_within(&mut context, &cols, conditions).unwrap();
             let (mut batch, mut rows) = (RowBatch::new(), 0);
-            while drive(&mut context, &files, |ctx| pruned.next(ctx, &mut state, &mut batch))
+            while drive(&mut context, &files, |ctx| table.next(ctx, &cols, &mut state, &mut batch))
                 .unwrap()
             {
                 rows += batch.row_count();
@@ -1029,8 +1001,7 @@ mod tests {
         // `id` publishes at most 2: the third is skipped, and of the second
         // file only the first, whose rows a filter above then tests.
         let conditions = [Condition::bounded(0, 0)];
-        let pruned = table.pruned(env, &[(0, Forms::FLAT)], &conditions, Ok).unwrap().unwrap();
-        let ids = kept(&pruned, &files, |context, read| {
+        let ids = kept(&table, &conditions, &files, |context, read| {
             if read >= 4096 {
                 context.reserve_bound(0).unwrap();
                 context
