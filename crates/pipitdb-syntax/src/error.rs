@@ -2,8 +2,8 @@
 //! The `diagnostics` feature turns them into messages.
 
 use crate::lexer::TokenKind;
-use pipit_kernel::env::AllocError;
-use pipit_kernel::scannable::Unreadable;
+use pipit_kernel::memory::AllocError;
+use pipit_kernel::table::Unreadable;
 
 /// The bytes `start..start + len` of the query.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

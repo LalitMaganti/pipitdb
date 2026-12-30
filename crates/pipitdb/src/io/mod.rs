@@ -1,5 +1,5 @@
 //! Blocking I/O sources and read-ahead for driving pipitdb's sans-I/O
-//! [`NeedBytes`](pipit_kernel::bytes::NeedBytes) requests from local files or
+//! [`NeedBytes`](pipit_kernel::io::NeedBytes) requests from local files or
 //! HTTP(S). Without features this is `no_std`; `file` and `http` use `std`.
 
 #[cfg(feature = "file")]
@@ -16,8 +16,8 @@ pub use http::Ureq;
 #[cfg(feature = "http")]
 pub use http::{HttpSource, Part, Transport};
 
-use pipit_kernel::bytes::{ByteRange, NeedBytes};
-use pipit_kernel::env::Env;
+use pipit_kernel::io::{ByteRange, NeedBytes};
+use pipit_kernel::memory::Env;
 
 /// A blocking byte read failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

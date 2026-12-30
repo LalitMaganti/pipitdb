@@ -1,7 +1,8 @@
 //! Bounds of a chunk's integers, or doubles' keys, from their type and the
 //! chunk's statistics.
 
-use pipit_kernel::column::{Bounds, ColumnView, DataType};
+use pipit_kernel::batch::{ColumnView, DataType};
+use pipit_kernel::table::Bounds;
 
 use crate::footer::{Chunk, Column, Logical, Physical};
 

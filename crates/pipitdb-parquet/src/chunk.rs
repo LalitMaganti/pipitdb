@@ -1,12 +1,13 @@
 //! `ChunkReader`: a column chunk's values, a page at a time, decoded into
 //! columns a batch at a time.
 
-use pipit_kernel::bytes::ByteRange;
-use pipit_kernel::column::{Bounds, ColumnView, DataType, Forms, PlainStrings};
+use pipit_kernel::batch::BATCH_ROWS_MAX;
+use pipit_kernel::batch::Context;
+use pipit_kernel::batch::{ColumnView, DataType, Forms, PlainStrings};
 use pipit_kernel::containers::BitSlice;
-use pipit_kernel::containers::{Buffer, Unwritten};
-use pipit_kernel::context::Context;
-use pipit_kernel::row_batch::BATCH_ROWS_MAX;
+use pipit_kernel::io::ByteRange;
+use pipit_kernel::memory::{Buffer, Unwritten};
+use pipit_kernel::table::Bounds;
 
 use crate::footer::{Chunk, Column, Physical};
 use crate::hybrid::{Hybrid, Run};
@@ -690,7 +691,7 @@ fn reusable(context: &Context, buffer: Option<Buffer>, len: usize) -> Result<Unw
 fn finish_fixed(
     context: &mut Context,
     data_type: DataType,
-    mut values: pipit_kernel::containers::Unwritten<i64>,
+    mut values: pipit_kernel::memory::Unwritten<i64>,
     valid: usize,
     validity: Option<Buffer>,
     bounds: Option<Bounds>,
@@ -920,7 +921,7 @@ mod tests {
     use std::string::String;
     use std::vec::Vec;
 
-    use pipit_kernel::column::Form;
+    use pipit_kernel::batch::Form;
 
     use super::*;
     use crate::Uncompressed;
@@ -1021,7 +1022,7 @@ mod tests {
         }
     }
 
-    fn parse_file(env: &pipit_kernel::env::Env, bytes: &[u8]) -> ParquetFile {
+    fn parse_file(env: &pipit_kernel::memory::Env, bytes: &[u8]) -> ParquetFile {
         let len = bytes.len() as u64;
         let tail_at = bytes.len() - 8;
         let tail: [u8; 8] = bytes[tail_at..].try_into().unwrap();

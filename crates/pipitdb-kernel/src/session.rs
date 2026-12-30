@@ -7,10 +7,10 @@
 //! comes out as [`Rows`], a batch at a time.
 //!
 //! ```
-//! use pipit_kernel::env::Env;
+//! use pipit_kernel::memory::Env;
 //! use pipit_kernel::Error;
 //! use pipit_kernel::query::Query;
-//! use pipit_kernel::session::Session;
+//! use pipit_kernel::query::Session;
 //!
 //! /// Runs `query` twice, and returns how many rows each run made.
 //! fn count_twice<'e>(env: &'e Env, query: Query<'e>) -> Result<[u64; 2], Error> {

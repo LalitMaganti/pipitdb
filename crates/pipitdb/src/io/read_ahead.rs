@@ -3,10 +3,10 @@
 
 use core::cell::Cell;
 
-use pipit_kernel::bytes::ByteRange;
-use pipit_kernel::containers::Buffer;
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
-use pipit_kernel::env::Env;
+use pipit_kernel::io::ByteRange;
+use pipit_kernel::memory::Buffer;
+use pipit_kernel::memory::Env;
 use pipit_kernel::{at, at_mut};
 
 use super::{Plan, ReadError};
@@ -295,8 +295,8 @@ mod tests {
         use std::vec::Vec;
 
         use super::super::Source;
-        use pipit_kernel::env::Heap;
-        use pipit_kernel::env::Memory;
+        use pipit_kernel::memory::Heap;
+        use pipit_kernel::memory::Memory;
 
         let env = Env::new(Memory::new(Heap, 64 << 20)).unwrap();
         let data: Vec<u8> = (0..1 << 20).map(|i: u32| i.to_le_bytes()[1]).collect();

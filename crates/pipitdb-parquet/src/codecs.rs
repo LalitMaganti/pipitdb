@@ -1,7 +1,7 @@
 //! Codecs the small reader leaves out, plugged into it as its `Codec`.
 
 #[cfg(all(feature = "snappy-cpp", not(target_family = "wasm")))]
-use pipit_kernel::containers::Unwritten;
+use pipit_kernel::memory::Unwritten;
 
 use crate::{Codec, Error};
 
@@ -87,23 +87,23 @@ mod tests {
     #[cfg(feature = "snappy")]
     use std::format;
 
-    use pipit_kernel::column::Forms;
-    use pipit_kernel::context::Context;
+    use pipit_kernel::batch::Context;
+    use pipit_kernel::batch::Forms;
 
-    use pipit_kernel::row_batch::RowBatch;
-    use pipit_kernel::scannable::Scannable;
+    use pipit_kernel::batch::RowBatch;
+    use pipit_kernel::table::Scannable;
 
     use super::*;
     use crate::Uncompressed;
     use crate::table::{ParquetOpen, ParquetTable};
 
     fn open_slice<'a>(
-        env: &pipit_kernel::env::Env,
+        env: &pipit_kernel::memory::Env,
         codecs: &'a dyn Codec,
         bytes: &[u8],
     ) -> ParquetTable<'a> {
         let open = ParquetTable::open(env, codecs, &[(0, bytes.len() as u64)]).unwrap();
-        pipit_kernel::bytes::drive(open, ParquetOpen::step, |req| {
+        pipit_kernel::io::drive(open, ParquetOpen::step, |req| {
             if req.copy_from(bytes) { Ok(()) } else { Err(Error::Io) }
         })
         .unwrap()

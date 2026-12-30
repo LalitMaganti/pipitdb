@@ -8,13 +8,13 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 
-use pipit_kernel::column::{DataType, Forms};
+use pipit_kernel::batch::Context;
+use pipit_kernel::batch::{DataType, Forms};
 use pipit_kernel::containers::SmallVec;
-use pipit_kernel::context::Context;
-use pipit_kernel::env::Heap;
-use pipit_kernel::env::{Env, Memory};
-use pipit_kernel::scannable::{Catalog, DynScannable};
-use pipit_kernel::session::{Session, Step};
+use pipit_kernel::memory::Heap;
+use pipit_kernel::memory::{Env, Memory};
+use pipit_kernel::query::{Session, Step};
+use pipit_kernel::table::{Catalog, DynScannable};
 use pipit_parquet::{ParquetOpen, ParquetTable, Uncompressed};
 use pipit_pipesql::stages::{AGGREGATION, JOINS, RELATIONAL};
 use pipit_syntax::compile::compile;
@@ -93,14 +93,14 @@ fn open_table<'e>(env: &'e Env, id: u32, source: &[u8]) -> Option<DynScannable<'
         let options = pipit_csv::Options::default();
         let file = pipit_csv::CsvFile { id, len: source.len() as u64 };
         let open = pipit_csv::CsvTable::open(env, &[file], options).ok()?;
-        let table = pipit_kernel::bytes::drive(open, pipit_csv::CsvOpen::step, |req| {
+        let table = pipit_kernel::io::drive(open, pipit_csv::CsvOpen::step, |req| {
             if req.copy_from(source) { Ok(()) } else { Err(pipit_csv::Error::Io) }
         })
         .ok()?;
         return DynScannable::new(env, table).ok();
     }
     let open = ParquetTable::open(env, &Uncompressed, &[(id, source.len() as u64)]).ok()?;
-    let table = pipit_kernel::bytes::drive(open, ParquetOpen::step, |req| {
+    let table = pipit_kernel::io::drive(open, ParquetOpen::step, |req| {
         if req.copy_from(source) { Ok(()) } else { Err(pipit_parquet::Error::Io) }
     })
     .ok()?;

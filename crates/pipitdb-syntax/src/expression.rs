@@ -1,7 +1,7 @@
 //! Expressions over the columns in scope, built into the query, as
 //! Perfetto's `CompileExpr`.
 
-use pipit_kernel::column::DataType;
+use pipit_kernel::batch::DataType;
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::function::DynFunction;
 use pipit_kernel::query::{Binary, Expr, Unary, Value};

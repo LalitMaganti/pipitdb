@@ -1,14 +1,14 @@
 //! Inputs and helpers shared by the benchmarks in `benches/`.
 
-use pipit_kernel::column::{ColumnView, DataType};
+use pipit_kernel::batch::BATCH_ROWS_MAX;
+use pipit_kernel::batch::Context;
+use pipit_kernel::batch::{ColumnView, DataType};
 use pipit_kernel::containers::BitSlice;
-use pipit_kernel::containers::Buffer;
-use pipit_kernel::context::Context;
-use pipit_kernel::env::Env;
-use pipit_kernel::row_batch::BATCH_ROWS_MAX;
-use pipit_kernel::scannable::Table;
-use pipit_kernel::scannable::{Catalog, DynScannable};
-use pipit_kernel::session::{Prepared, Session};
+use pipit_kernel::memory::Buffer;
+use pipit_kernel::memory::Env;
+use pipit_kernel::query::{Prepared, Session};
+use pipit_kernel::table::Table;
+use pipit_kernel::table::{Catalog, DynScannable};
 use pipit_syntax::compile::compile;
 use pipit_syntax::lexer::{Lexer, TokenKind};
 use pipit_syntax::parser::{parse_expression, parse_query};
@@ -97,17 +97,17 @@ impl Ready {
         let mut rows = 0;
         loop {
             match out.step() {
-                Ok(pipit_kernel::session::Step::NeedBytes(mut req)) => {
+                Ok(pipit_kernel::query::Step::NeedBytes(mut req)) => {
                     let Some(file) = self.files.get(req.file() as usize) else { return 0 };
                     if file.fill(env(), &mut req).is_err() {
                         return 0;
                     }
                     req.complete();
                 }
-                Ok(pipit_kernel::session::Step::Batch(batch)) => {
+                Ok(pipit_kernel::query::Step::Batch(batch)) => {
                     rows += u64::from(batch.selection().len());
                 }
-                Ok(pipit_kernel::session::Step::Done) | Err(_) => break,
+                Ok(pipit_kernel::query::Step::Done) | Err(_) => break,
             }
         }
         rows
@@ -151,17 +151,17 @@ pub fn plan_and_run_with_files(
     let mut rows = 0;
     loop {
         match out.step() {
-            Ok(pipit_kernel::session::Step::NeedBytes(mut req)) => {
+            Ok(pipit_kernel::query::Step::NeedBytes(mut req)) => {
                 let Some(file) = files.get(req.file() as usize) else { return 0 };
                 if file.fill(env(), &mut req).is_err() {
                     return 0;
                 }
                 req.complete();
             }
-            Ok(pipit_kernel::session::Step::Batch(batch)) => {
+            Ok(pipit_kernel::query::Step::Batch(batch)) => {
                 rows += u64::from(batch.selection().len());
             }
-            Ok(pipit_kernel::session::Step::Done) | Err(_) => break,
+            Ok(pipit_kernel::query::Step::Done) | Err(_) => break,
         }
     }
     rows
@@ -176,7 +176,7 @@ pub fn open_parquet<'a>(
 ) -> Result<pipit_parquet::ParquetTable<'a>, pipit_parquet::Error> {
     let specs: Vec<(u32, u64)> = files.iter().map(|&(id, s)| (id, s.len())).collect();
     let open = pipit_parquet::ParquetTable::open(env, codecs, &specs)?;
-    let table = pipit_kernel::bytes::drive(open, pipit_parquet::ParquetOpen::step, |req| {
+    let table = pipit_kernel::io::drive(open, pipit_parquet::ParquetOpen::step, |req| {
         let &(_, source) =
             files.iter().find(|&&(id, _)| id == req.file()).ok_or(pipit_parquet::Error::Io)?;
         source.read(req.offset(), req.dst()).map_err(|_| pipit_parquet::Error::Io)

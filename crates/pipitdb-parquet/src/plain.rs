@@ -1,7 +1,7 @@
 //! Parquet's plain encoding: values one after another, fixed-width ones as
 //! they are, strings each after its length.
 
-use pipit_kernel::containers::Unwritten;
+use pipit_kernel::memory::Unwritten;
 
 use crate::Error;
 use crate::footer::{Column, Logical, Physical};

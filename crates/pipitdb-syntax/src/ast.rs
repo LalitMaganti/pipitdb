@@ -8,8 +8,8 @@ use crate::error::{ErrorCode, Span};
 use pipit_kernel::query::build_setting;
 
 use pipit_kernel::containers::BlockList;
-use pipit_kernel::env::AllocError;
-use pipit_kernel::env::Env;
+use pipit_kernel::memory::AllocError;
+use pipit_kernel::memory::Env;
 
 /// Leaves come first, so `tag < Unary` tells them apart.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]

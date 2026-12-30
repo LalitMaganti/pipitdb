@@ -1,5 +1,5 @@
 //! A small sans-I/O Parquet reader yielding
-//! [`NeedBytes`](pipit_kernel::bytes::NeedBytes) requests, so files can be in
+//! [`NeedBytes`](pipit_kernel::io::NeedBytes) requests, so files can be in
 //! memory, on local disk or in object storage. Flat schemas only.
 
 #![no_std]
@@ -7,7 +7,7 @@
 #[macro_use]
 extern crate pipit_kernel;
 
-use pipit_kernel::containers::Unwritten;
+use pipit_kernel::memory::Unwritten;
 
 mod bits;
 mod bounds;

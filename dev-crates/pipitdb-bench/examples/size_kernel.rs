@@ -7,18 +7,18 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 
-use pipit_kernel::column::{ColumnView, DataType, Forms};
+use pipit_kernel::batch::Context;
+use pipit_kernel::batch::{ColumnView, DataType, Forms};
 use pipit_kernel::containers::SmallVec;
-use pipit_kernel::context::Context;
-use pipit_kernel::env::Heap;
-use pipit_kernel::env::{Env, Memory};
 use pipit_kernel::function::aggregates::{Avg, Count, Max, Min, Sum};
 use pipit_kernel::function::windows::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
 use pipit_kernel::function::{DynAggregate, DynWindowFunction};
+use pipit_kernel::memory::Heap;
+use pipit_kernel::memory::{Env, Memory};
 use pipit_kernel::query::{Binary, Builder, JoinKind, Named, Nulls, Order, Unary};
-use pipit_kernel::scannable::DynScannable;
-use pipit_kernel::scannable::Table;
-use pipit_kernel::session::{Prepared, Session, Step};
+use pipit_kernel::query::{Prepared, Session, Step};
+use pipit_kernel::table::DynScannable;
+use pipit_kernel::table::Table;
 
 /// Runs a kernel-only query over `count` `i64` values in `budget` bytes and
 /// returns a hash of every output value, or `u64::MAX` on error.

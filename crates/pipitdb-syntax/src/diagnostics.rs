@@ -283,7 +283,7 @@ fn named(found: &str, code: ErrorCode) -> (String, String) {
 
 /// The title and label for an `UnreadableColumn` error of kind `detail`.
 fn unreadable(found: &str, detail: u16) -> (String, String) {
-    use pipit_kernel::scannable::Unreadable;
+    use pipit_kernel::table::Unreadable;
     let kind = match Unreadable::from_u16(detail) {
         Some(Unreadable::Int96) => "INT96",
         Some(Unreadable::FixedLenByteArray) => "FIXED_LEN_BYTE_ARRAY",

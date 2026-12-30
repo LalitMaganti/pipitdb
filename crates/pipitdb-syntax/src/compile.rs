@@ -2,20 +2,20 @@
 //! Each stage's rule compiles it, so a stage an extension adds compiles
 //! the same way.
 
-use pipit_kernel::column::DataType;
+use pipit_kernel::batch::DataType;
 use pipit_kernel::containers::Name;
 use pipit_kernel::containers::{SmallVec, SpillVec};
-use pipit_kernel::env::AllocError;
-use pipit_kernel::env::Env;
-use pipit_kernel::env::ScopedAllocator;
 use pipit_kernel::function::aggregates::{Max, Min};
 use pipit_kernel::function::{DynAggregate, DynFunction, Function};
+use pipit_kernel::memory::AllocError;
+use pipit_kernel::memory::Env;
+use pipit_kernel::memory::ScopedAllocator;
 pub use pipit_kernel::query::Named;
 use pipit_kernel::query::{
     Binary, Builder, Column, CteId, Expr, Extension, JoinKind, Joining, Nulls, Order,
     PLAN_NODES_MAX, Query, Relation, SMALL_VEC_MAX,
 };
-use pipit_kernel::scannable::{Catalog, DynScannable};
+use pipit_kernel::table::{Catalog, DynScannable};
 
 pub use crate::aggregate::{
     GroupKey, aggregate, collect_post_agg, compile_aggregate_call, compute_group_key,

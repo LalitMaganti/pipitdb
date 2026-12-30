@@ -1,6 +1,6 @@
 //! A sans-I/O CSV reader for pipitdb: it sniffs a file's dialect, preamble,
 //! header and column types from a fixed sample, then reads it a batch at a
-//! time by yielding [`NeedBytes`](pipit_kernel::bytes::NeedBytes) requests, in
+//! time by yielding [`NeedBytes`](pipit_kernel::io::NeedBytes) requests, in
 //! memory charged to the query's budget.
 //!
 //! It fails rather than guess: a value that isn't of its column's type or
@@ -19,7 +19,7 @@ mod sniff;
 mod table;
 mod types;
 
-use pipit_kernel::env::AllocError;
+use pipit_kernel::memory::AllocError;
 
 pub use dialect::Dialect;
 pub use sniff::{Column, HeaderWhy, KindWhy, Sniffed};

@@ -16,8 +16,8 @@
 //!   `YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`, as SQLite's.
 
 use pipit_kernel::Error;
-use pipit_kernel::column::{ColumnView, DataType, StringsBuilder};
-use pipit_kernel::context::Context;
+use pipit_kernel::batch::Context;
+use pipit_kernel::batch::{ColumnView, DataType, StringsBuilder};
 use pipit_kernel::function::validity_of;
 use pipit_kernel::function::{DynFunction, Function};
 use pipit_kernel::query::{Binary, Value};
@@ -326,9 +326,9 @@ mod tests {
     use std::string::String;
     use std::vec::Vec;
 
-    use pipit_kernel::scannable::Table;
-    use pipit_kernel::scannable::{Catalog, DynScannable};
-    use pipit_kernel::session::Session;
+    use pipit_kernel::query::Session;
+    use pipit_kernel::table::Table;
+    use pipit_kernel::table::{Catalog, DynScannable};
     use pipit_pipesql::stages::RELATIONAL;
     use pipit_syntax::compile::compile;
     use pipit_syntax::registry::Registry;
