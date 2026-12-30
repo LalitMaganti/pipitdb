@@ -52,6 +52,9 @@ pub enum Item {
     /// If the query has these space-separated words next, a list, as `List`
     /// does, in parentheses, as `USING (a, b)`; if not, an empty `List`.
     Parenthesized(&'static str, Shared),
+    /// One or more `name AS (query)` CTE definitions, separated by commas
+    /// with an optional trailing comma, under a `List` node.
+    Ctes,
 }
 
 /// The pieces of grammar PipeSQL stages are built from.
@@ -168,6 +171,7 @@ impl PipeSql {
                 Item::Clause(words, shared) => parse_clause(parser, words, shared, false)?,
                 Item::After(words, shared) => parse_clause(parser, words, shared, true)?,
                 Item::Parenthesized(words, shared) => parse_parenthesized(parser, words, shared)?,
+                Item::Ctes => parser.with_list(true)?,
                 Item::Optional(word) => {
                     if parser.at_word(word) {
                         parser.advance()?;

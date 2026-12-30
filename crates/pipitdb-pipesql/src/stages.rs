@@ -154,9 +154,13 @@ pub const EXCEPT: Rule = Rule {
     compile: compile_except,
 };
 
+pub const WITH: Rule =
+    Rule { keyword: "with", point: Point::Stage, items: &[Item::Ctes], compile: compile_with };
+
 /// Selecting and filtering rows.
 pub const RELATIONAL: &[Rule] = &[
     FROM, WHERE, SELECT, EXTEND, DROP, RENAME, SET, ORDER_BY, LIMIT, AS, UNION, INTERSECT, EXCEPT,
+    WITH,
 ];
 
 /// Aggregating rows, apart, so a registry without it doesn't pay for it.
@@ -227,6 +231,12 @@ fn compile_intersect(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(),
 
 fn compile_except(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
     compile_set_op(compiler, compiler.child(stage, 0), SetOp::Except, false)
+}
+
+/// `WITH a AS (query), ...`: passes rows through unchanged and adds the named
+/// queries to the CTE scope for the rest of the pipe.
+fn compile_with(compiler: &mut Compiler<'_, '_>, stage: Node) -> Result<(), Error> {
+    compiler.push_ctes(compiler.child(stage, 0))
 }
 
 /// `AS a`: the columns in scope, named by alias `a`, the only one.
@@ -738,6 +748,10 @@ mod tests {
         assert_eq!(
             parse("FROM t |> AGGREGATE count(*) AS n GROUP BY a AS k"),
             "(Query (FROM (List t)) (AGGREGATE (List (Named (Call count *) n)) (List (Named a k))))"
+        );
+        assert_eq!(
+            parse("FROM t |> WITH a AS (FROM t), |> SELECT a"),
+            "(Query (FROM (List t)) (WITH (List (Named (Query (FROM (List t))) a))) (SELECT (List a)))"
         );
     }
 
