@@ -39,7 +39,7 @@ pub struct Env {
 /// Which of an `Env`'s allocators memory comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
-pub enum MemoryKind {
+pub(crate) enum MemoryKind {
     /// Its budget.
     Base,
     /// Slots for a batch's 8-byte values, with their buffer's header.

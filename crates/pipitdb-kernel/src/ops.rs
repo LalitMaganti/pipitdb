@@ -17,7 +17,7 @@ pub mod windows {
 }
 
 pub(crate) use crate::cte::SpoolSink;
-pub use crate::cte::{Cte, CteId, ReadCteOp};
+pub use crate::cte::{Cte, CteId};
 pub use aggregate::{Aggregate, DynAggregate, Grouping};
 pub use compute::{Compute, Extension};
 pub use filter::Filter;

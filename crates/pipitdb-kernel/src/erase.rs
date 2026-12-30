@@ -1689,7 +1689,7 @@ mod plan {
         pub estimate: for<'v> fn(ValueRef<'v, V>, &Exprs, &[Estimate]) -> Option<Estimate>,
         pub choose: for<'v> fn(ValueMut<'v, V>, &Exprs, &[Estimate]),
         pub as_join: for<'v> fn(ValueRef<'v, V>) -> Option<&'v JoinOp>,
-        pub as_read_cte: for<'v> fn(ValueRef<'v, V>) -> Option<&'v crate::ops::ReadCteOp>,
+        pub as_read_cte: for<'v> fn(ValueRef<'v, V>) -> Option<&'v crate::cte::ReadCteOp>,
         pub defers: for<'v> fn(ValueRef<'v, V>) -> bool,
         pub as_filter: for<'v> fn(ValueRef<'v, V>) -> Option<&'v FilterOp>,
         pub give_bound: GiveBound<V>,
@@ -1863,7 +1863,7 @@ mod plan {
         }
 
         #[inline]
-        pub(crate) fn as_read_cte(&self) -> Option<&crate::ops::ReadCteOp> {
+        pub(crate) fn as_read_cte(&self) -> Option<&crate::cte::ReadCteOp> {
             (self.table.as_read_cte)(self.value())
         }
 

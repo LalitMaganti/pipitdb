@@ -224,7 +224,7 @@ pub trait Op<'c> {
     }
 
     /// This, if it's a shared CTE reader.
-    fn as_read_cte(&self) -> Option<&crate::ops::ReadCteOp> {
+    fn as_read_cte(&self) -> Option<&crate::cte::ReadCteOp> {
         None
     }
 

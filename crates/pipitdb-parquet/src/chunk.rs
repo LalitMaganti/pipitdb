@@ -6,7 +6,6 @@ use pipit_kernel::column::{Bounds, ColumnView, DataType, Forms, PlainStrings};
 use pipit_kernel::containers::BitSlice;
 use pipit_kernel::containers::{Buffer, Unwritten};
 use pipit_kernel::context::Context;
-use pipit_kernel::env::MemoryKind;
 use pipit_kernel::row_batch::BATCH_ROWS_MAX;
 
 use crate::footer::{Chunk, Column, Physical};
@@ -680,7 +679,7 @@ fn reusable(context: &Context, buffer: Option<Buffer>, len: usize) -> Result<Unw
         Some(buffer) if buffer.is_unique() && buffer.size_bytes() >= len => {
             Ok(Unwritten::reuse(buffer, len))
         }
-        _ => Ok(Unwritten::new(context.env(), MemoryKind::Base, len)?),
+        _ => Ok(Unwritten::allocate(context.env(), len)?),
     }
 }
 

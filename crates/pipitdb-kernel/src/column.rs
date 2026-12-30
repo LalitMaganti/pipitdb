@@ -7,9 +7,10 @@ use core::cell::Cell;
 use crate::allocator::AllocError;
 pub(crate) use crate::buffer::StringRef;
 use crate::buffer::{
-    Buffer, ColumnStorage, GatherBuffers, Primitive, Shared, StringPacker, StringWriter, Unwritten,
+    Buffer, Built, ColumnStorage, GatherBuffers, Primitive, Shared, StringPacker, StringWriter,
+    Unwritten,
 };
-pub use crate::buffer::{Built, PlainStrings, Strings, strings_valid};
+pub use crate::buffer::{PlainStrings, Strings};
 use crate::containers::RowIndices;
 use crate::context::Context;
 use crate::env::MemoryKind;
