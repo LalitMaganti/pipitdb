@@ -96,7 +96,7 @@ impl Selection {
     /// As `retain`, giving `keep` each row's value of `cells`: checked once
     /// to cover every row, so each row's read needn't be.
     #[inline]
-    pub fn retain_cells<T: Copy>(&mut self, cells: &[T], keep: impl FnMut(T) -> bool) {
+    pub(crate) fn retain_cells<T: Copy>(&mut self, cells: &[T], keep: impl FnMut(T) -> bool) {
         let kept = self.indices.retain_cells(self.prefix, self.len, cells, keep);
         self.narrowed(kept);
     }
@@ -105,7 +105,7 @@ impl Selection {
     /// `start`: checked once to cover every row, so each row's read
     /// needn't be.
     #[inline]
-    pub fn retain_bits(&mut self, bits: &[u8], start: u32, keep: impl FnMut(bool) -> bool) {
+    pub(crate) fn retain_bits(&mut self, bits: &[u8], start: u32, keep: impl FnMut(bool) -> bool) {
         let kept = self.indices.retain_bits(self.prefix, self.len, (bits, start), keep);
         self.narrowed(kept);
     }
@@ -114,13 +114,13 @@ impl Selection {
     /// `cells`: checked once that `cells` covers every row and that `bits`
     /// covers every value, so each row's reads needn't be.
     #[inline]
-    pub fn retain_bits_at(&mut self, cells: &[u32], bits: &[u64]) {
+    pub(crate) fn retain_bits_at(&mut self, cells: &[u32], bits: &[u64]) {
         let kept = self.indices.retain_bits_at(self.prefix, self.len, cells, bits);
         self.narrowed(kept);
     }
 
     /// Whether the rows kept are the first `len()`, as before any filter.
-    pub fn is_prefix(&self) -> bool {
+    pub(crate) fn is_prefix(&self) -> bool {
         self.prefix
     }
 
@@ -130,7 +130,7 @@ impl Selection {
     /// together, at a cost that doesn't depend on how many are kept.
     #[expect(clippy::inline_always, reason = "its loop compiles 12% better in its caller")]
     #[inline(always)]
-    pub fn keep_prefix(
+    pub(crate) fn keep_prefix(
         &mut self,
         eights: impl IntoIterator<Item = Halves>,
         one: impl Fn(usize) -> bool,
@@ -150,7 +150,7 @@ impl Selection {
     }
 
     /// Drops the rows `removed` keeps, which must be among these.
-    pub fn subtract(&mut self, removed: &Selection) {
+    pub(crate) fn subtract(&mut self, removed: &Selection) {
         check!(removed.rows() == self.rows());
         match removed.kept() {
             Kept::None => {}
@@ -173,7 +173,7 @@ impl Selection {
     }
 
     /// Keeps `count` of the rows kept, from the `first`.
-    pub fn keep_range(&mut self, first: u32, count: u32) {
+    pub(crate) fn keep_range(&mut self, first: u32, count: u32) {
         check!(first + count <= self.len);
         if first != 0 {
             self.indices.keep_range(self.prefix, first, count);

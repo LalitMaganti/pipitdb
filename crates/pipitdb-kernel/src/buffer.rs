@@ -15,7 +15,7 @@ use crate::env::{Env, MemoryKind};
 use crate::row_batch::BATCH_ROWS_MAX;
 use crate::selection::Selection;
 
-pub const BUFFER_ALIGNMENT_BYTES: usize = 64;
+pub(crate) const BUFFER_ALIGNMENT_BYTES: usize = 64;
 
 /// A number type where any bit pattern is a valid value.
 ///
@@ -69,7 +69,7 @@ impl Buffer {
     }
 
     /// As `allocate`, from `env`'s allocator of `kind`.
-    pub fn allocate_in(
+    pub(crate) fn allocate_in(
         env: &Env,
         kind: MemoryKind,
         size_bytes: usize,
@@ -86,7 +86,7 @@ impl Buffer {
     /// No byte may be read, through `as_slice` or otherwise, before it is
     /// written.
     #[inline(never)]
-    pub unsafe fn allocate_uninit(
+    pub(crate) unsafe fn allocate_uninit(
         env: &Env,
         kind: MemoryKind,
         size_bytes: usize,
@@ -149,7 +149,7 @@ impl Buffer {
 
     /// The first byte, for writing values that aren't `Primitive`, such as a
     /// `SmallVec`'s or a `Box`'s.
-    pub fn as_mut_non_null(&mut self) -> NonNull<u8> {
+    pub(crate) fn as_mut_non_null(&mut self) -> NonNull<u8> {
         check!(self.header().references.get() == 1);
         self.data
     }
@@ -294,7 +294,12 @@ impl<T: Primitive> Unwritten<T> {
     /// Writes `f` of each pair of values of `a` and `b` next, as many as the
     /// shorter has: one loop over slices, which needs no count of its own.
     #[inline]
-    pub fn extend_zip<A: Copy, B: Copy>(&mut self, a: &[A], b: &[B], mut f: impl FnMut(A, B) -> T) {
+    pub(crate) fn extend_zip<A: Copy, B: Copy>(
+        &mut self,
+        a: &[A],
+        b: &[B],
+        mut f: impl FnMut(A, B) -> T,
+    ) {
         let len = a.len().min(b.len());
         for ((slot, &a), &b) in at_mut!(self.rest(), ..len).iter_mut().zip(a).zip(b) {
             slot.write(f(a, b));
@@ -327,7 +332,7 @@ impl<T: Primitive> Unwritten<T> {
     /// Writes the values at `indices` of `values` next: checked together, so
     /// each one needn't be.
     #[inline]
-    pub fn extend_gathered(&mut self, values: &[T], indices: &[u32]) {
+    pub(crate) fn extend_gathered(&mut self, values: &[T], indices: &[u32]) {
         check!(self.try_extend_gathered(values, indices));
     }
 
@@ -367,7 +372,7 @@ impl<T: Primitive> Unwritten<T> {
     /// Writes zero to every value not yet written, 2 KiB at a time, below
     /// where memset switches to `rep stosb`.
     #[inline]
-    pub fn fill_zeroed(&mut self) {
+    pub(crate) fn fill_zeroed(&mut self) {
         let rest = self.rest();
         let count = rest.len();
         for chunk in rest.chunks_mut(2048 / size_of::<T>().max(1)) {
