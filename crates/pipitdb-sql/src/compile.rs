@@ -70,13 +70,7 @@ fn compile_from(compiler: &mut Compiler<'_, '_>, from: Node, select: Node) -> Re
     if from.child_count() == 0 {
         return Err(Error::new(ErrorCode::ExpectedSource, compiler.span(select)));
     }
-    let (source, alias) = compiler.source_of(compiler.child(from, 0));
-    let relation = compiler.compile_relation(source)?;
-    if let Some(alias) = alias {
-        compiler.add_alias(alias, relation.columns, relation.table)?;
-    }
-    compiler.scope = relation.columns;
-    compiler.set_rows(relation.rows);
+    compiler.apply_from(compiler.child(from, 0))?;
     for i in 1..from.child_count() {
         compile_join(compiler, compiler.child(from, i))?;
     }
@@ -261,19 +255,7 @@ fn project_item(
         scope.extend_from_slice(cols)?;
         return Ok(());
     }
-    let (value, alias) = compiler.unalias(item);
-    let name = alias.map(|a| compiler.add_name(a.span())).transpose()?;
-    if matches!(value.tag(), Tag::Name | Tag::Qualified) {
-        let column = compiler.find_column(value)?;
-        scope.push(Named { name: name.unwrap_or(column.name), column: column.column })?;
-        return Ok(());
-    }
-    let Some(name) = name else {
-        return Err(Error::new(ErrorCode::ExpectedName, compiler.span(value)));
-    };
-    let expr = compile_expr(compiler, value)?;
-    let column = compiler.builder.compute(extension, expr)?;
-    scope.push(Named { name, column })?;
+    scope.push(compiler.compile_named(item, extension)?)?;
     Ok(())
 }
 

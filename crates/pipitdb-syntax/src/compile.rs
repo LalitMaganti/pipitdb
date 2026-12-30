@@ -575,6 +575,37 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(())
     }
 
+    /// Compiles `source` as the initial `FROM` relation, setting `scope`,
+    /// `rows`, and its table alias (if any).
+    pub fn apply_from(&mut self, source: Node) -> Result<(), Error> {
+        let (table, alias) = self.source_of(source);
+        let relation = self.compile_relation(table)?;
+        if let Some(alias) = alias {
+            self.add_alias(alias, relation.columns, relation.table)?;
+        }
+        self.scope = relation.columns;
+        self.set_rows(relation.rows);
+        Ok(())
+    }
+
+    /// Compiles a projected item (`expr [AS name]` or column) into a `Named`
+    /// column, reusing an existing column when `value` is a bare/qualified
+    /// name or computing it into `extension`.
+    pub fn compile_named(&mut self, item: Node, extension: &mut Extension) -> Result<Named, Error> {
+        let (value, alias) = self.unalias(item);
+        let name = alias.map(|a| self.add_name(a.span())).transpose()?;
+        if matches!(value.tag(), Tag::Name | Tag::Qualified) {
+            let column = self.find_column(value)?;
+            return Ok(Named { name: name.unwrap_or(column.name), column: column.column });
+        }
+        let Some(name) = name else {
+            return Err(Error::new(ErrorCode::ExpectedName, self.span(value)));
+        };
+        let expr = compile_expr(self, value)?;
+        let column = self.builder.compute(extension, expr)?;
+        Ok(Named { name, column })
+    }
+
     /// Filters the current rows by condition `node`.
     pub fn apply_filter(&mut self, node: Node) -> Result<(), Error> {
         let condition = compile_expr(self, node)?;

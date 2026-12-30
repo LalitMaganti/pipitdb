@@ -201,8 +201,7 @@ fn parse_from(parser: &mut Parser<'_>) -> Result<Node, Error> {
         } else if parser.eat_word("on")? {
             (parser.expression()?, parser.list(Tag::List, &[]))
         } else if parser.eat_word("using")? {
-            let cols =
-                parser.parens(|p| p.comma_list(|p| Ok(Node::leaf(Tag::Name, p.name()?.span))))?;
+            let cols = parser.parens(|p| p.comma_list(Parser::name_node))?;
             (Node::empty(), cols)
         } else {
             return Err(Error::new(ErrorCode::ExpectedWord, parser.current().span));
@@ -247,7 +246,7 @@ fn parse_table_source(parser: &mut Parser<'_>) -> Result<Node, Error> {
     let source = if parser.current().kind == TokenKind::LeftParen {
         parser.subquery()?
     } else {
-        Node::leaf(Tag::Name, parser.name()?.span)
+        parser.name_node()?
     };
     if let Some(alias) = parse_optional_alias(parser, FROM_CLAUSE_WORDS)? {
         return Ok(parser.list(Tag::Named, &[source, alias]));
@@ -262,7 +261,7 @@ fn parse_optional_alias(
     forbidden: &[&[u8]],
 ) -> Result<Option<Node>, Error> {
     if parser.eat_word("as")? {
-        return Ok(Some(Node::leaf(Tag::Name, parser.name()?.span)));
+        return Ok(Some(parser.name_node()?));
     }
     let current = parser.current();
     let is_alias = match current.kind {
@@ -276,7 +275,7 @@ fn parse_optional_alias(
     if !is_alias {
         return Ok(None);
     }
-    Ok(Some(Node::leaf(Tag::Name, parser.name()?.span)))
+    Ok(Some(parser.name_node()?))
 }
 
 /// Parses optional trailing `ORDER BY ...` and `LIMIT expr [OFFSET expr]`.
