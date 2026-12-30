@@ -1,4 +1,0 @@
-# What libFuzzer writes: its corpus, crashes and coverage.
-/corpus/
-/artifacts/
-/coverage/
