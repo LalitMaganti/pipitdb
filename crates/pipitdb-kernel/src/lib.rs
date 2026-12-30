@@ -35,7 +35,7 @@ pub(crate) mod like;
 pub(crate) mod limit;
 pub(crate) mod lower;
 pub(crate) mod names;
-pub mod ops;
+pub(crate) mod ops;
 pub(crate) mod optimize;
 pub(crate) mod output_properties;
 pub(crate) mod pipeline;

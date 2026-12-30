@@ -16,17 +16,13 @@ pub mod windows {
     pub use crate::window_builtin::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
 }
 
+pub use crate::cte::CteId;
 pub(crate) use crate::cte::SpoolSink;
-pub use crate::cte::{Cte, CteId};
-pub use aggregate::{Aggregate, DynAggregate, Grouping};
-pub use compute::{Compute, Extension};
-pub use filter::Filter;
-pub use join::{Join, JoinKind, Joining};
-pub use limit::Limit;
-pub use scan::Scan;
-pub use sort::{Nulls, Order, Sort, Sorting};
-pub use union::Union;
-pub use window::{DynWindowFunction, Window, Windowing};
+pub use aggregate::{DynAggregate, Grouping};
+pub use compute::Extension;
+pub use join::{JoinKind, Joining};
+pub use sort::{Nulls, Order, Sorting};
+pub use window::{DynWindowFunction, Windowing};
 
 use crate::column::DataType;
 use crate::error::{Error, TypeError};
@@ -91,60 +87,20 @@ mod aggregate {
         aggregates: SmallVec<AggregateCall>,
     }
 
-    /// Groups and aggregates rows.
-    pub trait Aggregate {
+    impl Builder<'_> {
         /// Groups `grouping` by `column` too.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::WrongType`] if `column` isn't of integers or strings, and
-        /// [`Error::OutOfMemory`] if there are more keys than the grouping was
-        /// made for.
-        fn group_by(&mut self, grouping: &mut Grouping, column: Column) -> Result<(), Error>;
-
-        /// A grouping by up to `keys` keys, which [`Aggregate::group_by`] adds,
-        /// into up to `aggregates` aggregates, which [`Aggregate::aggregate`]
-        /// adds.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::OutOfMemory`] if `env` has too little left.
-        fn group(&mut self, keys: usize, aggregates: usize) -> Result<Grouping, Error>;
-
-        /// A column of `grouping`: `function`, bound to `input`'s type, of each
-        /// group's values of `input`, of each distinct one if `distinct`, or of
-        /// its rows if there's no input.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::OutOfMemory`] if `env` has too little left.
-        fn aggregate(
-            &mut self,
-            grouping: &mut Grouping,
-            function: impl Into<DynAggregate>,
-            input: Option<Column>,
-            distinct: bool,
-        ) -> Result<Column, Error>;
-
-        /// The rows of `relation`, grouped by `grouping`.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::OutOfMemory`] if `env` has too little left.
-        fn grouped(&mut self, relation: Relation, grouping: Grouping) -> Result<Relation, Error>;
-    }
-
-    impl Aggregate for Builder<'_> {
-        fn group_by(&mut self, grouping: &mut Grouping, column: Column) -> Result<(), Error> {
+        pub fn group_by(&mut self, grouping: &mut Grouping, column: Column) -> Result<(), Error> {
             Ok(grouping.keys.push(column.0)?)
         }
 
-        fn group(&mut self, keys: usize, aggregates: usize) -> Result<Grouping, Error> {
+        /// A grouping by up to `keys` keys into up to `aggregates` aggregates.
+        pub fn group(&mut self, keys: usize, aggregates: usize) -> Result<Grouping, Error> {
             let keys = SmallVec::fixed(self.env, keys)?;
             Ok(Grouping { keys, aggregates: SmallVec::fixed(self.env, aggregates)? })
         }
 
-        fn aggregate(
+        /// A column of `grouping`: `function` over `input` (or rows if `None`).
+        pub fn aggregate(
             &mut self,
             grouping: &mut Grouping,
             function: impl Into<DynAggregate>,
@@ -160,7 +116,12 @@ mod aggregate {
             Ok(Column(binding))
         }
 
-        fn grouped(&mut self, relation: Relation, grouping: Grouping) -> Result<Relation, Error> {
+        /// The rows of `relation`, grouped by `grouping`.
+        pub fn grouped(
+            &mut self,
+            relation: Relation,
+            grouping: Grouping,
+        ) -> Result<Relation, Error> {
             let Grouping { keys, aggregates } = grouping;
             let aggregate = AggregateOp { keys, aggregates, from_summary: None };
             self.add(DynOp::new(self.env, aggregate)?, [relation])
@@ -182,38 +143,15 @@ mod compute {
         items: SmallVec<ComputeItem>,
     }
 
-    /// Computes columns.
-    pub trait Compute {
-        /// Up to `len` columns to extend rows by, which [`Compute::compute`]
-        /// adds.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::OutOfMemory`] if `env` has too little left.
-        fn extend(&mut self, len: usize) -> Result<Extension, Error>;
-
-        /// A column of `extension`, of `expr`, computed for each row.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::OutOfMemory`] if `env` has too little left.
-        fn compute(&mut self, extension: &mut Extension, expr: Expr) -> Result<Column, Error>;
-
-        /// The rows of `relation`, with the columns of `extension`.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::OutOfMemory`] if `env` has too little left.
-        fn extended(&mut self, relation: Relation, extension: Extension)
-        -> Result<Relation, Error>;
-    }
-
-    impl Compute for Builder<'_> {
-        fn extend(&mut self, len: usize) -> Result<Extension, Error> {
+    impl Builder<'_> {
+        /// Up to `len` columns to extend rows by.
+        pub fn extend(&mut self, len: usize) -> Result<Extension, Error> {
             Ok(Extension { items: SmallVec::fixed(self.env, len)? })
         }
 
-        fn compute(&mut self, extension: &mut Extension, expr: Expr) -> Result<Column, Error> {
+        /// A column of `extension`, of `expr`, computed for each row.
+        #[expect(clippy::needless_pass_by_value, reason = "consumes the expression handle")]
+        pub fn compute(&mut self, extension: &mut Extension, expr: Expr) -> Result<Column, Error> {
             let (data_type, expr) = (expr.data_type, expr.plan_expr());
             let (columns, nodes) = (&self.plan.columns, self.plan.exprs.nodes(expr));
             let nullable =
@@ -223,7 +161,8 @@ mod compute {
             Ok(column)
         }
 
-        fn extended(
+        /// The rows of `relation`, with the columns of `extension`.
+        pub fn extended(
             &mut self,
             relation: Relation,
             extension: Extension,
@@ -244,20 +183,10 @@ mod filter {
     use crate::plan::{DynOp, FilterOp};
     use crate::query::{Builder, Expr, Relation};
 
-    /// Filters rows.
-    pub trait Filter {
-        /// The rows of `relation` that `condition`, an integer, is true for: not
-        /// null or 0.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::WrongType`] if `condition` isn't an integer, and
-        /// [`Error::OutOfMemory`] if `env` has too little left.
-        fn filter(&mut self, relation: Relation, condition: Expr) -> Result<Relation, Error>;
-    }
-
-    impl Filter for Builder<'_> {
-        fn filter(&mut self, relation: Relation, condition: Expr) -> Result<Relation, Error> {
+    impl Builder<'_> {
+        /// The rows of `relation` that `condition` is true for (not null or 0).
+        #[expect(clippy::needless_pass_by_value, reason = "consumes the condition handle")]
+        pub fn filter(&mut self, relation: Relation, condition: Expr) -> Result<Relation, Error> {
             check_condition(condition.data_type)?;
             let filter = FilterOp::new(self.env, &self.plan.exprs, condition.plan_expr())?;
             self.add(DynOp::new(self.env, filter)?, [relation])
@@ -295,34 +224,9 @@ mod join {
         }
     }
 
-    /// Joins relations.
-    pub trait Join {
-        /// A join of `probe` and `build`, as `kind` says, whose columns are
-        /// `probe_columns` of `probe`, then `build_columns` of `build`, which a
-        /// left join makes nullable. [`Join::joined`] gives it its condition.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::OutOfMemory`] if `env` has too little left.
-        fn join(
-            &mut self,
-            kind: JoinKind,
-            probe: (Relation, impl ExactSizeIterator<Item = Column>),
-            build: (Relation, impl ExactSizeIterator<Item = Column>),
-        ) -> Result<Joining, Error>;
-
-        /// Each pair of `joining`'s rows that `condition` is true for, or every
-        /// pair without one.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::WrongType`] if `condition` isn't an integer, and
-        /// [`Error::OutOfMemory`] if `env` has too little left.
-        fn joined(&mut self, joining: Joining, condition: Option<Expr>) -> Result<Relation, Error>;
-    }
-
-    impl Join for Builder<'_> {
-        fn join(
+    impl Builder<'_> {
+        /// Begins a join of `probe` and `build`, as `kind` says.
+        pub fn join(
             &mut self,
             kind: JoinKind,
             (probe, probe_columns): (Relation, impl ExactSizeIterator<Item = Column>),
@@ -350,7 +254,12 @@ mod join {
             Ok(Joining { kind, inputs: [probe, build], columns, mark })
         }
 
-        fn joined(&mut self, joining: Joining, condition: Option<Expr>) -> Result<Relation, Error> {
+        /// Finishes `joining` with optional `condition`.
+        pub fn joined(
+            &mut self,
+            joining: Joining,
+            condition: Option<Expr>,
+        ) -> Result<Relation, Error> {
             let env = self.env;
             let Joining { kind, inputs, columns, mark } = joining;
             let conjuncts = match condition {
@@ -390,27 +299,10 @@ mod limit {
     use crate::query::{Builder, Expr, Relation};
     use crate::scalar::CountSpec;
 
-    /// Limits rows.
-    pub trait Limit {
+    impl Builder<'_> {
         /// The first `count` rows of `relation`, after skipping `offset` (default 0).
-        /// Both must be column-free `Int64` expressions.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::WrongType`] if `count` or `offset` is not `Int64`,
-        /// [`Error::NotInScope`] if either references a column,
-        /// [`Error::TooLarge`] if the query has the most scalar slots, or
-        /// [`Error::OutOfMemory`] if `env` has too little left.
-        fn limit(
-            &mut self,
-            relation: Relation,
-            count: Expr,
-            offset: Option<Expr>,
-        ) -> Result<Relation, Error>;
-    }
-
-    impl Limit for Builder<'_> {
-        fn limit(
+        #[expect(clippy::needless_pass_by_value, reason = "consumes the count expression handle")]
+        pub fn limit(
             &mut self,
             relation: Relation,
             count: Expr,
@@ -435,19 +327,9 @@ mod scan {
     use crate::query::{Builder, Columns, Relation};
     use crate::scannable::DynScannable;
 
-    /// Scans tables.
-    pub trait Scan<'e> {
+    impl<'e> Builder<'e> {
         /// The rows of `table`, of each of its columns, in order.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::OutOfMemory`] if the query would have more columns than a
-        /// plan can.
-        fn scan(&mut self, table: &'e DynScannable<'e>) -> Result<(Relation, Columns), Error>;
-    }
-
-    impl<'e> Scan<'e> for Builder<'e> {
-        fn scan(&mut self, table: &'e DynScannable<'e>) -> Result<(Relation, Columns), Error> {
+        pub fn scan(&mut self, table: &'e DynScannable<'e>) -> Result<(Relation, Columns), Error> {
             let count = table.column_count();
             let mut reads = SmallVec::fixed(self.env, count as usize)?;
             #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
@@ -522,30 +404,14 @@ mod sort {
         Last,
     }
 
-    /// Sorts rows.
-    pub trait Sort {
-        /// A sort by up to `len` keys, which [`Sorting::by`] adds.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::OutOfMemory`] if `env` has too little left.
-        fn sort(&mut self, len: usize) -> Result<Sorting, Error>;
-
-        /// The rows of `relation`, sorted by the keys of `sorting` in turn,
-        /// stably.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::OutOfMemory`] if `env` has too little left.
-        fn sorted(&mut self, relation: Relation, sorting: Sorting) -> Result<Relation, Error>;
-    }
-
-    impl Sort for Builder<'_> {
-        fn sort(&mut self, len: usize) -> Result<Sorting, Error> {
+    impl Builder<'_> {
+        /// A sort by up to `len` keys.
+        pub fn sort(&mut self, len: usize) -> Result<Sorting, Error> {
             Ok(Sorting { keys: SmallVec::fixed(self.env, len)? })
         }
 
-        fn sorted(&mut self, relation: Relation, sorting: Sorting) -> Result<Relation, Error> {
+        /// The rows of `relation`, sorted by the keys of `sorting` in turn.
+        pub fn sorted(&mut self, relation: Relation, sorting: Sorting) -> Result<Relation, Error> {
             let Sorting { keys } = sorting;
             self.add(DynOp::new(self.env, OrderByOp { keys, publish: None })?, [relation])
         }
@@ -561,30 +427,10 @@ mod union {
     use crate::query::{Builder, Column, Relation};
     use crate::union::UnionOp;
 
-    /// Combines rows from two relations vertically.
-    pub trait Union {
-        /// Appends `right`'s rows after `left`'s rows, pairing `left_columns` with
-        /// `right_columns` by position. Mixed `Int64` and `Float64` pairs promote
-        /// to `Float64`. Replaces `left_columns` with the combined relation's
-        /// output columns.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::WrongType`] if the column lists differ in length or have
-        /// incompatible types, [`Error::NotInScope`] if a column isn't in its
-        /// relation, or [`Error::OutOfMemory`] if `env` has too little left.
-        fn union_all(
-            &mut self,
-            left: Relation,
-            left_columns: &mut [Column],
-            right: Relation,
-            right_columns: &[Column],
-        ) -> Result<Relation, Error>;
-    }
-
-    impl Union for Builder<'_> {
+    impl Builder<'_> {
+        /// Appends `right`'s rows after `left`'s rows, pairing columns by position.
         #[inline(never)]
-        fn union_all(
+        pub fn union_all(
             &mut self,
             left: Relation,
             left_columns: &mut [Column],
@@ -671,27 +517,10 @@ mod window {
         }
     }
 
-    /// Evaluates window functions over a relation.
-    pub trait Window {
+    impl Builder<'_> {
         /// Begins a window specification for `function` with up to `keys`
         /// partition and order keys.
-        fn window(
-            &mut self,
-            keys: usize,
-            function: impl Into<DynWindowFunction>,
-        ) -> Result<Windowing, Error>;
-
-        /// Evaluates `windowing` over `relation`, returning the extended relation
-        /// and the new output column.
-        fn windowed(
-            &mut self,
-            relation: Relation,
-            windowing: Windowing,
-        ) -> Result<(Relation, Column), Error>;
-    }
-
-    impl Window for Builder<'_> {
-        fn window(
+        pub fn window(
             &mut self,
             keys: usize,
             function: impl Into<DynWindowFunction>,
@@ -705,8 +534,10 @@ mod window {
             })
         }
 
+        /// Evaluates `windowing` over `relation`, returning the extended relation
+        /// and the new output column.
         #[inline(never)]
-        fn windowed(
+        pub fn windowed(
             &mut self,
             relation: Relation,
             windowing: Windowing,

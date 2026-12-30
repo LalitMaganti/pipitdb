@@ -3,9 +3,10 @@
 
 use pipit_kernel::column::DataType;
 use pipit_kernel::containers::SmallVec;
-use pipit_kernel::ops::aggregates::{Avg, Count, Max, Min, Sum};
-use pipit_kernel::ops::{Aggregate, Compute, DynAggregate, Extension, Grouping};
+use pipit_kernel::function::DynAggregate;
+use pipit_kernel::function::aggregates::{Avg, Count, Max, Min, Sum};
 use pipit_kernel::query::Column;
+use pipit_kernel::query::{Extension, Grouping};
 use pipit_kernel::{Error as KernelError, TypeError};
 
 use crate::ast::{Node, Operator, Tag};

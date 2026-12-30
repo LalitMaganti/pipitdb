@@ -20,27 +20,11 @@ use crate::step::{DynSource, Sink, Source};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CteId(pub(crate) u32);
 
-/// Defining and reading shared CTEs in a query plan.
-pub trait Cte {
+impl Builder<'_> {
     /// Registers `relation` and its `columns` as a shared CTE materialized once
-    /// and readable any number of times via [`Cte::read_cte`].
-    ///
-    /// # Errors
-    ///
-    /// [`Error::OutOfMemory`] if `env` has too little left.
-    fn define_cte(&mut self, relation: Relation, columns: &[Column]) -> Result<CteId, Error>;
-
-    /// Reads the shared CTE `cte`, producing a fresh relation with its own
-    /// column ids.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::OutOfMemory`] if `env` has too little left.
-    fn read_cte(&mut self, cte: CteId) -> Result<(Relation, Columns), Error>;
-}
-
-impl Cte for Builder<'_> {
-    fn define_cte(&mut self, relation: Relation, columns: &[Column]) -> Result<CteId, Error> {
+    /// and readable any number of times via [`Builder::read_cte`].
+    #[expect(clippy::needless_pass_by_value, reason = "consumes the relation handle")]
+    pub fn define_cte(&mut self, relation: Relation, columns: &[Column]) -> Result<CteId, Error> {
         let mut cte_cols = SmallVec::fixed(self.env, columns.len())?;
         for &col in columns {
             cte_cols.push(Some(col.0))?;
@@ -51,7 +35,9 @@ impl Cte for Builder<'_> {
         Ok(CteId(id))
     }
 
-    fn read_cte(&mut self, cte: CteId) -> Result<(Relation, Columns), Error> {
+    /// Reads the shared CTE `cte`, producing a fresh relation with its own
+    /// column ids.
+    pub fn read_cte(&mut self, cte: CteId) -> Result<(Relation, Columns), Error> {
         let len = at!(self.plan.ctes, cte.0 as usize).columns.len();
         let mut pairs = SmallVec::fixed(self.env, len)?;
         #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
@@ -270,7 +256,7 @@ mod tests {
     use crate::allocator::Heap;
     use crate::column::{ColumnView, DataType};
     use crate::env::{Env, Memory};
-    use crate::ops::{Join, JoinKind, Scan};
+    use crate::ops::JoinKind;
     use crate::query::{Binary, Builder, Named};
     use crate::scannable::{DynScannable, Scannable};
     use crate::session::{Session, Step};

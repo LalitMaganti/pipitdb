@@ -2,8 +2,7 @@
 //! API as any extension.
 
 use pipit_kernel::containers::SmallVec;
-use pipit_kernel::ops::{Aggregate, Compute, JoinKind};
-use pipit_kernel::query::SMALL_VEC_MAX;
+use pipit_kernel::query::{JoinKind, SMALL_VEC_MAX};
 
 use pipit_syntax::ast::{Node, Tag};
 use pipit_syntax::compile::compile_windows;

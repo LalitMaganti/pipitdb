@@ -4,7 +4,7 @@
 //! stage reading it takes the rows. Only uncorrelated subqueries: one names
 //! none of the query it's in.
 
-use pipit_kernel::ops::{Compute, Join, JoinKind, Limit};
+use pipit_kernel::query::JoinKind;
 use pipit_kernel::query::{Binary, Column, Scalar, Value};
 
 use crate::ast::{Node, Operator, Tag};

@@ -534,7 +534,7 @@ mod tests {
     use crate::error::Error;
     use crate::ops::aggregates::{Avg, Count, Max, Min, Sum};
     use crate::ops::windows::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
-    use crate::ops::{DynWindowFunction, Nulls, Order, Scan, Sort, Window};
+    use crate::ops::{DynWindowFunction, Nulls, Order};
     use crate::query::{Binary, Builder, Column, Expr, Named, Relation};
     use crate::row_batch::BATCH_ROWS_MAX;
     use crate::scannable::DynScannable;
