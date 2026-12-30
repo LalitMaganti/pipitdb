@@ -528,7 +528,7 @@ fn names_joined_columns_by_table_aliases() {
 
 #[test]
 fn rejects_joins_it_cant_run() {
-    assert_eq!(error("FROM t |> JOIN ids"), (ErrorCode::ExpectedWord, 15));
+    assert_eq!(error("FROM t |> JOIN ids"), (ErrorCode::ExpectedWord, 18));
     assert_eq!(error("FROM t |> JOIN ids USING (id)"), (ErrorCode::UnknownColumn, 26));
     assert_eq!(
         error("FROM t |> RENAME b AS id |> JOIN ids USING (id, id)"),
@@ -539,12 +539,12 @@ fn rejects_joins_it_cant_run() {
         (ErrorCode::ExpectedToken, 43)
     );
     let both = error("FROM t |> RENAME b AS id |> JOIN ids ON a = v USING (id)");
-    assert_eq!(both, (ErrorCode::UnexpectedToken, 53));
+    assert_eq!(both, (ErrorCode::UnexpectedToken, 46));
     // `s` is a string, and `id` an integer.
     let types = error("FROM t |> RENAME s AS id |> JOIN ids USING (id)");
     assert_eq!(types, (ErrorCode::ExpectedOneKind, 44));
     assert_eq!(error("FROM t |> CROSS JOIN ids ON a = id"), (ErrorCode::UnexpectedToken, 25));
-    assert_eq!(error("FROM t |> LEFT JOIN ids, n ON a = id"), (ErrorCode::UnexpectedToken, 25));
+    assert_eq!(error("FROM t |> LEFT JOIN ids, n ON a = id"), (ErrorCode::ExpectedWord, 23));
     assert_eq!(error("FROM t |> LEFT ids"), (ErrorCode::ExpectedWord, 15));
     // Both tables have `a`.
     assert_eq!(error("FROM t |> JOIN t ON a = 1"), (ErrorCode::AmbiguousColumn, 20));
@@ -1030,7 +1030,7 @@ fn reports_what_it_cant_compile() {
     assert_eq!(error("FROM t |> SET a = s + 1"), (ErrorCode::ExpectedNumber, 18));
     assert_eq!(error("FROM t |> EXTEND a |> SELECT a"), (ErrorCode::AmbiguousColumn, 29));
     assert_eq!(error("FROM t |> LIMIT a"), (ErrorCode::UnknownColumn, 16));
-    assert_eq!(error("FROM t |> LIMIT 1 OFFSET 1, 2"), (ErrorCode::Unsupported, 28));
+    assert_eq!(error("FROM t |> LIMIT 1 OFFSET 1, 2"), (ErrorCode::UnexpectedToken, 26));
     assert_eq!(error("FROM t |> SELECT b |> SELECT a"), (ErrorCode::UnknownColumn, 29));
     assert_eq!(error("FROM t |> SELECT a + 1"), (ErrorCode::ExpectedName, 17));
     assert_eq!(error("FROM t |> EXTEND NULL - s AS x"), (ErrorCode::ExpectedNumber, 17));
@@ -1277,7 +1277,7 @@ fn set_ops_distinct() {
         ),
         [0],
     );
-    assert_eq!(error("FROM t |> UNION (FROM t)"), (ErrorCode::UnexpectedToken, 16));
+    assert_eq!(error("FROM t |> UNION (FROM t)"), (ErrorCode::ExpectedWord, 16));
 }
 
 #[test]

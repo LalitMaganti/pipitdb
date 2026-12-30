@@ -28,4 +28,4 @@ pub mod frontend;
 mod join_tests;
 pub mod stages;
 
-pub use frontend::{Item, PipeSql, Point, Rule, Shared};
+pub use frontend::{PipeSql, Point, Rule};

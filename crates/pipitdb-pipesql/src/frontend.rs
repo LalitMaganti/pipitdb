@@ -16,9 +16,6 @@ use pipit_syntax::registry::Frontend;
 /// time with `PIPIT_STAGE_SLOTS`.
 pub const STAGE_SLOTS: usize = build_setting(option_env!("PIPIT_STAGE_SLOTS"), 32);
 
-/// How many items a stage rule can have.
-pub const ITEMS_MAX: usize = 8;
-
 /// Where a PipeSQL stage can go: first in a query, or after `|>`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Point {
@@ -28,75 +25,17 @@ pub enum Point {
     Stage,
 }
 
-/// What comes after a stage's keyword. Each item is one child of the stage's
-/// node, in order.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Item {
-    /// Exactly one.
-    One(Shared),
-    /// One or more, separated by commas, under a `List` node.
-    List(Shared),
-    /// As `List`, unless the query has this word next: then an empty `List`,
-    /// as AGGREGATE's before `GROUP BY`.
-    ListUnless(&'static str, Shared),
-    /// If the query has these space-separated words next, a list of the rest
-    /// after them, as `List` does; if not, an empty `List`. Words are matched
-    /// ignoring case.
-    Clause(&'static str, Shared),
-    /// These space-separated words, then a list, as `List` does: `Clause`,
-    /// but required.
-    After(&'static str, Shared),
-    /// This word, if the query has it next, as `OUTER` in `LEFT OUTER JOIN`:
-    /// an empty `List` either way.
-    Optional(&'static str),
-    /// If the query has these space-separated words next, a list, as `List`
-    /// does, in parentheses, as `USING (a, b)`; if not, an empty `List`.
-    Parenthesized(&'static str, Shared),
-    /// One or more `name AS (query)` CTE definitions, separated by commas
-    /// with an optional trailing comma, under a `List` node.
-    Ctes,
-}
-
-/// The pieces of grammar PipeSQL stages are built from.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Shared {
-    /// A name, as a `Name`.
-    Name,
-    /// A column's name, or an alias's column's, as `t.x`: as one `Name` or
-    /// `Qualified`.
-    Column,
-    /// What rows are read from: a table's or a `WITH` query's name, as a
-    /// `Name`, or a query in parentheses, as a `Query`, optionally followed
-    /// by `AS` and an alias, as a `Named`.
-    Source,
-    /// An expression.
-    Expr,
-    /// An expression, then maybe `AS` and its name: a `Named` if there is
-    /// one.
-    Aliased,
-    /// As `Aliased`, but an expression other than a name, without `AS`, is
-    /// named as it's written, as `sum(a + 1)`.
-    Written,
-    /// A column's name, `AS`, and a new name for it, as a `Named`.
-    Renamed,
-    /// A name, `=`, and an expression for it, as a `Named`.
-    Assigned,
-    /// An expression, then optional `ASC`/`DESC` and `NULLS FIRST`/`LAST`, as
-    /// a `SortKey`.
-    Ordered,
-}
-
-/// A PipeSQL stage rule: its keyword, where it can appear, its items, and its
-/// compiler function.
+/// A PipeSQL stage rule: its keyword, where it can appear, and its parse and
+/// compile functions.
 #[derive(Clone, Copy, Debug)]
 pub struct Rule {
     /// The word a stage starts with, matched ignoring ASCII case.
     pub keyword: &'static str,
     /// Where the stage can go.
     pub point: Point,
-    /// What comes after the keyword.
-    pub items: &'static [Item],
-    /// Adds the stage, whose node is passed, to the plan being compiled.
+    /// Parses what comes after the keyword, returning the stage's payload node.
+    pub parse: fn(&mut Parser<'_>) -> Result<Node, Error>,
+    /// Adds the stage, whose payload node is passed, to the plan being compiled.
     pub compile: fn(&mut Compiler<'_, '_>, Node) -> Result<(), Error>,
 }
 
@@ -120,7 +59,6 @@ impl PipeSql {
             let mut index = 0;
             while index < sets[set].len() {
                 let rule = &sets[set][index];
-                assert!(rule.items.len() <= ITEMS_MAX, "too many items in a rule");
                 #[expect(clippy::cast_possible_truncation, reason = "checked above")]
                 let id = (set << 8 | index) as u16;
                 keywords = keywords.insert(rule.keyword.as_bytes(), id);
@@ -162,23 +100,8 @@ impl PipeSql {
             };
             return Err(Error::new(code, keyword.span));
         }
-        let mut children = [Node::empty(); ITEMS_MAX];
-        for (i, item) in rule.items.iter().enumerate() {
-            *at_mut!(children, i) = match *item {
-                Item::One(shared) => parse_shared(parser, shared)?,
-                Item::ListUnless(word, _) if parser.at_word(word) => parser.list(Tag::List, &[]),
-                Item::List(shared) | Item::ListUnless(_, shared) => parse_list_of(parser, shared)?,
-                Item::Clause(words, shared) => parse_clause(parser, words, shared, false)?,
-                Item::After(words, shared) => parse_clause(parser, words, shared, true)?,
-                Item::Parenthesized(words, shared) => parse_parenthesized(parser, words, shared)?,
-                Item::Ctes => parser.with_list(true)?,
-                Item::Optional(word) => {
-                    parser.eat_word(word)?;
-                    parser.list(Tag::List, &[])
-                }
-            };
-        }
-        let first_child = parser.write(at!(children, ..rule.items.len()));
+        let payload = (rule.parse)(parser)?;
+        let first_child = parser.write(&[payload]);
         Ok(Node::custom(id, first_child))
     }
 }
@@ -202,114 +125,8 @@ impl Frontend for PipeSql {
     fn compile(&self, compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
         for i in 0..node.child_count() {
             let stage = compiler.child(node, i);
-            (self.rule(stage.custom_kind()).compile)(compiler, stage)?;
+            (self.rule(stage.custom_kind()).compile)(compiler, compiler.child(stage, 0))?;
         }
         Ok(())
     }
-}
-
-fn parse_shared(parser: &mut Parser<'_>, shared: Shared) -> Result<Node, Error> {
-    match shared {
-        Shared::Name => Ok(Node::leaf(Tag::Name, parser.name()?.span)),
-        Shared::Column => {
-            let token = parser.name()?;
-            parser.qualified(token)
-        }
-        Shared::Source => {
-            let source = if parser.current().kind == TokenKind::LeftParen {
-                parser.subquery()?
-            } else {
-                parse_shared(parser, Shared::Name)?
-            };
-            parse_as_name(parser, source, false)
-        }
-        Shared::Expr => parser.expression(),
-        Shared::Aliased | Shared::Written | Shared::Renamed | Shared::Assigned => {
-            parse_named(parser, shared)
-        }
-        Shared::Ordered => parser.ordered(),
-    }
-}
-
-fn parse_as_name(parser: &mut Parser<'_>, node: Node, required: bool) -> Result<Node, Error> {
-    if !parser.eat_word("as")? {
-        if required {
-            return Err(Error::new(ErrorCode::ExpectedAs, parser.current().span));
-        }
-        return Ok(node);
-    }
-    let name = parse_shared(parser, Shared::Name)?;
-    Ok(Node::list(Tag::Named, 2, parser.write(&[node, name])))
-}
-
-fn parse_named(parser: &mut Parser<'_>, shared: Shared) -> Result<Node, Error> {
-    if shared == Shared::Assigned {
-        let name = parse_shared(parser, Shared::Column)?;
-        parser.expect(TokenKind::Equal)?;
-        let expression = parser.expression()?;
-        return Ok(Node::list(Tag::Named, 2, parser.write(&[expression, name])));
-    }
-    let aliased = matches!(shared, Shared::Aliased | Shared::Written);
-    let start = parser.token_start();
-    let expression = parse_shared(parser, if aliased { Shared::Expr } else { Shared::Column })?;
-    if shared == Shared::Written && !parser.at_word("as") {
-        return parser.written_name(expression, start);
-    }
-    parse_as_name(parser, expression, !aliased)
-}
-
-fn parse_list_of(parser: &mut Parser<'_>, shared: Shared) -> Result<Node, Error> {
-    parser.comma_list(|parser| parse_shared(parser, shared))
-}
-
-fn parse_clause(
-    parser: &mut Parser<'_>,
-    words: &str,
-    shared: Shared,
-    required: bool,
-) -> Result<Node, Error> {
-    parse_words_list(parser, words, shared, required, false)
-}
-
-fn parse_parenthesized(
-    parser: &mut Parser<'_>,
-    words: &str,
-    shared: Shared,
-) -> Result<Node, Error> {
-    parse_words_list(parser, words, shared, false, true)
-}
-
-#[inline(never)]
-fn parse_words_list(
-    parser: &mut Parser<'_>,
-    words: &str,
-    shared: Shared,
-    required: bool,
-    parenthesized: bool,
-) -> Result<Node, Error> {
-    let mut rest = words;
-    let mut first = true;
-    while !rest.is_empty() {
-        let (word, tail) = match rest.as_bytes().iter().position(|&b| b == b' ') {
-            Some(i) => (at!(rest, ..i), at!(rest, i + 1..)),
-            None => (rest, ""),
-        };
-        if !parser.at_word(word) {
-            if first && !required {
-                return Ok(parser.list(Tag::List, &[]));
-            }
-            return Err(Error::new(ErrorCode::ExpectedWord, parser.current().span));
-        }
-        parser.advance()?;
-        rest = tail;
-        first = false;
-    }
-    if parenthesized {
-        parser.expect(TokenKind::LeftParen)?;
-    }
-    let list = parse_list_of(parser, shared)?;
-    if parenthesized {
-        parser.expect(TokenKind::RightParen)?;
-    }
-    Ok(list)
 }
