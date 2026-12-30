@@ -836,7 +836,7 @@ impl Parser<'_> {
     /// (such as `|>` or `)`) is allowed.
     pub fn with_list(&mut self, trailing_comma: bool) -> Result<Node, Error> {
         self.items_separated(Tag::List, TokenKind::Comma, trailing_comma, &mut |parser, _| {
-            let name = Node::leaf(Tag::Name, parser.name()?.span);
+            let name = parser.name_node()?;
             if !parser.eat_word("as")? {
                 return Err(Error::new(ErrorCode::ExpectedAs, parser.current().span));
             }
@@ -986,6 +986,17 @@ impl Parser<'_> {
             return self.advance();
         }
         self.expect(TokenKind::Identifier)
+    }
+
+    /// A name as a `Tag::Name` leaf node.
+    pub fn name_node(&mut self) -> Result<Node, Error> {
+        Ok(Node::leaf(Tag::Name, self.name()?.span))
+    }
+
+    /// A column name, optionally qualified (`a` or `t.a`).
+    pub fn column_node(&mut self) -> Result<Node, Error> {
+        let token = self.name()?;
+        self.qualified(token)
     }
 
     /// Items `item` parses, whether each is the first, separated by

@@ -39,6 +39,26 @@ pub struct Rule {
     pub compile: fn(&mut Compiler<'_, '_>, Node) -> Result<(), Error>,
 }
 
+impl Rule {
+    /// A source rule that starts a query (such as `FROM`).
+    pub const fn source(
+        keyword: &'static str,
+        parse: fn(&mut Parser<'_>) -> Result<Node, Error>,
+        compile: fn(&mut Compiler<'_, '_>, Node) -> Result<(), Error>,
+    ) -> Rule {
+        Rule { keyword, point: Point::Source, parse, compile }
+    }
+
+    /// A pipe stage rule that follows `|>`.
+    pub const fn stage(
+        keyword: &'static str,
+        parse: fn(&mut Parser<'_>) -> Result<Node, Error>,
+        compile: fn(&mut Compiler<'_, '_>, Node) -> Result<(), Error>,
+    ) -> Rule {
+        Rule { keyword, point: Point::Stage, parse, compile }
+    }
+}
+
 /// The PipeSQL query frontend, parameterized by its stage rule sets.
 /// A rule's id is `set << 8 | index in set`.
 pub struct PipeSql {

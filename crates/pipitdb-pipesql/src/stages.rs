@@ -2,167 +2,77 @@
 //! API as any extension.
 
 use pipit_kernel::containers::SmallVec;
-use pipit_kernel::names::Name;
-use pipit_kernel::ops::{Aggregate, Compute, Extension, JoinKind};
+use pipit_kernel::ops::{Aggregate, Compute, JoinKind};
 use pipit_kernel::query::SMALL_VEC_MAX;
 
 use crate::aggregate::{aggregate, compile_aggregate_call};
 use crate::ast::{Node, Tag};
 use crate::compile::{Compiler, Named, SetOp};
 use crate::error::{Error, ErrorCode, Unsupported};
-use crate::expression::compile_expr;
-use crate::frontend::{Point, Rule};
+use crate::frontend::Rule;
 use crate::keywords::same_word;
 use crate::lexer::TokenKind;
 use crate::parser::Parser;
 use pipit_syntax::window::compile_windows;
 
-pub const FROM: Rule = Rule {
-    keyword: "from",
-    point: Point::Source,
-    parse: |p| p.comma_list(parse_source),
-    compile: compile_from,
-};
-
-pub const WHERE: Rule = Rule {
-    keyword: "where",
-    point: Point::Stage,
-    parse: |p| p.expression(),
-    compile: compile_where,
-};
-
-pub const SELECT: Rule = Rule {
-    keyword: "select",
-    point: Point::Stage,
-    parse: |p| p.comma_list(parse_aliased),
-    compile: compile_select,
-};
-
-pub const EXTEND: Rule = Rule {
-    keyword: "extend",
-    point: Point::Stage,
-    parse: |p| p.comma_list(parse_aliased),
-    compile: compile_extend,
-};
-
-pub const DROP: Rule = Rule {
-    keyword: "drop",
-    point: Point::Stage,
-    parse: |p| p.comma_list(parse_column),
-    compile: compile_drop,
-};
-
-pub const RENAME: Rule = Rule {
-    keyword: "rename",
-    point: Point::Stage,
-    parse: |p| p.comma_list(parse_renamed),
-    compile: compile_rename,
-};
-
-pub const SET: Rule = Rule {
-    keyword: "set",
-    point: Point::Stage,
-    parse: |p| p.comma_list(parse_assigned),
-    compile: compile_set,
-};
-
-pub const LIMIT: Rule =
-    Rule { keyword: "limit", point: Point::Stage, parse: parse_limit, compile: compile_limit };
-
-pub const AGGREGATE: Rule = Rule {
-    keyword: "aggregate",
-    point: Point::Stage,
-    parse: parse_aggregate,
-    compile: compile_aggregate,
-};
-
-pub const ORDER_BY: Rule = Rule {
-    keyword: "order",
-    point: Point::Stage,
-    parse: |p| {
-        p.expect_word("by")?;
-        p.comma_list(Parser::ordered)
-    },
-    compile: compile_order_by,
-};
-
-pub const AS: Rule =
-    Rule { keyword: "as", point: Point::Stage, parse: parse_name, compile: compile_as };
-
-pub const JOIN: Rule = Rule {
-    keyword: "join",
-    point: Point::Stage,
-    parse: |p| parse_join(p, false, false, true),
-    compile: compile_inner_join,
-};
-
-pub const INNER_JOIN: Rule = Rule {
-    keyword: "inner",
-    point: Point::Stage,
-    parse: |p| parse_join(p, true, false, true),
-    compile: compile_inner_join,
-};
-
-pub const LEFT_JOIN: Rule = Rule {
-    keyword: "left",
-    point: Point::Stage,
-    parse: |p| parse_join(p, true, true, true),
-    compile: compile_left_join,
-};
-
-pub const CROSS_JOIN: Rule = Rule {
-    keyword: "cross",
-    point: Point::Stage,
-    parse: |p| parse_join(p, true, false, false),
-    compile: compile_cross_join,
-};
-
-pub const UNION: Rule =
-    Rule { keyword: "union", point: Point::Stage, parse: parse_union, compile: compile_union };
-
-pub const INTERSECT: Rule = Rule {
-    keyword: "intersect",
-    point: Point::Stage,
-    parse: parse_distinct_sources,
-    compile: compile_intersect,
-};
-
-pub const EXCEPT: Rule = Rule {
-    keyword: "except",
-    point: Point::Stage,
-    parse: parse_distinct_sources,
-    compile: compile_except,
-};
-
-pub const WITH: Rule = Rule {
-    keyword: "with",
-    point: Point::Stage,
-    parse: |p| p.with_list(true),
-    compile: |c, n| c.push_ctes(n),
-};
-
 /// Selecting and filtering rows.
+#[expect(clippy::redundant_closure_for_method_calls, reason = "HRTB fn pointer coercion")]
 pub const RELATIONAL: &[Rule] = &[
-    FROM, WHERE, SELECT, EXTEND, DROP, RENAME, SET, ORDER_BY, LIMIT, AS, UNION, INTERSECT, EXCEPT,
-    WITH,
+    Rule::source("from", |p| p.comma_list(parse_source), compile_from),
+    Rule::stage("where", |p| p.expression(), |c, n| c.apply_filter(n)),
+    Rule::stage("select", |p| p.comma_list(parse_aliased), |c, l| project(c, l, false)),
+    Rule::stage("extend", |p| p.comma_list(parse_aliased), |c, l| project(c, l, true)),
+    Rule::stage("drop", |p| p.comma_list(Parser::column_node), compile_drop),
+    Rule::stage("rename", |p| p.comma_list(parse_renamed), |c, l| change_in_place(c, l, true)),
+    Rule::stage("set", |p| p.comma_list(parse_assigned), |c, l| change_in_place(c, l, false)),
+    Rule::stage(
+        "order",
+        |p| {
+            p.expect_word("by")?;
+            p.comma_list(Parser::ordered)
+        },
+        |c, l| c.apply_order_by(l, None),
+    ),
+    Rule::stage("limit", parse_limit, compile_limit),
+    Rule::stage("as", |p| p.name_node(), compile_as),
+    Rule::stage("union", parse_union, compile_union),
+    Rule::stage("intersect", parse_distinct_sources, |c, l| {
+        compile_set_op(c, l, SetOp::Intersect, false)
+    }),
+    Rule::stage("except", parse_distinct_sources, |c, l| {
+        compile_set_op(c, l, SetOp::Except, false)
+    }),
+    Rule::stage("with", |p| p.with_list(true), |c, n| c.push_ctes(n)),
 ];
 
 /// Aggregating rows, apart, so a registry without it doesn't pay for it.
-pub const AGGREGATION: &[Rule] = &[AGGREGATE];
+pub const AGGREGATION: &[Rule] = &[Rule::stage("aggregate", parse_aggregate, compile_aggregate)];
 
 /// Joining tables, apart, so a registry without it doesn't pay for it.
-pub const JOINS: &[Rule] = &[JOIN, INNER_JOIN, LEFT_JOIN, CROSS_JOIN];
+pub const JOINS: &[Rule] = &[
+    Rule::stage(
+        "join",
+        |p| parse_join(p, false, false, true),
+        |c, n| compile_join(c, JoinKind::Inner, n),
+    ),
+    Rule::stage(
+        "inner",
+        |p| parse_join(p, true, false, true),
+        |c, n| compile_join(c, JoinKind::Inner, n),
+    ),
+    Rule::stage(
+        "left",
+        |p| parse_join(p, true, true, true),
+        |c, n| compile_join(c, JoinKind::Left, n),
+    ),
+    Rule::stage(
+        "cross",
+        |p| parse_join(p, true, false, false),
+        |c, s| c.apply_join(JoinKind::Inner, false, s, Node::empty(), Node::empty()),
+    ),
+];
 
 // Stage parsers.
-
-fn parse_name(parser: &mut Parser<'_>) -> Result<Node, Error> {
-    Ok(Node::leaf(Tag::Name, parser.name()?.span))
-}
-
-fn parse_column(parser: &mut Parser<'_>) -> Result<Node, Error> {
-    let token = parser.name()?;
-    parser.qualified(token)
-}
 
 fn parse_as_name(parser: &mut Parser<'_>, node: Node, required: bool) -> Result<Node, Error> {
     if !parser.eat_word("as")? {
@@ -171,7 +81,7 @@ fn parse_as_name(parser: &mut Parser<'_>, node: Node, required: bool) -> Result<
         }
         return Ok(node);
     }
-    let name = parse_name(parser)?;
+    let name = parser.name_node()?;
     Ok(parser.list(Tag::Named, &[node, name]))
 }
 
@@ -179,7 +89,7 @@ fn parse_source(parser: &mut Parser<'_>) -> Result<Node, Error> {
     let source = if parser.current().kind == TokenKind::LeftParen {
         parser.subquery()?
     } else {
-        parse_name(parser)?
+        parser.name_node()?
     };
     parse_as_name(parser, source, false)
 }
@@ -199,12 +109,12 @@ fn parse_written(parser: &mut Parser<'_>) -> Result<Node, Error> {
 }
 
 fn parse_renamed(parser: &mut Parser<'_>) -> Result<Node, Error> {
-    let column = parse_column(parser)?;
+    let column = parser.column_node()?;
     parse_as_name(parser, column, true)
 }
 
 fn parse_assigned(parser: &mut Parser<'_>) -> Result<Node, Error> {
-    let name = parse_column(parser)?;
+    let name = parser.column_node()?;
     parser.expect(TokenKind::Equal)?;
     let expr = parser.expression()?;
     Ok(parser.list(Tag::Named, &[expr, name]))
@@ -250,7 +160,7 @@ fn parse_join(
     let (on, using) = if parser.eat_word("on")? {
         (parser.expression()?, parser.list(Tag::List, &[]))
     } else if parser.eat_word("using")? {
-        let cols = parser.parens(|p| p.comma_list(parse_name))?;
+        let cols = parser.parens(|p| p.comma_list(Parser::name_node))?;
         (Node::empty(), cols)
     } else {
         return Err(Error::new(ErrorCode::ExpectedWord, parser.current().span));
@@ -276,17 +186,10 @@ fn parse_distinct_sources(parser: &mut Parser<'_>) -> Result<Node, Error> {
     parser.comma_list(parse_source)
 }
 
-/// `FROM t [AS a], u [AS b], ...`: reads each source, a table or a query,
-/// cross-joining any after the first. Each source's columns are in scope and
-/// named by its alias, or by its table name if it has none.
+/// `FROM t [AS a], u [AS b], ...`: reads each source, cross-joining any after
+/// the first.
 fn compile_from(compiler: &mut Compiler<'_, '_>, list: Node) -> Result<(), Error> {
-    let (source, alias) = compiler.source_of(compiler.child(list, 0));
-    let relation = compiler.compile_relation(source)?;
-    if let Some(alias) = alias {
-        compiler.add_alias(alias, relation.columns, relation.table)?;
-    }
-    compiler.scope = relation.columns;
-    compiler.set_rows(relation.rows);
+    compiler.apply_from(compiler.child(list, 0))?;
     for i in 1..list.child_count() {
         compiler.apply_join(
             JoinKind::Inner,
@@ -330,14 +233,6 @@ fn compile_union(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Erro
     compile_set_op(compiler, compiler.child(node, 1), SetOp::UnionAll, is_distinct)
 }
 
-fn compile_intersect(compiler: &mut Compiler<'_, '_>, list: Node) -> Result<(), Error> {
-    compile_set_op(compiler, list, SetOp::Intersect, false)
-}
-
-fn compile_except(compiler: &mut Compiler<'_, '_>, list: Node) -> Result<(), Error> {
-    compile_set_op(compiler, list, SetOp::Except, false)
-}
-
 /// `AS a`: the columns in scope, named by alias `a`, the only one.
 fn compile_as(compiler: &mut Compiler<'_, '_>, name: Node) -> Result<(), Error> {
     compiler.clear_aliases();
@@ -346,17 +241,10 @@ fn compile_as(compiler: &mut Compiler<'_, '_>, name: Node) -> Result<(), Error> 
     compiler.add_alias(name, scope, None)
 }
 
-/// `WHERE c`: keeps the rows condition `c` is true for.
-fn compile_where(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
-    compiler.apply_filter(node)
-}
-
-/// `[INNER] JOIN t ON c`: each pair of a row so far and a row of table `t`
-/// that condition `c` is true for, with the columns of both. Or `USING (k)`,
-/// as `ON k = t.k`, with `k` once.
-fn compile_inner_join(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
+/// `[INNER | LEFT [OUTER]] JOIN t ON c | USING (k)`.
+fn compile_join(compiler: &mut Compiler<'_, '_>, kind: JoinKind, node: Node) -> Result<(), Error> {
     compiler.apply_join(
-        JoinKind::Inner,
+        kind,
         false,
         compiler.child(node, 0),
         compiler.child(node, 1),
@@ -364,40 +252,7 @@ fn compile_inner_join(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(),
     )
 }
 
-/// `LEFT [OUTER] JOIN t ON c`: as `JOIN`, and each row so far that `c` is
-/// true for with no row of `t`, with nulls for `t`'s columns.
-fn compile_left_join(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
-    compiler.apply_join(
-        JoinKind::Left,
-        false,
-        compiler.child(node, 0),
-        compiler.child(node, 1),
-        compiler.child(node, 2),
-    )
-}
-
-/// `CROSS JOIN t`: each pair of a row so far and a row of table `t`.
-fn compile_cross_join(compiler: &mut Compiler<'_, '_>, source: Node) -> Result<(), Error> {
-    compiler.apply_join(JoinKind::Inner, false, source, Node::empty(), Node::empty())
-}
-
-// These stages change which columns are in scope and what they're called,
-// as Perfetto's. An item which is just a column runs nothing; any other
-// expression is added to a `ComputeOp`.
-
-/// `SELECT a, b + 1 AS c`: the items, in that order, are the new scope.
-fn compile_select(compiler: &mut Compiler<'_, '_>, list: Node) -> Result<(), Error> {
-    project(compiler, list, false)
-}
-
-/// `EXTEND a * 2 AS c`: adds the items to the scope. Each sees only the
-/// scope before the stage.
-fn compile_extend(compiler: &mut Compiler<'_, '_>, list: Node) -> Result<(), Error> {
-    project(compiler, list, true)
-}
-
-/// The column of each item of `list`, under its alias if it has one, after
-/// the scope's columns if `extend`, are the new scope.
+/// `SELECT` (`extend == false`) or `EXTEND` (`extend == true`).
 fn project(compiler: &mut Compiler<'_, '_>, list: Node, extend: bool) -> Result<(), Error> {
     compile_windows(compiler, &[list])?;
     let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
@@ -411,9 +266,7 @@ fn project(compiler: &mut Compiler<'_, '_>, list: Node, extend: bool) -> Result<
             scope.extend_from_slice(compiler.scope)?;
             continue;
         }
-        let (value, alias) = compiler.unalias(item);
-        let name = name_of(compiler, alias)?;
-        scope.push(value_of(compiler, value, name, &mut extension)?)?;
+        scope.push(compiler.compile_named(item, &mut extension)?)?;
     }
     compiler.substitutions.retain(|_| false);
     compiler.apply_extension(extension)?;
@@ -423,12 +276,6 @@ fn project(compiler: &mut Compiler<'_, '_>, list: Node, extend: bool) -> Result<
         compiler.clear_aliases();
     }
     Ok(())
-}
-
-/// The name `alias` gives, if there is one.
-fn name_of(compiler: &mut Compiler<'_, '_>, alias: Option<Node>) -> Result<Option<Name>, Error> {
-    let Some(alias) = alias else { return Ok(None) };
-    Ok(Some(compiler.add_name(alias.span())?))
 }
 
 /// `DROP a, b`: removes every column named `a` or `b`. One must be left.
@@ -460,17 +307,6 @@ fn compile_drop(compiler: &mut Compiler<'_, '_>, list: Node) -> Result<(), Error
     Ok(())
 }
 
-/// `RENAME a AS b, b AS a`: renames columns in place, all at once.
-fn compile_rename(compiler: &mut Compiler<'_, '_>, list: Node) -> Result<(), Error> {
-    change_in_place(compiler, list, true)
-}
-
-/// `SET a = b + 1`: replaces the values of columns in place, all at once,
-/// computed from the scope before the stage.
-fn compile_set(compiler: &mut Compiler<'_, '_>, list: Node) -> Result<(), Error> {
-    change_in_place(compiler, list, false)
-}
-
 /// Renames, or sets the value of, the column each item of `list` names, in a
 /// copy of the scope that replaces it once every item is done, so each item
 /// sees the scope before the stage. `RENAME a AS b` names the column first,
@@ -498,8 +334,7 @@ fn change_in_place(
             let alias = compiler.child(item, 1);
             column.name = compiler.add_name(alias.span())?;
         } else {
-            let value = compiler.child(item, 0);
-            column.column = value_of(compiler, value, Some(found.name), &mut extension)?.column;
+            column.column = compiler.compile_column(compiler.child(item, 0), &mut extension)?;
         }
     }
     compiler.apply_extension(extension)?;
@@ -529,34 +364,6 @@ fn listed_once(
     Ok(listed)
 }
 
-/// The column `value` names, under `name` if given; or else a new column
-/// named `name`, which `value` computes, added to `computed`.
-fn value_of(
-    compiler: &mut Compiler<'_, '_>,
-    value: Node,
-    name: Option<Name>,
-    extension: &mut Extension,
-) -> Result<Named, Error> {
-    if matches!(value.tag(), Tag::Name | Tag::Qualified) {
-        let column = compiler.find_column(value)?;
-        return Ok(Named { name: name.unwrap_or(column.name), column: column.column });
-    }
-    let Some(name) = name else {
-        return Err(Error::new(ErrorCode::ExpectedName, compiler.span(value)));
-    };
-    let expr = compile_expr(compiler, value)?;
-    let column = compiler.builder.compute(extension, expr)?;
-    Ok(Named { name, column: (column) })
-}
-
-/// `ORDER BY a, b + 1 DESC`: the rows sorted by `a`, then `b + 1`
-/// descending, stably. A key that's an expression is computed first, as an
-/// `EXTEND` before the stage would, but isn't in scope after it. A bare
-/// integer names a 1-based column position in scope.
-fn compile_order_by(compiler: &mut Compiler<'_, '_>, list: Node) -> Result<(), Error> {
-    compiler.apply_order_by(list, None)
-}
-
 /// `LIMIT expr OFFSET expr`: keeps the first `count` rows after skipping
 /// `offset`.
 fn compile_limit(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
@@ -575,10 +382,12 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), 
     let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     let mut extension = compiler.builder.extend(keys + aggregates)?;
     for i in 0..by.child_count() {
-        let (key, alias) = compiler.unalias(compiler.child(by, i));
-        let name = name_of(compiler, alias)?;
-        let column = value_of(compiler, key, name, &mut extension)?;
-        compiler.builder.group_by(&mut grouping, column.column).map_err(|e| compiler.at(e, key))?;
+        let item = compiler.child(by, i);
+        let column = compiler.compile_named(item, &mut extension)?;
+        compiler
+            .builder
+            .group_by(&mut grouping, column.column)
+            .map_err(|e| compiler.at(e, item))?;
         scope.push(column)?;
     }
     for i in 0..list.child_count() {
