@@ -9,28 +9,11 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
-use pipit_kernel::memory::Heap;
-use pipit_kernel::memory::{Env, Memory};
-use pipit_syntax::error::ErrorKind;
-use pipit_syntax::parser::parse_next_query;
-use pipit_syntax::registry::Registry;
+use pipit_kernel::memory::{Env, Heap, Memory};
 use pipitdb::{Database, Error, RunError, Span};
 
 use crate::compare::{encode_value, multiset_hash};
 use crate::schema::{MAX_STORED_ROWS, Mode, WorkerOutcome, WorkerRequest};
-
-static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
-    pipit_pipesql::stages::RELATIONAL,
-    pipit_pipesql::stages::AGGREGATION,
-    pipit_pipesql::stages::JOINS,
-]);
-
-static REGISTRY: Registry = Registry::new(&[&PIPESQL, &pipit_sql::SQL]).with_functions(&[
-    pipit_syntax::registry::CHOICES,
-    pipit_builtins::STRING_FUNCTIONS,
-    pipit_builtins::DATE_FUNCTIONS,
-    pipit_builtins::MATH_FUNCTIONS,
-]);
 
 /// Runs the persistent stdin/stdout worker loop until EOF.
 pub fn run_worker_loop() -> io::Result<()> {
@@ -87,27 +70,23 @@ fn handle_request(
 fn run_parse(sql: &str, budget_bytes: Option<usize>) -> WorkerOutcome {
     let memory = Memory::new(Heap, budget_bytes.unwrap_or(usize::MAX));
     let Ok(env) = Env::new(memory) else {
-        return WorkerOutcome::Err {
-            category: "oom".into(),
-            subtype: "OutOfMemory".into(),
-            token: None,
-            span_start: None,
-            span_len: None,
-            message: "out of memory".into(),
-        };
+        return plain_err("oom", "OutOfMemory".into(), "out of memory".into());
     };
-    let mut offset = 0_u32;
+    let db = Database::with_env(&env);
+    let mut rest = sql;
     loop {
-        match parse_next_query(&env, &REGISTRY, sql.as_bytes(), offset) {
-            Ok(Some((_ast, next_offset))) => offset = next_offset,
-            Ok(None) => {
+        match db.prepare_next(rest) {
+            Ok(Some(next)) => rest = next.tail,
+            // Either finished cleanly or parsed cleanly and only failed during
+            // binding/typing because no tables are registered in parse mode.
+            Ok(None) | Err(Error::Bind(_) | Error::Type(_) | Error::Unsupported(_)) => {
                 return WorkerOutcome::Ok {
                     row_count: 0,
                     rows: Some(Vec::new()),
                     hash: multiset_hash(&[]),
                 };
             }
-            Err(error) => return from_syntax_error(sql, error),
+            Err(error) => return from_pipitdb_error(rest, error),
         }
     }
 }
@@ -180,30 +159,6 @@ fn extract_token(sql: &str, span: Span) -> Option<String> {
     let range = span.range();
     let slice = sql.get(range)?;
     if slice.is_empty() { None } else { Some(slice.to_string()) }
-}
-
-fn from_syntax_error(sql: &str, error: pipit_syntax::error::Error) -> WorkerOutcome {
-    let kind = error.kind();
-    let span = error.span;
-    let token = extract_token(sql, span);
-    let message = format!("{kind:?}");
-    let (category, subtype) = match kind {
-        ErrorKind::Lex(k) => ("lex", format!("{k:?}")),
-        ErrorKind::Syntax(k) => ("syntax", format!("{k:?}")),
-        ErrorKind::Bind(k) => ("bind", format!("{k:?}")),
-        ErrorKind::Type(k) => ("type", format!("{k:?}")),
-        ErrorKind::Unsupported(k) => ("unsupported", format!("{k:?}")),
-        ErrorKind::Limit(k) => ("limit", format!("{k:?}")),
-        ErrorKind::OutOfMemory => ("oom", "OutOfMemory".into()),
-    };
-    WorkerOutcome::Err {
-        category: category.into(),
-        subtype,
-        token,
-        span_start: Some(span.start),
-        span_len: Some(span.len),
-        message,
-    }
 }
 
 fn query_err<K: std::fmt::Debug>(

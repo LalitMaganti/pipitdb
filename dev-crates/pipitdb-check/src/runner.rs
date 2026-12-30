@@ -373,14 +373,29 @@ fn classify_ok(
 
 fn normalize_token(tok: &str) -> String {
     let trimmed = tok.trim();
-    if trimmed.len() > 32 { format!("{}...", &trimmed[..32]) } else { trimmed.to_ascii_lowercase() }
+    if trimmed.chars().count() > 32 {
+        let prefix: String = trimmed.chars().take(32).collect();
+        format!("{prefix}...")
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
 }
 
 fn panic_fingerprint(stderr: &str) -> String {
+    // Prefer the first crate frame outside `check.rs` so all aborts at the
+    // same `check!` call site deduplicate regardless of worker PID/thread ID.
     for line in stderr.lines() {
         let trimmed = line.trim();
-        if trimmed.contains("panicked at") || trimmed.contains("check failed") {
-            return trimmed.to_string();
+        if let Some(loc) = trimmed.strip_prefix("at ./crates/")
+            && !loc.starts_with("pipitdb-kernel/src/check.rs")
+        {
+            return format!("crates/{loc}");
+        }
+    }
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if let Some(idx) = trimmed.find("panicked at ") {
+            return trimmed[idx..].to_string();
         }
     }
     stderr
