@@ -12,8 +12,11 @@ pub use self::client::Ureq;
 
 use std::io;
 use std::string::{String, ToString};
+use std::sync::Arc;
+#[cfg(all(feature = "https", not(target_family = "wasm")))]
+use std::sync::Mutex;
+#[cfg(all(feature = "https", not(target_family = "wasm")))]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::vec::Vec;
 
 use pipit_kernel::bytes::ByteRange;
@@ -50,7 +53,8 @@ pub trait Transport: Send + Sync {
 /// Fills `parts` with `transport`'s `get`, on this thread and up to
 /// `threads - 1` more, started for this call: a `get_parts` for hosts with
 /// threads. If threads can't be started, this thread fetches every part.
-pub fn get_on_threads<T: Transport + ?Sized>(
+#[cfg(all(feature = "https", not(target_family = "wasm")))]
+pub(crate) fn get_on_threads<T: Transport + ?Sized>(
     transport: &T,
     url: &str,
     parts: &mut [Part<'_>],
@@ -146,12 +150,14 @@ impl Source for HttpSource {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::vec;
 
     use super::*;
 
     /// A file in memory, counting the requests for it, fetched on as many
     /// threads as it says.
+    #[cfg_attr(not(all(feature = "https", not(target_family = "wasm"))), allow(dead_code))]
     struct Memory(Vec<u8>, Mutex<usize>, usize);
 
     impl Transport for Memory {
@@ -166,6 +172,7 @@ mod tests {
             Ok(())
         }
 
+        #[cfg(all(feature = "https", not(target_family = "wasm")))]
         fn get_parts(&self, url: &str, parts: &mut [Part<'_>]) -> io::Result<()> {
             get_on_threads(self, url, parts, self.2)
         }
