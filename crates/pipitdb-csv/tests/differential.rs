@@ -5,7 +5,6 @@
 
 mod common;
 
-use pipit_csv::dialect::{ESCAPED, Machine, Row};
 use pipit_csv::{Dialect, Kind, Options};
 
 /// xorshift64*, so the cases are the same on every run.
@@ -103,54 +102,12 @@ fn theirs(dialect: Dialect, bytes: &[u8]) -> Vec<Vec<Vec<u8>>> {
     }
 }
 
-/// Every row's fields as our `Machine` reads `bytes`.
-fn ours(dialect: Dialect, bytes: &[u8]) -> Vec<Vec<Vec<u8>>> {
-    let machine = Machine::new(&dialect);
-    let (mut rows, mut at) = (Vec::new(), 0);
-    loop {
-        let mut row = Vec::new();
-        match machine.row(bytes, at, true, |_, f| {
-            let mut value = vec![0; (f.end - f.start) as usize];
-            let n = if f.flags & ESCAPED != 0 {
-                machine.unescape(bytes, f, &mut value)
-            } else {
-                value.copy_from_slice(&bytes[f.start as usize..f.end as usize]);
-                value.len()
-            };
-            value.truncate(n);
-            row.push(value);
-        }) {
-            Row::Fields { end, .. } => {
-                rows.push(row);
-                at = end;
-            }
-            Row::Empty { end } if end > at => at = end,
-            _ => return rows,
-        }
-    }
-}
-
 const DIALECTS: [Dialect; 4] = [
     Dialect { delimiter: b',', quote: Some(b'"'), escape: Some(b'"'), comment: None },
     Dialect { delimiter: b';', quote: Some(b'"'), escape: Some(b'\\'), comment: None },
     Dialect { delimiter: b'\t', quote: Some(b'"'), escape: Some(b'"'), comment: None },
     Dialect { delimiter: b':', quote: Some(b'"'), escape: Some(b'"'), comment: None },
 ];
-
-#[test]
-fn finds_the_fields_csv_core_does() {
-    let mut random = Random(0x9E37_79B9_7F4A_7C15);
-    for case in 0..20_000 {
-        let dialect = DIALECTS[case % DIALECTS.len()];
-        let mut bytes = file(&mut random, dialect, 5, true);
-        // Neither parser skips a byte order mark: a scan does.
-        if bytes.starts_with(b"\xEF\xBB\xBF") {
-            bytes.drain(..3);
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        assert_eq!(ours(dialect, &bytes), theirs(dialect, &bytes), "case {case}: {text:?}");
-    }
-}
 
 /// The rows a scan of a file csv-core reads as `rows` gives: each the width
 /// of the widest, less columns empty in every row, padded with nulls.

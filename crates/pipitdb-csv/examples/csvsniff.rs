@@ -8,10 +8,9 @@
 use std::fmt::Write as _;
 use std::process::ExitCode;
 
-use pipit_csv::Kind;
-use pipit_csv::sniff::{self, HeaderWhy, KindWhy};
-use pipit_csv::table::{CsvFile, CsvTable};
+use pipit_csv::{CsvFile, CsvOpen, CsvTable, HeaderWhy, Kind, KindWhy};
 use pipit_kernel::allocator::Heap;
+use pipit_kernel::bytes::drive;
 use pipit_kernel::column::{DataType, Forms};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::{Env, Memory};
@@ -75,6 +74,28 @@ fn files(pattern: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn open_slices<'a>(
+    env: &Env,
+    slices: &[&[u8]],
+    options: pipit_csv::Options<'a>,
+) -> Result<CsvTable<'a>, String> {
+    let csv_files: Result<Vec<_>, _> = slices
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            u32::try_from(i)
+                .map(|id| CsvFile { id, len: s.len() as u64 })
+                .map_err(|e| e.to_string())
+        })
+        .collect();
+    let csv_files = csv_files?;
+    let open = CsvTable::open(env, &csv_files, options).map_err(overrides::explain_open)?;
+    drive(open, CsvOpen::step, |req| {
+        if req.copy_from(slices[req.file() as usize]) { Ok(()) } else { Err(pipit_csv::Error::Io) }
+    })
+    .map_err(overrides::explain_open)
+}
+
 fn run(
     path: &str,
     json: bool,
@@ -89,22 +110,10 @@ fn run(
     let files: Vec<Vec<u8>> =
         paths.iter().map(std::fs::read).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
     let slices: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
-    let samples: Vec<(&[u8], bool)> = slices.iter().map(|&s| (s, true)).collect();
     let nullstr = overrides.nullstr();
     let options = overrides.options(&nullstr);
-    let sniffed = sniff::sniff(env, &samples, &options)
-        .map_err(|e| format!("can't sniff {path}: {}", overrides::explain_open(e)))?;
-    let csv_files: Result<Vec<_>, _> = slices
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            u32::try_from(i)
-                .map(|id| CsvFile { id, len: s.len() as u64 })
-                .map_err(|e| e.to_string())
-        })
-        .collect();
-    let table = CsvTable::from_sniffed(env, csv_files?, sniffed, &options)
-        .map_err(|e| format!("can't sniff {path}: {}", overrides::explain_open(e)))?;
+    let table =
+        open_slices(env, &slices, options).map_err(|e| format!("can't sniff {path}: {e}"))?;
     let s = table.describe();
     let mut out = String::from("{");
     let byte = |b: Option<u8>| b.map_or("null".into(), |b| quote(&[b]));

@@ -13,18 +13,18 @@
 #[macro_use]
 extern crate pipit_kernel;
 
-pub mod dialect;
+mod dialect;
 mod reader;
-pub mod sniff;
-pub mod table;
-pub mod types;
+mod sniff;
+mod table;
+mod types;
 
 use pipit_kernel::allocator::AllocError;
 
 pub use dialect::Dialect;
-pub use sniff::Sniffed;
+pub use sniff::{Column, HeaderWhy, KindWhy, Sniffed};
 pub use table::{CsvFile, CsvOpen, CsvTable, RowError, RowErrorKind};
-pub use types::Kind;
+pub use types::{Kind, Order};
 
 /// How to sniff and read files, as DuckDB's `read_csv` names its options.
 /// Each `Some` overrides what's sniffed.
