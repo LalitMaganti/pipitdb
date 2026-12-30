@@ -192,17 +192,6 @@ impl<'s> ChunkReader<'s> {
         self.data_type
     }
 
-    /// Where reading is now.
-    pub fn position(&self) -> Position {
-        self.position
-    }
-
-    /// Goes back, or on, to `position`, which this reader gave.
-    pub fn seek(&mut self, position: Position) {
-        self.position = position;
-        self.header_window = HEADER_BYTES as u64;
-    }
-
     /// Where reading is, to come back to with `go_to`: where the page being
     /// read's header starts, and how many of its rows are read or passed.
     pub fn place(&self) -> (u64, usize) {
@@ -1033,10 +1022,18 @@ mod tests {
         }
     }
 
+    fn parse_file(env: &pipit_kernel::env::Env, bytes: &[u8]) -> ParquetFile {
+        let len = bytes.len() as u64;
+        let tail_at = bytes.len() - 8;
+        let tail: [u8; 8] = bytes[tail_at..].try_into().unwrap();
+        let footer_len = ParquetFile::parse_tail(tail, len).unwrap();
+        ParquetFile::from_footer(env, &bytes[tail_at - footer_len..tail_at]).unwrap()
+    }
+
     /// Every row of column `c` of `bytes`, read in batches of at most 1000.
     fn read_all(bytes: &[u8], c: usize) -> Vec<Cell> {
         let env = pipit_testing::env();
-        let file = ParquetFile::from_slice(env, bytes).unwrap();
+        let file = parse_file(env, bytes);
         let mut context = Context::new(env, None);
         let column = file.columns()[c];
         let mut all = Vec::new();
@@ -1079,7 +1076,7 @@ mod tests {
     #[test]
     fn reads_dictionaries_of_strings_as_dictionary_columns() {
         let env = pipit_testing::env();
-        let file = ParquetFile::from_slice(env, DICT).unwrap();
+        let file = parse_file(env, DICT);
         let mut context = Context::new(env, None);
         for c in 0..3 {
             let column = file.columns()[c];
@@ -1118,7 +1115,7 @@ mod tests {
     /// `bytes`, whose row `i` of column `c` is `expected(c, i)`.
     fn skips_and_seeks_in(bytes: &[u8], expected: fn(usize, i64) -> Cell) {
         let env = pipit_testing::env();
-        let file = ParquetFile::from_slice(env, bytes).unwrap();
+        let file = parse_file(env, bytes);
         let mut context = Context::new(env, None);
         for c in 0..3 {
             let mut reader =
@@ -1132,17 +1129,12 @@ mod tests {
                 let skip = left.min(300);
                 drive(&mut context, bytes, |ctx| reader.skip(ctx, skip)).unwrap();
                 let rows = (left - skip).min(50);
-                let start = reader.position();
                 let read =
                     cells(&drive(&mut context, bytes, |ctx| reader.read(ctx, rows, ANY)).unwrap());
                 let from = i64::try_from(row + skip).unwrap();
                 let expected: Vec<_> =
                     (from..from + 50).take(rows).map(|i| expected(c, i)).collect();
                 assert_eq!(read, expected);
-                reader.seek(start);
-                let again =
-                    cells(&drive(&mut context, bytes, |ctx| reader.read(ctx, rows, ANY)).unwrap());
-                assert_eq!(again, expected);
                 row += skip + rows;
             }
             assert_eq!(row, 2048);
@@ -1160,7 +1152,7 @@ mod tests {
     /// rows, then the next batch whole, which must start where they ended.
     fn reads_kept_rows_in(bytes: &[u8], expected: fn(usize, i64) -> Cell) {
         let env = pipit_testing::env();
-        let file = ParquetFile::from_slice(env, bytes).unwrap();
+        let file = parse_file(env, bytes);
         let mut context = Context::new(env, None);
         let patterns: [&[u16]; 4] = [&[], &[0], &[3, 4, 5, 90, 299], &[1, 7, 150, 151, 152]];
         for c in 0..3 {
@@ -1199,7 +1191,7 @@ mod tests {
     /// loads do: on, back within a page, and again.
     fn goes_to_places_passed_in(bytes: &[u8], expected: fn(usize, i64) -> Cell) {
         let env = pipit_testing::env();
-        let file = ParquetFile::from_slice(env, bytes).unwrap();
+        let file = parse_file(env, bytes);
         let mut context = Context::new(env, None);
         for c in 0..3 {
             let reader =
@@ -1230,7 +1222,7 @@ mod tests {
     #[test]
     fn skipping_pages_reads_only_headers() {
         let env = pipit_testing::env();
-        let file = ParquetFile::from_slice(env, SMALL).unwrap();
+        let file = parse_file(env, SMALL);
         let mut context = Context::new(env, None);
         let chunk = file.chunk(0, 0);
         let mut reader = ChunkReader::new(0, &Uncompressed, file.columns()[0], chunk).unwrap();
@@ -1262,7 +1254,7 @@ mod tests {
     #[test]
     fn decodes_the_dictionary_only_when_values_are_read() {
         let env = pipit_testing::env();
-        let file = ParquetFile::from_slice(env, DICT).unwrap();
+        let file = parse_file(env, DICT);
         let mut context = Context::new(env, None);
         let mut reader =
             ChunkReader::new(0, &Uncompressed, file.columns()[2], file.chunk(0, 2)).unwrap();
@@ -1360,7 +1352,6 @@ mod tests {
                 start: 0,
                 len: bytes.len() as u64,
                 codec: 0,
-                values: 10,
                 min: None,
                 max: None,
                 nulls: None,
@@ -1413,7 +1404,6 @@ mod tests {
             start: 0,
             len: page.len() as u64,
             codec: 0,
-            values: 1,
             min: None,
             max: None,
             nulls: None,

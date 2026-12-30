@@ -14,8 +14,7 @@ use pipit_kernel::context::Context;
 use pipit_kernel::error::Error;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::Scannable;
-use pipit_parquet::codecs::Codecs;
-use pipit_parquet::table::ParquetTable;
+use pipit_parquet::{Codecs, ParquetTable};
 
 fn read_at(file: &mut File, offset: u64, dst: &mut [u8]) -> Result<(), String> {
     file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;

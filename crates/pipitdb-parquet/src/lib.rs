@@ -11,18 +11,21 @@ use pipit_kernel::buffer::Unwritten;
 
 mod bits;
 mod bounds;
-pub mod chunk;
-pub mod codecs;
+mod chunk;
+mod codecs;
 #[cfg(all(feature = "snappy-cpp", not(target_family = "wasm")))]
 mod ffi;
-pub mod footer;
+mod footer;
 mod hybrid;
 mod page;
 mod plain;
-pub mod table;
+mod table;
 mod thrift;
 
+pub use codecs::Codecs;
+pub use footer::codec_name;
 pub use pipit_kernel::error::Error;
+pub use table::{ParquetOpen, ParquetTable};
 
 /// Decompresses pages. The codecs are behind features, so the reader stays
 /// small without them: `snappy` has `codecs::Codecs`.
