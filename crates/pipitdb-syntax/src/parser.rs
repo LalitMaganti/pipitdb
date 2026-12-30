@@ -42,13 +42,7 @@ pub fn parse_query<'a>(
 ) -> Result<Ast, Error> {
     let mut parser = Parser::new(env, source)?;
     parser.registry = Some(registry);
-    let root = if parser.at_word("with") { parser.with() } else { parser.query() };
-    let root = root.and_then(|root| {
-        if parser.current().kind == TokenKind::Semicolon {
-            parser.advance()?;
-        }
-        parser.end(root)
-    });
+    let root = parser.root_query();
     parser.finish(root)
 }
 
@@ -809,9 +803,23 @@ impl Parser<'_> {
             && self.registry.is_some_and(|r| r.frontend_for(self).is_some())
     }
 
+    /// Parses a top-level query (with optional leading `WITH` and trailing `;`).
+    fn root_query(&mut self) -> Result<Node, Error> {
+        let with = if self.eat_word("with")? { self.with_list(false)? } else { Node::empty() };
+        let root = self.query_with(with)?;
+        if self.current().kind == TokenKind::Semicolon {
+            self.advance()?;
+        }
+        self.end(root)
+    }
+
     /// Parses a query using whichever registered `Frontend` claims the
     /// current token, returning a `Tag::Query` node (not yet in the tree).
     pub fn query(&mut self) -> Result<Node, Error> {
+        self.query_with(Node::empty())
+    }
+
+    fn query_with(&mut self, with: Node) -> Result<Node, Error> {
         let Some(registry) = self.registry else { pipit_kernel::failed!() };
         if self.queries == QUERIES_NESTED_MAX {
             return Err(Error::new(ErrorCode::NestingTooDeep, self.current().span));
@@ -823,7 +831,7 @@ impl Parser<'_> {
         let body = registry.frontend(id).parse(self);
         self.queries -= 1;
         let body = body?;
-        Ok(Node::query(id, self.write(&[body])))
+        Ok(Node::query(id, self.write(&[body, with])))
     }
 
     /// A query in parentheses.
@@ -843,15 +851,6 @@ impl Parser<'_> {
             let query = parser.subquery()?;
             Ok(Node::list(Tag::Named, 2, parser.write(&[query, name])))
         })
-    }
-
-    /// `WITH a AS (query), b AS (query)`, then the query that reads them, as
-    /// a `With`.
-    fn with(&mut self) -> Result<Node, Error> {
-        self.advance()?;
-        let named = self.with_list(false)?;
-        let query = self.query()?;
-        Ok(Node::list(Tag::With, 2, self.write(&[named, query])))
     }
 
     /// Parses `OVER ([PARTITION BY expr, ...] [ORDER BY ordered, ...])` after

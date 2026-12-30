@@ -235,7 +235,7 @@ pub fn child_count_of(node: Node) -> u32 {
         Tag::Unary | Tag::SortKey => 1,
         Tag::Binary | Tag::Named | Tag::Qualified => 2,
         Tag::Over => 3,
-        Tag::Call | Tag::Case | Tag::List | Tag::With => node.child_count(),
+        Tag::Call | Tag::Case | Tag::List => node.child_count(),
         Tag::Name
         | Tag::Integer
         | Tag::Float

@@ -49,13 +49,10 @@ pub enum Tag {
     /// A frontend-defined node: a 16-bit `custom_kind()` and children from
     /// `first_child`.
     Custom,
-    /// A query parsed by a registered `Frontend`: its `frontend()` index and
-    /// its root node at `first_child`.
+    /// A query parsed by a registered `Frontend`: its `frontend()` index, its
+    /// root node at `first_child`, and optional `WITH` CTE list (`Node::empty()`
+    /// if none) at `first_child + 1`.
     Query,
-    /// A query that names others first, with `WITH`: two children from
-    /// `first_child`, a `List` of `Named`s, each a `Query` and its name, then
-    /// the `Query` that can read them by name.
-    With,
     /// `t.x`, a column of alias `t`: two `Name`s from `first_child`, the
     /// alias's and the column's, either of which can be quoted.
     Qualified,
@@ -84,9 +81,8 @@ impl Tag {
             12 => Tag::SortKey,
             13 => Tag::Custom,
             14 => Tag::Query,
-            15 => Tag::With,
-            16 => Tag::Qualified,
-            17 => Tag::Over,
+            15 => Tag::Qualified,
+            16 => Tag::Over,
             _ => return None,
         })
     }
@@ -304,9 +300,9 @@ impl Node {
         self.payload
     }
 
-    /// For `Call`, `Case`, `List` and `With`.
+    /// For `Call`, `Case`, and `List`.
     pub fn child_count(self) -> u32 {
-        check!(matches!(self.tag(), Tag::Call | Tag::Case | Tag::List | Tag::With));
+        check!(matches!(self.tag(), Tag::Call | Tag::Case | Tag::List));
         self.data_u24()
     }
 

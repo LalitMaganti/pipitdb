@@ -452,13 +452,19 @@ mod tests {
         let node = ast.node(index);
         let (head, count) = match node.tag() {
             Tag::Query => {
-                // Unwrap `Query(List(stages...))` so the rendered tree keeps
-                // `(Query (FROM ...) (WHERE ...) ...)`.
+                // Unwrap `Query(List(stages...), with)` so the rendered tree
+                // keeps `(Query (FROM ...) ...)` (or `(With ... (Query ...))`).
                 let list = ast.node(node.first_child());
+                let with = ast.node(node.first_child() + 1);
                 let children = (0..list.child_count())
                     .map(|i| render(source, ast, list.first_child() + i))
                     .collect::<Vec<_>>();
-                return format!("(Query {})", children.join(" "));
+                let query = format!("(Query {})", children.join(" "));
+                return if with.is_empty() {
+                    query
+                } else {
+                    format!("(With {} {query})", render(source, ast, node.first_child() + 1))
+                };
             }
             Tag::List => ("List".to_string(), node.child_count()),
             Tag::Call => ("Call".to_string(), node.child_count()),
