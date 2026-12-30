@@ -1,8 +1,8 @@
 //! Inputs and helpers shared by the benchmarks in `benches/`.
 
-use pipit_kernel::buffer::Buffer;
 use pipit_kernel::column::{ColumnView, DataType};
 use pipit_kernel::containers::BitSlice;
+use pipit_kernel::containers::Buffer;
 use pipit_kernel::context::Context;
 use pipit_kernel::env::Env;
 use pipit_kernel::row_batch::BATCH_ROWS_MAX;

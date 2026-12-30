@@ -2,10 +2,10 @@
 //! it as they're used. Every byte is accounted for: in a row, an empty
 //! line or the byte order mark. A file isn't over until they add up.
 
-use pipit_kernel::buffer::Buffer;
+use pipit_kernel::Error as KernelError;
+use pipit_kernel::containers::Buffer;
 use pipit_kernel::context::Context;
 use pipit_kernel::env::Env;
-use pipit_kernel::error::Error as KernelError;
 
 use crate::Error;
 use crate::dialect::{Dialect, Field, Machine, Row};

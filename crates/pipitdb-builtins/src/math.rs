@@ -10,9 +10,9 @@
 
 mod float;
 
+use pipit_kernel::Error;
 use pipit_kernel::column::{ColumnView, DataType};
 use pipit_kernel::context::Context;
-use pipit_kernel::error::Error;
 use pipit_kernel::function::Function;
 use pipit_kernel::function::validity_of;
 use pipit_kernel::query::{Binary, Unary, Value};

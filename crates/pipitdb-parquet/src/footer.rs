@@ -2,9 +2,9 @@
 //! group's size and column chunks.
 
 use pipit_kernel::column::DataType;
+use pipit_kernel::containers::{Name, Names};
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::env::Env;
-use pipit_kernel::names::{Name, Names};
 use pipit_kernel::scannable::Unreadable;
 use pipit_kernel::scannable::{float_key, string_key};
 

@@ -8,9 +8,9 @@ use std::format;
 use std::string::String;
 use std::vec::Vec;
 
-use pipit_kernel::buffer::Buffer;
 use pipit_kernel::column::{ColumnView, DataType};
 use pipit_kernel::containers::BitSlice;
+use pipit_kernel::containers::Buffer;
 use pipit_kernel::context::Context;
 use pipit_kernel::row_batch::BATCH_ROWS_MAX;
 use pipit_kernel::scannable::Table;
@@ -626,7 +626,7 @@ fn groups_by_small_dictionaries_of_more_build_rows_than_a_batch() {
 }
 
 /// The error running `query` over `tables` fails with.
-fn run_error(tables: &Tables<'_>, query: &str) -> pipit_kernel::error::Error {
+fn run_error(tables: &Tables<'_>, query: &str) -> pipit_kernel::Error {
     let mut session = Session::new(pipit_testing::env());
     let query = compile(pipit_testing::env(), &REGISTRY, tables, query.as_bytes()).unwrap();
     let prepared = session.prepare(query).unwrap();
@@ -662,9 +662,9 @@ fn takes_the_value_of_a_subquery() {
     assert_eq!(rows(kept), [[Some(14), Some(14)]]);
     // More than one fails, matching DuckDB even when the outer relation is empty.
     let many = "FROM p |> SELECT (FROM b |> SELECT bv) AS v";
-    assert_eq!(run_error(&tables, many), pipit_kernel::error::Error::TooManyRows);
+    assert_eq!(run_error(&tables, many), pipit_kernel::Error::TooManyRows);
     let empty_outer = "FROM p |> WHERE pv < 0 |> SELECT (FROM b |> SELECT bv) AS v";
-    assert_eq!(run_error(&tables, empty_outer), pipit_kernel::error::Error::TooManyRows);
+    assert_eq!(run_error(&tables, empty_outer), pipit_kernel::Error::TooManyRows);
     // In other stages, in `CASE`, and within another subquery.
     let total: i64 = (0..2100).sum();
     let sum = "FROM p |> AGGREGATE sum(pv * (FROM b |> AGGREGATE count(*) AS n)) AS s";

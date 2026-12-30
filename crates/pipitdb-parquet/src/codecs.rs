@@ -1,7 +1,7 @@
 //! Codecs the small reader leaves out, plugged into it as its `Codec`.
 
 #[cfg(all(feature = "snappy-cpp", not(target_family = "wasm")))]
-use pipit_kernel::buffer::Unwritten;
+use pipit_kernel::containers::Unwritten;
 
 use crate::{Codec, Error};
 

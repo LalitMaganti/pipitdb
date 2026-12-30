@@ -1,10 +1,10 @@
 //! `ChunkReader`: a column chunk's values, a page at a time, decoded into
 //! columns a batch at a time.
 
-use pipit_kernel::buffer::{Buffer, Unwritten};
 use pipit_kernel::bytes::ByteRange;
 use pipit_kernel::column::{Bounds, ColumnView, DataType, Forms, PlainStrings};
 use pipit_kernel::containers::BitSlice;
+use pipit_kernel::containers::{Buffer, Unwritten};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::MemoryKind;
 use pipit_kernel::row_batch::BATCH_ROWS_MAX;
@@ -691,7 +691,7 @@ fn reusable(context: &Context, buffer: Option<Buffer>, len: usize) -> Result<Unw
 fn finish_fixed(
     context: &mut Context,
     data_type: DataType,
-    mut values: pipit_kernel::buffer::Unwritten<i64>,
+    mut values: pipit_kernel::containers::Unwritten<i64>,
     valid: usize,
     validity: Option<Buffer>,
     bounds: Option<Bounds>,
@@ -1307,7 +1307,7 @@ mod tests {
     #[test]
     fn reads_boolean_plain_and_rle_pages() {
         use crate::footer::Logical;
-        use pipit_kernel::names::Name;
+        use pipit_kernel::containers::Name;
 
         let env = pipit_testing::env();
         let mut context = Context::new(env, None);
@@ -1380,7 +1380,7 @@ mod tests {
     #[test]
     fn reads_page_header_larger_than_initial_window() {
         use crate::footer::Logical;
-        use pipit_kernel::names::Name;
+        use pipit_kernel::containers::Name;
 
         let body = 42_i32.to_le_bytes();
         let mut page = make_v1_page(1, 0, &body);

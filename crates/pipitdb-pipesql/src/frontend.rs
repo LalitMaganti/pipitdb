@@ -3,7 +3,7 @@
 //! `PipeSql` implements `pipit_syntax::registry::Frontend` so it composes with
 //! any other query frontend in a `Registry` at query/subquery/`WITH` boundaries.
 
-use pipit_kernel::settings::build_setting;
+use pipit_kernel::query::build_setting;
 use pipit_syntax::ast::{Node, Tag};
 use pipit_syntax::compile::Compiler;
 use pipit_syntax::error::{Error, ErrorCode};

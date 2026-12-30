@@ -3,7 +3,7 @@
 
 #![allow(unsafe_code)]
 
-use pipit_kernel::buffer::Unwritten;
+use pipit_kernel::containers::Unwritten;
 
 /// Decompresses Snappy's `input` into all of `output` with Google's
 /// library, or says it couldn't.

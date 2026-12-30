@@ -15,9 +15,9 @@
 //! - `date(t, encoding)` and `datetime(t, encoding)`: `t` as
 //!   `YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`, as SQLite's.
 
+use pipit_kernel::Error;
 use pipit_kernel::column::{ColumnView, DataType, StringsBuilder};
 use pipit_kernel::context::Context;
-use pipit_kernel::error::Error;
 use pipit_kernel::function::validity_of;
 use pipit_kernel::function::{DynFunction, Function};
 use pipit_kernel::query::{Binary, Value};

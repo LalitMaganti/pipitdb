@@ -8,10 +8,10 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
 
+use pipit_kernel::Error;
 use pipit_kernel::bytes::drive;
 use pipit_kernel::column::{DataType, Forms};
 use pipit_kernel::context::Context;
-use pipit_kernel::error::Error;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::Scannable;
 use pipit_parquet::{Codecs, ParquetTable};

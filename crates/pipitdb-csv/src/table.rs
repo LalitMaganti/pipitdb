@@ -6,13 +6,13 @@
 
 use core::cell::Cell;
 
-use pipit_kernel::buffer::Buffer;
+use pipit_kernel::Error as KernelError;
 use pipit_kernel::bytes::{NeedBytes, ReadStep};
 use pipit_kernel::column::{ColumnView, DataType, Forms, StringsBuilder};
+use pipit_kernel::containers::Buffer;
 use pipit_kernel::containers::{BitSlice, SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::Env;
-use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use pipit_kernel::scannable::Scannable;
 

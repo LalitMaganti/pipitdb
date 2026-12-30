@@ -3,8 +3,8 @@
 
 use core::cell::Cell;
 
-use pipit_kernel::buffer::Buffer;
 use pipit_kernel::bytes::ByteRange;
+use pipit_kernel::containers::Buffer;
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::env::Env;
 use pipit_kernel::{at, at_mut};

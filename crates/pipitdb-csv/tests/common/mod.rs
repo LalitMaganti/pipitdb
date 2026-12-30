@@ -4,12 +4,12 @@
 use std::fmt::Write as _;
 
 use pipit_csv::{CsvFile, CsvOpen, CsvTable, Error, Options};
+use pipit_kernel::Error as KernelError;
 use pipit_kernel::bytes::drive;
 use pipit_kernel::column::{DataType, Forms};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::Heap;
 use pipit_kernel::env::{Env, Memory};
-use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::Scannable;
 
@@ -87,7 +87,7 @@ pub fn read(bytes: &[u8], options: &Options, budget: usize) -> Result<(String, S
                 out.push('\n');
             }
         }
-        Ok::<_, pipit_kernel::error::Error>(())
+        Ok::<_, pipit_kernel::Error>(())
     })();
     // A scan that fails has no answer but its error: the rows before it
     // came in batches whose size depends on the size of reads.

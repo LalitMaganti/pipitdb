@@ -13,10 +13,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+#[cfg(feature = "parquet")]
+use pipit_kernel::Error as KernelError;
 pub use pipit_kernel::bytes::{ByteRange, NeedBytes, ReadStep, drive};
 use pipit_kernel::env::Env;
-#[cfg(feature = "parquet")]
-use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::row_batch::Kept;
 use pipit_kernel::scannable::{Catalog, DynScannable, Scannable};
 use pipit_kernel::session::{self, OutputColumn, Prepared as KernelPrepared, Session};
