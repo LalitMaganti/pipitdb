@@ -1,8 +1,8 @@
 //! `ParquetTable`: Parquet files with the same columns, scanned as one table.
 
-use pipit_kernel::buffer::Buffer;
 use pipit_kernel::bytes::{ByteRange, NeedBytes, ReadStep};
 use pipit_kernel::column::{Bounds, ColumnView, DataType, Forms};
+use pipit_kernel::containers::Buffer;
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::AllocError;

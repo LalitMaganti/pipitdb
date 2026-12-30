@@ -187,7 +187,7 @@ fn push_value(out: &mut String, values: &ColumnView, r: usize) {
 
 /// What `error` says, with where in which table's file it happened, if a
 /// row of one failed it.
-fn explain(error: pipit_kernel::error::Error, csvs: &[(String, CsvTable)]) -> String {
+fn explain(error: pipit_kernel::Error, csvs: &[(String, CsvTable)]) -> String {
     for (name, table) in csvs {
         if let Some(row) = table.error() {
             return format!("{name}: {}", overrides::explain(table, &row));

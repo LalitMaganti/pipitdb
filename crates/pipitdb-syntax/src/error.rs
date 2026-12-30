@@ -284,9 +284,9 @@ pub struct Error {
 const UNPLACED: Span = Span { start: u32::MAX, len: 0 };
 
 /// The kernel's error, not yet placed.
-impl From<pipit_kernel::error::Error> for Error {
-    fn from(error: pipit_kernel::error::Error) -> Error {
-        use pipit_kernel::error::{Error as Kernel, TypeError};
+impl From<pipit_kernel::Error> for Error {
+    fn from(error: pipit_kernel::Error) -> Error {
+        use pipit_kernel::{Error as Kernel, TypeError};
         let code = match error {
             Kernel::OutOfMemory => ErrorCode::OutOfMemory,
             Kernel::TooLarge => ErrorCode::ExpressionTooLarge,

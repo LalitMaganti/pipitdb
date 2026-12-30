@@ -5,8 +5,8 @@ extern crate std;
 use std::format;
 use std::vec::Vec as StdVec;
 
-use pipit_kernel::buffer::Buffer;
 use pipit_kernel::column::{ColumnView, DataType};
+use pipit_kernel::containers::Buffer;
 use pipit_kernel::context::Context;
 
 use pipit_kernel::row_batch::Kept;
@@ -45,7 +45,7 @@ impl Function for Half {
         &self,
         context: &mut Context,
         arguments: &[&ColumnView],
-    ) -> Result<ColumnView, pipit_kernel::error::Error> {
+    ) -> Result<ColumnView, pipit_kernel::Error> {
         let validity = validity_of(context, arguments)?;
         let x = arguments[0].float64s();
         let mut values = context.values::<f64>(x.len())?;
@@ -71,7 +71,7 @@ impl Function for Total {
         &self,
         context: &mut Context,
         arguments: &[&ColumnView],
-    ) -> Result<ColumnView, pipit_kernel::error::Error> {
+    ) -> Result<ColumnView, pipit_kernel::Error> {
         let validity = validity_of(context, arguments)?;
         let rows = arguments[0].float64s().len();
         let mut values = context.values::<f64>(rows)?;
@@ -222,7 +222,7 @@ fn runs_only_in_the_session_it_was_prepared_in() {
     let (mut first, mut second) =
         (Session::new(pipit_testing::env()), Session::new(pipit_testing::env()));
     let prepared = prepare(&first, &catalog, b"FROM t");
-    assert_eq!(prepared.run(&mut second).err(), Some(pipit_kernel::error::Error::WrongSession));
+    assert_eq!(prepared.run(&mut second).err(), Some(pipit_kernel::Error::WrongSession));
     assert!(prepared.run(&mut first).unwrap().next().unwrap().is_some());
 }
 
@@ -575,7 +575,7 @@ fn names_joined_columns_by_table_aliases() {
     assert_eq!(values(&joined), [[10.0, 20.0]]);
     // More tables than the 64 aliases there were room for, unless plans
     // are built shallower: each join is a level.
-    let tables = 70.min(pipit_kernel::settings::PLAN_DEPTH_MAX - 6);
+    let tables = 70.min(pipit_kernel::query::PLAN_DEPTH_MAX - 6);
     let many: StdVec<_> =
         (1..tables).map(|i| format!(" |> JOIN ids AS a{i} ON a0.id = a{i}.id")).collect();
     let last = tables - 1;
@@ -854,7 +854,7 @@ fn computes_arithmetic_in_branches() {
         let prepared = prepare(&session, &catalog, query.as_bytes());
         prepared.run(&mut session).unwrap().next().err()
     };
-    let overflow = Some(pipit_kernel::error::Error::Overflow);
+    let overflow = Some(pipit_kernel::Error::Overflow);
     assert_eq!(fails("FROM t |> SELECT -(-9223372036854775808) AS x"), overflow);
     assert_eq!(kept("FROM t |> SELECT iif(a > 1, b * 2, 0) AS y"), [0.0, 40.0]);
     let second = "FROM t |> SELECT CASE WHEN a = 2 THEN 0 WHEN a + 1 > 2 THEN 1 END AS y";
@@ -1059,13 +1059,13 @@ fn runs_long_chains_of_stages() {
     // A filter can't move below a limit, so each stays a node.
     let limits = |n: usize| format!("FROM t{}", " |> LIMIT 9 |> WHERE a > 1".repeat(n));
     // Two nodes a stage pair, under a projection and over a scan.
-    let deepest = (pipit_kernel::settings::PLAN_DEPTH_MAX - 2) / 2;
+    let deepest = (pipit_kernel::query::PLAN_DEPTH_MAX - 2) / 2;
     assert_eq!(kept(&format!("{} |> SELECT a", limits(deepest))), [2.0]);
-    let deep = limits(pipit_kernel::settings::PLAN_DEPTH_MAX);
+    let deep = limits(pipit_kernel::query::PLAN_DEPTH_MAX);
     let catalog = catalog();
     let query = compile(pipit_testing::env(), &REGISTRY, &catalog, deep.as_bytes()).unwrap();
     let prepared = Session::new(pipit_testing::env()).prepare(query);
-    assert_eq!(prepared.err(), Some(pipit_kernel::error::Error::TooDeep));
+    assert_eq!(prepared.err(), Some(pipit_kernel::Error::TooDeep));
 }
 
 #[test]
@@ -1201,17 +1201,14 @@ fn limits_by_constant_expressions() {
     assert_eq!(kept("FROM t |> LIMIT (FROM t |> AGGREGATE count(*) AS n) - 1 |> SELECT a"), [1]);
     assert_eq!(kept("FROM t |> LIMIT (FROM t |> WHERE a > 99 |> SELECT a) |> SELECT a"), [1, 2],);
     // Negative limit/offset fails with NegativeLimit.
-    assert_eq!(
-        run_err("FROM t |> LIMIT -1 |> SELECT a"),
-        Some(pipit_kernel::error::Error::NegativeLimit),
-    );
+    assert_eq!(run_err("FROM t |> LIMIT -1 |> SELECT a"), Some(pipit_kernel::Error::NegativeLimit),);
     assert_eq!(
         run_err("FROM t |> WHERE a > 99 |> LIMIT -1 |> SELECT a"),
-        Some(pipit_kernel::error::Error::NegativeLimit),
+        Some(pipit_kernel::Error::NegativeLimit),
     );
     assert_eq!(
         run_err("FROM t |> LIMIT 1 OFFSET -1 |> SELECT a"),
-        Some(pipit_kernel::error::Error::NegativeLimit),
+        Some(pipit_kernel::Error::NegativeLimit),
     );
     // Naming an outer column or non-integer expression is rejected at compile time.
     assert_eq!(error("FROM t |> LIMIT a"), (ErrorCode::UnknownColumn, 16));

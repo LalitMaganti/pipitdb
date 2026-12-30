@@ -10,7 +10,7 @@ use crate::lexer::{Lexer, Token, TokenKind};
 use crate::registry::Registry;
 use pipit_kernel::containers::SpillVec;
 use pipit_kernel::env::Env;
-use pipit_kernel::settings::build_setting;
+use pipit_kernel::query::build_setting;
 
 /// How deeply operators, parentheses and calls can nest: by default as
 /// deeply as DuckDB's parser allows. Each waiting argument counts as a

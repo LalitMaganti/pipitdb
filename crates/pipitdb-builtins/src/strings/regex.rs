@@ -1,11 +1,11 @@
 //! Regular expressions in expressions: `regexp_replace`. The engine is a
 //! feature: `regex`, the small `regex-lite`, or `regex-full`, the fast `regex`.
 
+use pipit_kernel::Error;
 use pipit_kernel::column::{ColumnView, DataType};
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::context::Context;
 use pipit_kernel::env::AllocError;
-use pipit_kernel::error::Error;
 use pipit_kernel::function::validity_of;
 use pipit_kernel::function::{DynFunction, Function};
 use pipit_syntax::ast::Node;

@@ -8,7 +8,7 @@
 //!
 //! ```
 //! use pipit_kernel::env::Env;
-//! use pipit_kernel::error::Error;
+//! use pipit_kernel::Error;
 //! use pipit_kernel::query::Query;
 //! use pipit_kernel::session::Session;
 //!

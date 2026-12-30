@@ -6,8 +6,8 @@ use pipit_kernel::containers::BitSlice;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use pipit_kernel::buffer::Buffer;
 use pipit_kernel::column::{ColumnView, DataType};
+use pipit_kernel::containers::Buffer;
 use pipit_kernel::context::Context;
 use pipit_kernel::row_batch::BATCH_ROWS_MAX;
 use pipit_kernel::scannable::Table;

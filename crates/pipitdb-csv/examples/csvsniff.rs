@@ -9,12 +9,12 @@ use std::fmt::Write as _;
 use std::process::ExitCode;
 
 use pipit_csv::{CsvFile, CsvOpen, CsvTable, HeaderWhy, Kind, KindWhy};
+use pipit_kernel::Error as KernelError;
 use pipit_kernel::bytes::drive;
 use pipit_kernel::column::{DataType, Forms};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::Heap;
 use pipit_kernel::env::{Env, Memory};
-use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::Scannable;
 
@@ -248,7 +248,7 @@ fn scan(
     (result.map(|()| rows), count)
 }
 
-fn failure(table: &CsvTable, error: pipit_kernel::error::Error) -> String {
+fn failure(table: &CsvTable, error: pipit_kernel::Error) -> String {
     match table.error() {
         Some(e) => overrides::explain(table, &e),
         None => format!("{error:?}"),

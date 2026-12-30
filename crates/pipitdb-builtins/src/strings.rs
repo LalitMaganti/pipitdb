@@ -8,12 +8,12 @@ mod regex;
 #[cfg(any(feature = "regex", feature = "regex-full"))]
 pub use self::regex::REGEX_FUNCTIONS;
 
+use pipit_kernel::Error;
 use pipit_kernel::at;
 use pipit_kernel::column::{ColumnView, DataType};
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::context::Context;
 use pipit_kernel::env::AllocError;
-use pipit_kernel::error::Error;
 use pipit_kernel::function::Function;
 use pipit_kernel::function::validity_of;
 use pipit_kernel::query::{SMALL_VEC_MAX, Value};

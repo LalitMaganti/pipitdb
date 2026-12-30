@@ -50,13 +50,13 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
+use pipit_kernel::Error as KernelError;
 use pipit_kernel::column::{ColumnView, DataType, Form};
 use pipit_kernel::env::Env;
 #[cfg(feature = "std")]
 use pipit_kernel::env::Heap;
 #[cfg(feature = "std")]
 use pipit_kernel::env::Memory;
-use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::session::OutputColumn;
 use pipit_syntax::registry::Registry;
@@ -786,7 +786,7 @@ mod tests {
     use alloc::borrow::ToOwned;
     use alloc::string::ToString;
 
-    use pipit_kernel::buffer::Buffer;
+    use pipit_kernel::containers::Buffer;
     use pipit_kernel::context::Context;
     use pipit_kernel::env::Heap;
     use pipit_kernel::env::Memory;

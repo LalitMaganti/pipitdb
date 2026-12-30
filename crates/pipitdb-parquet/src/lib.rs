@@ -7,7 +7,7 @@
 #[macro_use]
 extern crate pipit_kernel;
 
-use pipit_kernel::buffer::Unwritten;
+use pipit_kernel::containers::Unwritten;
 
 mod bits;
 mod bounds;
@@ -24,7 +24,7 @@ mod thrift;
 
 pub use codecs::Codecs;
 pub use footer::codec_name;
-pub use pipit_kernel::error::Error;
+pub use pipit_kernel::Error;
 pub use table::{ParquetOpen, ParquetTable};
 
 /// Decompresses pages. The codecs are behind features, so the reader stays

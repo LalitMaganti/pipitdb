@@ -153,10 +153,7 @@ fn describe(found: &str, error: &Error) -> Message {
         }
         ErrorCode::ConditionTooLarge => (
             "the condition is too large".into(),
-            format!(
-                "conditions are limited to {} parts",
-                pipit_kernel::settings::PREDICATE_NODES_MAX
-            ),
+            format!("conditions are limited to {} parts", pipit_kernel::query::PREDICATE_NODES_MAX),
         ),
         ErrorCode::ExpressionTooLarge
         | ErrorCode::ExpectedNumber

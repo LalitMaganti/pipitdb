@@ -3,12 +3,12 @@
 //! the same way.
 
 use pipit_kernel::column::DataType;
+use pipit_kernel::containers::Name;
 use pipit_kernel::containers::{SmallVec, SpillVec};
 use pipit_kernel::env::AllocError;
 use pipit_kernel::env::Env;
 use pipit_kernel::env::ScopedAllocator;
 use pipit_kernel::function::{DynFunction, Function};
-use pipit_kernel::names::Name;
 use pipit_kernel::ops::aggregates::{Max, Min};
 use pipit_kernel::ops::{
     Aggregate, Compute, Cte, CteId, DynAggregate, Extension, Filter, Join, JoinKind, Joining,
@@ -991,7 +991,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
 
     /// The kernel's `error`, about `node`.
     #[inline(never)]
-    pub fn at(&self, error: pipit_kernel::error::Error, node: Node) -> Error {
+    pub fn at(&self, error: pipit_kernel::Error, node: Node) -> Error {
         Error::from(error).at(self.span(node))
     }
 

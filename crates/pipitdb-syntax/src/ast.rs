@@ -5,7 +5,7 @@
 //! <https://jhwlr.io/super-flat-ast/>.
 
 use crate::error::{ErrorCode, Span};
-use pipit_kernel::settings::build_setting;
+use pipit_kernel::query::build_setting;
 
 use pipit_kernel::containers::BlockList;
 use pipit_kernel::env::AllocError;
