@@ -474,7 +474,7 @@ pub(crate) fn run(
                 };
                 pick(context, whens.len(), &branch, register(registers, step.c))?
             }
-            ExprOp::Call => call(context, program, step, registers, rows)?,
+            ExprOp::Call => call(context, program, step, registers, selection, rows)?,
         };
         *at_mut!(registers, i) = Some(value);
     }
@@ -491,6 +491,7 @@ fn call(
     program: &ExprProgram,
     step: &ExprStep,
     registers: &[Option<ColumnView>],
+    selection: &Selection,
     rows: u32,
 ) -> Result<ColumnView, Error> {
     let (first, count) = (step.a as usize, step.b as usize);
@@ -499,7 +500,7 @@ fn call(
     for argument in at!(program.steps, first..first + count) {
         arguments.push(register(registers, argument.a))?;
     }
-    let result = context.function(step.c).run(context.eval(), &arguments)?;
+    let result = context.function(step.c).run(context.eval(), selection, &arguments)?;
     check!(result.data_type() == step.data_type && result.row_count() == rows);
     Ok(result)
 }

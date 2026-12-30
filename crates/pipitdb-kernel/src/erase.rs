@@ -42,6 +42,7 @@ use crate::env::Env;
 use crate::error::Error;
 use crate::row_batch::RowBatch;
 use crate::scannable::{Key, Summary, Unreadable};
+use crate::selection::Selection;
 use crate::step::{DynSource, DynTransform, Name, Progress};
 use crate::window::{WindowArgs, WindowInfo, WindowPartition};
 
@@ -230,6 +231,7 @@ tables! {
         run: fn(
             value: ValueRef<V>,
             context: &mut EvalContext,
+            selection: &Selection,
             arguments: &[&ColumnView],
         ) -> Result<ColumnView, Error>,
     }
@@ -277,9 +279,10 @@ impl Erased<'_, FunctionTable<Opaque>> {
     pub fn run(
         &self,
         context: &mut EvalContext,
+        selection: &Selection,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, Error> {
-        (self.table.run)(self.value(), context, arguments)
+        (self.table.run)(self.value(), context, selection, arguments)
     }
 }
 

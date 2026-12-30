@@ -10,8 +10,7 @@ pub use self::regex::REGEX_FUNCTIONS;
 
 use pipit_kernel::Error;
 use pipit_kernel::at;
-use pipit_kernel::batch::EvalContext;
-use pipit_kernel::batch::{ColumnView, DataType};
+use pipit_kernel::batch::{ColumnView, DataType, EvalContext, Selection};
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::function::Function;
 use pipit_kernel::function::validity_of;
@@ -159,6 +158,7 @@ impl Function for Concat {
     fn run(
         &self,
         context: &mut EvalContext,
+        _: &Selection,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, Error> {
         let Some(&first) = arguments.first() else { pipit_kernel::failed!() };
@@ -213,6 +213,7 @@ impl Function for Length {
     fn run(
         &self,
         context: &mut EvalContext,
+        _: &Selection,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, Error> {
         let &[text] = arguments else { pipit_kernel::failed!() };
@@ -255,6 +256,7 @@ impl Function for Strings {
     fn run(
         &self,
         context: &mut EvalContext,
+        _: &Selection,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, Error> {
         let Some(&first) = arguments.first() else { pipit_kernel::failed!() };
@@ -465,6 +467,7 @@ impl Function for Instr {
     fn run(
         &self,
         context: &mut EvalContext,
+        _: &Selection,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, Error> {
         let Some(&first) = arguments.first() else { pipit_kernel::failed!() };

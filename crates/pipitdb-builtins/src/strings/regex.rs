@@ -2,8 +2,7 @@
 //! feature: `regex`, the small `regex-lite`, or `regex-full`, the fast `regex`.
 
 use pipit_kernel::Error;
-use pipit_kernel::batch::EvalContext;
-use pipit_kernel::batch::{ColumnView, DataType};
+use pipit_kernel::batch::{ColumnView, DataType, EvalContext, Kept, Selection};
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::function::validity_of;
 use pipit_kernel::function::{DynFunction, Function};
@@ -56,6 +55,7 @@ impl Function for Replace {
     fn run(
         &self,
         context: &mut EvalContext,
+        selection: &Selection,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, Error> {
         let Some(&text) = arguments.first() else { pipit_kernel::failed!() };
@@ -66,34 +66,61 @@ impl Function for Replace {
         // An empty string first, which every null and empty string is.
         let mut out = SmallVec::new(context.env(), 1 << 31)?;
         out.extend_from_slice(&[0; 4])?;
-        for row in 0..rows {
-            #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
-            if text.is_null(row as u32) {
-                words.push(0);
-                continue;
+        let words = match selection.kept() {
+            Kept::None => {
+                words.fill(0);
+                words.finish()
             }
-            // Its length is written once it's known.
-            let start = out.len();
-            out.extend_from_slice(&[0; 4])?;
-            self.replace(strings.get(row), &mut out)?;
-            let len = out.len() - start - 4;
-            if len == 0 {
-                out.truncate(start);
-                words.push(0);
-                continue;
+            Kept::Prefix => {
+                let kept = selection.len() as usize;
+                for row in 0..kept {
+                    #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
+                    if text.is_null(row as u32) {
+                        words.push(0);
+                        continue;
+                    }
+                    words.push(self.replace_one(strings.get(row), &mut out)?);
+                }
+                words.fill(0);
+                words.finish()
             }
-            #[expect(clippy::cast_possible_truncation, reason = "at most `1 << 31` bytes")]
-            pipit_kernel::at_mut!(out, start..start + 4)
-                .copy_from_slice(&(len as u32).to_le_bytes());
-            words.push(start as u64);
-        }
+            Kept::Select(indices) => {
+                words.fill(0);
+                let mut words = words.finish();
+                let slice = words.as_mut_slice::<u64>();
+                for &idx in indices {
+                    let row = usize::from(idx);
+                    if text.is_null(u32::from(idx)) {
+                        continue;
+                    }
+                    *pipit_kernel::at_mut!(slice, row) =
+                        self.replace_one(strings.get(row), &mut out)?;
+                }
+                words
+            }
+        };
         let mut bytes = context.bytes::<u8>(out.len())?;
         bytes.extend_from_slice(&out);
-        Ok(ColumnView::strings(context, words.finish(), bytes.finish(), validity)?)
+        Ok(ColumnView::strings(context, words, bytes.finish(), validity)?)
     }
 }
 
 impl Replace {
+    /// Replaces matches in one string, appending to `out` and returning its
+    /// offset word (or 0 if empty).
+    fn replace_one(&self, text: &[u8], out: &mut SmallVec<u8>) -> Result<u64, AllocError> {
+        let start = out.len();
+        out.extend_from_slice(&[0; 4])?;
+        self.replace(text, out)?;
+        let len = out.len() - start - 4;
+        if len == 0 {
+            out.truncate(start);
+            return Ok(0);
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "at most `1 << 31` bytes")]
+        pipit_kernel::at_mut!(out, start..start + 4).copy_from_slice(&(len as u32).to_le_bytes());
+        Ok(start as u64)
+    }
     /// Appends `text`, with each match replaced, to `out`.
     fn replace(&self, text: &[u8], out: &mut SmallVec<u8>) -> Result<(), AllocError> {
         let mut last = 0;

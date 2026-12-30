@@ -11,8 +11,7 @@
 mod float;
 
 use pipit_kernel::Error;
-use pipit_kernel::batch::EvalContext;
-use pipit_kernel::batch::{ColumnView, DataType};
+use pipit_kernel::batch::{ColumnView, DataType, EvalContext, Selection};
 use pipit_kernel::function::Function;
 use pipit_kernel::function::validity_of;
 use pipit_kernel::query::{Binary, Unary, Value};
@@ -119,6 +118,7 @@ impl Function for Map {
     fn run(
         &self,
         context: &mut EvalContext,
+        _: &Selection,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, Error> {
         let &[x] = arguments else { pipit_kernel::failed!() };
@@ -136,6 +136,7 @@ impl Function for Zip {
     fn run(
         &self,
         context: &mut EvalContext,
+        _: &Selection,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, Error> {
         let &[x, y] = arguments else { pipit_kernel::failed!() };
