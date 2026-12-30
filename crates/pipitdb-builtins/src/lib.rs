@@ -4,11 +4,11 @@
 #![no_std]
 
 #[cfg(feature = "dates")]
-pub mod dates;
+mod dates;
 #[cfg(feature = "math")]
-pub mod math;
+mod math;
 #[cfg(feature = "strings")]
-pub mod strings;
+mod strings;
 
 #[cfg(feature = "dates")]
 pub use dates::DATE_FUNCTIONS;
