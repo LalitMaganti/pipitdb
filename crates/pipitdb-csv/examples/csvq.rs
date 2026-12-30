@@ -28,7 +28,10 @@ mod overrides;
 
 static PIPESQL: pipit_pipesql::PipeSql =
     pipit_pipesql::PipeSql::new(&[RELATIONAL, AGGREGATION, JOINS]);
-static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[CHOICES]);
+static REGISTRY: Registry = Registry::new(&[&PIPESQL])
+    .with_functions(&[CHOICES])
+    .with_aggregates(&[pipit_builtins::AGGREGATE_FUNCTIONS])
+    .with_windows(&[pipit_builtins::WINDOW_FUNCTIONS]);
 
 struct Tables<'a>(Vec<(String, DynScannable<'a>)>);
 

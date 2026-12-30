@@ -22,7 +22,9 @@ use pipit_syntax::compile::compile;
 use pipit_syntax::registry::Registry;
 
 static PIPESQL: crate::PipeSql = crate::PipeSql::new(&[RELATIONAL, JOINS, AGGREGATION]);
-static REGISTRY: Registry = Registry::new(&[&PIPESQL]);
+static REGISTRY: Registry = Registry::new(&[&PIPESQL])
+    .with_aggregates(&[pipit_builtins::AGGREGATE_FUNCTIONS])
+    .with_windows(&[pipit_builtins::WINDOW_FUNCTIONS]);
 
 fn int64s(values: &[Option<i64>]) -> ColumnView {
     let mut buffer = Buffer::allocate(pipit_testing::env(), values.len() * 8).unwrap();

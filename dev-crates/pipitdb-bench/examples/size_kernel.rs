@@ -7,18 +7,92 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 
-use pipit_kernel::batch::EvalContext;
-use pipit_kernel::batch::{ColumnView, DataType, Forms};
+use pipit_kernel::batch::{ColumnView, DataType, EvalContext, Forms, Selection};
 use pipit_kernel::containers::SmallVec;
-use pipit_kernel::function::aggregates::{Avg, Count, Max, Min, Sum};
-use pipit_kernel::function::windows::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
-use pipit_kernel::function::{DynAggregate, DynWindowFunction};
-use pipit_kernel::memory::Heap;
-use pipit_kernel::memory::{Env, Memory};
+use pipit_kernel::function::{
+    Aggregate, AggregateInfo, DynAggregate, DynWindowFunction, WindowArgs, WindowFunction,
+    WindowInfo, WindowPartition,
+};
+use pipit_kernel::memory::{AllocError, Env, Heap, Memory};
 use pipit_kernel::query::{Binary, Builder, JoinKind, Named, Nulls, Order, Unary};
 use pipit_kernel::query::{Prepared, Session, Step};
 use pipit_kernel::table::DynScannable;
 use pipit_kernel::table::Table;
+
+struct CountRows;
+impl Aggregate for CountRows {
+    type State = SmallVec<i64>;
+    fn info(&self) -> AggregateInfo {
+        AggregateInfo {
+            output: DataType::Int64,
+            nullable: false,
+            ignores_distinct: false,
+            from_summary: None,
+        }
+    }
+    fn open(&self, env: &Env) -> Result<SmallVec<i64>, AllocError> {
+        SmallVec::new(env, 1 << 20)
+    }
+    fn update(
+        &self,
+        _: &mut EvalContext,
+        counts: &mut SmallVec<i64>,
+        group_count: u32,
+        groups: Option<&[u32]>,
+        selection: &Selection,
+        _: &[&ColumnView],
+    ) -> Result<(), pipit_kernel::Error> {
+        let need = group_count as usize;
+        if counts.len() < need {
+            counts.extend_zeroed(need - counts.len())?;
+        }
+        match groups {
+            None => counts[0] += i64::from(selection.len()),
+            Some(g) => {
+                for &id in g {
+                    counts[id as usize] += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn finalize(
+        &self,
+        ctx: &mut EvalContext,
+        counts: &mut SmallVec<i64>,
+        groups: &[u32],
+    ) -> Result<ColumnView, pipit_kernel::Error> {
+        let mut out = ctx.values::<i64>(groups.len())?;
+        for &g in groups {
+            out.push(counts.get(g as usize).copied().unwrap_or(0));
+        }
+        Ok(ColumnView::new(ctx, DataType::Int64, out.finish(), None)?)
+    }
+}
+
+struct RowNum;
+impl WindowFunction for RowNum {
+    type State = ();
+    fn info(&self) -> WindowInfo {
+        WindowInfo { output: DataType::Int64, nullable: false, needs_ties: false }
+    }
+    fn open(&self, _: &Env) -> Result<(), AllocError> {
+        Ok(())
+    }
+    fn emit(
+        &self,
+        ctx: &mut EvalContext,
+        (): &mut (),
+        part: &mut WindowPartition<'_>,
+        _: WindowArgs,
+    ) -> Result<ColumnView, pipit_kernel::Error> {
+        let mut out = ctx.values::<i64>(part.count() as usize)?;
+        for i in 0..part.count() {
+            out.push(i64::from(part.first() + i) + 1);
+        }
+        Ok(ColumnView::new(ctx, DataType::Int64, out.finish(), None)?)
+    }
+}
 
 /// Runs a kernel-only query over `count` `i64` values in `budget` bytes and
 /// returns a hash of every output value, or `u64::MAX` on error.
@@ -109,34 +183,28 @@ fn run(env: &Env, input: &[i64], mode: u32) -> Option<u64> {
     let c_add = builder.compute(&mut ext, expr).ok()?;
     rel = builder.extended(rel, ext).ok()?;
 
-    let wf: DynWindowFunction = match (mode >> 2) & 7 {
-        0 => RowNumber::new().into(),
-        1 => Rank::new().into(),
-        2 => DenseRank::new().into(),
-        3 => Lag::new(DataType::Int64).into(),
-        4 => Lead::new(DataType::Int64).into(),
-        _ => WindowAggregate::new(Sum::new(DataType::Int64)?).into(),
+    let wf: DynWindowFunction = match (mode >> 2) & 1 {
+        0 => DynWindowFunction::new(env, RowNum).ok()?,
+        _ => {
+            DynWindowFunction::from_aggregate(env, DynAggregate::new(env, CountRows).ok()?).ok()?
+        }
     };
     let mut win = builder.window(2, wf).ok()?;
     win.partition_by(k1).ok()?;
     win.order_by(c_add, Order::Ascending, Nulls::First).ok()?;
-    if (mode >> 2) & 7 >= 3 {
-        win.input(k1);
-    }
     let (wrel, wcol) = builder.windowed(rel, win).ok()?;
     rel = wrel;
 
-    let mut grp = builder.group(1, 5).ok()?;
+    let mut grp = builder.group(1, 2).ok()?;
     builder.group_by(&mut grp, k1).ok()?;
-    let _ = builder.aggregate(&mut grp, DynAggregate::from(Count::new(None)), None, false).ok()?;
-    let _ = builder.aggregate(&mut grp, Sum::new(DataType::Int64)?, Some(wcol), false).ok()?;
-    let _ = builder.aggregate(&mut grp, Min::new(DataType::Int64), Some(k1), false).ok()?;
-    let _ = builder.aggregate(&mut grp, Max::new(DataType::Float64), Some(c_add), false).ok()?;
-    let avg_col =
-        builder.aggregate(&mut grp, Avg::new(DataType::Float64)?, Some(v1), false).ok()?;
+    let _ =
+        builder.aggregate(&mut grp, DynAggregate::new(env, CountRows).ok()?, None, false).ok()?;
+    let agg_col = builder
+        .aggregate(&mut grp, DynAggregate::new(env, CountRows).ok()?, Some(wcol), true)
+        .ok()?;
     rel = builder.grouped(rel, grp).ok()?;
 
-    let mut out_cols = [k1, avg_col];
+    let mut out_cols = [k1, agg_col];
     if mode & 64 != 0 {
         let (r3, c3) = builder.scan(&scannable).ok()?;
         let mut i3 = c3.iter();

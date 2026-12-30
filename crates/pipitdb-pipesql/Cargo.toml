@@ -16,6 +16,7 @@ pipitdb-syntax = { path = "../pipitdb-syntax" }
 
 [dev-dependencies]
 # Tests explain plans, and use each thread's `Env`.
+pipitdb-builtins = { path = "../pipitdb-builtins" }
 pipitdb-kernel = { path = "../pipitdb-kernel", features = ["explain"] }
 pipitdb-testing = { path = "../../dev-crates/pipitdb-testing" }
 

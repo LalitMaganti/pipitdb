@@ -5,7 +5,10 @@
 //! plain SQL) implements `Frontend` and is composed into a `Registry` slice.
 //! Frontends compose cleanly at query boundaries (`WITH` CTEs and subqueries).
 
-use pipit_kernel::query::Value;
+use pipit_kernel::batch::DataType;
+use pipit_kernel::function::{DynAggregate, DynWindowFunction};
+use pipit_kernel::memory::{AllocError, Env};
+use pipit_kernel::query::{Column, Expr, Extension, Value};
 
 use crate::ast::Node;
 pub use crate::choices::CHOICES;
@@ -39,12 +42,40 @@ pub struct FunctionRule {
     pub compile: fn(&mut Compiler<'_, '_>, Node, usize) -> Result<Value, Error>,
 }
 
-/// Registered query language frontends and scalar functions.
+/// An aggregate function queries can call, which a crate adds by registering it.
+#[derive(Clone, Copy)]
+pub struct AggregateRule {
+    /// What queries call it, matched ignoring ASCII case.
+    pub name: &'static str,
+    /// Binds the aggregate to the type of what it reads (`None` for `*`), or
+    /// returns `Ok(None)` if it does not accept that input.
+    pub bind: fn(&Env, Option<DataType>) -> Result<Option<DynAggregate>, AllocError>,
+}
+
+/// Output of compiling a window function call: the bound window function,
+/// its optional `(input, default)` columns, and its optional offset expression.
+pub type CompiledWindow = (DynWindowFunction, [Option<Column>; 2], Option<Expr>);
+
+/// A window function queries can call, which a crate adds by registering it.
+#[derive(Clone, Copy)]
+pub struct WindowRule {
+    /// What queries call it, matched ignoring ASCII case.
+    pub name: &'static str,
+    /// Compiles one `fn(...)` call inside `OVER (...)`.
+    pub compile: fn(&mut Compiler<'_, '_>, Node, &mut Extension) -> Result<CompiledWindow, Error>,
+}
+
+/// Registered query language frontends, scalar functions, aggregate functions,
+/// and window functions.
 pub struct Registry {
     /// The registered query language frontends, checked in order.
     frontends: &'static [&'static dyn Frontend],
     /// The scalar functions, in sets.
     functions: &'static [&'static [FunctionRule]],
+    /// The aggregate functions, in sets.
+    aggregates: &'static [&'static [AggregateRule]],
+    /// The window functions, in sets.
+    windows: &'static [&'static [WindowRule]],
     /// Compiles a call of a function, which only a registry with functions
     /// can: so one without doesn't pay for the code.
     pub(crate) call: CallFunction,
@@ -53,20 +84,46 @@ pub struct Registry {
 impl Registry {
     pub const fn new(frontends: &'static [&'static dyn Frontend]) -> Registry {
         assert!(frontends.len() <= u16::MAX as usize, "too many frontends");
-        Registry { frontends, functions: &[], call: no_function }
+        Registry { frontends, functions: &[], aggregates: &[], windows: &[], call: no_function }
     }
 
-    /// It, with the functions of `functions` too.
+    /// It, with the scalar functions of `functions` too.
     pub const fn with_functions(self, functions: &'static [&'static [FunctionRule]]) -> Registry {
         Registry { functions, call: call_function, ..self }
     }
 
-    /// The function called `name`, ignoring ASCII case.
+    /// It, with the aggregate functions of `aggregates` too.
+    pub const fn with_aggregates(
+        self,
+        aggregates: &'static [&'static [AggregateRule]],
+    ) -> Registry {
+        Registry { aggregates, ..self }
+    }
+
+    /// It, with the window functions of `windows` too.
+    pub const fn with_windows(self, windows: &'static [&'static [WindowRule]]) -> Registry {
+        Registry { windows, ..self }
+    }
+
+    /// The scalar function called `name`, ignoring ASCII case.
     pub fn function(&self, name: &[u8]) -> Option<&'static FunctionRule> {
         self.functions
             .iter()
             .flat_map(|set| set.iter())
             .find(|f| same_word(f.name.as_bytes(), name))
+    }
+
+    /// The aggregate function called `name`, ignoring ASCII case.
+    pub fn aggregate(&self, name: &[u8]) -> Option<&'static AggregateRule> {
+        self.aggregates
+            .iter()
+            .flat_map(|set| set.iter())
+            .find(|a| same_word(a.name.as_bytes(), name))
+    }
+
+    /// The window function called `name`, ignoring ASCII case.
+    pub fn window(&self, name: &[u8]) -> Option<&'static WindowRule> {
+        self.windows.iter().flat_map(|set| set.iter()).find(|w| same_word(w.name.as_bytes(), name))
     }
 
     /// The index of the first frontend that claims `parser.current()`.

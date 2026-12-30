@@ -290,7 +290,7 @@ pub(crate) fn call_function(
     let text = compiler.bytes(name);
     let Some(rule) = compiler.registry().function(text) else {
         // An aggregate can't be called here.
-        if aggregate(text).is_some() {
+        if aggregate(compiler, text).is_some() {
             return Err(Error::unsupported(Unsupported::SelectExpression, name));
         }
         return Err(Error::new(ErrorCode::UnknownFunction, name));

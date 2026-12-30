@@ -1207,21 +1207,6 @@ impl RawBlocks {
         Ok(())
     }
 
-    fn clear(&mut self) {
-        check!(self.kept == 0);
-        let mut remaining = self.len * self.record_bytes;
-        for block in self.arrays.iter_mut() {
-            if remaining == 0 {
-                break;
-            }
-            let Some(block) = block else { failed!() };
-            let n = remaining.min(block.len());
-            at_mut!(block, ..n).fill(0);
-            remaining -= n;
-        }
-        self.len = 0;
-    }
-
     fn let_go_below(&mut self, row: usize) {
         let block = row.min(self.len) >> BLOCK_SHIFT;
         for b in self.kept.min(block)..block {
@@ -1254,15 +1239,6 @@ impl<T: Primitive> Blocks<T> {
         Ok(Blocks { raw, width, holds: PhantomData })
     }
 
-    /// One record, zeroed, in a block of its own size, as a lone group's
-    /// states are.
-    pub(crate) fn one(env: &Env, width: usize) -> Result<Blocks<T>, AllocError> {
-        let mut blocks = Blocks::new(env, width)?;
-        blocks.raw.reserve(env, 1, 1)?;
-        blocks.raw.len = 1;
-        Ok(blocks)
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.raw.len
     }
@@ -1274,21 +1250,6 @@ impl<T: Primitive> Blocks<T> {
         // SAFETY: pointers to bytes and to `T`s are alike, and every block
         // is aligned for any `Primitive`.
         unsafe { core::slice::from_raw_parts(starts.as_ptr().cast(), starts.len()) }
-    }
-
-    /// Drops all records without freeing the backing blocks, re-zeroing
-    /// the used portion so future records start zeroed.
-    pub(crate) fn clear(&mut self) {
-        self.raw.clear();
-    }
-
-    /// Extends to at least `len` records, zeroed.
-    pub(crate) fn extend_zeroed(&mut self, env: &Env, len: usize) -> Result<(), AllocError> {
-        if len > self.raw.len {
-            self.reserve(env, len)?;
-            self.raw.len = len;
-        }
-        Ok(())
     }
 
     /// How many records there's room for.
@@ -1405,17 +1366,7 @@ impl Blocks<u8> {
     }
 }
 
-/// The greatest of `numbers`, or 0: out of line, so each loop that checks
-/// numbers shares one copy of its vectorized loop.
-#[inline(never)]
-fn most(numbers: &[u32]) -> usize {
-    numbers.iter().fold(0, |max, &i| max.max(i)) as usize
-}
-
-/// The records a `Blocks` has room for, borrowed to read and change by
-/// number: `width` values of each from `offset`. Every one exists, zeroed
-/// until written, so a batch's numbers are checked once, against how many
-/// there are, and each record is then reached without a check.
+/// The records a `Blocks` has room for, borrowed to append to.
 pub(crate) struct Records<'a, T: Primitive> {
     /// Where each block starts, as `Blocks::starts` says.
     starts: &'a [*mut T],
@@ -1433,34 +1384,10 @@ pub(crate) struct Records<'a, T: Primitive> {
     borrows: PhantomData<&'a mut T>,
 }
 
-impl<'a, T: Primitive> Records<'a, T> {
-    /// The `width` values from `offset` of each record reached.
-    pub(crate) fn fields(self, offset: usize, width: usize) -> Records<'a, T> {
-        check!(offset + width <= self.width);
-        Records { offset: self.offset + offset, width, ..self }
-    }
-
-    /// The same records, borrowed for less long.
-    pub(crate) fn reborrow(&mut self) -> Records<'_, T> {
-        Records {
-            starts: self.starts,
-            stride: self.stride,
-            offset: self.offset,
-            width: self.width,
-            capacity: self.capacity,
-            len: &mut *self.len,
-            borrows: PhantomData,
-        }
-    }
-
+impl<T: Primitive> Records<'_, T> {
     /// How many records have been added.
     pub(crate) fn len(&self) -> usize {
         *self.len
-    }
-
-    /// How many values each record reached has.
-    pub(crate) fn width(&self) -> usize {
-        self.width
     }
 
     /// Adds a record, zeroed, in the room there is, and returns its values.
@@ -1470,66 +1397,6 @@ impl<'a, T: Primitive> Records<'a, T> {
         *self.len += 1;
         // SAFETY: the record exists, checked above, and the borrow is unique.
         unsafe { core::slice::from_raw_parts_mut(self.at(i), self.width) }
-    }
-
-    /// Record `i`'s values.
-    pub(crate) fn get(&self, i: usize) -> &[T] {
-        check!(i < self.capacity);
-        // SAFETY: the record exists, checked above.
-        unsafe { core::slice::from_raw_parts(self.at(i), self.width) }
-    }
-
-    /// As `get`, to change them.
-    pub(crate) fn get_mut(&mut self, i: usize) -> &mut [T] {
-        check!(i < self.capacity);
-        // SAFETY: the record exists, checked above, and the borrow is unique.
-        unsafe { core::slice::from_raw_parts_mut(self.at(i), self.width) }
-    }
-
-    /// Copies record `from`'s values into record `to`.
-    pub(crate) fn copy_within(&mut self, from: usize, to: usize) {
-        check!(from < self.capacity && to < self.capacity);
-        // SAFETY: both records exist, checked above, and `copy` handles overlap.
-        unsafe { core::ptr::copy(self.at(from), self.at(to), self.width) }
-    }
-
-    /// The first `width` values of the record of each of `numbers`.
-    #[inline]
-    pub(crate) fn each<'s>(
-        &'s self,
-        numbers: &'s [u32],
-        width: usize,
-    ) -> impl Iterator<Item = &'s [T]> + 's {
-        self.check(numbers, width);
-        // SAFETY: each record exists and has `width` values, checked above.
-        numbers
-            .iter()
-            .map(move |&i| unsafe { core::slice::from_raw_parts(self.at(i as usize), width) })
-    }
-
-    /// Calls `f` with the first `width` values of the record of each of
-    /// `numbers`, to change them, and the item of `items` for its row.
-    #[inline]
-    pub(crate) fn each_mut<X>(
-        &mut self,
-        numbers: &[u32],
-        width: usize,
-        items: impl Iterator<Item = X>,
-        mut f: impl FnMut(&mut [T], X),
-    ) {
-        self.check(numbers, width);
-        for (&i, item) in numbers.iter().zip(items) {
-            // SAFETY: as in `each`, and the borrow is unique: each record is
-            // let go of before the next is reached.
-            f(unsafe { core::slice::from_raw_parts_mut(self.at(i as usize), width) }, item);
-        }
-    }
-
-    /// Checks every one of `numbers` is a record's, and `width` values of it
-    /// are reached: together, so the loop over them needn't.
-    #[inline]
-    fn check(&self, numbers: &[u32], width: usize) {
-        check!(width <= self.width && (numbers.is_empty() || most(numbers) < self.capacity));
     }
 
     /// Where record `i`'s values start.
@@ -1808,27 +1675,6 @@ pub(crate) fn as_signed(words: &[u64]) -> &[i64] {
     unsafe { core::slice::from_raw_parts(words.as_ptr().cast(), words.len()) }
 }
 
-/// The first `len` bits of a `BitSlice`, checked once to be there, so
-/// reading one checks only that it's below `len`, which a loop to `len`
-/// makes free.
-#[derive(Clone, Copy)]
-pub(crate) struct Prefix<'a, W: Word> {
-    /// The words the bits are in, at least `len` bits of them.
-    words: &'a [W],
-    /// How many bits there are.
-    len: usize,
-}
-
-impl<W: Word> Prefix<'_, W> {
-    /// Whether bit `at` is set.
-    #[inline]
-    pub fn get(self, at: usize) -> bool {
-        check!(at < self.len);
-        // SAFETY: below `len`, which the words cover, checked by `prefix`.
-        unsafe { self.words.get_unchecked(at / W::BITS) }.bit(at % W::BITS)
-    }
-}
-
 impl<W: Word> BitSlice<W> {
     /// `words`, as bits.
     #[inline]
@@ -1854,13 +1700,6 @@ impl<W: Word> BitSlice<W> {
     #[inline]
     pub fn get(&self, at: usize) -> bool {
         at!(self.0, at / W::BITS).bit(at % W::BITS)
-    }
-
-    /// The first `len` bits, checked once to be there.
-    #[inline]
-    pub(crate) fn prefix(&self, len: usize) -> Prefix<'_, W> {
-        check!(len <= self.0.len() * W::BITS);
-        Prefix { words: &self.0, len }
     }
 
     /// As `get`, without checking `at` is within the bits.

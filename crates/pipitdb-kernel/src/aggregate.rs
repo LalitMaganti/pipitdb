@@ -17,15 +17,14 @@
 use core::marker::PhantomData;
 
 use crate::algorithms::murmur_hash;
-use crate::algorithms::ordered::{canonical, double, mask};
+use crate::algorithms::ordered::canonical;
 use crate::allocator::AllocError;
-use crate::buffer::{Buffer, Unwritten};
+use crate::buffer::Buffer;
 use crate::column::{ColumnView, DataType, Forms, gathered};
-use crate::containers::{BitSlice, Blocks, Records, SmallVec};
-use crate::containers::{FlatHashMap, Key};
-use crate::context::Context;
+use crate::containers::{BitSlice, ErasedBox, FlatHashMap, Key, SmallVec};
+use crate::context::{Context, EvalContext};
 use crate::env::Env;
-use crate::erase::{AggregateTable, Copied, Opaque};
+use crate::erase::{AggregateTable, Erased, Opaque};
 use crate::error::Error;
 use crate::estimate::{Estimate, RowEstimate};
 use crate::expression::Exprs;
@@ -36,43 +35,54 @@ use crate::output_properties::{DeriveContext, OutputProperties};
 use crate::plan::{ColumnId, DynOp, Op, PlanNode, Scope};
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::scannable::Key as ScanKey;
+use crate::selection::Selection;
 use crate::step::{Breaker, DynSource, Values};
 use crate::string_pool::CACHED_SLOTS;
 
 // =============================================================================
 // The interface of an aggregate function
-//
-// A function says what it is (`AggregateInfo`): what it outputs, what it reads
-// of its column (`ColumnRead`), and how many words its accumulator takes. It
-// adds a batch's `GroupedValues` to the groups' `Accumulators` (`update`), and
-// turns the accumulators into a column of results (`finalize`, usually through
-// `Accumulators::finish`). Values with no groups are all in one group, which a
-// function can fold before touching its accumulator once, rather than load
-// and store the same accumulator a row.
 // =============================================================================
 
-/// An aggregate function, such as `SUM`. Each group has an accumulator of
-/// `info().accumulator_words` words, zeroed to start. `update` adds a batch of
-/// values to their groups' accumulators, and `finalize` turns accumulators
-/// into results. Both take a whole batch at a time, so calling them costs
-/// once a batch rather than once a row.
-pub(crate) trait AggregateFunction {
+/// An aggregate function, such as `COUNT`, `SUM`, or `STRING_AGG`.
+///
+/// The engine creates one `State` per aggregation operator via `open`, feeds
+/// batches of rows with dense group IDs (`0..group_count`) via `update`, and
+/// requests output columns for slices of group IDs via `finalize`.
+pub trait Aggregate {
+    /// Per-operator state, created via `open` and dropped when the operator
+    /// finishes.
+    type State;
+
     /// Facts about the function that don't depend on the data.
     fn info(&self) -> AggregateInfo;
 
-    /// Adds each of `values` to its group's accumulator.
+    /// Allocates initial per-operator state from `env`.
+    fn open(&self, env: &Env) -> Result<Self::State, AllocError>;
+
+    /// Adds the rows kept by `selection` in `arguments` to their groups'
+    /// accumulators.
+    ///
+    /// `group_count` is the total number of groups seen so far (`>= 1` when
+    /// `groups` is `None`). When `groups` is `None`, all kept rows belong to
+    /// group `0`. When `groups` is `Some(g)`, `g.len() == selection.len() as usize`
+    /// and `g[i]` is the group ID (`< group_count`) of the `i`-th kept row.
     fn update(
         &self,
-        context: &mut Context,
-        values: &GroupedValues,
-        accumulators: Accumulators,
+        context: &mut EvalContext,
+        state: &mut Self::State,
+        group_count: u32,
+        groups: Option<&[u32]>,
+        selection: &Selection,
+        arguments: &[&ColumnView],
     ) -> Result<(), Error>;
 
-    /// The result of each group in `groups`, in order, from its accumulator.
+    /// The result of each group in `groups`, in order. May be called multiple
+    /// times (such as at peer-group boundaries in a running window), so it
+    /// must not destroy accumulated state.
     fn finalize(
         &self,
-        context: &mut Context,
-        accumulators: Accumulators,
+        context: &mut EvalContext,
+        state: &mut Self::State,
         groups: &[u32],
     ) -> Result<ColumnView, Error>;
 }
@@ -89,13 +99,6 @@ pub struct AggregateInfo {
     /// Which value of a table's summary equals the result over the whole
     /// table, if any, so it can be answered without reading rows.
     pub from_summary: Option<SummaryValue>,
-    /// How many words each group's accumulator takes.
-    pub(crate) accumulator_words: usize,
-    /// What `update` needs from the function's column.
-    pub(crate) reads: ColumnRead,
-    /// Which word of its accumulator records whether the group has had a
-    /// value that isn't null, if one does: see `Accumulators::tracking`.
-    pub(crate) non_null_word: Option<usize>,
 }
 
 /// A value a table's summary holds.
@@ -109,230 +112,56 @@ pub enum SummaryValue {
     Max,
 }
 
-/// What an aggregate function's `update` needs from its column.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ColumnRead {
-    /// Nothing: only how many rows each group has.
-    Nothing,
-    /// Which rows are null.
-    Nulls,
-    /// The values, as 64-bit words: integers, or doubles' bits.
-    Values,
-    /// The string column itself.
-    Strings,
-}
-
-/// A batch of values for `AggregateFunction::update`: each row's group, and
-/// what the function reads from its column, as `ColumnRead` says.
-#[derive(Clone, Copy)]
-pub(crate) struct GroupedValues<'a> {
-    /// How many rows there are.
-    pub(crate) rows: usize,
-    /// Each row's group, or `None` if every row is in group 0, as when there
-    /// are no keys.
-    pub(crate) groups: Option<&'a [u32]>,
-    /// Each row's value, if the function reads `Values`. Empty otherwise.
-    pub(crate) values: &'a [i64],
-    /// Bit `r` is set if row `r` isn't null, or `None` if no row is.
-    pub(crate) valid: Option<&'a [u64]>,
-    /// If the function reads `Strings`: the column, and which of its rows to
-    /// read, in order. Empty means the first `rows`.
-    pub(crate) strings: Option<(&'a ColumnView, &'a [u16])>,
-}
-
-impl<'a> GroupedValues<'a> {
-    /// `rows` rows, in `groups`, with nothing read from a column.
-    pub(crate) fn rows(rows: usize, groups: Option<&'a [u32]>) -> GroupedValues<'a> {
-        GroupedValues { rows, groups, values: &[], valid: None, strings: None }
-    }
-
-    /// Each row's value.
-    pub(crate) fn values(&self) -> &[i64] {
-        at!(self.values, ..self.rows)
-    }
-
-    /// Whether row `row` isn't null.
-    pub(crate) fn is_valid(&self, row: usize) -> bool {
-        self.valid.is_none_or(|valid| BitSlice::of(valid).get(row))
-    }
-
-    /// How many rows aren't null.
-    pub(crate) fn count_valid(&self) -> i64 {
-        let Some(valid) = self.valid else { return i64::try_from(self.rows).unwrap_or(0) };
-        let words = at!(valid, ..BitSlice::<u64>::words_for(self.rows)).iter().enumerate();
-        let counts = words.map(|(w, &word)| {
-            let n = (self.rows - w * 64).min(64);
-            let mask = if n == 64 { u64::MAX } else { (1 << n) - 1 };
-            (word & mask).count_ones()
-        });
-        i64::from(counts.sum::<u32>())
-    }
-
-    /// The exact sum of the values that aren't null. The high and low halves
-    /// of the values are summed separately, which can't overflow within a
-    /// batch and vectorizes, unlike checking each addition.
-    pub(crate) fn sum(&self) -> i128 {
-        check!(self.rows <= BATCH_ROWS_MAX as usize);
-        let values = self.values();
-        let (mut high, mut low) = (0_i64, 0_u64);
-        match self.valid {
-            None => {
-                for &value in values {
-                    high += value >> 32;
-                    low += value.cast_unsigned() & 0xffff_ffff;
-                }
-            }
-            // A word of validity at a time, rather than a bit for each row.
-            Some(valid) => {
-                for (values, &valid) in values.chunks(64).zip(valid) {
-                    for (i, &value) in values.iter().enumerate() {
-                        let value = value & mask(valid >> i & 1 != 0);
-                        high += value >> 32;
-                        low += value.cast_unsigned() & 0xffff_ffff;
-                    }
-                }
-            }
-        }
-        (i128::from(high) << 32) + i128::from(low)
-    }
-
-    /// The sum of the values that aren't null, as doubles, added in order.
-    pub(crate) fn double_sum(&self) -> f64 {
-        let values = self.values().iter().enumerate();
-        values.fold(0.0, |sum, (row, &value)| sum + double(value, self.is_valid(row)))
-    }
-}
-
-/// Computes a group's result from a caller-provided context word and its
-/// accumulator's words, or `None` for null.
-pub(crate) type ResultOf = fn(u64, &[i64]) -> Option<i64>;
-
-/// One aggregate function's accumulators, one per group, each a few words of
-/// the group's record.
-pub(crate) struct Accumulators<'a> {
-    pub(crate) words: Records<'a, i64>,
-    /// Whether a null has arrived, so the function must record which groups
-    /// have had a value in its `non_null_word`. Until one does, every group
-    /// has, as a group only exists once a row of it arrives, so the word is
-    /// neither written nor read.
-    pub(crate) tracking: bool,
-}
-
-impl Accumulators<'_> {
-    /// The first word of `group`'s accumulator.
-    pub(crate) fn word(&self, group: u32) -> i64 {
-        *at!(self.words.get(group as usize), 0)
-    }
-
-    pub(crate) fn word_mut(&mut self, group: u32) -> &mut i64 {
-        at_mut!(self.words.get_mut(group as usize), 0)
-    }
-
-    /// `group`'s accumulator.
-    pub(crate) fn of(&mut self, group: u32) -> &mut [i64] {
-        self.words.get_mut(group as usize)
-    }
-
-    /// For each row of `values`, calls `add` with the first `words` words of
-    /// its group's accumulator, `groups` giving each row's group, then the
-    /// row's value and whether it isn't null. Bounds are checked once, before
-    /// the loop, so the loop runs without checks.
-    #[inline]
-    pub(crate) fn scatter(
-        self,
-        values: &GroupedValues,
-        groups: &[u32],
-        words: usize,
-        mut add: impl FnMut(&mut [i64], i64, bool),
-    ) {
-        let rows = values.rows;
-        let groups = at!(groups, ..rows);
-        let valid = values.valid.map(|valid| BitSlice::of(valid).prefix(rows));
-        let each = values.values().iter().enumerate();
-        let rows = each.map(move |(row, &value)| (value, valid.is_none_or(|valid| valid.get(row))));
-        let mut accumulators = self.words;
-        accumulators
-            .each_mut(groups, words, rows, |words, (value, valid)| add(words, value, valid));
-    }
-
-    /// The column of results, of type `output`, for each group in `groups`,
-    /// in order. A group's result is `result` of its accumulator, or without
-    /// `result`, its accumulator's first word. It's null if `result` returns
-    /// `None`.
-    #[inline(never)]
-    pub(crate) fn finish(
-        &self,
-        context: &mut Context,
-        output: DataType,
-        groups: &[u32],
-        result: Option<(ResultOf, u64)>,
-    ) -> Result<ColumnView, Error> {
-        let rows = groups.len();
-        let mut values = context.values::<i64>(rows)?;
-        let mut valid = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
-        valid.fill(u8::MAX);
-        let bits = BitSlice::of_mut(valid.written_mut());
-        match result {
-            None => self.gather(groups, 1, &mut values),
-            Some((result, arg)) => {
-                for (i, words) in self.words.each(groups, self.words.width()).enumerate() {
-                    let value = result(arg, words);
-                    if value.is_none() {
-                        bits.clear(i);
-                    }
-                    values.push(value.unwrap_or(0));
-                }
-            }
-        }
-        let bits = valid.written();
-        let (whole, last) = (rows / 8, rows % 8);
-        let all = at!(bits, ..whole).iter().all(|&byte| byte == u8::MAX)
-            && (last == 0 || !*at!(bits, whole) & ((1 << last) - 1) == 0);
-        let validity = (!all).then(|| valid.finish());
-        Ok(ColumnView::new(context.eval(), output, values.finish(), validity)?)
-    }
-
-    /// Appends to `words` the first `width` words of the accumulator of each
-    /// group in `groups`, in order.
-    #[inline(never)]
-    pub(crate) fn gather(&self, groups: &[u32], width: usize, words: &mut Unwritten<i64>) {
-        // Most accumulators are a word, which is copied without a loop of its
-        // own.
-        if width == 1 {
-            words.extend(self.words.each(groups, 1).map(|words| *at!(words, 0)));
-            return;
-        }
-        for each in self.words.each(groups, width) {
-            words.extend(each.iter().copied());
-        }
-    }
-}
-
 // =============================================================================
 // A function of any type: DynAggregate
 // =============================================================================
 
-/// Any `AggregateFunction`, held by value, with a table of its functions.
-pub type DynAggregate = Copied<'static, AggregateTable<Opaque>, 2>;
+/// An `Aggregate` of any type, owned in memory from an `Env`, with its table
+/// of functions.
+pub struct DynAggregate(Erased<'static, AggregateTable<Opaque>>);
 
 /// Holds `T`'s table of functions.
 struct Aggregates<T>(PhantomData<T>);
 
-impl<T: AggregateFunction> Aggregates<T> {
-    const TABLE: AggregateTable<T> = AggregateTable {
-        info: |function| function.info(),
-        update: |function, context, batch, accumulators| {
-            function.update(context, batch, accumulators)
-        },
-        finalize: |function, context, accumulators, groups| {
-            function.finalize(context, accumulators, groups)
-        },
-    };
+impl<T: Aggregate> Aggregates<T> {
+    const TABLE: AggregateTable<T> = AggregateTable::<T>::of();
 }
 
-impl<T: AggregateFunction + Copy + 'static> From<T> for DynAggregate {
-    fn from(function: T) -> DynAggregate {
-        Copied::with_table(function, &Aggregates::<T>::TABLE)
+impl DynAggregate {
+    pub fn new<T: Aggregate + 'static>(
+        env: &Env,
+        aggregate: T,
+    ) -> Result<DynAggregate, AllocError> {
+        Ok(DynAggregate(Erased::with_table(env, aggregate, &Aggregates::<T>::TABLE)?))
+    }
+
+    pub fn info(&self) -> AggregateInfo {
+        self.0.info()
+    }
+
+    pub(crate) fn open(&self, env: &Env) -> Result<ErasedBox, AllocError> {
+        self.0.open(env)
+    }
+
+    pub(crate) fn update(
+        &self,
+        context: &mut EvalContext,
+        state: &mut ErasedBox,
+        group_count: u32,
+        groups: Option<&[u32]>,
+        selection: &Selection,
+        arguments: &[&ColumnView],
+    ) -> Result<(), Error> {
+        self.0.update(context, state, group_count, groups, selection, arguments)
+    }
+
+    pub(crate) fn finalize(
+        &self,
+        context: &mut EvalContext,
+        state: &mut ErasedBox,
+        groups: &[u32],
+    ) -> Result<ColumnView, Error> {
+        self.0.finalize(context, state, groups)
     }
 }
 
@@ -351,7 +180,8 @@ impl<T: AggregateFunction + Copy + 'static> From<T> for DynAggregate {
 /// column's position in batches.
 #[derive(Clone, Copy)]
 pub struct AggregateCall {
-    pub function: DynAggregate,
+    pub function: u32,
+    pub info: AggregateInfo,
     pub input: Option<u32>,
     pub distinct: bool,
     pub binding: ColumnId,
@@ -455,7 +285,7 @@ impl<'c> Op<'c> for AggregateOp {
             // A summary's bounds are the least and greatest values. With no
             // rows, there are none, and MIN and MAX are null: scanned.
             let Some(summary) = child.summary(aggregate.input) else { return Ok(false) };
-            let value = match aggregate.function.info().from_summary {
+            let value = match aggregate.info.from_summary {
                 Some(SummaryValue::Rows) => Some(summary.rows),
                 Some(SummaryValue::Min) => summary.bounds.map(|b| b.min),
                 Some(SummaryValue::Max) => summary.bounds.map(|b| b.max),
@@ -575,22 +405,14 @@ pub struct HashAggregate {
     nullable_keys: u64,
     /// Each aggregate, its input where it is in batches.
     aggregates: SmallVec<AggregateCall>,
-    /// How many words a group's accumulators take: each aggregate's, one
-    /// after another.
-    accumulator_words: usize,
 }
 
 /// What a `HashAggregate` keeps as it runs.
 pub struct HashAggregateState {
-    /// The groups, by their keys.
-    groups: GroupTable,
-    /// Without keys, the one group's accumulators.
-    total: Blocks<i64>,
-    /// Whether any input row has arrived.
-    consumed: bool,
-    /// For each aggregate, whether its function is tracking which groups have
-    /// had a value: see `Accumulators::tracking`.
-    tracking: SmallVec<bool>,
+    /// The groups, by their keys (`None` when ungrouped).
+    groups: Option<GroupTable>,
+    /// Per-aggregate state, created via `Aggregate::open`.
+    states: SmallVec<ErasedBox>,
     /// For each `DISTINCT` aggregate, the values it has already counted.
     distinct: SmallVec<Option<DistinctValues>>,
     /// How many groups have been output so far.
@@ -608,40 +430,17 @@ impl HashAggregate {
         aggregates: SmallVec<AggregateCall>,
     ) -> HashAggregate {
         check!(key_columns.len() <= KEYS_MAX);
-        let words = aggregates.iter().map(|call| call.function.info().accumulator_words).sum();
-        let accumulator_words = words;
-        HashAggregate { key_columns, string_keys, nullable_keys, aggregates, accumulator_words }
+        HashAggregate { key_columns, string_keys, nullable_keys, aggregates }
     }
 
     fn keyed(&self) -> bool {
         !self.key_columns.is_empty()
     }
 
-    fn group_count(&self, state: &HashAggregateState) -> usize {
-        if self.keyed() { state.groups.len() } else { 1 }
-    }
-
-    /// Each aggregate, with its function's info and where its accumulator
-    /// starts in a group's record.
-    fn calls(&self) -> impl Iterator<Item = (&AggregateCall, AggregateInfo, usize)> + '_ {
-        self.aggregates.iter().scan(0, |offset, call| {
-            let (info, start) = (call.function.info(), *offset);
-            *offset += info.accumulator_words;
-            Some((call, info, start))
-        })
-    }
-
-    /// Every group's record of accumulators: the group table's payloads, or
-    /// without keys, `total`'s one record.
-    fn accumulator_records<'s>(
-        &self,
-        groups: &'s mut GroupTable,
-        total: &'s mut Blocks<i64>,
-    ) -> Records<'s, i64> {
-        if self.keyed() {
-            groups.payloads()
-        } else {
-            total.records().fields(0, self.accumulator_words)
+    fn group_count(state: &HashAggregateState) -> usize {
+        match &state.groups {
+            Some(groups) => groups.len(),
+            None => 1,
         }
     }
 
@@ -655,11 +454,12 @@ impl HashAggregate {
         batch: &RowBatch,
         rows: usize,
     ) -> Result<(), Error> {
+        let Some(groups) = state.groups.as_mut() else { failed!() };
         if state.numbers.len() < rows {
             state.numbers.extend_zeroed(rows - state.numbers.len())?;
         }
         let numbers = at_mut!(state.numbers, ..rows);
-        state.groups.find_or_create_batch(context, batch, &self.key_columns, numbers)
+        groups.find_or_create_batch(context, batch, &self.key_columns, numbers)
     }
 }
 
@@ -669,22 +469,22 @@ impl Breaker for HashAggregate {
 
     fn new_state(&self, context: &mut Context) -> Result<HashAggregateState, Error> {
         let env = context.env();
-        let spec = self;
         let (keys, strings, nullable) =
-            (spec.key_columns.len(), spec.string_keys, spec.nullable_keys);
-        let groups = GroupTable::new(env, keys, strings, nullable, self.accumulator_words)?;
-        // One record, of every aggregate's accumulator, as a group's payload
-        // is.
-        let total = Blocks::one(env, self.accumulator_words.max(1))?;
-        let mut distinct = SmallVec::fixed(env, spec.aggregates.len())?;
-        for call in spec.aggregates.iter() {
+            (self.key_columns.len(), self.string_keys, self.nullable_keys);
+        let groups = if self.keyed() {
+            Some(GroupTable::new(env, keys, strings, nullable, 0)?)
+        } else {
+            None
+        };
+        let mut states = SmallVec::fixed(env, self.aggregates.len())?;
+        let mut distinct = SmallVec::fixed(env, self.aggregates.len())?;
+        for call in self.aggregates.iter() {
             check!(!call.distinct || call.input.is_some());
+            states.push(context.aggregate(call.function).open(env)?)?;
             distinct.push(if call.distinct { Some(DistinctValues::new(env)?) } else { None })?;
         }
         let numbers = SmallVec::new(env, BATCH_ROWS_MAX as usize)?;
-        let tracking = SmallVec::fixed_from(env, spec.aggregates.iter().map(|_| false))?;
-        let consumed = false;
-        Ok(HashAggregateState { groups, total, consumed, tracking, distinct, emitted: 0, numbers })
+        Ok(HashAggregateState { groups, states, distinct, emitted: 0, numbers })
     }
 
     fn consume(
@@ -697,33 +497,59 @@ impl Breaker for HashAggregate {
         if rows == 0 {
             return Ok(());
         }
-        // The groups before this batch's, which have all had a value if no
-        // null has arrived.
-        let before = if self.keyed() { state.groups.len() } else { usize::from(state.consumed) };
-        state.consumed = true;
         if self.keyed() {
             self.number_rows(context, state, input, rows)?;
         }
-        let HashAggregateState { groups, total, tracking, distinct, numbers, .. } = state;
-        // Without keys, every row is in the one group.
+        #[expect(clippy::cast_possible_truncation, reason = "below `GROUPS_MAX`")]
+        let group_count = Self::group_count(state) as u32;
+        let HashAggregateState { states, distinct, numbers, .. } = state;
+        // Without keys, every row is in group 0.
         let numbers = self.keyed().then(|| at!(numbers, ..rows));
-        let mut base = self.accumulator_records(groups, total);
-        for (a, (call, info, offset)) in self.calls().enumerate() {
-            let mut words = base.reborrow().fields(offset, info.accumulator_words);
-            let tracking = at_mut!(tracking, a);
+        for (a, call) in self.aggregates.iter().enumerate() {
+            let agg = context.aggregate(call.function);
+            let agg_state = at_mut!(states, a);
             let column = call.input.map(|position| input.column(position));
-            let nulls = column.is_some_and(|column| column.values().validity().is_some());
-            if let Some(word) = info.non_null_word
-                && nulls
-                && !*tracking
-            {
-                *tracking = true;
-                for group in 0..before {
-                    *at_mut!(words.get_mut(group), word) = 1;
-                }
+            if let Some(column) = column {
+                check!(column.is_in(AggregateOp::forms(column.data_type(), false)));
             }
-            let accumulators = Accumulators { words, tracking: *tracking };
-            call.update(context, input, numbers, at_mut!(distinct, a).as_mut(), accumulators)?;
+            if let Some(distinct) = at_mut!(distinct, a).as_mut() {
+                let Some(column) = column else { failed!() };
+                let mut filtered_sel = Selection::all(0);
+                let mut filtered_groups = SmallVec::new(context.env(), BATCH_ROWS_MAX as usize)?;
+                distinct.filter(
+                    context,
+                    column,
+                    input.selection(),
+                    numbers,
+                    &mut filtered_sel,
+                    &mut filtered_groups,
+                )?;
+                if filtered_sel.is_empty() {
+                    continue;
+                }
+                let groups_slice = numbers.map(|_| &*filtered_groups);
+                agg.update(
+                    context.eval(),
+                    agg_state,
+                    group_count,
+                    groups_slice,
+                    &filtered_sel,
+                    &[column],
+                )?;
+            } else {
+                let args: &[&ColumnView] = match &column {
+                    Some(col) => core::slice::from_ref(col),
+                    None => &[],
+                };
+                agg.update(
+                    context.eval(),
+                    agg_state,
+                    group_count,
+                    numbers,
+                    input.selection(),
+                    args,
+                )?;
+            }
         }
         Ok(())
     }
@@ -739,87 +565,34 @@ impl Breaker for HashAggregate {
         state: &mut HashAggregateState,
         output: &mut RowBatch,
     ) -> Result<bool, Error> {
-        let groups = self.group_count(state);
+        let groups = Self::group_count(state);
         let first = state.emitted;
         let count = (groups - first).min(BATCH_ROWS_MAX as usize);
         #[expect(clippy::cast_possible_truncation, reason = "at most a batch's")]
         output.reset(count as u32);
-        for k in 0..self.key_columns.len() {
-            let column = state.groups.write_keys(context, k, first..first + count)?;
-            output.push_column(context.env(), column)?;
+        if let Some(table) = state.groups.as_ref() {
+            for k in 0..self.key_columns.len() {
+                let column = table.write_keys(context, k, first..first + count)?;
+                output.push_column(context.env(), column)?;
+            }
         }
         let mut numbers = context.indices::<u32>(count)?;
         #[expect(clippy::cast_possible_truncation, reason = "below `GROUPS_MAX`")]
         numbers.extend((first..).map(|group| group as u32));
         let numbers = numbers.written();
-        let HashAggregateState { groups: table, total, consumed, tracking, .. } = state;
-        let mut base = self.accumulator_records(table, total);
-        for (a, (call, info, offset)) in self.calls().enumerate() {
-            let words = base.reborrow().fields(offset, info.accumulator_words);
-            // Without keys there's a group even with no rows, which has no
-            // value.
-            let accumulators = Accumulators { words, tracking: *at!(tracking, a) || !*consumed };
-            output.push_column(
-                context.env(),
-                call.function.finalize(context, accumulators, numbers)?,
-            )?;
+        for (a, call) in self.aggregates.iter().enumerate() {
+            let agg = context.aggregate(call.function);
+            let col = agg.finalize(context.eval(), at_mut!(state.states, a), numbers)?;
+            output.push_column(context.env(), col)?;
         }
         state.emitted += count;
         Ok(state.emitted < groups)
     }
 }
 
-impl AggregateCall {
-    /// Adds `batch`'s rows to `accumulators`, each in its group from
-    /// `groups`, or all in group 0 if `None`. Reads what the function needs
-    /// of its column, keeps only the values new to their group if `distinct`,
-    /// then updates.
-    #[inline(never)]
-    pub(crate) fn update(
-        &self,
-        context: &mut Context,
-        batch: &RowBatch,
-        groups: Option<&[u32]>,
-        mut distinct: Option<&mut DistinctValues>,
-        accumulators: Accumulators,
-    ) -> Result<(), Error> {
-        let (select, rows) = (batch.selection().indices(), batch.selection().len() as usize);
-        // `DISTINCT` compares values: a string's is its word in the run's
-        // string pool.
-        let reads =
-            if distinct.is_some() { ColumnRead::Values } else { self.function.info().reads };
-        let column = self.input.map(|position| batch.column(position));
-        let valid;
-        let (mut copy, mut kept) = (None, None);
-        let mut values = GroupedValues::rows(rows, groups);
-        if let Some(column) = column.filter(|_| reads != ColumnRead::Nothing) {
-            check!(column.is_in(AggregateOp::forms(column.data_type(), false)));
-            if reads == ColumnRead::Strings {
-                values.strings = Some((column, select));
-            } else {
-                valid = column.valid_rows(context.eval(), select, rows)?;
-                values.valid = valid.as_ref().map(Buffer::as_slice);
-            }
-            if reads == ColumnRead::Values {
-                values.values = match distinct.as_deref_mut() {
-                    Some(distinct) if column.data_type() == DataType::String => {
-                        distinct.string_words(context, column, select, rows, &mut copy)?
-                    }
-                    _ => gathered(context.eval(), select, column.values().words(), &mut copy)?,
-                };
-            }
-            if let Some(distinct) = distinct {
-                let float = column.data_type() == DataType::Float64;
-                values = distinct.filter(context, &values, float, &mut kept)?;
-            }
-        }
-        self.function.update(context, &values, accumulators)
-    }
-}
-
 // =============================================================================
-// What the breaker keeps for a `DISTINCT` aggregate, besides its
-// accumulators: the values each group has had (`DistinctValues`).
+// What the breaker keeps for a `DISTINCT` aggregate: the values each group
+// has already counted (`DistinctValues`).
 // =============================================================================
 
 /// The values a `DISTINCT` aggregate has already counted, for each group.
@@ -839,70 +612,49 @@ impl Key for (u32, i64) {
 }
 
 impl DistinctValues {
-    /// How many rows ahead `first_values` prefetches a row's slot in the set.
+    /// How many rows ahead `filter` prefetches a row's slot in the set.
     const PREFETCH_AHEAD: usize = 16;
 
     fn new(env: &Env) -> Result<DistinctValues, AllocError> {
         Ok(DistinctValues { set: FlatHashMap::for_len(env, 0)?, interned: None })
     }
 
-    /// The string column `column`'s words at the `rows` rows `select` keeps:
-    /// each string's word in the run's string pool, which is the same for the
-    /// same string in every batch.
-    fn string_words<'a>(
+    /// Narrows `selection` into `out_selection` (and matching group IDs into
+    /// `out_groups` when `groups` is `Some`) to only the rows whose value in
+    /// `column` is non-null and new to its group.
+    #[inline(never)]
+    fn filter(
         &mut self,
         context: &mut Context,
         column: &ColumnView,
-        select: &[u16],
-        rows: usize,
-        copy: &'a mut Option<Buffer>,
-    ) -> Result<&'a [i64], Error> {
-        let words = load_string_words(context, &mut self.interned, column, select, rows)?;
-        Ok(at!(copy.insert(words).as_slice::<i64>(), ..rows))
-    }
-
-    /// The rows of `input` whose value isn't null and is new to its group,
-    /// as `GroupedValues` of their own, in `kept`. Adds their values to the
-    /// set. If `float`, the values are doubles' bits, first made `canonical`,
-    /// so -0 equals 0 and every NaN is one value.
-    fn filter<'a>(
-        &mut self,
-        context: &mut Context,
-        input: &GroupedValues,
-        float: bool,
-        kept: &'a mut Option<(Unwritten<i64>, Unwritten<u32>)>,
-    ) -> Result<GroupedValues<'a>, Error> {
-        let (values, firsts) = kept.insert(self.first_values(context, input, float)?);
-        let (values, firsts) = (values.written(), firsts.written());
-        let groups = input.groups.map(|_| firsts);
-        Ok(GroupedValues { values, ..GroupedValues::rows(values.len(), groups) })
-    }
-
-    /// `filter`'s values and their groups. Out of line, as inlined into the
-    /// breaker it made `clickbench.q8` 1% slower.
-    #[inline(never)]
-    fn first_values(
-        &mut self,
-        context: &mut Context,
-        input: &GroupedValues,
-        float: bool,
-    ) -> Result<(Unwritten<i64>, Unwritten<u32>), Error> {
-        let set = &mut self.set;
-        // A set too big for the cache misses it a row, so each row's slot
-        // is fetched ahead. `prefetch` does nothing on other targets, so
-        // they don't.
-        let ahead = cfg!(target_arch = "x86_64") && set.capacity() > CACHED_SLOTS;
-        let mut values = context.values::<i64>(input.rows)?;
-        let mut firsts = context.indices::<u32>(input.rows)?;
-        let mut all = at!(input.values, ..input.rows);
+        selection: &Selection,
+        groups: Option<&[u32]>,
+        out_selection: &mut Selection,
+        out_groups: &mut SmallVec<u32>,
+    ) -> Result<(), Error> {
+        let select = selection.indices();
+        let rows = selection.len() as usize;
+        let valid_buf = column.valid_rows(context.eval(), select, rows)?;
+        let valid = valid_buf.as_ref().map(Buffer::as_slice::<u64>);
+        let mut copy = None;
+        let raw_values: &[i64] = if column.data_type() == DataType::String {
+            let words = load_string_words(context, &mut self.interned, column, select, rows)?;
+            at!(copy.insert(words).as_slice::<i64>(), ..rows)
+        } else {
+            gathered(context.eval(), select, column.values().words(), &mut copy)?
+        };
         let mut canonicals = None;
-        if float {
-            let words = canonicals.insert(context.values::<i64>(input.rows)?);
-            words.extend(all.iter().map(|&value| canonical(value)));
-            all = words.written();
-        }
-        let valid = input.valid;
-        let group_of = |row: usize| input.groups.map_or(0, |groups| *at!(groups, row));
+        let all: &[i64] = if column.data_type() == DataType::Float64 {
+            let words = canonicals.insert(context.values::<i64>(rows)?);
+            words.extend(raw_values.iter().map(|&value| canonical(value)));
+            words.written()
+        } else {
+            raw_values
+        };
+        let set = &mut self.set;
+        let ahead = cfg!(target_arch = "x86_64") && set.capacity() > CACHED_SLOTS;
+        let group_of = |row: usize| groups.map_or(0, |groups| *at!(groups, row));
+        let mut marked = [0u8; BATCH_ROWS_MAX as usize];
         for (row, &value) in all.iter().enumerate() {
             if ahead && let Some(&next) = all.get(row + Self::PREFETCH_AHEAD) {
                 let key = (group_of(row + Self::PREFETCH_AHEAD), next);
@@ -911,15 +663,24 @@ impl DistinctValues {
             let group = group_of(row);
             let is_valid = valid.is_none_or(|valid| BitSlice::of(valid).get(row));
             if is_valid && set.insert(context.env(), (group, value), ())?.1 {
-                values.push(value);
-                firsts.push(group);
+                *at_mut!(marked, row) = 1;
+                if groups.is_some() {
+                    out_groups.push(group)?;
+                }
             }
         }
-        Ok((values, firsts))
+        out_selection.clone_from(selection);
+        let mut i = 0_usize;
+        out_selection.retain(|_| {
+            let keep = *at!(marked, i) != 0;
+            i += 1;
+            keep
+        });
+        Ok(())
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::pipeline::tests::after_breaker;
     use alloc::format;
     use alloc::string::String;
@@ -931,38 +692,219 @@ mod tests {
     use crate::column::DataType;
     use crate::env::Env;
     use crate::pipeline::Pipeline;
+    use crate::statement::Statement;
     use crate::step::{DynSource, Source};
 
-    use crate::aggregate_builtin::{Avg, Count, Max, Min, Sum};
+    /// Minimal test aggregate counting rows (`rows = true`) or non-null values.
+    #[derive(Clone, Copy)]
+    pub(crate) struct TestCount(pub(crate) bool);
 
-    /// Binds a built-in aggregate to what it reads.
-    type Bind = fn(Option<DataType>) -> Option<DynAggregate>;
+    impl Aggregate for TestCount {
+        type State = SmallVec<i64>;
+
+        fn info(&self) -> AggregateInfo {
+            AggregateInfo {
+                output: DataType::Int64,
+                nullable: false,
+                ignores_distinct: false,
+                from_summary: self.0.then_some(SummaryValue::Rows),
+            }
+        }
+
+        fn open(&self, env: &Env) -> Result<SmallVec<i64>, AllocError> {
+            SmallVec::new(env, 1 << 20)
+        }
+
+        fn update(
+            &self,
+            _: &mut EvalContext,
+            counts: &mut SmallVec<i64>,
+            group_count: u32,
+            groups: Option<&[u32]>,
+            selection: &Selection,
+            arguments: &[&ColumnView],
+        ) -> Result<(), Error> {
+            let need = group_count as usize;
+            if counts.len() < need {
+                counts.extend_zeroed(need - counts.len())?;
+            }
+            let col = (!self.0).then(|| arguments[0]);
+            let kept = selection.kept();
+            for i in 0..selection.len() {
+                let row = kept.row(i);
+                let ok = col.is_none_or(|c| !c.is_null(row));
+                let g = groups.map_or(0, |gs| gs[i as usize]) as usize;
+                counts[g] += i64::from(ok);
+            }
+            Ok(())
+        }
+
+        fn finalize(
+            &self,
+            context: &mut EvalContext,
+            counts: &mut SmallVec<i64>,
+            groups: &[u32],
+        ) -> Result<ColumnView, Error> {
+            let mut out = context.values::<i64>(groups.len())?;
+            for &g in groups {
+                out.push(counts.get(g as usize).copied().unwrap_or(0));
+            }
+            Ok(ColumnView::new(context, DataType::Int64, out.finish(), None)?)
+        }
+    }
+
+    /// Minimal test aggregate summing non-null `Int64` values (nullable).
+    #[derive(Clone, Copy)]
+    pub(crate) struct TestSum;
+
+    impl Aggregate for TestSum {
+        type State = (SmallVec<i64>, SmallVec<u8>);
+
+        fn info(&self) -> AggregateInfo {
+            AggregateInfo {
+                output: DataType::Int64,
+                nullable: true,
+                ignores_distinct: false,
+                from_summary: None,
+            }
+        }
+
+        fn open(&self, env: &Env) -> Result<Self::State, AllocError> {
+            Ok((SmallVec::new(env, 1 << 20)?, SmallVec::new(env, 1 << 20)?))
+        }
+
+        fn update(
+            &self,
+            _: &mut EvalContext,
+            (sums, seen): &mut Self::State,
+            group_count: u32,
+            groups: Option<&[u32]>,
+            selection: &Selection,
+            arguments: &[&ColumnView],
+        ) -> Result<(), Error> {
+            let need = group_count as usize;
+            if sums.len() < need {
+                let extra = need - sums.len();
+                sums.extend_zeroed(extra)?;
+                seen.extend_zeroed(extra)?;
+            }
+            let col = arguments[0];
+            let words = col.int64s();
+            let kept = selection.kept();
+            for i in 0..selection.len() {
+                let row = kept.row(i);
+                if !col.is_null(row) {
+                    let g = groups.map_or(0, |gs| gs[i as usize]) as usize;
+                    let (s, o) = sums[g].overflowing_add(words[row as usize]);
+                    if o {
+                        return Err(Error::Overflow);
+                    }
+                    sums[g] = s;
+                    seen[g] = 1;
+                }
+            }
+            Ok(())
+        }
+
+        fn finalize(
+            &self,
+            context: &mut EvalContext,
+            (sums, seen): &mut Self::State,
+            groups: &[u32],
+        ) -> Result<ColumnView, Error> {
+            let mut out = context.values::<i64>(groups.len())?;
+            let mut valid = context.small::<u8>(BitSlice::<u8>::words_for(groups.len()))?;
+            valid.fill(0);
+            let mut nulls = false;
+            let bits = BitSlice::of_mut(valid.written_mut());
+            for (i, &g) in groups.iter().enumerate() {
+                if seen.get(g as usize).copied().unwrap_or(0) != 0 {
+                    out.push(sums[g as usize]);
+                    bits.set(i);
+                } else {
+                    out.push(0);
+                    nulls = true;
+                }
+            }
+            Ok(ColumnView::new(
+                context,
+                DataType::Int64,
+                out.finish(),
+                nulls.then(|| valid.finish()),
+            )?)
+        }
+    }
+
+    /// Minimal test aggregate declaring a `SummaryValue` hint.
+    #[derive(Clone, Copy)]
+    pub(crate) struct TestSummary(pub(crate) SummaryValue);
+
+    impl Aggregate for TestSummary {
+        type State = ();
+
+        fn info(&self) -> AggregateInfo {
+            AggregateInfo {
+                output: DataType::Int64,
+                nullable: true,
+                ignores_distinct: true,
+                from_summary: Some(self.0),
+            }
+        }
+
+        fn open(&self, _: &Env) -> Result<(), AllocError> {
+            Ok(())
+        }
+
+        fn update(
+            &self,
+            _: &mut EvalContext,
+            (): &mut (),
+            _: u32,
+            _: Option<&[u32]>,
+            _: &Selection,
+            _: &[&ColumnView],
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn finalize(
+            &self,
+            context: &mut EvalContext,
+            (): &mut (),
+            groups: &[u32],
+        ) -> Result<ColumnView, Error> {
+            let mut out = context.values::<i64>(groups.len())?;
+            out.fill(0);
+            Ok(ColumnView::new(context, DataType::Int64, out.finish(), None)?)
+        }
+    }
+
+    /// Binds a test aggregate to what it reads.
+    type Bind = fn(&Env, Option<DataType>) -> Option<DynAggregate>;
 
     #[expect(clippy::unnecessary_wraps, reason = "a `Bind`")]
-    fn count(input: Option<DataType>) -> Option<DynAggregate> {
-        Some(Count::new(input).into())
+    fn count(env: &Env, input: Option<DataType>) -> Option<DynAggregate> {
+        Some(DynAggregate::new(env, TestCount(input.is_none())).unwrap())
     }
 
-    fn sum(input: Option<DataType>) -> Option<DynAggregate> {
-        Some(Sum::new(input?)?.into())
-    }
-
-    fn avg(input: Option<DataType>) -> Option<DynAggregate> {
-        Some(Avg::new(input?)?.into())
-    }
-
-    fn min(input: Option<DataType>) -> Option<DynAggregate> {
-        Some(Min::new(input?).into())
-    }
-
-    fn max(input: Option<DataType>) -> Option<DynAggregate> {
-        Some(Max::new(input?).into())
+    #[expect(clippy::unnecessary_wraps, reason = "a `Bind`")]
+    fn sum(env: &Env, _: Option<DataType>) -> Option<DynAggregate> {
+        Some(DynAggregate::new(env, TestSum).unwrap())
     }
 
     /// A call of `bind` of what `input` names, at `column`.
-    fn call(bind: Bind, input: Option<DataType>, column: u32, distinct: bool) -> AggregateCall {
-        let function = bind(input).unwrap();
-        AggregateCall { function, input: input.map(|_| column), distinct, binding: 0 }
+    fn call(
+        stmt: &mut Statement,
+        bind: Bind,
+        input: Option<DataType>,
+        column: u32,
+        distinct: bool,
+    ) -> AggregateCall {
+        let env = Env::current();
+        let agg = bind(env, input).unwrap();
+        let info = agg.info();
+        let function = stmt.add_aggregate(env, agg).unwrap().unwrap();
+        AggregateCall { function, info, input: input.map(|_| column), distinct, binding: 0 }
     }
 
     /// An `Int64` column of `values`, null where `None`.
@@ -1087,26 +1029,29 @@ mod tests {
         }
     }
 
-    /// By the columns at `keys`, `COUNT(*)`, then `COUNT`, `SUM`, `MIN` and
-    /// `MAX` of the column at 1.
-    fn spec(keys: &[u32]) -> HashAggregate {
+    /// By the columns at `keys`, `COUNT(*)`, `COUNT(x)`, and `SUM(x)` of
+    /// column 1.
+    fn spec(keys: &[u32]) -> (HashAggregate, Statement) {
         let env = Env::current();
+        let mut stmt = Statement::default();
         let int = Some(DataType::Int64);
-        let functions = [(count as Bind, None), (count, int), (sum, int), (min, int), (max, int)];
-        let aggregates = functions.into_iter().map(|(bind, input)| call(bind, input, 1, false));
-        HashAggregate::new(
+        let functions = [(count as Bind, None), (count, int), (sum, int)];
+        let aggregates =
+            functions.into_iter().map(|(bind, input)| call(&mut stmt, bind, input, 1, false));
+        let breaker = HashAggregate::new(
             SmallVec::fixed_from(env, keys.iter().copied()).unwrap(),
             0,
             u64::MAX,
             SmallVec::fixed_from(env, aggregates).unwrap(),
-        )
+        );
+        (breaker, stmt)
     }
 
     /// Each row out, its columns as integers, or floats' bits, or strings'
     /// digits, or `None` if null, sorted.
     fn run<S: Source + 'static>(
         rows: S,
-        spec: HashAggregate,
+        (spec, stmt): (HashAggregate, Statement),
     ) -> Result<Vec<Vec<Option<i64>>>, Error> {
         let env = Env::current();
         let input = Pipeline::with_dependencies(
@@ -1115,7 +1060,7 @@ mod tests {
             SmallVec::fixed(env, 0).unwrap(),
         );
         let (sinks, pipeline) = after_breaker(input, spec, []);
-        let mut execution = pipeline.start_with_sinks(env, None, &sinks, None, &[])?;
+        let mut execution = pipeline.start_with_sinks(env, Some(&stmt), &sinks, None, &[])?;
         let mut batch = RowBatch::new();
         let mut out = Vec::new();
         while execution.next(&mut batch)? {
@@ -1159,11 +1104,11 @@ mod tests {
         };
         let expected = [
             // `k` null: one row, of 5.
-            alloc::vec![None, Some(1), Some(1), Some(5), Some(5), Some(5)],
+            alloc::vec![None, Some(1), Some(1), Some(5)],
             // `k` = 1: 10, 30 and 60.
-            alloc::vec![Some(1), Some(3), Some(3), Some(100), Some(10), Some(60)],
-            // `k` = 2: only nulls, so `SUM`, `MIN` and `MAX` are null.
-            alloc::vec![Some(2), Some(2), Some(0), None, None, None],
+            alloc::vec![Some(1), Some(3), Some(3), Some(100)],
+            // `k` = 2: only nulls, so `SUM` is null.
+            alloc::vec![Some(2), Some(2), Some(0), None],
         ];
         assert_eq!(run(rows, spec(&[0])).unwrap(), expected);
     }
@@ -1180,10 +1125,10 @@ mod tests {
             dropped: Vec::new(),
         };
         let expected = [
-            alloc::vec![Some(1), Some(1), Some(1), Some(5), Some(5), Some(5)],
-            alloc::vec![Some(2), Some(1), Some(0), None, None, None],
-            alloc::vec![Some(3), Some(1), Some(1), Some(7), Some(7), Some(7)],
-            alloc::vec![Some(4), Some(1), Some(1), Some(8), Some(8), Some(8)],
+            alloc::vec![Some(1), Some(1), Some(1), Some(5)],
+            alloc::vec![Some(2), Some(1), Some(0), None],
+            alloc::vec![Some(3), Some(1), Some(1), Some(7)],
+            alloc::vec![Some(4), Some(1), Some(1), Some(8)],
         ];
         assert_eq!(run(rows, spec(&[0])).unwrap(), expected);
     }
@@ -1200,11 +1145,11 @@ mod tests {
             dropped: Vec::new(),
         };
         let mut by_both = spec(&[0, 1]);
-        by_both.aggregates.retain(|call| call.input.is_none());
+        by_both.0.aggregates.retain(|call| call.input.is_none());
         let nullable = run(rows(), by_both).unwrap();
         let mut by_both = spec(&[0, 1]);
-        by_both.aggregates.retain(|call| call.input.is_none());
-        by_both.nullable_keys = 0;
+        by_both.0.aggregates.retain(|call| call.input.is_none());
+        by_both.0.nullable_keys = 0;
         assert_eq!(run(rows(), by_both).unwrap(), nullable);
     }
 
@@ -1225,7 +1170,7 @@ mod tests {
             dropped: Vec::new(),
         };
         let mut by_both = spec(&[0, 1]);
-        by_both.aggregates.retain(|call| call.input.is_none());
+        by_both.0.aggregates.retain(|call| call.input.is_none());
         let expected = [
             alloc::vec![None, None, Some(2)],
             alloc::vec![None, Some(1), Some(2)],
@@ -1257,76 +1202,14 @@ mod tests {
             for dictionaries in &dictionaries {
                 let rows = StringKeys(rows(), dictionaries.clone());
                 let mut by_strings = spec(keys);
-                by_strings.string_keys = 1 << keys.iter().position(|&key| key == 0).unwrap();
+                by_strings.0.string_keys = 1 << keys.iter().position(|&key| key == 0).unwrap();
                 assert_eq!(run(rows, by_strings).unwrap(), expected);
             }
         }
         let mut by_strings = spec(&[0]);
-        by_strings.string_keys = 1;
+        by_strings.0.string_keys = 1;
         let none = StringKeys(Rows { batches: Vec::new(), dropped: Vec::new() }, Vec::new());
         assert!(run(none, by_strings).unwrap().is_empty());
-    }
-
-    #[test]
-    fn finds_the_least_and_greatest_strings_by_their_bytes() {
-        let env = Env::current();
-        // By the integer at 1, `MIN` and `MAX` of the string at 0, the
-        // digits of the integer there, so "100" is less than "9".
-        let rows = || Rows {
-            batches: alloc::vec![
-                alloc::vec![
-                    (Some(9), Some(1)),
-                    (Some(10), Some(1)),
-                    (None, Some(1)),
-                    (Some(5), Some(2))
-                ],
-                alloc::vec![(Some(100), Some(1)), (Some(7), Some(2)), (None, Some(3))],
-            ],
-            dropped: alloc::vec![1],
-        };
-        let spec = |keys: &[u32]| {
-            let calls = [min as Bind, max].map(|bind| call(bind, Some(DataType::String), 0, false));
-            HashAggregate::new(
-                SmallVec::fixed_from(env, keys.iter().copied()).unwrap(),
-                0,
-                u64::MAX,
-                SmallVec::fixed_from(env, calls.into_iter()).unwrap(),
-            )
-        };
-        let digits = ["9", "10", "5", "100", "7"].map(|text| Some(String::from(text)));
-        let entries = strings(&[digits.as_slice(), &[None]].concat());
-        for dictionaries in [Vec::new(), alloc::vec![entries.clone(), entries]] {
-            let rows = || StringKeys(rows(), dictionaries.clone());
-            assert_eq!(
-                run(rows(), spec(&[1])).unwrap(),
-                [
-                    alloc::vec![Some(1), Some(100), Some(9)],
-                    alloc::vec![Some(2), Some(5), Some(5)],
-                    alloc::vec![Some(3), None, None],
-                ]
-            );
-            assert_eq!(run(rows(), spec(&[])).unwrap(), [alloc::vec![Some(100), Some(9)]]);
-        }
-        let none = StringKeys(Rows { batches: Vec::new(), dropped: Vec::new() }, Vec::new());
-        assert_eq!(run(none, spec(&[])).unwrap(), [alloc::vec![None, None]]);
-    }
-
-    /// `MIN` and `MAX` of doubles order them as filters do, every NaN above
-    /// every number, its sign aside.
-    #[test]
-    fn finds_the_least_and_greatest_doubles_as_filters_order_them() {
-        let env = Env::current();
-        let calls = [min as Bind, max].map(|bind| call(bind, Some(DataType::Float64), 0, false));
-        let spec = HashAggregate::new(
-            SmallVec::fixed(env, 0).unwrap(),
-            0,
-            0,
-            SmallVec::fixed_from(env, calls.into_iter()).unwrap(),
-        );
-        let out = run(Doubles(&[-f64::NAN, 1.0, -0.0, -1.0, 0.0]), spec).unwrap();
-        let [min, max] =
-            [out[0][0], out[0][1]].map(|bits| f64::from_bits(bits.unwrap().cast_unsigned()));
-        assert!(min.to_bits() == (-1.0_f64).to_bits() && max.is_nan());
     }
 
     #[test]
@@ -1358,11 +1241,8 @@ mod tests {
     #[test]
     fn aggregates_all_rows_without_keys() {
         let rows = Rows { batches: Vec::new(), dropped: Vec::new() };
-        // With no rows, `COUNT` is 0 and the rest are null.
-        assert_eq!(
-            run(rows, spec(&[])).unwrap(),
-            [alloc::vec![Some(0), Some(0), None, None, None]]
-        );
+        // With no rows, `COUNT` is 0 and `SUM` is null.
+        assert_eq!(run(rows, spec(&[])).unwrap(), [alloc::vec![Some(0), Some(0), None]]);
         let rows = Rows { batches: Vec::new(), dropped: Vec::new() };
         assert!(run(rows, spec(&[0])).unwrap().is_empty());
         let half = i64::MAX / 2;
@@ -1373,48 +1253,8 @@ mod tests {
             ],
             dropped: Vec::new(),
         };
-        let expected = [alloc::vec![Some(5), Some(4), Some(-4), Some(-half), Some(half)]];
+        let expected = [alloc::vec![Some(5), Some(4), Some(-4)]];
         assert_eq!(run(rows, spec(&[])).unwrap(), expected);
-    }
-
-    #[test]
-    fn averages_exactly_past_int64() {
-        let env = Env::current();
-        // Keyed and not, with a null, a dropped row, and a sum past `Int64`
-        // whose mean isn't.
-        let big = i64::MAX - 1;
-        for keys in [&[][..], &[0]] {
-            let rows = Rows {
-                batches: alloc::vec![
-                    alloc::vec![(Some(1), Some(big)), (Some(1), Some(7)), (Some(1), None)],
-                    alloc::vec![(Some(1), Some(big))],
-                ],
-                dropped: alloc::vec![1],
-            };
-            let functions = [(avg as Bind, Some(DataType::Int64)), (count, None)];
-            let aggregates = functions.into_iter().map(|(bind, input)| call(bind, input, 1, false));
-            let spec = HashAggregate::new(
-                SmallVec::fixed_from(env, keys.iter().copied()).unwrap(),
-                0,
-                u64::MAX,
-                SmallVec::fixed_from(env, aggregates).unwrap(),
-            );
-            let out = run(rows, spec).unwrap();
-            let mean = out[0][keys.len()].map(|bits| f64::from_bits(bits.cast_unsigned()));
-            #[expect(clippy::cast_precision_loss, reason = "the mean expected")]
-            let expected = big as f64;
-            assert_eq!((mean, out[0][keys.len() + 1]), (Some(expected), Some(3)));
-        }
-        // With no rows, the mean is null.
-        let rows = Rows { batches: Vec::new(), dropped: Vec::new() };
-        let call = call(avg, Some(DataType::Int64), 1, false);
-        let spec = HashAggregate::new(
-            SmallVec::fixed_from(env, [].into_iter()).unwrap(),
-            0,
-            u64::MAX,
-            SmallVec::fixed_from(env, [call].into_iter()).unwrap(),
-        );
-        assert_eq!(run(rows, spec).unwrap(), [alloc::vec![None]]);
     }
 
     #[test]
@@ -1426,13 +1266,16 @@ mod tests {
         let calls =
             [(count as Bind, int, true), (sum, int, true), (count, None, false), (sum, int, false)];
         let spec = |keys: &[u32]| {
-            let calls = calls.map(|(bind, input, distinct)| call(bind, input, 1, distinct));
-            HashAggregate::new(
+            let mut stmt = Statement::default();
+            let calls =
+                calls.map(|(bind, input, distinct)| call(&mut stmt, bind, input, 1, distinct));
+            let breaker = HashAggregate::new(
                 SmallVec::fixed_from(env, keys.iter().copied()).unwrap(),
                 0,
                 u64::MAX,
                 SmallVec::fixed_from(env, calls.into_iter()).unwrap(),
-            )
+            );
+            (breaker, stmt)
         };
         // Repeats within and across batches, a null, row 3 of each batch
         // dropped, and key 2's only value null.
@@ -1471,7 +1314,8 @@ mod tests {
     fn counts_distinct_doubles_as_filters_compare_them() {
         const OTHER_NAN: f64 = f64::from_bits(f64::NAN.to_bits() | 1);
         let env = Env::current();
-        let call = call(count, Some(DataType::Float64), 0, true);
+        let mut stmt = Statement::default();
+        let call = call(&mut stmt, count, Some(DataType::Float64), 0, true);
         let spec = HashAggregate::new(
             SmallVec::fixed(env, 0).unwrap(),
             0,
@@ -1479,7 +1323,7 @@ mod tests {
             SmallVec::fixed_from(env, [call].into_iter()).unwrap(),
         );
         let rows = Doubles(&[0.0, -0.0, f64::NAN, OTHER_NAN, -f64::NAN, 1.5]);
-        assert_eq!(run(rows, spec).unwrap(), [alloc::vec![Some(3)]]);
+        assert_eq!(run(rows, (spec, stmt)).unwrap(), [alloc::vec![Some(3)]]);
     }
 
     #[test]

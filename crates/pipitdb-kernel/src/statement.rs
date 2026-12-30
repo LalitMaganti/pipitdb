@@ -1,12 +1,14 @@
 //! `Statement`: what a statement's plan holds for its runs to read, which
 //! the physical plan takes from the logical one.
 
+use crate::aggregate::DynAggregate;
 use crate::allocator::AllocError;
 use crate::column::DataType;
 use crate::containers::SmallVec;
 use crate::env::Env;
 use crate::function::DynFunction;
 use crate::string_pool::{Id, StringPool};
+use crate::window::DynWindowFunction;
 
 /// The most functions a statement binds.
 pub const FUNCTIONS_MAX: usize = 1 << 16;
@@ -21,6 +23,10 @@ pub struct Statement {
     literals: Option<StringPool>,
     /// The functions its expressions call, by id: made with the first.
     functions: Option<SmallVec<DynFunction>>,
+    /// The aggregate functions its plans call, by id: made with the first.
+    aggregates: Option<SmallVec<DynAggregate>>,
+    /// The window functions its plans call, by id: made with the first.
+    windows: Option<SmallVec<DynWindowFunction>>,
     /// The types of the parameters its expressions read, by slot: made with
     /// the first.
     params: Option<SmallVec<DataType>>,
@@ -69,6 +75,54 @@ impl Statement {
     /// The functions its expressions call, by id.
     pub fn functions(&self) -> &[DynFunction] {
         self.functions.as_deref().unwrap_or_default()
+    }
+
+    /// Adds `aggregate`, allocating from `env`, and returns its id, or `None`
+    /// if it has `FUNCTIONS_MAX`.
+    pub fn add_aggregate(
+        &mut self,
+        env: &Env,
+        aggregate: DynAggregate,
+    ) -> Result<Option<u32>, AllocError> {
+        let aggregates = match &mut self.aggregates {
+            Some(aggregates) => aggregates,
+            None => self.aggregates.insert(SmallVec::new(env, FUNCTIONS_MAX)?),
+        };
+        if aggregates.len() == FUNCTIONS_MAX {
+            return Ok(None);
+        }
+        aggregates.push(aggregate)?;
+        #[expect(clippy::cast_possible_truncation, reason = "at most `FUNCTIONS_MAX`")]
+        Ok(Some(aggregates.len() as u32 - 1))
+    }
+
+    /// The aggregate functions its plans call, by id.
+    pub fn aggregates(&self) -> &[DynAggregate] {
+        self.aggregates.as_deref().unwrap_or_default()
+    }
+
+    /// Adds `window`, allocating from `env`, and returns its id, or `None`
+    /// if it has `FUNCTIONS_MAX`.
+    pub fn add_window(
+        &mut self,
+        env: &Env,
+        window: DynWindowFunction,
+    ) -> Result<Option<u32>, AllocError> {
+        let windows = match &mut self.windows {
+            Some(windows) => windows,
+            None => self.windows.insert(SmallVec::new(env, FUNCTIONS_MAX)?),
+        };
+        if windows.len() == FUNCTIONS_MAX {
+            return Ok(None);
+        }
+        windows.push(window)?;
+        #[expect(clippy::cast_possible_truncation, reason = "at most `FUNCTIONS_MAX`")]
+        Ok(Some(windows.len() as u32 - 1))
+    }
+
+    /// The window functions its plans call, by id.
+    pub fn windows(&self) -> &[DynWindowFunction] {
+        self.windows.as_deref().unwrap_or_default()
     }
 
     /// Declares a parameter of `data_type`, allocating from `env`, and

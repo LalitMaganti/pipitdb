@@ -660,7 +660,7 @@ impl ColumnView {
     }
 
     /// Whether any row may be null.
-    pub(crate) fn has_nulls(&self) -> bool {
+    pub fn has_nulls(&self) -> bool {
         check!(!self.is_lazy());
         self.header().validity.is_some()
     }

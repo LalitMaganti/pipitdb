@@ -7,22 +7,13 @@
 //! each operation as it's added: one that reads a column the rows it reads
 //! don't have fails with [`Error::NotInScope`].
 
-/// The built-in aggregate functions, each bound to the type it reads.
-pub mod aggregates {
-    pub use crate::aggregate_builtin::{Avg, Count, Max, Min, Sum};
-}
-/// The built-in window functions.
-pub mod windows {
-    pub use crate::window_builtin::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
-}
-
 pub use crate::cte::CteId;
 pub(crate) use crate::cte::SpoolSink;
-pub use aggregate::{DynAggregate, Grouping};
+pub use aggregate::Grouping;
 pub use compute::Extension;
 pub use join::{JoinKind, Joining};
 pub use sort::{Nulls, Order, Sorting};
-pub use window::{DynWindowFunction, Windowing};
+pub use window::Windowing;
 
 use crate::column::DataType;
 use crate::error::{Error, TypeError};
@@ -72,8 +63,7 @@ pub(crate) fn count_spec(
 
 /// Grouping rows, and aggregating each group's.
 mod aggregate {
-    pub use crate::aggregate::DynAggregate;
-    use crate::aggregate::{AggregateCall, AggregateOp};
+    use crate::aggregate::{AggregateCall, AggregateOp, DynAggregate};
     use crate::containers::SmallVec;
     use crate::error::Error;
     use crate::plan::{ColumnId, DynOp};
@@ -103,16 +93,18 @@ mod aggregate {
         pub fn aggregate(
             &mut self,
             grouping: &mut Grouping,
-            function: impl Into<DynAggregate>,
+            function: DynAggregate,
             input: Option<Column>,
             distinct: bool,
         ) -> Result<Column, Error> {
-            let function = function.into();
             let input = input.map(|column| column.0);
             let info = function.info();
+            let Some(function) = self.plan.add_aggregate(self.env, function)? else {
+                return Err(Error::TooLarge);
+            };
             let binding = self.add_column(info.output, info.nullable)?.0;
             let distinct = distinct && !info.ignores_distinct;
-            grouping.aggregates.push(AggregateCall { function, input, distinct, binding })?;
+            grouping.aggregates.push(AggregateCall { function, info, input, distinct, binding })?;
             Ok(Column(binding))
         }
 
@@ -469,11 +461,10 @@ mod window {
     use crate::ops::{Nulls, Order, count_spec};
     use crate::plan::{DynOp, SortKey};
     use crate::query::{Builder, Column, Expr, Relation};
-    pub use crate::window::DynWindowFunction;
-    use crate::window::WindowOp;
+    use crate::window::{DynWindowFunction, WindowOp};
 
     /// A window specification (`PARTITION BY`, `ORDER BY`, and function inputs),
-    /// built before [`Window::windowed`].
+    /// built before [`Builder::windowed`].
     pub struct Windowing {
         keys: SmallVec<SortKey>,
         partition_count: u16,
@@ -525,12 +516,12 @@ mod window {
         pub fn window(
             &mut self,
             keys: usize,
-            function: impl Into<DynWindowFunction>,
+            function: DynWindowFunction,
         ) -> Result<Windowing, Error> {
             Ok(Windowing {
                 keys: SmallVec::fixed(self.env, keys)?,
                 partition_count: 0,
-                function: function.into(),
+                function,
                 inputs: [None; 2],
                 offset: None,
             })
@@ -553,6 +544,9 @@ mod window {
                 None => (relation, None),
             };
             let info = function.info();
+            let Some(function) = self.plan.add_window(self.env, function)? else {
+                return Err(Error::TooLarge);
+            };
             let output = self.add_column(info.output, info.nullable)?;
             let op = WindowOp {
                 keys,

@@ -2,7 +2,6 @@
 
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::function::DynWindowFunction;
-use pipit_kernel::function::windows::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
 use pipit_kernel::query::SMALL_VEC_MAX;
 use pipit_kernel::query::{Extension, Nulls, Order, Windowing};
 
@@ -10,11 +9,6 @@ use crate::aggregate::{aggregate, bind_aggregate_call, child_count_of};
 use crate::ast::{Node, Tag};
 use crate::compile::Compiler;
 use crate::error::{Error, ErrorCode, Unsupported};
-use crate::expression::is_null;
-use crate::keywords::same_word;
-
-const WINDOW_FUNCS: [&[u8]; 5] = [b"row_number", b"rank", b"dense_rank", b"lag", b"lead"];
-const RANKS: [pipit_kernel::query::Ranking; 3] = [RowNumber::new(), Rank::new(), DenseRank::new()];
 
 /// Compiles every window function expression (`Tag::Over`) inside `roots` and
 /// records `(over_node, output_column)` in `compiler.substitutions`.
@@ -67,50 +61,18 @@ fn compile_one_window(compiler: &mut Compiler<'_, '_>, over: Node) -> Result<(),
     let mut pre_ext = compiler.builder.extend(total_keys + 2)?;
     let name_node = compiler.child(call, 0);
     let name = compiler.bytes(name_node.span());
-    let argc = call.child_count() - 1;
-    let mut input_col = None;
-    let mut default_col = None;
-    let mut offset_expr = None;
 
-    let func: DynWindowFunction = match WINDOW_FUNCS.iter().position(|w| same_word(name, w)) {
-        Some(idx @ 0..=2) => {
-            if argc != 0 {
-                return Err(Error::new(ErrorCode::ArgumentCount, compiler.span(call)));
-            }
-            (*at!(RANKS, idx)).into()
-        }
-        Some(idx) => {
-            if !(1..=3).contains(&argc) {
-                return Err(Error::new(ErrorCode::ArgumentCount, compiler.span(call)));
-            }
-            let val_col = compiler.compile_column(compiler.child(call, 1), &mut pre_ext)?;
-            let val_type = compiler.builder.column_type(val_col);
-            input_col = Some(val_col);
-            if argc >= 2 {
-                offset_expr = Some(compiler.compile_count_expr(compiler.child(call, 2))?);
-            }
-            if argc == 3 {
-                let def_node = compiler.child(call, 3);
-                if !is_null(compiler, def_node) {
-                    let def_col = compiler.compile_column(def_node, &mut pre_ext)?;
-                    if compiler.builder.column_type(def_col) != val_type {
-                        return Err(Error::new(ErrorCode::ArgumentType, compiler.span(def_node)));
-                    }
-                    default_col = Some(def_col);
-                }
-            }
-            if idx == 3 { Lag::new(val_type).into() } else { Lead::new(val_type).into() }
-        }
-        None => {
-            let Some((agg_name, bind)) = aggregate(name) else {
+    let (func, [input_col, default_col], offset_expr) =
+        if let Some(rule) = compiler.registry().window(name) {
+            (rule.compile)(compiler, call, &mut pre_ext)?
+        } else {
+            let Some(rule) = aggregate(compiler, name) else {
                 return Err(Error::new(ErrorCode::UnknownFunction, name_node.span()));
             };
-            let (agg, input, _) =
-                bind_aggregate_call(compiler, call, agg_name, bind, false, &mut pre_ext)?;
-            input_col = input;
-            WindowAggregate::new(agg).into()
-        }
-    };
+            let (agg, input, _) = bind_aggregate_call(compiler, call, rule, false, &mut pre_ext)?;
+            let func = DynWindowFunction::from_aggregate(compiler.env(), agg)?;
+            (func, [input, None], None)
+        };
 
     let mut windowing = compiler.builder.window(total_keys, func)?;
     compile_window_keys(compiler, partition_list, order_list, &mut pre_ext, &mut windowing)?;

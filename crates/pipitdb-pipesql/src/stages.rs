@@ -397,23 +397,16 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), 
             return Err(Error::unsupported(Unsupported::Aggregate, span));
         }
         let called = compiler.child(item, 0).span();
-        let Some((function_name, bind)) = aggregate(compiler.bytes(called)) else {
+        let Some(rule) = aggregate(compiler, compiler.bytes(called)) else {
             return Err(Error::new(ErrorCode::UnknownFunction, called));
         };
-        let column = compile_aggregate_call(
-            compiler,
-            item,
-            function_name,
-            bind,
-            &mut extension,
-            &mut grouping,
-        )?;
+        let column = compile_aggregate_call(compiler, item, rule, &mut extension, &mut grouping)?;
         let name = match alias {
             Some(alias) if alias.span().start == called.start => {
                 let Some(call) = compiler.text(alias.span()).get(called.len as usize..) else {
                     failed!()
                 };
-                compiler.builder.names_mut().add_parts(&[function_name, call])?
+                compiler.builder.names_mut().add_parts(&[rule.name, call])?
             }
             Some(alias) => compiler.add_name(alias.span())?,
             None => return Err(Error::new(ErrorCode::ExpectedName, span)),
@@ -445,7 +438,9 @@ mod tests {
     use super::*;
 
     static PIPESQL: crate::PipeSql = crate::PipeSql::new(&[RELATIONAL, AGGREGATION]);
-    static REGISTRY: Registry = Registry::new(&[&PIPESQL]);
+    static REGISTRY: Registry = Registry::new(&[&PIPESQL])
+        .with_aggregates(&[pipit_builtins::AGGREGATE_FUNCTIONS])
+        .with_windows(&[pipit_builtins::WINDOW_FUNCTIONS]);
 
     /// Renders the tree as an s-expression.
     fn render(source: &str, ast: &Ast, index: u32) -> String {

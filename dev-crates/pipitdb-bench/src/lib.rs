@@ -27,7 +27,9 @@ static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
     pipit_pipesql::stages::JOINS,
 ]);
 
-static REGISTRY: Registry = Registry::new(&[&PIPESQL]);
+static REGISTRY: Registry = Registry::new(&[&PIPESQL])
+    .with_aggregates(&[pipit_builtins::AGGREGATE_FUNCTIONS])
+    .with_windows(&[pipit_builtins::WINDOW_FUNCTIONS]);
 
 /// Queries shaped like real ones, repeated `count` times.
 pub fn typical_queries(count: usize) -> String {

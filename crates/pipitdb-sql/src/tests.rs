@@ -22,10 +22,16 @@ static PIPESQL: PipeSql = PipeSql::new(&[RELATIONAL, AGGREGATION, JOINS]);
 
 /// Registry with both PipeSQL and SQL frontends, testing standalone SQL and
 /// query-boundary SQL <-> PipeSQL composability.
-static REGISTRY: Registry = Registry::new(&[&PIPESQL, &SQL]).with_functions(&[CHOICES]);
+static REGISTRY: Registry = Registry::new(&[&PIPESQL, &SQL])
+    .with_functions(&[CHOICES])
+    .with_aggregates(&[pipit_builtins::AGGREGATE_FUNCTIONS])
+    .with_windows(&[pipit_builtins::WINDOW_FUNCTIONS]);
 
 /// SQL-only registry (no PipeSQL frontend at all).
-static SQL_ONLY: Registry = Registry::new(&[&SQL]).with_functions(&[CHOICES]);
+static SQL_ONLY: Registry = Registry::new(&[&SQL])
+    .with_functions(&[CHOICES])
+    .with_aggregates(&[pipit_builtins::AGGREGATE_FUNCTIONS])
+    .with_windows(&[pipit_builtins::WINDOW_FUNCTIONS]);
 
 struct Tables {
     t: DynScannable<'static>,

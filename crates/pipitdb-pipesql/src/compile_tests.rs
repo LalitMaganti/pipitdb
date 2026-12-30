@@ -25,7 +25,10 @@ use pipit_syntax::registry::CHOICES;
 use pipit_syntax::registry::{FunctionRule, Registry};
 
 static PIPESQL: crate::PipeSql = crate::PipeSql::new(&[RELATIONAL, AGGREGATION, JOINS]);
-static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[CHOICES, HALF, TOTAL]);
+static REGISTRY: Registry = Registry::new(&[&PIPESQL])
+    .with_functions(&[CHOICES, HALF, TOTAL])
+    .with_aggregates(&[pipit_builtins::AGGREGATE_FUNCTIONS])
+    .with_windows(&[pipit_builtins::WINDOW_FUNCTIONS]);
 
 /// `half(x)`, as a crate would add a function.
 const HALF: &[FunctionRule] = &[FunctionRule {

@@ -6,6 +6,7 @@
 
 use core::marker::PhantomData;
 
+use crate::aggregate::DynAggregate;
 use crate::allocator::AllocError;
 use crate::column::{DataType, Forms};
 use crate::condition::{CONDITIONS_MAX, Condition};
@@ -27,6 +28,7 @@ use crate::scannable::{DynScannable, Key, Summary};
 use crate::statement::Statement;
 use crate::step::{DynTransform, Step};
 use crate::string_pool::Id;
+use crate::window::DynWindowFunction;
 
 /// The most nodes a plan can have.
 pub const PLAN_NODES_MAX: usize = 1 << 16;
@@ -496,6 +498,26 @@ impl<'c> LogicalPlan<'c> {
         function: DynFunction,
     ) -> Result<Option<u32>, AllocError> {
         self.statement.add_function(env, function)
+    }
+
+    /// Binds `aggregate` to it, allocating from `env`, and returns its id, or
+    /// `None` if it has the most it can.
+    pub fn add_aggregate(
+        &mut self,
+        env: &Env,
+        aggregate: DynAggregate,
+    ) -> Result<Option<u32>, AllocError> {
+        self.statement.add_aggregate(env, aggregate)
+    }
+
+    /// Binds `window` to it, allocating from `env`, and returns its id, or
+    /// `None` if it has the most it can.
+    pub fn add_window(
+        &mut self,
+        env: &Env,
+        window: DynWindowFunction,
+    ) -> Result<Option<u32>, AllocError> {
+        self.statement.add_window(env, window)
     }
 
     /// Declares a parameter of `data_type`, allocating from `env`, and

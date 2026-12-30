@@ -977,7 +977,7 @@ pub(crate) mod sorted_rows {
                     }
                 })?;
             }
-            self.rows.append(context, batch)
+            self.rows.append(context.eval(), batch)
         }
 
         /// How keys are laid out, fixed by the first batch's keys' types, which
@@ -1029,7 +1029,7 @@ pub(crate) mod sorted_rows {
 
         /// Holds the rows packed so far, so `string` can read every row.
         pub(crate) fn flush(&mut self, context: &mut Context) -> Result<(), Error> {
-            self.rows.flush(context)
+            self.rows.flush(context.eval())
         }
 
         /// The string of the held row `row` in column `column`, a string column,
@@ -1058,7 +1058,7 @@ pub(crate) mod sorted_rows {
             self.order = Sorted::Held { reverse: false, count: self.rows.len() };
             self.order_len = self.rows.len();
             let (Some(layout), Some(keys)) = (&self.layout, &mut self.keys) else { return Ok(()) };
-            self.rows.flush(context)?;
+            self.rows.flush(context.eval())?;
             let scoped = ScopedAllocator::new(env);
             let stride = layout.stride() as usize;
             for (k, column) in self.columns.iter().enumerate() {

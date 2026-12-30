@@ -1087,7 +1087,7 @@ impl Sink for HashBuild {
             columns.mark_all_borrowed();
         }
         columns.selection_mut().clone_from(selection);
-        built.rows.append(context, &columns)
+        built.rows.append(context.eval(), &columns)
     }
 
     /// Takes what the one run built.
@@ -1166,7 +1166,7 @@ impl Sink for HashBuild {
             let entries = strings.table.len();
             strings.dictionary = Some(strings.table.write_keys(context, 0, 0..entries)?);
         }
-        built.rows.flush(context)
+        built.rows.flush(context.eval())
     }
 }
 

@@ -27,11 +27,10 @@ pub use sinks::{SinkId, Sinks};
 
 use core::alloc::Layout;
 use core::marker::PhantomData;
-use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
-use crate::aggregate::{Accumulators, AggregateInfo, GroupedValues};
+use crate::aggregate::{Aggregate, AggregateInfo};
 use crate::allocator::AllocError;
 use crate::buffer::BUFFER_ALIGNMENT_BYTES;
 use crate::column::{ColumnView, DataType, Forms};
@@ -44,7 +43,7 @@ use crate::row_batch::RowBatch;
 use crate::scannable::{Key, Summary, Unreadable};
 use crate::selection::Selection;
 use crate::step::{DynSource, DynTransform, Name, Progress};
-use crate::window::{WindowArgs, WindowInfo, WindowPartition};
+use crate::window::{WindowArgs, WindowFunction, WindowInfo, WindowPartition};
 
 /// Drops the `S` at `state`.
 ///
@@ -163,41 +162,6 @@ impl<'a, Raw: 'a> Erased<'a, Raw> {
     }
 }
 
-/// A value of a type only its table knows, as `Erased` holds, but small and
-/// `Copy`, so held in place, and copied with it.
-pub struct Copied<'a, Raw: 'a, const WORDS: usize = 3> {
-    value: MaybeUninit<[u64; WORDS]>,
-    table: &'a Raw,
-}
-
-impl<Raw, const WORDS: usize> Clone for Copied<'_, Raw, WORDS> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Raw, const WORDS: usize> Copy for Copied<'_, Raw, WORDS> {}
-
-impl<'a, Raw: 'a, const WORDS: usize> Copied<'a, Raw, WORDS> {
-    pub fn with_table<T: Copy + 'a, Of: TableOf<T, Raw = Raw>>(
-        value: T,
-        table: &'a Of,
-    ) -> Copied<'a, Raw, WORDS> {
-        const { assert!(size_of::<T>() <= WORDS * 8 && align_of::<T>() <= 8) };
-        let mut bytes = MaybeUninit::<[u64; WORDS]>::uninit();
-        // SAFETY: the bytes have room for a `T`, and are aligned for one.
-        unsafe { bytes.as_mut_ptr().cast::<T>().write(value) };
-        // SAFETY: as `TableOf` promises, the same table for `Opaque`.
-        let table = unsafe { NonNull::from(table).cast::<Raw>().as_ref() };
-        Copied { value: bytes, table }
-    }
-
-    /// The value, to pass to its table's functions.
-    fn value(&self) -> ValueRef<'_, Opaque> {
-        ValueRef(NonNull::from(&self.value).cast(), PhantomData)
-    }
-}
-
 /// Declares tables of functions over a value of any type `V`, each a
 /// `#[repr(C)]` struct generic over it: code that knows `V` fills one with
 /// safe functions, and an `Erased` holding a `V` calls them through the same
@@ -236,19 +200,23 @@ tables! {
         ) -> Result<ColumnView, Error>,
     }
 
-    /// An `AggregateFunction` type's functions.
+    /// An `Aggregate` type's functions.
     pub struct AggregateTable {
         info: fn(value: ValueRef<V>) -> AggregateInfo,
+        open: fn(value: ValueRef<V>, env: &Env) -> Result<ErasedBox, AllocError>,
         update: fn(
             value: ValueRef<V>,
-            context: &mut Context,
-            input: &GroupedValues<'_>,
-            accumulators: Accumulators<'_>,
+            context: &mut EvalContext,
+            state: &mut ErasedBox,
+            group_count: u32,
+            groups: Option<&[u32]>,
+            selection: &Selection,
+            arguments: &[&ColumnView],
         ) -> Result<(), Error>,
         finalize: fn(
             value: ValueRef<V>,
-            context: &mut Context,
-            accumulators: Accumulators<'_>,
+            context: &mut EvalContext,
+            state: &mut ErasedBox,
             groups: &[u32],
         ) -> Result<ColumnView, Error>,
     }
@@ -256,20 +224,21 @@ tables! {
     /// A `WindowFunction` type's functions.
     pub struct WindowTable {
         info: fn(value: ValueRef<V>) -> WindowInfo,
+        open: fn(value: ValueRef<V>, env: &Env) -> Result<ErasedBox, AllocError>,
         update: fn(
             value: ValueRef<V>,
-            context: &mut Context,
-            batch: &mut RowBatch<'_>,
-            inputs: &[u32],
+            context: &mut EvalContext,
+            state: &mut ErasedBox,
+            selection: &Selection,
+            arguments: &[&ColumnView],
             ties: &[u32],
-            prev_ties: u32,
-            accumulators: Accumulators<'_>,
         ) -> Result<(), Error>,
         emit: fn(
             value: ValueRef<V>,
-            context: &mut Context,
+            context: &mut EvalContext,
+            state: &mut ErasedBox,
             partition: &mut WindowPartition<'_>,
-            args: WindowArgs<'_>,
+            args: WindowArgs,
         ) -> Result<ColumnView, Error>,
     }
 }
@@ -286,60 +255,111 @@ impl Erased<'_, FunctionTable<Opaque>> {
     }
 }
 
-impl<const WORDS: usize> Copied<'_, AggregateTable<Opaque>, WORDS> {
+impl<T: Aggregate> AggregateTable<T> {
+    pub(crate) const fn of() -> AggregateTable<T> {
+        AggregateTable {
+            info: |function| function.info(),
+            open: |function, env| Ok(Box::new(env, function.open(env)?)?.erase()),
+            update: |function, context, state, group_count, groups, selection, arguments| {
+                // SAFETY: `state` was made by `open` for this `T`.
+                let state = unsafe { state.as_ptr().cast::<T::State>().as_mut() };
+                function.update(context, state, group_count, groups, selection, arguments)
+            },
+            finalize: |function, context, state, groups| {
+                // SAFETY: `state` was made by `open` for this `T`.
+                let state = unsafe { state.as_ptr().cast::<T::State>().as_mut() };
+                function.finalize(context, state, groups)
+            },
+        }
+    }
+}
+
+impl<T: WindowFunction> WindowTable<T> {
+    pub(crate) const fn of() -> WindowTable<T> {
+        WindowTable {
+            info: |function| function.info(),
+            open: |function, env| Ok(Box::new(env, function.open(env)?)?.erase()),
+            update: |function, context, state, selection, arguments, ties| {
+                // SAFETY: `state` was made by `open` for this `T`.
+                let state = unsafe { state.as_ptr().cast::<T::State>().as_mut() };
+                function.update(context, state, selection, arguments, ties)
+            },
+            emit: |function, context, state, partition, args| {
+                // SAFETY: `state` was made by `open` for this `T`.
+                let state = unsafe { state.as_ptr().cast::<T::State>().as_mut() };
+                function.emit(context, state, partition, args)
+            },
+        }
+    }
+}
+
+impl Erased<'_, AggregateTable<Opaque>> {
     #[inline]
     pub fn info(&self) -> AggregateInfo {
         (self.table.info)(self.value())
     }
 
     #[inline]
+    pub(crate) fn open(&self, env: &Env) -> Result<ErasedBox, AllocError> {
+        (self.table.open)(self.value(), env)
+    }
+
+    #[inline]
     pub(crate) fn update(
         &self,
-        context: &mut Context,
-        input: &GroupedValues<'_>,
-        accumulators: Accumulators<'_>,
+        context: &mut EvalContext,
+        state: &mut ErasedBox,
+        group_count: u32,
+        groups: Option<&[u32]>,
+        selection: &Selection,
+        arguments: &[&ColumnView],
     ) -> Result<(), Error> {
-        (self.table.update)(self.value(), context, input, accumulators)
+        (self.table.update)(self.value(), context, state, group_count, groups, selection, arguments)
     }
 
     #[inline]
     pub(crate) fn finalize(
         &self,
-        context: &mut Context,
-        accumulators: Accumulators<'_>,
+        context: &mut EvalContext,
+        state: &mut ErasedBox,
         groups: &[u32],
     ) -> Result<ColumnView, Error> {
-        (self.table.finalize)(self.value(), context, accumulators, groups)
+        (self.table.finalize)(self.value(), context, state, groups)
     }
 }
 
-impl<const WORDS: usize> Copied<'_, WindowTable<Opaque>, WORDS> {
+impl Erased<'_, WindowTable<Opaque>> {
     #[inline]
     pub fn info(&self) -> WindowInfo {
         (self.table.info)(self.value())
     }
 
     #[inline]
+    pub(crate) fn open(&self, env: &Env) -> Result<ErasedBox, AllocError> {
+        (self.table.open)(self.value(), env)
+    }
+
+    #[inline]
     pub(crate) fn update(
         &self,
-        context: &mut Context,
-        batch: &mut RowBatch<'_>,
-        inputs: &[u32],
+        context: &mut EvalContext,
+        state: &mut ErasedBox,
+        selection: &Selection,
+        arguments: &[&ColumnView],
         ties: &[u32],
-        prev_ties: u32,
-        accumulators: Accumulators<'_>,
     ) -> Result<(), Error> {
-        (self.table.update)(self.value(), context, batch, inputs, ties, prev_ties, accumulators)
+        (self.table.update)(self.value(), context, state, selection, arguments, ties)
     }
 
     #[inline]
     pub(crate) fn emit(
         &self,
-        context: &mut Context,
+        context: &mut EvalContext,
+        state: &mut ErasedBox,
         partition: &mut WindowPartition<'_>,
-        args: WindowArgs<'_>,
+        args: WindowArgs,
     ) -> Result<ColumnView, Error> {
-        (self.table.emit)(self.value(), context, partition, args)
+        (self.table.emit)(self.value(), context, state, partition, args)
     }
 }
 

@@ -3,11 +3,13 @@
 
 use core::marker::PhantomData;
 
-use crate::aggregate::Accumulators;
+use crate::aggregate::DynAggregate;
+use crate::allocator::AllocError;
 use crate::column::{ColumnView, DataType};
-use crate::containers::{Blocks, SMALL_VEC_MAX, SmallVec};
-use crate::context::Context;
-use crate::erase::{Copied, Opaque, WindowTable};
+use crate::containers::{ErasedBox, SMALL_VEC_MAX, SmallVec};
+use crate::context::{Context, EvalContext};
+use crate::env::Env;
+use crate::erase::{Erased, Opaque, WindowTable};
 use crate::error::Error;
 use crate::estimate::Estimate;
 use crate::expression::Exprs;
@@ -31,24 +33,27 @@ pub struct WindowInfo {
     pub nullable: bool,
     /// Whether the function reads peer-group boundaries (`ties`).
     pub needs_ties: bool,
-    /// How many accumulator words per peer group the function needs (0 if none).
-    pub accumulator_words: usize,
 }
 
 /// A window function evaluated over partitioned, optionally ordered rows.
-pub(crate) trait WindowFunction {
+pub trait WindowFunction {
+    /// Per-partition state, created via `open` and reset for each partition.
+    type State;
+
     /// Facts about the function that don't depend on the data.
     fn info(&self) -> WindowInfo;
+
+    /// Allocates initial state for one partition from `env`.
+    fn open(&self, env: &Env) -> Result<Self::State, AllocError>;
 
     /// Ingests one batch slice of the current partition.
     fn update(
         &self,
-        _context: &mut Context,
-        _batch: &mut RowBatch,
-        _inputs: &[u32],
+        _context: &mut EvalContext,
+        _state: &mut Self::State,
+        _selection: &Selection,
+        _arguments: &[&ColumnView],
         _ties: &[u32],
-        _prev_ties: u32,
-        _accumulators: Accumulators,
     ) -> Result<(), Error> {
         Ok(())
     }
@@ -56,14 +61,15 @@ pub(crate) trait WindowFunction {
     /// Emits this function's output column for the current batch of `partition`.
     fn emit(
         &self,
-        context: &mut Context,
+        context: &mut EvalContext,
+        state: &mut Self::State,
         partition: &mut WindowPartition<'_>,
-        args: WindowArgs<'_>,
+        args: WindowArgs,
     ) -> Result<ColumnView, Error>;
 }
 
 /// View of the buffered partition and current output batch slice.
-pub(crate) struct WindowPartition<'a> {
+pub struct WindowPartition<'a> {
     rows: &'a mut RowStore,
     ties: &'a [u32],
     first: u32,
@@ -96,7 +102,7 @@ impl<'a> WindowPartition<'a> {
     /// `column`, `fallback`, or null as `pick(i)` says.
     pub fn gather_column(
         &mut self,
-        context: &mut Context,
+        context: &mut EvalContext,
         column: u32,
         fallback: Option<u32>,
         pick: &dyn Fn(u32) -> GatheredRow,
@@ -106,55 +112,80 @@ impl<'a> WindowPartition<'a> {
 }
 
 /// Per-call arguments passed to [`WindowFunction::emit`].
-pub(crate) struct WindowArgs<'a> {
+#[derive(Clone, Copy)]
+pub struct WindowArgs {
     inputs: [Option<u32>; 2],
-    scalar: Option<BoundCount>,
-    accumulators: Option<Accumulators<'a>>,
+    offset: Option<u64>,
 }
 
-impl WindowArgs<'_> {
+impl WindowArgs {
     #[must_use]
     pub fn input(&self, index: usize) -> Option<u32> {
         *at!(self.inputs, index)
     }
 
-    pub fn offset(
-        &self,
-        context: &Context,
-        missing_default: u64,
-        null_default: u64,
-    ) -> Result<u64, Error> {
-        match self.scalar {
-            Some(bound) => bound.read(context, null_default),
-            None => Ok(missing_default),
-        }
-    }
-
-    pub fn accumulators(&mut self) -> Option<Accumulators<'_>> {
-        self.accumulators
-            .as_mut()
-            .map(|acc| Accumulators { words: acc.words.reborrow(), tracking: acc.tracking })
+    /// Resolved offset argument, if one was specified. `Some(u64::MAX)`
+    /// indicates a SQL `NULL` offset.
+    #[must_use]
+    pub fn offset(&self) -> Option<u64> {
+        self.offset
     }
 }
 
-/// Any [`WindowFunction`], held by value, with a table of its functions.
-pub type DynWindowFunction = Copied<'static, WindowTable<Opaque>, 3>;
+/// A [`WindowFunction`] of any type, owned in memory from an `Env`, with its
+/// table of functions.
+pub struct DynWindowFunction(Erased<'static, WindowTable<Opaque>>);
 
 struct Windows<T>(PhantomData<T>);
 
 impl<T: WindowFunction> Windows<T> {
-    const TABLE: WindowTable<T> = WindowTable {
-        info: |function| function.info(),
-        update: |function, context, batch, inputs, ties, prev_ties, accumulators| {
-            function.update(context, batch, inputs, ties, prev_ties, accumulators)
-        },
-        emit: |function, context, partition, args| function.emit(context, partition, args),
-    };
+    const TABLE: WindowTable<T> = WindowTable::<T>::of();
 }
 
-impl<T: WindowFunction + Copy + 'static> From<T> for DynWindowFunction {
-    fn from(function: T) -> DynWindowFunction {
-        Copied::with_table(function, &Windows::<T>::TABLE)
+impl DynWindowFunction {
+    pub fn new<T: WindowFunction + 'static>(
+        env: &Env,
+        function: T,
+    ) -> Result<DynWindowFunction, AllocError> {
+        Ok(DynWindowFunction(Erased::with_table(env, function, &Windows::<T>::TABLE)?))
+    }
+
+    /// Lifts an aggregate into a running window function over each partition's
+    /// peer groups.
+    pub fn from_aggregate(
+        env: &Env,
+        aggregate: DynAggregate,
+    ) -> Result<DynWindowFunction, AllocError> {
+        DynWindowFunction::new(env, WindowAggregate { function: aggregate })
+    }
+
+    pub fn info(&self) -> WindowInfo {
+        self.0.info()
+    }
+
+    pub(crate) fn open(&self, env: &Env) -> Result<ErasedBox, AllocError> {
+        self.0.open(env)
+    }
+
+    pub(crate) fn update(
+        &self,
+        context: &mut EvalContext,
+        state: &mut ErasedBox,
+        selection: &Selection,
+        arguments: &[&ColumnView],
+        ties: &[u32],
+    ) -> Result<(), Error> {
+        self.0.update(context, state, selection, arguments, ties)
+    }
+
+    pub(crate) fn emit(
+        &self,
+        context: &mut EvalContext,
+        state: &mut ErasedBox,
+        partition: &mut WindowPartition<'_>,
+        args: WindowArgs,
+    ) -> Result<ColumnView, Error> {
+        self.0.emit(context, state, partition, args)
     }
 }
 
@@ -167,7 +198,7 @@ impl<T: WindowFunction + Copy + 'static> From<T> for DynWindowFunction {
 pub(crate) struct WindowOp {
     pub(crate) keys: SmallVec<SortKey>,
     pub(crate) partition_count: u16,
-    pub(crate) function: DynWindowFunction,
+    pub(crate) function: u32,
     pub(crate) inputs: [Option<ColumnId>; 2],
     pub(crate) scalar: Option<CountSpec>,
     pub(crate) output: ColumnId,
@@ -263,7 +294,7 @@ impl<'c> Op<'c> for WindowOp {
 struct Window {
     keys: SmallVec<u32>,
     partition_count: u16,
-    function: DynWindowFunction,
+    function: u32,
     inputs: [Option<u32>; 2],
     scalar: Option<BoundCount>,
 }
@@ -282,7 +313,7 @@ struct WindowState {
     rows: RowStore,
     part: RowBatch<'static>,
     ties: SmallVec<u32>,
-    states: Blocks<i64>,
+    fn_state: Option<ErasedBox>,
     emitting: bool,
     resume: u32,
     emitted: u32,
@@ -293,7 +324,7 @@ impl WindowState {
     fn clear_partition(&mut self) {
         self.rows.clear();
         self.ties.truncate(0);
-        self.states.clear();
+        self.fn_state = None;
         self.emitting = false;
         self.emitted = 0;
         self.tie_count = 0;
@@ -309,7 +340,7 @@ impl WindowState {
         let env = context.env();
         self.part.copy_from(env, input)?;
         self.part.selection_mut().keep_range(from, count);
-        self.rows.append(context, &self.part)
+        self.rows.append(context.eval(), &self.part)
     }
 }
 
@@ -320,12 +351,11 @@ impl Operator for Window {
 
     fn new_state(&self, context: &mut Context) -> Result<WindowState, Error> {
         let env = context.env();
-        let words = self.function.info().accumulator_words.max(1);
         Ok(WindowState {
             rows: RowStore::new(env)?,
             part: RowBatch::new(),
             ties: SmallVec::new(env, SMALL_VEC_MAX)?,
-            states: Blocks::new(env, words)?,
+            fn_state: None,
             emitting: false,
             resume: 0,
             emitted: 0,
@@ -405,7 +435,7 @@ impl Window {
         }
         let first_row = selected_row(input.selection(), from);
         if state.rows.len() > 0 {
-            state.rows.flush(context)?;
+            state.rows.flush(context.eval())?;
             let last = state.rows.len() - 1;
             if pcols
                 .iter()
@@ -440,7 +470,7 @@ impl Window {
             state.tie_count = 1;
             return Ok(());
         }
-        state.rows.flush(context)?;
+        state.rows.flush(context.eval())?;
         for row in prev_len..prev_len + count {
             if row == 0
                 || ocols.iter().any(|&c| state.rows.cell(c, row - 1) != state.rows.cell(c, row))
@@ -462,26 +492,27 @@ impl Window {
     ) -> Result<(), Error> {
         let count = to - from;
         let prev_len = state.rows.len();
-        let prev_ties = state.tie_count;
         state.append_slice(context, input, from, count)?;
-        let info = self.function.info();
+        let func = context.window(self.function);
+        let info = func.info();
         if info.needs_ties {
             self.number_ties(context, state, prev_len, count)?;
         }
-        if info.accumulator_words == 0 {
-            return Ok(());
-        }
-        state.states.extend_zeroed(context.env(), state.tie_count as usize)?;
-        let ties = at!(state.ties, prev_len as usize..(prev_len + count) as usize);
-        let accumulators = Accumulators { words: state.states.records(), tracking: true };
-        self.function.update(
-            context,
-            &mut state.part,
-            (*at!(self.inputs, 0)).as_slice(),
-            ties,
-            prev_ties,
-            accumulators,
-        )
+        let fn_state = match &mut state.fn_state {
+            Some(s) => s,
+            None => state.fn_state.insert(func.open(context.env())?),
+        };
+        let ties = if info.needs_ties {
+            at!(state.ties, prev_len as usize..(prev_len + count) as usize)
+        } else {
+            &[]
+        };
+        let input0 = (*at!(self.inputs, 0)).map(|pos| state.part.column(pos));
+        let args: &[&ColumnView] = match &input0 {
+            Some(col) => core::slice::from_ref(col),
+            None => &[],
+        };
+        func.update(context.eval(), fn_state, state.part.selection(), args, ties)
     }
 
     #[inline(never)]
@@ -496,12 +527,19 @@ impl Window {
         let first = state.emitted;
         let count = (total - first).min(BATCH_ROWS_MAX);
         state.rows.gather_range(context, output, first, count)?;
+        let offset = match self.scalar {
+            Some(bound) => Some(bound.read(context, u64::MAX)?),
+            None => None,
+        };
+        let func = context.window(self.function);
+        let fn_state = match &mut state.fn_state {
+            Some(s) => s,
+            None => state.fn_state.insert(func.open(env)?),
+        };
         let mut partition =
             WindowPartition { rows: &mut state.rows, ties: &state.ties, first, count, total };
-        let accumulators = (self.function.info().accumulator_words > 0)
-            .then(|| Accumulators { words: state.states.records(), tracking: true });
-        let args = WindowArgs { inputs: self.inputs, scalar: self.scalar, accumulators };
-        let column = self.function.emit(context, &mut partition, args)?;
+        let args = WindowArgs { inputs: self.inputs, offset };
+        let column = func.emit(context.eval(), fn_state, &mut partition, args)?;
         output.push_column(env, column)?;
         state.emitted += count;
         if state.emitted < total {
@@ -511,25 +549,181 @@ impl Window {
         Ok(false)
     }
 }
+
+/// Lifts any [`DynAggregate`] into a [`WindowFunction`].
+struct WindowAggregate {
+    function: DynAggregate,
+}
+
+struct WindowAggregateState {
+    agg: ErasedBox,
+    last_tie: Option<u32>,
+    flushed_tie: Option<u32>,
+    snapshots: RowStore,
+}
+
+impl WindowAggregate {
+    fn snapshot(
+        &self,
+        context: &mut EvalContext,
+        state: &mut WindowAggregateState,
+    ) -> Result<(), Error> {
+        let col = self.function.finalize(context, &mut state.agg, &[0])?;
+        let mut batch = RowBatch::new();
+        batch.reset(1);
+        batch.push_column(context.env(), col)?;
+        state.snapshots.append(context, &batch)?;
+        state.flushed_tie = state.last_tie;
+        Ok(())
+    }
+}
+
+impl WindowFunction for WindowAggregate {
+    type State = WindowAggregateState;
+
+    fn info(&self) -> WindowInfo {
+        let info = self.function.info();
+        WindowInfo { output: info.output, nullable: info.nullable, needs_ties: true }
+    }
+
+    fn open(&self, env: &Env) -> Result<WindowAggregateState, AllocError> {
+        Ok(WindowAggregateState {
+            agg: self.function.open(env)?,
+            last_tie: None,
+            flushed_tie: None,
+            snapshots: RowStore::new(env)?,
+        })
+    }
+
+    fn update(
+        &self,
+        context: &mut EvalContext,
+        state: &mut WindowAggregateState,
+        selection: &Selection,
+        arguments: &[&ColumnView],
+        ties: &[u32],
+    ) -> Result<(), Error> {
+        let mut run_sel = Selection::all(0);
+        let mut run_start = 0usize;
+        while run_start < ties.len() {
+            let t = *at!(ties, run_start);
+            let mut run_end = run_start + 1;
+            while run_end < ties.len() && *at!(ties, run_end) == t {
+                run_end += 1;
+            }
+            if state.last_tie.is_some_and(|prev| prev != t) {
+                self.snapshot(context, state)?;
+            }
+            state.last_tie = Some(t);
+            run_sel.clone_from(selection);
+            #[expect(clippy::cast_possible_truncation, reason = "within batch")]
+            run_sel.keep_range(run_start as u32, (run_end - run_start) as u32);
+            self.function.update(context, &mut state.agg, 1, None, &run_sel, arguments)?;
+            run_start = run_end;
+        }
+        Ok(())
+    }
+
+    fn emit(
+        &self,
+        context: &mut EvalContext,
+        state: &mut WindowAggregateState,
+        partition: &mut WindowPartition<'_>,
+        _: WindowArgs,
+    ) -> Result<ColumnView, Error> {
+        if state.last_tie != state.flushed_tie {
+            self.snapshot(context, state)?;
+        }
+        state.snapshots.flush(context)?;
+        let first = partition.first() as usize;
+        let count = partition.count();
+        let ties = at!(partition.ties(), first..first + count as usize);
+        state.snapshots.gather_column(context, 0, None, count, &|i| {
+            GatheredRow::Primary(*at!(ties, i as usize))
+        })
+    }
+}
 #[cfg(test)]
 mod tests {
-    use alloc::string::String;
     use alloc::vec::Vec;
 
+    use crate::aggregate::DynAggregate;
+    use crate::aggregate::tests::{TestCount, TestSum};
+    use crate::allocator::AllocError;
     use crate::buffer::Buffer;
     use crate::column::{ColumnView, DataType};
     use crate::containers::{BitSlice, SmallVec};
     use crate::context::{Context, EvalContext, ScanContext};
     use crate::env::Env;
     use crate::error::Error;
-    use crate::ops::aggregates::{Avg, Count, Max, Min, Sum};
-    use crate::ops::windows::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
-    use crate::ops::{DynWindowFunction, Nulls, Order};
+    use crate::ops::{Nulls, Order};
     use crate::query::{Binary, Builder, Column, Expr, Named, Relation};
     use crate::row_batch::BATCH_ROWS_MAX;
     use crate::scannable::DynScannable;
     use crate::session::{Prepared, Session};
     use crate::table::Table;
+    use crate::window::{
+        DynWindowFunction, GatheredRow, WindowArgs, WindowFunction, WindowInfo, WindowPartition,
+    };
+
+    /// Minimal test window returning 1-based row number within the partition.
+    struct TestRowNum;
+    impl WindowFunction for TestRowNum {
+        type State = ();
+        fn info(&self) -> WindowInfo {
+            WindowInfo { output: DataType::Int64, nullable: false, needs_ties: false }
+        }
+        fn open(&self, _: &Env) -> Result<(), AllocError> {
+            Ok(())
+        }
+        fn emit(
+            &self,
+            ctx: &mut EvalContext,
+            (): &mut (),
+            part: &mut WindowPartition<'_>,
+            _: WindowArgs,
+        ) -> Result<ColumnView, Error> {
+            let mut out = ctx.values::<i64>(part.count() as usize)?;
+            for i in 0..part.count() {
+                out.push(i64::from(part.first() + i) + 1);
+            }
+            Ok(ColumnView::new(ctx, DataType::Int64, out.finish(), None)?)
+        }
+    }
+
+    /// Minimal test window testing `gather_column` and `WindowArgs::offset`.
+    struct TestLag;
+    impl WindowFunction for TestLag {
+        type State = ();
+        fn info(&self) -> WindowInfo {
+            WindowInfo { output: DataType::Int64, nullable: true, needs_ties: false }
+        }
+        fn open(&self, _: &Env) -> Result<(), AllocError> {
+            Ok(())
+        }
+        fn emit(
+            &self,
+            ctx: &mut EvalContext,
+            (): &mut (),
+            part: &mut WindowPartition<'_>,
+            args: WindowArgs,
+        ) -> Result<ColumnView, Error> {
+            let step = args.offset().unwrap_or(1);
+            let first = part.first();
+            let fallback = (step != u64::MAX).then_some(args.input(1)).flatten();
+            part.gather_column(ctx, args.input(0).unwrap(), fallback, &|i| {
+                let row = first + i;
+                if let Some(t) = u64::from(row).checked_sub(step) {
+                    #[expect(clippy::cast_possible_truncation, reason = "below total")]
+                    GatheredRow::Primary(t as u32)
+                } else if fallback.is_some() {
+                    GatheredRow::Fallback(row)
+                } else {
+                    GatheredRow::Null
+                }
+            })
+        }
+    }
 
     fn i64_col(env: &Env, values: &[Option<i64>]) -> ColumnView {
         let mut ctx = Context::new(env, None);
@@ -562,7 +756,7 @@ mod tests {
         rel: Relation,
         parts: &[Column],
         orders: &[(Column, Order, Nulls)],
-        func: impl Into<DynWindowFunction>,
+        func: DynWindowFunction,
         inputs: [Option<Column>; 2],
         scalar: Option<Expr>,
     ) -> (Relation, Column) {
@@ -602,8 +796,16 @@ mod tests {
         out
     }
 
+    fn win(env: &Env, f: impl WindowFunction + 'static) -> DynWindowFunction {
+        DynWindowFunction::new(env, f).unwrap()
+    }
+
+    fn win_agg(env: &Env, a: impl crate::aggregate::Aggregate + 'static) -> DynWindowFunction {
+        DynWindowFunction::from_aggregate(env, DynAggregate::new(env, a).unwrap()).unwrap()
+    }
+
     #[test]
-    fn ranks_and_aggregates_over_partitions_with_ties() {
+    fn partitions_ties_and_window_aggregates() {
         let env = Env::current();
         let cols_in = [
             i64_col(env, &[2, 1, 1, 1, 2, 1, 2].map(Some)),
@@ -614,240 +816,46 @@ mod tests {
         let table = DynScannable::new(env, Table::new(env, &schema, &[&cols_in]).unwrap()).unwrap();
 
         let mut b = Builder::new(env).unwrap();
-        let (mut rel, cols) = b.scan(&table).unwrap();
+        let (rel, cols) = b.scan(&table).unwrap();
         let cols: Vec<_> = cols.iter().collect();
         let (part, ord, val) = (cols[0], cols[1], cols[2]);
         let order = [(ord, Order::Ascending, Nulls::Last)];
-        let sum_agg = Sum::new(DataType::Int64).unwrap();
-        let fns: [(DynWindowFunction, [Option<Column>; 2]); 7] = [
-            (RowNumber::new().into(), [None; 2]),
-            (Rank::new().into(), [None; 2]),
-            (DenseRank::new().into(), [None; 2]),
-            (WindowAggregate::new(sum_agg).into(), [Some(val), None]),
-            (WindowAggregate::new(Count::new(Some(DataType::Int64))).into(), [Some(val), None]),
-            (WindowAggregate::new(Min::new(DataType::Int64)).into(), [Some(val), None]),
-            (WindowAggregate::new(Max::new(DataType::Int64)).into(), [Some(val), None]),
-        ];
-        let mut wc = [val; 7];
-        for (dst, (f, inp)) in wc.iter_mut().zip(fns) {
-            (rel, *dst) = add_win(&mut b, rel, &[part], &order, f, inp, None);
-        }
-        let (rel, part_sum) = add_win(
+        let (rel, rn) =
+            add_win(&mut b, rel, &[part], &order, win(env, TestRowNum), [None; 2], None);
+        let (rel, rsum) =
+            add_win(&mut b, rel, &[part], &order, win_agg(env, TestSum), [Some(val), None], None);
+        let (rel, rcnt) = add_win(
             &mut b,
             rel,
             &[part],
-            &[],
-            WindowAggregate::new(sum_agg),
+            &order,
+            win_agg(env, TestCount(false)),
             [Some(val), None],
             None,
         );
-
+        let (rel, psum) =
+            add_win(&mut b, rel, &[part], &[], win_agg(env, TestSum), [Some(val), None], None);
         let mut sorting = b.sort(3).unwrap();
-        for c in [part, ord, wc[0]] {
+        for c in [part, ord, rn] {
             sorting.by_nulls(c, Order::Ascending, Nulls::First).unwrap();
         }
         let rel = b.sorted(rel, sorting).unwrap();
         let out = named_out(
             &mut b,
-            &[
-                ("p", part),
-                ("o", ord),
-                ("rn", wc[0]),
-                ("rk", wc[1]),
-                ("drk", wc[2]),
-                ("sum", wc[3]),
-                ("cnt", wc[4]),
-                ("min", wc[5]),
-                ("max", wc[6]),
-                ("psum", part_sum),
-            ],
+            &[("p", part), ("rn", rn), ("rsum", rsum), ("rcnt", rcnt), ("psum", psum)],
         );
         let (mut session, plan) = (Session::new(env), b.finish(rel, out).unwrap());
         let prepared = session.prepare(plan).unwrap();
         let res = run_i64s(&mut session, &prepared);
         assert_eq!(res[0], [1, 1, 1, 1, 2, 2, 2].map(Some));
-        assert_eq!(res[1], [10, 10, 20, 30, 10, 10, 20].map(Some));
-        assert_eq!(res[2], [1, 2, 3, 4, 1, 2, 3].map(Some));
-        assert_eq!(res[3], [1, 1, 3, 4, 1, 1, 3].map(Some));
-        assert_eq!(res[4], [1, 1, 2, 3, 1, 1, 2].map(Some));
-        assert_eq!(res[5], [12, 12, 22, 25, 50, 50, 150].map(Some));
-        assert_eq!(res[6], [2, 2, 3, 4, 1, 1, 2].map(Some));
-        assert_eq!(res[7], [5, 5, 5, 3, 50, 50, 50].map(Some));
-        assert_eq!(res[8], [7, 7, 10, 10, 50, 50, 100].map(Some));
-        assert_eq!(res[9], [25, 25, 25, 25, 150, 150, 150].map(Some));
+        assert_eq!(res[1], [1, 2, 3, 4, 1, 2, 3].map(Some));
+        assert_eq!(res[2], [12, 12, 22, 25, 50, 50, 150].map(Some));
+        assert_eq!(res[3], [2, 2, 3, 4, 1, 1, 2].map(Some));
+        assert_eq!(res[4], [25, 25, 25, 25, 150, 150, 150].map(Some));
     }
 
     #[test]
-    fn lag_and_lead_with_offsets_defaults_and_nulls() {
-        let env = Env::current();
-        let cols_in = [
-            i64_col(env, &[Some(1), Some(1), Some(1), None, None]),
-            i64_col(env, &[1, 2, 3, 1, 2].map(Some)),
-            i64_col(env, &[Some(10), None, Some(30), Some(100), Some(200)]),
-            i64_col(env, &[-1, -2, -3, -4, -5].map(Some)),
-        ];
-        let schema = [
-            ("p", DataType::Int64),
-            ("o", DataType::Int64),
-            ("v", DataType::Int64),
-            ("d", DataType::Int64),
-        ];
-        let table = DynScannable::new(env, Table::new(env, &schema, &[&cols_in]).unwrap()).unwrap();
-
-        let mut b = Builder::new(env).unwrap();
-        let (rel, cols) = b.scan(&table).unwrap();
-        let cols: Vec<_> = cols.iter().collect();
-        let (part, ord, val, def) = (cols[0], cols[1], cols[2], cols[3]);
-        let _ = b.int(2).unwrap();
-        let two = b.expr().unwrap();
-        let order = [(ord, Order::Ascending, Nulls::Last)];
-        let (rel, lag1) = add_win(
-            &mut b,
-            rel,
-            &[part],
-            &order,
-            Lag::new(DataType::Int64),
-            [Some(val), None],
-            None,
-        );
-        let (rel, lag2) = add_win(
-            &mut b,
-            rel,
-            &[part],
-            &order,
-            Lag::new(DataType::Int64),
-            [Some(val), Some(def)],
-            Some(two),
-        );
-        let (rel, lead1) = add_win(
-            &mut b,
-            rel,
-            &[part],
-            &order,
-            Lead::new(DataType::Int64),
-            [Some(val), Some(def)],
-            None,
-        );
-        let out =
-            named_out(&mut b, &[("p", part), ("lag1", lag1), ("lag2", lag2), ("lead1", lead1)]);
-        let (mut session, plan) = (Session::new(env), b.finish(rel, out).unwrap());
-        let prepared = session.prepare(plan).unwrap();
-        let res = run_i64s(&mut session, &prepared);
-        assert_eq!(res[0], [None, None, Some(1), Some(1), Some(1)]);
-        assert_eq!(res[1], [None, Some(100), None, Some(10), None]);
-        assert_eq!(res[2], [Some(-4), Some(-5), Some(-1), Some(-2), Some(10)]);
-        assert_eq!(res[3], [Some(200), Some(-5), None, Some(30), Some(-3)]);
-    }
-
-    #[test]
-    fn streams_multi_batch_partition_and_avg() {
-        let env = Env::current();
-        let n = BATCH_ROWS_MAX + 100;
-        let c1: Vec<Option<i64>> = (1..=BATCH_ROWS_MAX).map(|i| Some(i64::from(i))).collect();
-        let c2: Vec<Option<i64>> = (BATCH_ROWS_MAX + 1..=n).map(|i| Some(i64::from(i))).collect();
-        let (first_chunk, second_chunk) = (i64_col(env, &c1), i64_col(env, &c2));
-        let table =
-            Table::new(env, &[("v", DataType::Int64)], &[&[first_chunk], &[second_chunk]]).unwrap();
-        let table = DynScannable::new(env, table).unwrap();
-
-        let mut b = Builder::new(env).unwrap();
-        let (rel, cols) = b.scan(&table).unwrap();
-        let val = cols.iter().next().unwrap();
-        let order = [(val, Order::Ascending, Nulls::Last)];
-        let (rel, rn) = add_win(&mut b, rel, &[], &order, RowNumber::new(), [None; 2], None);
-        let (rel, run_avg) = add_win(
-            &mut b,
-            rel,
-            &[],
-            &order,
-            WindowAggregate::new(Avg::new(DataType::Int64).unwrap()),
-            [Some(val), None],
-            None,
-        );
-        let out = named_out(&mut b, &[("rn", rn), ("avg", run_avg)]);
-        let (mut session, plan) = (Session::new(env), b.finish(rel, out).unwrap());
-        let prepared = session.prepare(plan).unwrap();
-        let mut rows = prepared.run(&mut session).unwrap();
-        let mut count = 0u32;
-        let mut last_avg = 0.0;
-        while let Some(batch) = rows.next().unwrap() {
-            for i in 0..batch.selection().len() {
-                let r = batch.selection().kept().row(i);
-                let got_rn = batch.column(prepared.columns()[0].position).int64s()[r as usize];
-                assert_eq!(got_rn, i64::from(count) + 1);
-                last_avg = batch.column(prepared.columns()[1].position).float64s()[r as usize];
-                count += 1;
-            }
-        }
-        assert_eq!(count, n);
-        assert!((last_avg - f64::midpoint(f64::from(n), 1.0)).abs() < 1e-9);
-    }
-
-    #[test]
-    fn strings_min_max_and_shift_with_defaults() {
-        let env = Env::current();
-        let mut ctx = Context::new(env, None);
-        let vals: [Option<&[u8]>; 3] = [Some(b"pear"), None, Some(b"apple")];
-        let s_col = ColumnView::from_strings(ctx.eval(), 3, |i| vals[i]).unwrap();
-        let d_col = ColumnView::from_strings(ctx.eval(), 3, |_| Some(b"none".as_slice())).unwrap();
-        let o_col = i64_col(env, &[1, 2, 3].map(Some));
-        let table = Table::new(
-            env,
-            &[("o", DataType::Int64), ("s", DataType::String), ("d", DataType::String)],
-            &[&[o_col, s_col, d_col]],
-        )
-        .unwrap();
-        let table = DynScannable::new(env, table).unwrap();
-
-        let mut b = Builder::new(env).unwrap();
-        let (rel, cols) = b.scan(&table).unwrap();
-        let cols: Vec<_> = cols.iter().collect();
-        let (ord, s_in, d_in) = (cols[0], cols[1], cols[2]);
-        let order = [(ord, Order::Ascending, Nulls::Last)];
-        let fns: [(DynWindowFunction, [Option<Column>; 2]); 4] = [
-            (WindowAggregate::new(Min::new(DataType::String)).into(), [Some(s_in), None]),
-            (WindowAggregate::new(Max::new(DataType::String)).into(), [Some(s_in), None]),
-            (Lag::new(DataType::String).into(), [Some(s_in), Some(d_in)]),
-            (Lead::new(DataType::String).into(), [Some(s_in), Some(d_in)]),
-        ];
-        let (mut rel, mut out_cols) = (rel, [s_in; 4]);
-        for (dst, (f, inp)) in out_cols.iter_mut().zip(fns) {
-            (rel, *dst) = add_win(&mut b, rel, &[], &order, f, inp, None);
-        }
-        let out = named_out(
-            &mut b,
-            &[
-                ("min", out_cols[0]),
-                ("max", out_cols[1]),
-                ("lag", out_cols[2]),
-                ("lead", out_cols[3]),
-            ],
-        );
-        let (mut session, plan) = (Session::new(env), b.finish(rel, out).unwrap());
-        let prepared = session.prepare(plan).unwrap();
-        let mut rows = prepared.run(&mut session).unwrap();
-        let mut got: Vec<Vec<Option<String>>> = (0..4).map(|_| Vec::new()).collect();
-        while let Some(batch) = rows.next().unwrap() {
-            for i in 0..batch.selection().len() {
-                let r = batch.selection().kept().row(i);
-                for (c, dst) in got.iter_mut().enumerate() {
-                    let col = batch.column(prepared.columns()[c].position);
-                    let v = (!col.is_null(r)).then(|| {
-                        String::from_utf8(col.string_values().get(r as usize).to_vec()).unwrap()
-                    });
-                    dst.push(v);
-                }
-            }
-        }
-        let s = |v: &str| Some(String::from(v));
-        assert_eq!(got[0], [s("pear"), s("pear"), s("apple")]);
-        assert_eq!(got[1], [s("pear"), s("pear"), s("pear")]);
-        assert_eq!(got[2], [s("none"), s("pear"), None]);
-        assert_eq!(got[3], [None, s("apple"), s("none")]);
-    }
-
-    #[test]
-    fn shift_expression_null_zero_and_negative_offsets() {
+    fn gather_column_offsets_and_negative_offset() {
         let env = Env::current();
         let table = Table::new(
             env,
@@ -860,55 +868,37 @@ mod tests {
         )
         .unwrap();
         let table = DynScannable::new(env, table).unwrap();
-
         let mut b = Builder::new(env).unwrap();
-        let (mut rel, cols) = b.scan(&table).unwrap();
+        let (rel, cols) = b.scan(&table).unwrap();
         let cols: Vec<_> = cols.iter().collect();
-        let (ord, val, def) = (cols[0], cols[1], cols[2]);
-        let one = b.int(1).unwrap();
-        let _ = b.binary(Binary::Add, one, one).unwrap();
+        let _ = b.int(2).unwrap();
         let two = b.expr().unwrap();
-        let _ = b.int(0).unwrap();
-        let zero = b.expr().unwrap();
-        let one = b.int(1).unwrap();
-        let null_val = b.null().unwrap();
-        let _ = b.binary(Binary::Add, one, null_val).unwrap();
-        let null_off = b.expr().unwrap();
-        let order = [(ord, Order::Ascending, Nulls::Last)];
-        let mut out_cols = [val; 3];
-        for (dst, off) in out_cols.iter_mut().zip([two, zero, null_off]) {
-            (rel, *dst) = add_win(
-                &mut b,
-                rel,
-                &[],
-                &order,
-                Lag::new(DataType::Int64),
-                [Some(val), Some(def)],
-                Some(off),
-            );
-        }
-        let out = named_out(
+        let (rel, lag2) = add_win(
             &mut b,
-            &[("lag2", out_cols[0]), ("lag0", out_cols[1]), ("lag_null", out_cols[2])],
+            rel,
+            &[],
+            &[(cols[0], Order::Ascending, Nulls::Last)],
+            win(env, TestLag),
+            [Some(cols[1]), Some(cols[2])],
+            Some(two),
         );
-        let (mut session, plan) = (Session::new(env), b.finish(rel, out).unwrap());
-        let prepared = session.prepare(plan).unwrap();
+        let out = named_out(&mut b, &[("lag2", lag2)]);
+        let mut session = Session::new(env);
+        let prepared = session.prepare(b.finish(rel, out).unwrap()).unwrap();
         let res = run_i64s(&mut session, &prepared);
         assert_eq!(res[0], [Some(99), Some(99), Some(10)]);
-        assert_eq!(res[1], [Some(10), Some(20), Some(30)]);
-        assert_eq!(res[2], [None, None, None]);
 
         let mut b = Builder::new(env).unwrap();
         let (rel, cols) = b.scan(&table).unwrap();
         let cols: Vec<_> = cols.iter().collect();
         let _ = b.int(-1).unwrap();
-        let neg: Expr = b.expr().unwrap();
+        let neg = b.expr().unwrap();
         let (rel, lag_neg) = add_win(
             &mut b,
             rel,
             &[],
             &[(cols[0], Order::Ascending, Nulls::Last)],
-            Lag::new(DataType::Int64),
+            win(env, TestLag),
             [Some(cols[1]), None],
             Some(neg),
         );
@@ -918,29 +908,49 @@ mod tests {
     }
 
     #[test]
-    fn empty_input_produces_zero_rows() {
+    fn streams_multi_batch_and_empty_input() {
         let env = Env::current();
-        let empty = Table::new(env, &[("v", DataType::Int64)], &[]).unwrap();
-        let empty = DynScannable::new(env, empty).unwrap();
+        let n = BATCH_ROWS_MAX + 100;
+        let c1: Vec<Option<i64>> = (1..=BATCH_ROWS_MAX).map(|i| Some(i64::from(i))).collect();
+        let c2: Vec<Option<i64>> = (BATCH_ROWS_MAX + 1..=n).map(|i| Some(i64::from(i))).collect();
+        let table = Table::new(
+            env,
+            &[("v", DataType::Int64)],
+            &[&[i64_col(env, &c1)], &[i64_col(env, &c2)]],
+        )
+        .unwrap();
+        let table = DynScannable::new(env, table).unwrap();
         let mut b = Builder::new(env).unwrap();
-        let (rel, cols) = b.scan(&empty).unwrap();
+        let (rel, cols) = b.scan(&table).unwrap();
         let val = cols.iter().next().unwrap();
         let order = [(val, Order::Ascending, Nulls::Last)];
-        let (rel, rn) = add_win(&mut b, rel, &[], &order, RowNumber::new(), [None; 2], None);
-        let (rel, sum) = add_win(
-            &mut b,
-            rel,
-            &[],
-            &order,
-            WindowAggregate::new(Sum::new(DataType::Int64).unwrap()),
-            [Some(val), None],
-            None,
-        );
-        let out = named_out(&mut b, &[("rn", rn), ("s", sum)]);
+        let (rel, rn) = add_win(&mut b, rel, &[], &order, win(env, TestRowNum), [None; 2], None);
+        let out = named_out(&mut b, &[("rn", rn)]);
         let (mut session, plan) = (Session::new(env), b.finish(rel, out).unwrap());
         let prepared = session.prepare(plan).unwrap();
         let res = run_i64s(&mut session, &prepared);
-        assert!(res[0].is_empty() && res[1].is_empty());
+        assert_eq!(res[0].len(), n as usize);
+        assert_eq!(res[0].last().copied(), Some(Some(i64::from(n))));
+
+        let empty =
+            DynScannable::new(env, Table::new(env, &[("v", DataType::Int64)], &[]).unwrap())
+                .unwrap();
+        let mut b = Builder::new(env).unwrap();
+        let (rel, cols) = b.scan(&empty).unwrap();
+        let val = cols.iter().next().unwrap();
+        let (rel, rn) = add_win(
+            &mut b,
+            rel,
+            &[],
+            &[(val, Order::Ascending, Nulls::Last)],
+            win(env, TestRowNum),
+            [None; 2],
+            None,
+        );
+        let out = named_out(&mut b, &[("rn", rn)]);
+        let prepared = session.prepare(b.finish(rel, out).unwrap()).unwrap();
+        let res = run_i64s(&mut session, &prepared);
+        assert!(res[0].is_empty());
     }
 
     #[test]
@@ -969,15 +979,8 @@ mod tests {
         let (rel, cols) = b.scan(&table).unwrap();
         let cols: Vec<_> = cols.iter().collect();
         let (a_id, b_id, s_id) = (cols[0], cols[1], cols[2]);
-        let (rel, w) = add_win(
-            &mut b,
-            rel,
-            &[s_id],
-            &[],
-            WindowAggregate::new(Count::new(None)),
-            [None; 2],
-            None,
-        );
+        let (rel, w) =
+            add_win(&mut b, rel, &[s_id], &[], win_agg(env, TestCount(true)), [None; 2], None);
         let out = named_out(&mut b, &[("a", a_id), ("b", b_id), ("w", w)]);
         let (mut session, plan) = (Session::new(env), b.finish(rel, out).unwrap());
         let prepared = session.prepare(plan).unwrap();
@@ -1101,7 +1104,7 @@ mod tests {
         let cols: Vec<_> = cols.iter().collect();
         let person = cols[0];
         let (rel, n) =
-            add_win(&mut b, rel, &[], &[], WindowAggregate::new(Count::new(None)), [None; 2], None);
+            add_win(&mut b, rel, &[], &[], win_agg(env, TestCount(true)), [None; 2], None);
         let p_ref = b.column_value(person).unwrap();
         let one = b.int(1).unwrap();
         let eq_p = b.binary(Binary::Equal, p_ref, one).unwrap();
@@ -1123,22 +1126,15 @@ mod tests {
         let (rel, cols) = b.scan(&table).unwrap();
         let cols: Vec<_> = cols.iter().collect();
         let (person, v, ord_b) = (cols[0], cols[1], cols[2]);
-        let (rel, max_v) = add_win(
-            &mut b,
-            rel,
-            &[person],
-            &[],
-            WindowAggregate::new(Max::new(DataType::Int64)),
-            [Some(v), None],
-            None,
-        );
+        let (rel, sum_v) =
+            add_win(&mut b, rel, &[person], &[], win_agg(env, TestSum), [Some(v), None], None);
         let mut sort = b.sort(1).unwrap();
         sort.by(ord_b, Order::Ascending).unwrap();
         let rel = b.sorted(rel, sort).unwrap();
-        let out = named_out(&mut b, &[("max_v", max_v), ("b", ord_b)]);
+        let out = named_out(&mut b, &[("sum_v", sum_v), ("b", ord_b)]);
         let prepared = session.prepare(b.finish(rel, out).unwrap()).unwrap();
         let res = run_i64s(&mut session, &prepared);
-        assert_eq!(res[0], [Some(40), Some(20), Some(30), Some(30)]);
+        assert_eq!(res[0], [Some(40), Some(20), Some(40), Some(40)]);
         assert_eq!(res[1], [Some(1), Some(2), Some(3), Some(4)]);
     }
 }
