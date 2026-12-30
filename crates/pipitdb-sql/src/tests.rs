@@ -292,6 +292,18 @@ fn subqueries_and_ctes() {
         col0("SELECT sub.sv FROM (SELECT k, sum(v) AS sv FROM t GROUP BY k) sub WHERE sub.k = 2"),
         nums(&[30])
     );
+    assert_eq!(
+        col0(
+            "SELECT sub.sv FROM (WITH big AS (SELECT k, sum(v) AS sv FROM t GROUP BY k) SELECT sv FROM big WHERE k = 1) sub"
+        ),
+        nums(&[30])
+    );
+    assert_eq!(
+        col0(
+            "SELECT v FROM t WHERE k IN (WITH s AS (SELECT k FROM u WHERE w = 200) SELECT k FROM s)"
+        ),
+        nums(&[30])
+    );
 }
 
 #[test]

@@ -484,6 +484,63 @@ fn with_stage_shadowing() {
 }
 
 #[test]
+fn with_in_parenthesized_queries() {
+    // `WITH` at the start of a parenthesized query in every subquery position.
+    assert_eq!(
+        kept(
+            "FROM t |> JOIN (WITH big AS (FROM t |> WHERE a = 2) FROM big) AS b ON t.a = b.a |> SELECT b.b"
+        ),
+        [20.0]
+    );
+    assert_eq!(
+        kept(
+            "FROM t |> WHERE a IN (WITH s AS (FROM t |> WHERE a = 1) FROM s |> SELECT a) |> SELECT b"
+        ),
+        [10.0]
+    );
+    assert_eq!(
+        kept("FROM t |> WHERE EXISTS (WITH s AS (FROM t |> WHERE a = 2) FROM s) |> SELECT a"),
+        [1.0, 2.0]
+    );
+    assert_eq!(
+        kept("FROM t |> SELECT (WITH s AS (FROM t |> WHERE a = 1) FROM s |> SELECT b) AS x"),
+        [10.0, 10.0]
+    );
+    assert_eq!(
+        kept(
+            "FROM t |> WHERE a = 1 |> UNION ALL (WITH s AS (FROM t |> WHERE a = 2) FROM s) |> SELECT a"
+        ),
+        [1.0, 2.0]
+    );
+    assert_eq!(
+        kept("WITH a AS (WITH b AS (FROM t |> WHERE a = 2) FROM b) FROM a |> SELECT b"),
+        [20.0]
+    );
+    // Names stay local to the parenthesized query.
+    assert_eq!(
+        error("FROM (WITH a AS (FROM t) FROM a) AS s |> CROSS JOIN a").0,
+        ErrorCode::UnknownTable
+    );
+    // Shadowing outer `WITH`, reading outer `WITH` of the same name, and restoring on exit.
+    assert_eq!(
+        kept(
+            "WITH a AS (FROM t |> WHERE a = 1) FROM (WITH a AS (FROM t |> WHERE a = 2) FROM a) AS inner_a |> CROSS JOIN a |> SELECT inner_a.a + a.a AS s"
+        ),
+        [3.0]
+    );
+    assert_eq!(
+        kept(
+            "WITH a AS (FROM t) FROM (WITH a AS (FROM a |> WHERE a = 2) FROM a) AS s |> SELECT s.a"
+        ),
+        [2.0]
+    );
+    assert_eq!(
+        error("WITH a AS (FROM b) FROM (WITH b AS (FROM t) FROM a)").0,
+        ErrorCode::UnknownTable
+    );
+}
+
+#[test]
 fn names_columns_by_table_aliases() {
     // A table's name is its alias, and a column keeps its own name.
     assert_eq!(run("FROM t |> SELECT t.a"), [(b"a".to_vec(), [1.0, 2.0].to_vec())]);
