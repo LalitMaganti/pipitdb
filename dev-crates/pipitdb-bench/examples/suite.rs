@@ -19,11 +19,11 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Instant;
 
-use pipit_kernel::allocator::Heap;
 use pipit_kernel::column::{ColumnView, DataType, Form};
+use pipit_kernel::env::Heap;
 use pipit_kernel::env::{Env, Memory};
+use pipit_kernel::row_batch::Kept;
 use pipit_kernel::scannable::{Catalog, DynScannable};
-use pipit_kernel::selection::Kept;
 use pipit_kernel::session::{Session, Step};
 use pipit_parquet::{Codec, Codecs};
 use pipit_syntax::compile::compile;

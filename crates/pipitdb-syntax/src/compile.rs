@@ -2,11 +2,11 @@
 //! Each stage's rule compiles it, so a stage an extension adds compiles
 //! the same way.
 
-use pipit_kernel::allocator::AllocError;
-use pipit_kernel::allocator::ScopedAllocator;
 use pipit_kernel::column::DataType;
 use pipit_kernel::containers::{SmallVec, SpillVec};
+use pipit_kernel::env::AllocError;
 use pipit_kernel::env::Env;
+use pipit_kernel::env::ScopedAllocator;
 use pipit_kernel::function::{DynFunction, Function};
 use pipit_kernel::names::Name;
 use pipit_kernel::ops::aggregates::{Max, Min};

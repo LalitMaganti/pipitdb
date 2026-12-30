@@ -1,10 +1,10 @@
 //! Regular expressions in expressions: `regexp_replace`. The engine is a
 //! feature: `regex`, the small `regex-lite`, or `regex-full`, the fast `regex`.
 
-use pipit_kernel::allocator::AllocError;
 use pipit_kernel::column::{ColumnView, DataType};
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::context::Context;
+use pipit_kernel::env::AllocError;
 use pipit_kernel::error::Error;
 use pipit_kernel::function::validity_of;
 use pipit_kernel::function::{DynFunction, Function};
@@ -202,10 +202,10 @@ mod tests {
     use std::string::{String, ToString};
     use std::vec::Vec;
 
+    use pipit_kernel::row_batch::Kept;
+    use pipit_kernel::scannable::Table;
     use pipit_kernel::scannable::{Catalog, DynScannable};
-    use pipit_kernel::selection::Kept;
     use pipit_kernel::session::Session;
-    use pipit_kernel::table::Table;
     use pipit_pipesql::stages::RELATIONAL;
     use pipit_syntax::compile::compile;
     use pipit_syntax::registry::Registry;

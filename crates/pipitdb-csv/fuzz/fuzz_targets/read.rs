@@ -5,7 +5,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use pipit_csv::{CsvTable, Options};
-use pipit_kernel::allocator::Heap;
+use pipit_kernel::env::Heap;
 use pipit_kernel::column::Forms;
 use pipit_kernel::context::Context;
 use pipit_kernel::env::{Env, Memory};

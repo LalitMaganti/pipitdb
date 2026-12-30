@@ -19,7 +19,7 @@ mod sniff;
 mod table;
 mod types;
 
-use pipit_kernel::allocator::AllocError;
+use pipit_kernel::env::AllocError;
 
 pub use dialect::Dialect;
 pub use sniff::{Column, HeaderWhy, KindWhy, Sniffed};

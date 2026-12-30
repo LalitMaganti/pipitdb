@@ -1,16 +1,16 @@
 //! `ParquetTable`: Parquet files with the same columns, scanned as one table.
 
-use pipit_kernel::allocator::AllocError;
 use pipit_kernel::buffer::Buffer;
 use pipit_kernel::bytes::{ByteRange, NeedBytes, ReadStep};
 use pipit_kernel::column::{Bounds, ColumnView, DataType, Forms};
-use pipit_kernel::condition::{CONDITIONS_MAX, Condition, Dynamic};
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::context::Context;
+use pipit_kernel::env::AllocError;
 use pipit_kernel::env::Env;
 use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
+use pipit_kernel::row_batch::{Kept, Selection};
+use pipit_kernel::scannable::{CONDITIONS_MAX, Condition, Dynamic};
 use pipit_kernel::scannable::{DynSource, Scannable, Source, Summary, Unreadable};
-use pipit_kernel::selection::{Kept, Selection};
 
 use crate::chunk::ChunkReader;
 use crate::footer::ParquetFile;
@@ -638,8 +638,8 @@ mod tests {
     use std::string::{String, ToString};
     use std::vec::Vec;
 
-    use pipit_kernel::condition::float_key;
     use pipit_kernel::env::Env;
+    use pipit_kernel::scannable::float_key;
 
     use super::*;
     use crate::Uncompressed;
@@ -1034,7 +1034,7 @@ mod tests {
             if read >= 4096 {
                 context.reserve_bound(0).unwrap();
                 context
-                    .set_bound(0, Some(pipit_kernel::condition::Bound::between(i64::MIN, 2, true)));
+                    .set_bound(0, Some(pipit_kernel::scannable::Bound::between(i64::MIN, 2, true)));
             }
         });
         assert_eq!(ids, (0..4096).chain(0..2048).collect::<Vec<i64>>());

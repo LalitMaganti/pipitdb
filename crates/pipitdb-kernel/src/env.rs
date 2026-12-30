@@ -9,9 +9,9 @@
 
 use core::ops::Deref;
 
+pub use crate::allocator::{AllocError, Allocator, Heap, ScopedAllocator};
 use crate::allocator::{
-    AllocError, Allocator, Budget, INDICES_BYTES, SMALL_BYTES, SelfOwned, SlabAllocator,
-    VALUES_BYTES,
+    Budget, INDICES_BYTES, SMALL_BYTES, SelfOwned, SlabAllocator, VALUES_BYTES,
 };
 
 /// A query's environment. Its memory is its budget, which plans, states,

@@ -7,8 +7,8 @@
 use crate::error::{ErrorCode, Span};
 use pipit_kernel::settings::build_setting;
 
-use pipit_kernel::allocator::AllocError;
 use pipit_kernel::containers::BlockList;
+use pipit_kernel::env::AllocError;
 use pipit_kernel::env::Env;
 
 /// Leaves come first, so `tag < Unary` tells them apart.
