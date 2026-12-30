@@ -85,7 +85,7 @@ static REGISTRY: Registry = Registry::new(&[
     &pipit_sql::SQL,
 ])
 .with_functions(&[
-    pipit_syntax::choices::CHOICES,
+    pipit_syntax::registry::CHOICES,
     pipit_builtins::STRING_FUNCTIONS,
     #[cfg(feature = "dates")]
     pipit_builtins::DATE_FUNCTIONS,

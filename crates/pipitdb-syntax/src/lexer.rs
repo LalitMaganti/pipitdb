@@ -4,6 +4,7 @@
 //! modules can add their own.
 
 use crate::error::{Error, ErrorCode, Span};
+pub use crate::keywords::{KeywordTable, same_word};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]

@@ -19,10 +19,10 @@ use pipit_kernel::function::validity_of;
 
 use crate::stages::{AGGREGATION, JOINS, RELATIONAL};
 use pipit_kernel::scannable::Catalog;
-use pipit_syntax::choices::CHOICES;
 use pipit_syntax::error::ErrorCode;
 use pipit_syntax::expression::{Bind, call_bound};
 use pipit_syntax::parser::QUERIES_NESTED_MAX;
+use pipit_syntax::registry::CHOICES;
 use pipit_syntax::registry::{FunctionRule, Registry};
 
 static PIPESQL: crate::PipeSql = crate::PipeSql::new(&[RELATIONAL, AGGREGATION, JOINS]);

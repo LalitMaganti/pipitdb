@@ -19,8 +19,8 @@ use pipit_kernel::env::{Env, Memory};
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::session::{Session, Step};
 use pipit_pipesql::stages::{AGGREGATION, JOINS, RELATIONAL};
-use pipit_syntax::choices::CHOICES;
 use pipit_syntax::compile::compile;
+use pipit_syntax::registry::CHOICES;
 use pipit_syntax::registry::Registry;
 
 #[path = "common/overrides.rs"]

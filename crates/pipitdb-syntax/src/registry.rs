@@ -8,6 +8,7 @@
 use pipit_kernel::query::Value;
 
 use crate::ast::Node;
+pub use crate::choices::CHOICES;
 use crate::compile::Compiler;
 use crate::error::Error;
 use crate::expression::{CallFunction, call_function, no_function};

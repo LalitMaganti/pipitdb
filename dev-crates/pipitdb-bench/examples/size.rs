@@ -17,8 +17,8 @@ use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::session::{Session, Step};
 use pipit_parquet::{ParquetOpen, ParquetTable, Uncompressed};
 use pipit_pipesql::stages::{AGGREGATION, JOINS, RELATIONAL};
-use pipit_syntax::choices::CHOICES;
 use pipit_syntax::compile::compile;
+use pipit_syntax::registry::CHOICES;
 use pipit_syntax::registry::Registry;
 
 /// Every stage and function PipeSQL comes with, and plain SQL and the string,

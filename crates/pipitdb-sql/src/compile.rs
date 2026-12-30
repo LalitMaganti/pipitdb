@@ -3,15 +3,15 @@
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::ops::{Aggregate, Compute, Extension, JoinKind};
 use pipit_kernel::query::{Column, SMALL_VEC_MAX};
-use pipit_syntax::aggregate::{
+use pipit_syntax::ast::{Node, Tag};
+use pipit_syntax::compile::compile_windows;
+use pipit_syntax::compile::{Compiler, Named, SetOp};
+use pipit_syntax::compile::{
     GroupKey, collect_post_agg, compute_group_key, count_aggregates, has_aggregate,
 };
-use pipit_syntax::ast::{Node, Tag};
-use pipit_syntax::compile::{Compiler, Named, SetOp};
 use pipit_syntax::error::{Error, ErrorCode, Unsupported};
 use pipit_syntax::expression::compile_expr;
-use pipit_syntax::keywords::same_word;
-use pipit_syntax::window::compile_windows;
+use pipit_syntax::lexer::same_word;
 
 use crate::parse::SqlSetOp;
 
