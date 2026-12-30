@@ -2,7 +2,7 @@
 
 use pipit_kernel::allocator::AllocError;
 use pipit_kernel::buffer::Buffer;
-use pipit_kernel::bytes::{ByteRange, ReadRequest};
+use pipit_kernel::bytes::{ByteRange, NeedBytes, ReadStep};
 use pipit_kernel::column::{Bounds, ColumnView, DataType, Forms};
 use pipit_kernel::condition::{CONDITIONS_MAX, Condition, Dynamic};
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
@@ -307,7 +307,7 @@ impl<'a> ParquetTable<'a> {
     }
     /// Starts opening a sans-I/O table from `(file_id, file_len)` pairs.
     /// Drive the returned [`ParquetOpen`] with [`ParquetOpen::step`] until
-    /// [`OpenStep::Done`].
+    /// [`ReadStep::Done`].
     pub fn open<'e>(
         env: &'e Env,
         codecs: &'a dyn Codec,
@@ -358,14 +358,6 @@ enum OpenPhase {
     Footer,
 }
 
-/// Result of one [`ParquetOpen::step`] call.
-pub enum OpenStep<'r, 'a> {
-    /// Fill `dst()` with bytes from `(file(), offset())` and call `complete()`.
-    NeedBytes(ReadRequest<'r>),
-    /// All footers are parsed and validated.
-    Done(ParquetTable<'a>),
-}
-
 /// Sans-I/O state machine for reading Parquet file footers and opening a
 /// [`ParquetTable`].
 pub struct ParquetOpen<'e, 'a> {
@@ -383,12 +375,12 @@ pub struct ParquetOpen<'e, 'a> {
 
 impl<'a> ParquetOpen<'_, 'a> {
     /// Advances opening the table, returning the next byte range to fill or
-    /// [`OpenStep::Done`].
-    pub fn step(&mut self) -> Result<OpenStep<'_, 'a>, Error> {
+    /// [`ReadStep::Done`].
+    pub fn step(&mut self) -> Result<ReadStep<'_, ParquetTable<'a>>, Error> {
         loop {
             if self.index == self.specs.len() {
                 let files = core::mem::replace(&mut self.opened, SmallVec::fixed(self.env, 0)?);
-                return Ok(OpenStep::Done(ParquetTable { files, codecs: self.codecs }));
+                return Ok(ReadStep::Done(ParquetTable { files, codecs: self.codecs }));
             }
             let (id, len) = *at!(self.specs, self.index);
             if len < 12 {
@@ -402,12 +394,7 @@ impl<'a> ParquetOpen<'_, 'a> {
                         (self.footer_offset, buf.as_mut_slice::<u8>())
                     }
                 };
-                return Ok(OpenStep::NeedBytes(ReadRequest::new(
-                    id,
-                    offset,
-                    dst,
-                    &mut self.filled,
-                )));
+                return Ok(ReadStep::NeedBytes(NeedBytes::new(id, offset, dst, &mut self.filled)));
             }
             self.filled = false;
             match self.phase {

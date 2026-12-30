@@ -23,7 +23,7 @@ use pipit_kernel::allocator::AllocError;
 
 pub use dialect::Dialect;
 pub use sniff::Sniffed;
-pub use table::{CsvFile, CsvOpen, CsvTable, OpenStep, RowError, RowErrorKind};
+pub use table::{CsvFile, CsvOpen, CsvTable, RowError, RowErrorKind};
 pub use types::Kind;
 
 /// How to sniff and read files, as DuckDB's `read_csv` names its options.

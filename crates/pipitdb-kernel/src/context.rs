@@ -206,7 +206,7 @@ impl<'a> Context<'a> {
 
     /// The in-flight byte read waiting to be filled by the caller, if any.
     pub fn need_bytes(&mut self) -> Option<NeedBytes<'_>> {
-        self.pending_io.as_mut().filter(|p| !p.filled).map(NeedBytes)
+        self.pending_io.as_mut().filter(|p| !p.filled).map(NeedBytes::from_pending)
     }
 
     /// The strings the statement's conditions compare with, if it has any.

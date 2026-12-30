@@ -448,27 +448,25 @@ impl<'e> Database<'e> {
         };
         let format = format(location, &**first)?;
         let sizes: Vec<u64> = files.iter().map(|f| f.len()).collect();
-        let mut open = self.inner.open_table(name, format, &sizes)?;
+        let open = self.inner.open_table(name, format, &sizes)?;
         let base = open.first_file() as usize;
-        loop {
-            match open.step() {
-                Ok(sansio::OpenStep::NeedBytes(mut req)) => {
-                    let local = req.file() as usize - base;
-                    files[local]
-                        .read(req.offset(), req.dst())
-                        .map_err(|_| Error::Open(format!("{location}: data couldn't be read")))?;
-                    req.complete();
-                }
-                Ok(sansio::OpenStep::Done) => break,
-                Err(Error::Open(msg)) => {
+        let opened = sansio::drive(open, sansio::OpenTable::step, |req| {
+            let local = req.file() as usize - base;
+            files[local]
+                .read(req.offset(), req.dst())
+                .map_err(|_| Error::Open(format!("{location}: data couldn't be read")))
+        });
+        if let Err(error) = opened {
+            return Err(match error {
+                Error::Open(msg) => {
                     let rest = msg.strip_prefix(name).and_then(|s| s.strip_prefix(": "));
-                    return Err(Error::Open(match rest {
+                    Error::Open(match rest {
                         Some(rest) => format!("{location}: {rest}"),
                         None => msg,
-                    }));
+                    })
                 }
-                Err(error) => return Err(error),
-            }
+                error => error,
+            });
         }
         for file in &files {
             file.done();

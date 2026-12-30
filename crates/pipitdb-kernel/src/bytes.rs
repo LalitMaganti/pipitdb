@@ -31,52 +31,34 @@ pub(crate) struct PendingIo {
     pub(crate) filled: bool,
 }
 
-/// A byte range a step needs filled before a sans-I/O run can continue.
-pub struct NeedBytes<'a>(pub(crate) &'a mut PendingIo);
-
-impl NeedBytes<'_> {
-    /// Opaque file identifier chosen by the table or caller.
-    pub fn file(&self) -> u32 {
-        self.0.file
-    }
-
-    /// Byte offset in the file to read from.
-    pub fn offset(&self) -> u64 {
-        self.0.offset
-    }
-
-    /// Destination slice inside the engine's `Env`-budgeted `Buffer`.
-    pub fn dst(&mut self) -> &mut [u8] {
-        at_mut!(self.0.buffer.as_mut_slice::<u8>(), ..self.0.len)
-    }
-
-    /// Upcoming ranges the reader expects to read next (prefetch hint).
-    pub fn plan(&self) -> &[ByteRange] {
-        &self.0.plan
-    }
-
-    /// Marks the request as filled so the next `step()` resumes with it.
-    pub fn complete(self) {
-        self.0.filled = true;
-    }
-}
-
-/// A byte range an open state machine needs filled before continuing.
-pub struct ReadRequest<'a> {
+/// A byte range a sans-I/O step needs filled before continuing.
+pub struct NeedBytes<'a> {
     file: u32,
     offset: u64,
     dst: &'a mut [u8],
+    plan: &'a [ByteRange],
     filled: &'a mut bool,
 }
 
-impl<'a> ReadRequest<'a> {
+impl<'a> NeedBytes<'a> {
     /// Creates a request for `(file, offset)` into `dst`, marking `filled` on
-    /// [`ReadRequest::complete`].
-    pub fn new(file: u32, offset: u64, dst: &'a mut [u8], filled: &'a mut bool) -> ReadRequest<'a> {
-        ReadRequest { file, offset, dst, filled }
+    /// [`NeedBytes::complete`].
+    pub fn new(file: u32, offset: u64, dst: &'a mut [u8], filled: &'a mut bool) -> NeedBytes<'a> {
+        NeedBytes { file, offset, dst, plan: &[], filled }
     }
 
-    /// Opaque file identifier chosen by the caller.
+    pub(crate) fn from_pending(pending: &'a mut PendingIo) -> NeedBytes<'a> {
+        let dst = at_mut!(pending.buffer.as_mut_slice::<u8>(), ..pending.len);
+        NeedBytes {
+            file: pending.file,
+            offset: pending.offset,
+            dst,
+            plan: &pending.plan,
+            filled: &mut pending.filled,
+        }
+    }
+
+    /// Opaque file identifier chosen by the table or caller.
     pub fn file(&self) -> u32 {
         self.file
     }
@@ -86,13 +68,52 @@ impl<'a> ReadRequest<'a> {
         self.offset
     }
 
-    /// Destination slice inside an `Env`-budgeted buffer.
+    /// Destination slice inside the engine's `Env`-budgeted `Buffer`.
     pub fn dst(&mut self) -> &mut [u8] {
         self.dst
     }
 
-    /// Marks the request as filled so the next `step()` consumes it.
+    /// Copies the requested range from `bytes`, returning false if out of bounds.
+    pub fn copy_from(&mut self, bytes: &[u8]) -> bool {
+        let Ok(start) = usize::try_from(self.offset) else { return false };
+        let Some(end) = start.checked_add(self.dst.len()) else { return false };
+        let Some(src) = bytes.get(start..end) else { return false };
+        self.dst.copy_from_slice(src);
+        true
+    }
+
+    /// Upcoming ranges the reader expects to read next (prefetch hint).
+    pub fn plan(&self) -> &[ByteRange] {
+        self.plan
+    }
+
+    /// Marks the request as filled so the next `step()` resumes with it.
     pub fn complete(self) {
         *self.filled = true;
+    }
+}
+
+/// Result of one sans-I/O step that either needs bytes or finishes with `T`.
+pub enum ReadStep<'r, T> {
+    /// Fill `dst()` with bytes from `(file(), offset())` and call `complete()`.
+    NeedBytes(NeedBytes<'r>),
+    /// Step finished with `T`.
+    Done(T),
+}
+
+/// Drives a sans-I/O state machine synchronously until [`ReadStep::Done`].
+pub fn drive<S, T, E>(
+    mut state: S,
+    mut step: impl FnMut(&mut S) -> Result<ReadStep<'_, T>, E>,
+    mut read: impl FnMut(&mut NeedBytes<'_>) -> Result<(), E>,
+) -> Result<T, E> {
+    loop {
+        match step(&mut state)? {
+            ReadStep::NeedBytes(mut req) => {
+                read(&mut req)?;
+                req.complete();
+            }
+            ReadStep::Done(done) => return Ok(done),
+        }
     }
 }
