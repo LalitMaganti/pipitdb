@@ -9,7 +9,7 @@ ClickBench's own 43 queries, in clickbench/official.tsv; and TPC-H and TPC-DS,
 in tpc/, whose files tpc/generate.py makes. A query pipitdb can't run yet has
 no PipeSQL there.
 
-Usage: crates/pipitdb-bench/check_queries.py SUITE FILE...
+Usage: dev-crates/pipitdb-bench/check_queries.py SUITE FILE...
 SUITE is clickbench, clickbench-official, tpch or tpcds. Each file is a
 table named after it, less a trailing `_N`, as the `suite` example names
 them.

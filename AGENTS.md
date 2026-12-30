@@ -14,7 +14,7 @@
 - Prefer lookup tables to branches, built as a `static` with a `const fn` so they're computed at compile time.
 - Prefer a few smoke tests over every combination.
 - Develop with `--profile profiling`. `release` measures size.
-- Judge speed by whole queries end to end. CI checks their instruction counts against `crates/pipitdb-bench/instructions/ci.json`, and binary size against a budget, through `crates/pipitdb-bench/examples/size.rs`: use new APIs there.
+- Judge speed by whole queries end to end. CI checks their instruction counts against `dev-crates/pipitdb-bench/instructions/ci.json`, and binary size against a budget, through `dev-crates/pipitdb-bench/examples/size.rs`: use new APIs there.
 - Commit titles start with the area, such as `kernel:`. Keep PRs small, and stack them on each other with `gh stack`.
 
 Before sending a PR:
@@ -26,4 +26,4 @@ cargo test
 cargo build --release --target wasm32-unknown-unknown --workspace
 ```
 
-The PR's description gives the numbers `crates/pipitdb-bench/numbers.py BASE HEAD` prints, again after every rebase; CI checks them.
+The PR's description gives the numbers `dev-crates/pipitdb-bench/numbers.py BASE HEAD` prints, again after every rebase; CI checks them.

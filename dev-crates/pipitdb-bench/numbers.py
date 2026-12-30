@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Writes, or checks, the numbers a pull request's description gives: how its
-change moves the sizes in crates/pipitdb-bench/sizes and the instruction counts in
-crates/pipitdb-bench/instructions/ci.json, which CI checks against the build. They're
+change moves the sizes in dev-crates/pipitdb-bench/sizes and the instruction counts in
+dev-crates/pipitdb-bench/instructions/ci.json, which CI checks against the build. They're
 written between markers in the description, so they're never typed by hand.
 
 Usage:
-  crates/pipitdb-bench/numbers.py BASE HEAD
+  dev-crates/pipitdb-bench/numbers.py BASE HEAD
       Prints the numbers HEAD's files give over those where it branched
       off BASE, so a change behind BASE isn't credited with BASE's.
-  crates/pipitdb-bench/numbers.py BASE HEAD --check DESCRIPTION
+  dev-crates/pipitdb-bench/numbers.py BASE HEAD --check DESCRIPTION
       Fails unless the file DESCRIPTION holds exactly those numbers.
 """
 
@@ -17,7 +17,7 @@ import json
 import subprocess
 import sys
 
-BEGIN = "<!-- numbers: written by crates/pipitdb-bench/numbers.py, checked by CI -->"
+BEGIN = "<!-- numbers: written by dev-crates/pipitdb-bench/numbers.py, checked by CI -->"
 END = "<!-- /numbers -->"
 # Changes smaller than this, in percent, aren't listed.
 SHOWN_PCT = 0.1
@@ -33,17 +33,17 @@ TIERS = ["kernel", "core"]
 
 
 def show(ref, path):
-    out = subprocess.run(["git", "show", f"{ref}:{path}"], capture_output=True, text=True)
-    if out.returncode == 0:
-        return out.stdout
-    # Before crates' directories took their crates' names.
-    old = path.replace("crates/pipitdb-bench/", "crates/bench/")
-    return show(ref, old) if old != path else ""
+    for prefix in ("dev-crates/pipitdb-bench/", "crates/pipitdb-bench/", "crates/bench/"):
+        candidate = path.replace("dev-crates/pipitdb-bench/", prefix, 1)
+        out = subprocess.run(["git", "show", f"{ref}:{candidate}"], capture_output=True, text=True)
+        if out.returncode == 0:
+            return out.stdout
+    return ""
 
 
 def sizes(ref):
     result = {}
-    for line in show(ref, "crates/pipitdb-bench/sizes").splitlines():
+    for line in show(ref, "dev-crates/pipitdb-bench/sizes").splitlines():
         words = line.split()
         if len(words) == 2:
             # Before size tiers: one budget per target, which is `core`.
@@ -54,7 +54,7 @@ def sizes(ref):
 
 
 def counts(ref):
-    text = show(ref, "crates/pipitdb-bench/instructions/ci.json")
+    text = show(ref, "dev-crates/pipitdb-bench/instructions/ci.json")
     return json.loads(text) if text else {}
 
 
@@ -113,7 +113,7 @@ if not args.check:
 description = open(args.check, encoding="utf-8").read().replace("\r\n", "\n")
 start, end = description.find(BEGIN), description.find(END)
 if start < 0 or end < start:
-    print("The description has no numbers. Add these, from crates/pipitdb-bench/numbers.py:\n")
+    print("The description has no numbers. Add these, from dev-crates/pipitdb-bench/numbers.py:\n")
     print(expected)
     sys.exit(1)
 if description[start : end + len(END)] != expected:

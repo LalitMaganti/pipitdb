@@ -9,20 +9,20 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-pipitdb = { path = "../pipitdb", default-features = false }
-pipitdb-builtins = { path = "../pipitdb-builtins", default-features = false, optional = true }
-pipitdb-kernel = { path = "../pipitdb-kernel" }
-pipitdb-parquet = { path = "../pipitdb-parquet" }
-pipitdb-pipesql = { path = "../pipitdb-pipesql" }
-pipitdb-sql = { path = "../pipitdb-sql", optional = true }
+pipitdb = { path = "../../crates/pipitdb", default-features = false }
+pipitdb-builtins = { path = "../../crates/pipitdb-builtins", default-features = false, optional = true }
+pipitdb-kernel = { path = "../../crates/pipitdb-kernel" }
+pipitdb-parquet = { path = "../../crates/pipitdb-parquet" }
+pipitdb-pipesql = { path = "../../crates/pipitdb-pipesql" }
+pipitdb-sql = { path = "../../crates/pipitdb-sql", optional = true }
 pipitdb-testing = { path = "../pipitdb-testing" }
-pipitdb-csv = { path = "../pipitdb-csv", optional = true }
+pipitdb-csv = { path = "../../crates/pipitdb-csv", optional = true }
 
 # Not for Wasm, which only builds the size example.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 gungraun = "0.20"
-pipitdb = { path = "../pipitdb", default-features = false, features = ["file", "https"] }
+pipitdb = { path = "../../crates/pipitdb", default-features = false, features = ["file", "https"] }
 
 [features]
 default = ["check-lines", "strings", "dates", "math", "regex-full", "snappy-cpp", "sql"]

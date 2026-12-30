@@ -12,7 +12,7 @@ publish = false
 name = "pipit_testing"
 
 [dependencies]
-pipitdb-kernel = { path = "../pipitdb-kernel" }
+pipitdb-kernel = { path = "../../crates/pipitdb-kernel" }
 
 [lints]
 workspace = true

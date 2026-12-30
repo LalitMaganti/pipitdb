@@ -8,8 +8,8 @@ reads the same files, so answers and times still compare.
 
 Needs `pip install duckdb`.
 
-Usage: crates/pipitdb-bench/tpc/generate.py DIR [--scale 1] [--suites tpch,tpcds]
-       crates/pipitdb-bench/tpc/generate.py --queries
+Usage: dev-crates/pipitdb-bench/tpc/generate.py DIR [--scale 1] [--suites tpch,tpcds]
+       dev-crates/pipitdb-bench/tpc/generate.py --queries
 DIR gets a directory per suite, such as DIR/tpch/lineitem.parquet.
 """
 

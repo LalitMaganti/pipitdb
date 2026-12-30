@@ -7,7 +7,7 @@ unique key and on a key each row shares with about 3 others, with DuckDB.
 Filters keep 10%, 40% or all of each side. Each join's time, less its two
 scans', is fitted to its rows built, probed and made.
 
-Usage: crates/pipitdb-bench/build_cost.py [DIR]
+Usage: dev-crates/pipitdb-bench/build_cost.py [DIR]
 DIR keeps the tables between runs; a temporary one by default. Needs the
 DuckDB CLI on PATH, and builds the `suite` example with `--profile speed`.
 """

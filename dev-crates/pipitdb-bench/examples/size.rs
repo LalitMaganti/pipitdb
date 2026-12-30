@@ -1,6 +1,6 @@
 //! What an embedder ships: SQL over Parquet files, compiled, planned and run
 //! within a memory budget, and every value of its result read. CI measures
-//! its size, built as a library as `crates/pipitdb-bench/check_size.sh` does, so a
+//! its size, built as a library as `dev-crates/pipitdb-bench/check_size.sh` does, so a
 //! feature counts once SQL can reach it.
 
 #![allow(unsafe_code)]

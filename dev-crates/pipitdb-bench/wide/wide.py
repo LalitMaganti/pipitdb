@@ -18,8 +18,8 @@ as Arrow. A query an engine can't run is "failed".
 
 Needs `pip install duckdb chdb datafusion polars`.
 
-Usage: crates/pipitdb-bench/wide/wide.py generate DIR [--widths 100,1000,10000]
-       crates/pipitdb-bench/wide/wide.py run DIR [--widths ...] [--engines ...] [--runs 3]
+Usage: dev-crates/pipitdb-bench/wide/wide.py generate DIR [--widths 100,1000,10000]
+       dev-crates/pipitdb-bench/wide/wide.py run DIR [--widths ...] [--engines ...] [--runs 3]
 """
 
 import argparse

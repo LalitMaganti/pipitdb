@@ -33,7 +33,7 @@ regex-full = ["strings", "dep:regex"]
 [dev-dependencies]
 pipitdb-pipesql = { path = "../pipitdb-pipesql" }
 # Tests use each thread's `Env`.
-pipitdb-testing = { path = "../pipitdb-testing" }
+pipitdb-testing = { path = "../../dev-crates/pipitdb-testing" }
 
 [lints]
 workspace = true

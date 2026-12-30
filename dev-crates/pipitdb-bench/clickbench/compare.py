@@ -6,7 +6,7 @@ time for each and the change.
 Build each with `cargo build --profile profiling -p pipitdb-bench --example
 suite` and copy target/profiling/examples/suite aside.
 
-Usage: crates/pipitdb-bench/clickbench/compare.py BEFORE AFTER [--rounds N] FILE...
+Usage: dev-crates/pipitdb-bench/clickbench/compare.py BEFORE AFTER [--rounds N] FILE...
 """
 
 import argparse

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Checks gungraun's instruction counts against those recorded for a machine,
-in crates/pipitdb-bench/instructions/MACHINE.json. Counts differ between machines but
+in dev-crates/pipitdb-bench/instructions/MACHINE.json. Counts differ between machines but
 not between runs on one, so each machine has its own; CI checks ci.json.
 
 Run after `cargo bench -p pipitdb-bench --bench instructions -- --save-summary=json`.
@@ -8,7 +8,7 @@ Fails if a benchmark's count is more than LIMIT_PCT away from the file, in
 either direction, so that improvements get recorded too. `--save` records the
 counts measured instead.
 
-Usage: crates/pipitdb-bench/check_instructions.py [--machine MACHINE] [--save]
+Usage: dev-crates/pipitdb-bench/check_instructions.py [--machine MACHINE] [--save]
 """
 
 import argparse
@@ -17,7 +17,7 @@ import pathlib
 import sys
 
 LIMIT_PCT = 1
-DIR = pathlib.Path("crates/pipitdb-bench/instructions")
+DIR = pathlib.Path("dev-crates/pipitdb-bench/instructions")
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--machine", default="ci")
