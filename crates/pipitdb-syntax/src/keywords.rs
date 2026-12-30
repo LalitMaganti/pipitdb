@@ -14,7 +14,7 @@ pub fn same_word(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// The most slots a lookup checks.
-pub const PROBES_MAX: usize = 4;
+pub(crate) const PROBES_MAX: usize = 4;
 
 const EMPTY: u16 = u16::MAX;
 

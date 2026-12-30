@@ -20,7 +20,7 @@ pub fn compile_expr(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Expr,
 }
 
 /// Takes the expression built, compiled from `node`.
-pub fn finish_expr(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Expr, Error> {
+pub(crate) fn finish_expr(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Expr, Error> {
     compiler.builder.expr().map_err(|e| compiler.at(e, node))
 }
 

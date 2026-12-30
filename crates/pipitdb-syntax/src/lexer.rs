@@ -36,7 +36,7 @@ pub enum TokenKind {
 
 impl TokenKind {
     /// The kind whose value is `value`, if any.
-    pub const fn from_u8(value: u8) -> Option<TokenKind> {
+    pub(crate) const fn from_u8(value: u8) -> Option<TokenKind> {
         Some(match value {
             0 => TokenKind::Identifier,
             1 => TokenKind::Integer,
@@ -178,7 +178,7 @@ impl<'a> Lexer<'a> {
 
     /// Creates a lexer over `source` starting at byte `offset`, keeping all
     /// token spans relative to the start of `source`.
-    pub fn new_at(source: &'a [u8], offset: u32) -> Result<Lexer<'a>, Error> {
+    pub(crate) fn new_at(source: &'a [u8], offset: u32) -> Result<Lexer<'a>, Error> {
         if u32::try_from(source.len()).is_err() {
             return Err(Error::new(ErrorCode::QueryTooLarge, Span { start: 0, len: 1 }));
         }
@@ -223,7 +223,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Where the token before the one last returned ends, past any quote.
-    pub fn previous_end(&self) -> u32 {
+    pub(crate) fn previous_end(&self) -> u32 {
         self.previous_end
     }
 

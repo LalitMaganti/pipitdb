@@ -13,12 +13,12 @@ use crate::error::{Error, ErrorCode, Unsupported};
 use crate::expression::{compile_expr, finish_expr};
 
 /// Whether `node`, a `Binary`, is `x IN (query)`.
-pub fn is_in_subquery(compiler: &Compiler<'_, '_>, node: Node) -> bool {
+pub(crate) fn is_in_subquery(compiler: &Compiler<'_, '_>, node: Node) -> bool {
     node.operator() == Operator::In && compiler.child(node, 1).tag() == Tag::Query
 }
 
 /// What a subquery adds to the plan: a mark column or a computed scalar.
-pub enum Added {
+pub(crate) enum Added {
     Column(Column),
     Scalar(Scalar),
 }
@@ -84,7 +84,7 @@ pub fn add_scalar(compiler: &mut Compiler<'_, '_>, query: Node) -> Result<Added,
 /// with the query's, whose column says whether one pairs with each. For
 /// `EXISTS`, its first row, on no condition; for `IN`, on `x` equal to its
 /// one column, `x` computed first, so the join hashes by it.
-pub fn add_mark(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Added, Error> {
+pub(crate) fn add_mark(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Added, Error> {
     let is_in = node.tag() == Tag::Binary;
     let query = compiler.child(node, u32::from(is_in));
     if query.tag() != Tag::Query {

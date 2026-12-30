@@ -69,7 +69,7 @@ impl Registry {
     }
 
     /// The index of the first frontend that claims `parser.current()`.
-    pub fn frontend_for(&self, parser: &Parser<'_>) -> Option<u16> {
+    pub(crate) fn frontend_for(&self, parser: &Parser<'_>) -> Option<u16> {
         for (i, frontend) in self.frontends.iter().enumerate() {
             if frontend.starts(parser) {
                 #[expect(clippy::cast_possible_truncation, reason = "checked in Registry::new")]
