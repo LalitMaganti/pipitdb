@@ -17,7 +17,7 @@ pipitdb-syntax = { path = "../pipitdb-syntax" }
 [dev-dependencies]
 pipitdb-kernel = { path = "../pipitdb-kernel", features = ["explain"] }
 pipitdb-pipesql = { path = "../pipitdb-pipesql" }
-pipitdb-testing = { path = "../pipitdb-testing" }
+pipitdb-testing = { path = "../../dev-crates/pipitdb-testing" }
 
 [lints]
 workspace = true

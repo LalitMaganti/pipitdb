@@ -3,7 +3,7 @@
 # .relro_padding is page padding too, as a section.
 #
 # Checks `kernel` (kernel alone) and `core` (kernel + PipeSQL + Parquet)
-# against budgets in `crates/pipitdb-bench/sizes`, and reports `full`
+# against budgets in `dev-crates/pipitdb-bench/sizes`, and reports `full`
 # (every `no_std` feature).
 set -eu
 target=$1
@@ -43,7 +43,7 @@ measure() {
   size=$(echo "$sections" | awk 'NR > 2 && $1 != "Total" && $1 != ".relro_padding" { s += $2 } END { print s }')
 
   if [ "$check_budget" = yes ]; then
-    budget=$(awk -v target="$target" -v tier="$tier" '$1 == target && $2 == tier { print $3 }' crates/pipitdb-bench/sizes)
+    budget=$(awk -v target="$target" -v tier="$tier" '$1 == target && $2 == tier { print $3 }' dev-crates/pipitdb-bench/sizes)
     echo "$target ($tier): $size bytes (budget: $budget)"
     if [ "$size" -gt "$budget" ]; then
       echo "$sections"

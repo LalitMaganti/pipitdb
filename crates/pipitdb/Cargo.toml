@@ -57,7 +57,7 @@ required-features = ["file", "https", "parquet"]
 
 [dev-dependencies]
 # Tests use each thread's `Env`.
-pipitdb-testing = { path = "../pipitdb-testing" }
+pipitdb-testing = { path = "../../dev-crates/pipitdb-testing" }
 
 [lints]
 workspace = true

@@ -37,7 +37,7 @@ Pivot runs only the `clickbench` suite, whose table pivot.sql makes.
 Needs `pip install duckdb chdb datafusion polars psycopg[binary]`, and Pivot
 from `curl https://pivotlake.io | sh`, in $PIVOT_HOME or ~/.pivot.
 
-Usage: crates/pipitdb-bench/engines.py DIR --suite SUITE --machine NAME
+Usage: dev-crates/pipitdb-bench/engines.py DIR --suite SUITE --machine NAME
        [--engines duckdb,...] [--threads 1,N] [--runs 3] [--timeout 300]
        [--quiet LOAD]
 DIR holds the suite's Parquet files: hits_*.parquet for ClickBench, a file a

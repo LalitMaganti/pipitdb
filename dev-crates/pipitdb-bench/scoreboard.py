@@ -15,7 +15,7 @@ The machine's load changes times, so run this on an idle machine, or with
 --quiet LOAD to wait until the load average stays below LOAD. Each file says
 which machine it came from and the load around its run.
 
-Usage: crates/pipitdb-bench/scoreboard.py DIR --suite SUITE --machine NAME
+Usage: dev-crates/pipitdb-bench/scoreboard.py DIR --suite SUITE --machine NAME
        [--runs 3] [--binary PATH] [--save NAME] [--no-run] [--quiet LOAD]
 DIR holds the suite's Parquet files. --binary runs another build, such as
 the spike's, and --save names its results file.

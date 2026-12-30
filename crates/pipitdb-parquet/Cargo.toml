@@ -29,7 +29,7 @@ zstd = ["dep:zstd-safe"]
 
 [dev-dependencies]
 # Tests use each thread's `Env`.
-pipitdb-testing = { path = "../pipitdb-testing" }
+pipitdb-testing = { path = "../../dev-crates/pipitdb-testing" }
 
 [[example]]
 name = "scan"

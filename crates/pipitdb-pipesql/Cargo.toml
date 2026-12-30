@@ -17,7 +17,7 @@ pipitdb-syntax = { path = "../pipitdb-syntax" }
 [dev-dependencies]
 # Tests explain plans, and use each thread's `Env`.
 pipitdb-kernel = { path = "../pipitdb-kernel", features = ["explain"] }
-pipitdb-testing = { path = "../pipitdb-testing" }
+pipitdb-testing = { path = "../../dev-crates/pipitdb-testing" }
 
 [features]
 # `CAST(x AS type)` conversions between integer, double, string, and boolean.

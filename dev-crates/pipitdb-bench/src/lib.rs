@@ -478,7 +478,8 @@ mod tests {
     use super::*;
 
     /// A Parquet file of 5,000 rows of `id`, `quarter` and `name`.
-    static NULLS: &[u8] = include_bytes!("../../pipitdb-parquet/tests/data/nulls.parquet");
+    static NULLS: &[u8] =
+        include_bytes!("../../../crates/pipitdb-parquet/tests/data/nulls.parquet");
 
     /// Table `t`, a Parquet file, whose columns can be read lazily.
     struct Lazy(DynScannable<'static>);
@@ -501,9 +502,10 @@ mod tests {
     }
 
     /// A double `x` holding NaN, -0 and 0, written by DuckDB and by Arrow.
-    static DOUBLES: &[u8] = include_bytes!("../../pipitdb-parquet/tests/data/doubles.parquet");
+    static DOUBLES: &[u8] =
+        include_bytes!("../../../crates/pipitdb-parquet/tests/data/doubles.parquet");
     static DOUBLES_ARROW: &[u8] =
-        include_bytes!("../../pipitdb-parquet/tests/data/doubles_arrow.parquet");
+        include_bytes!("../../../crates/pipitdb-parquet/tests/data/doubles_arrow.parquet");
 
     /// Row groups skipped by their statistics lose no rows: NaN is above
     /// every number, and -0 is 0. DuckDB gets 3074 for `x > 2.5`: it skips
