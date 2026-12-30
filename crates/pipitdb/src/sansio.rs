@@ -21,14 +21,14 @@ use pipit_kernel::scannable::{Catalog, DynScannable, Scannable};
 use pipit_kernel::selection::Kept;
 use pipit_kernel::session::{self, OutputColumn, Prepared, Session};
 use pipit_pipesql::compile::compile;
-use pipit_pipesql::diagnostics::render;
-use pipit_pipesql::error::ErrorCode;
 
+#[cfg(any(feature = "parquet", feature = "csv"))]
+use crate::RunError;
 #[cfg(feature = "parquet")]
 use crate::describe;
 #[cfg(feature = "csv")]
 use crate::describe_csv;
-use crate::{Column, Error, REGISTRY, Row, RunError};
+use crate::{Column, Error, REGISTRY, Row};
 
 /// Format of files opened through [`Database::open_table`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -156,15 +156,11 @@ impl<'e> Database<'e> {
 
     /// Compiles and prepares `pipesql` against this database's tables.
     pub fn prepare(&self, pipesql: &str) -> Result<Statement<'_>, Error> {
-        let query =
-            compile(self.env, &REGISTRY, self, pipesql.as_bytes()).map_err(
-                |error| match error.code {
-                    ErrorCode::OutOfMemory => Error::Run(RunError::OutOfMemory),
-                    _ => Error::Query(render(pipesql, "query", &error)),
-                },
-            )?;
+        let query = compile(self.env, &REGISTRY, self, pipesql.as_bytes())
+            .map_err(|error| Error::from_syntax(pipesql, error))?;
         let session = Session::new(self.env);
-        let prepared = session.prepare(query)?;
+        let prepared =
+            session.prepare(query).map_err(|error| Error::from_prepare_kernel(pipesql, error))?;
         Ok(Statement { prepared, session })
     }
 }
