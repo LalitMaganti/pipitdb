@@ -1,6 +1,5 @@
 //! `ParquetTable`: Parquet files with the same columns, scanned as one table.
 
-use pipit_kernel::batch::Context;
 use pipit_kernel::batch::{BATCH_ROWS_MAX, RowBatch};
 use pipit_kernel::batch::{ColumnView, DataType, Forms};
 use pipit_kernel::batch::{Kept, Selection};
@@ -10,6 +9,7 @@ use pipit_kernel::memory::AllocError;
 use pipit_kernel::memory::Buffer;
 use pipit_kernel::memory::Env;
 use pipit_kernel::table::Bounds;
+use pipit_kernel::table::ScanContext;
 use pipit_kernel::table::{CONDITIONS_MAX, Condition, Dynamic, Scannable, Summary, Unreadable};
 
 use crate::chunk::ChunkReader;
@@ -144,7 +144,7 @@ impl<'a> Rows<'a> {
     /// started, or stops and returns false when none are left.
     fn next(
         &mut self,
-        context: &mut Context,
+        context: &mut ScanContext,
         columns: &[(u32, Forms)],
         batch: &mut RowBatch,
     ) -> Result<bool, Error> {
@@ -160,7 +160,7 @@ impl<'a> Rows<'a> {
                 let row = u32::try_from(row).map_err(|_| Error::Corrupt)?;
                 let handle = Handle { file: self.file, group: self.group, column, row, header };
                 reader.skip(context, rows as usize)?;
-                ColumnView::lazy(context, reader.data_type(), &handle.bytes(), rows)?
+                ColumnView::lazy(context.eval(), reader.data_type(), &handle.bytes(), rows)?
             } else {
                 reader.read(context, rows as usize, forms)?
             };
@@ -173,7 +173,11 @@ impl<'a> Rows<'a> {
     }
 
     #[inline]
-    fn prepare_batch(&mut self, context: &mut Context, batch: &mut RowBatch) -> Result<u32, Error> {
+    fn prepare_batch(
+        &mut self,
+        context: &mut ScanContext,
+        batch: &mut RowBatch,
+    ) -> Result<u32, Error> {
         // A batch stays within each column's page, so pages are read whole.
         let mut rows = u32::try_from(self.left).unwrap_or(u32::MAX).min(BATCH_ROWS_MAX);
         for reader in self.readers.iter_mut() {
@@ -400,7 +404,7 @@ impl Scannable for ParquetTable<'_> {
         Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY | Forms::LAZY
     }
 
-    fn new_loader<'s>(&'s self, context: &mut Context) -> Result<Loader<'s>, Error> {
+    fn new_loader<'s>(&'s self, context: &mut ScanContext) -> Result<Loader<'s>, Error> {
         let env = context.env();
         Ok(Loader {
             readers: SmallVec::new(env, SMALL_VEC_MAX)?,
@@ -413,7 +417,7 @@ impl Scannable for ParquetTable<'_> {
     /// few are kept; all are otherwise, which is faster per row.
     fn load<'s>(
         &'s self,
-        context: &mut Context,
+        context: &mut ScanContext,
         loader: &mut Loader<'s>,
         lazy: &ColumnView,
         selection: &Selection,
@@ -473,7 +477,7 @@ impl Scannable for ParquetTable<'_> {
 
     fn open<'s>(
         &'s self,
-        context: &mut Context,
+        context: &mut ScanContext,
         columns: &[(u32, Forms)],
     ) -> Result<ScanState<'s>, Error> {
         check!(columns.iter().all(|&(column, _)| column < self.column_count()));
@@ -485,7 +489,7 @@ impl Scannable for ParquetTable<'_> {
     /// a static one's from the start, and a `Bound`'s as it reaches them.
     fn open_within<'s>(
         &'s self,
-        context: &mut Context,
+        context: &mut ScanContext,
         columns: &[(u32, Forms)],
         conditions: &[Condition],
     ) -> Result<ScanState<'s>, Error> {
@@ -526,7 +530,7 @@ impl Scannable for ParquetTable<'_> {
 
     fn next<'s>(
         &'s self,
-        context: &mut Context,
+        context: &mut ScanContext,
         columns: &[(u32, Forms)],
         state: &mut ScanState<'s>,
         batch: &mut RowBatch,
@@ -630,9 +634,9 @@ mod tests {
     }
 
     fn drive<T>(
-        context: &mut Context,
+        context: &mut ScanContext,
         files: &[&[u8]],
-        mut f: impl FnMut(&mut Context) -> Result<T, Error>,
+        mut f: impl FnMut(&mut ScanContext) -> Result<T, Error>,
     ) -> Result<T, Error> {
         loop {
             match f(context) {
@@ -652,7 +656,7 @@ mod tests {
     /// Every batch's rows of `columns`: each row's `id`s, or -1 for nulls.
     fn scan(table: &impl Scannable, files: &[&[u8]], columns: &[u32]) -> (usize, Vec<i64>) {
         let env = pipit_testing::env();
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let read: Vec<_> = columns.iter().map(|&column| (column, Forms::FLAT)).collect();
         let mut state = table.open(&mut context, &read).unwrap();
         let mut batch = RowBatch::new();
@@ -673,9 +677,9 @@ mod tests {
     }
 
     /// Each row of `column`, as text, `-` for nulls.
-    fn cells(context: &mut Context, column: &ColumnView) -> Vec<String> {
+    fn cells(context: &mut ScanContext, column: &ColumnView) -> Vec<String> {
         let mut flat = column.clone();
-        flat.make_in(context, Forms::FLAT).unwrap();
+        flat.make_in(context.eval(), Forms::FLAT).unwrap();
         (0..flat.row_count())
             .map(|row| match flat.data_type() {
                 _ if flat.is_null(row) => "-".into(),
@@ -693,8 +697,8 @@ mod tests {
         let env = pipit_testing::env();
         let files = [NULLS, NULLS];
         let table = open_slices(env, &files).unwrap();
-        let mut context = Context::new(env, None);
-        let batches = |forms: Forms, context: &mut Context| {
+        let mut context = ScanContext::new(env);
+        let batches = |forms: Forms, context: &mut ScanContext| {
             let read = [(2, forms), (0, forms), (1, forms)];
             let mut state = table.open(context, &read).unwrap();
             let (mut batch, mut batches) = (RowBatch::new(), Vec::new());
@@ -763,7 +767,7 @@ mod tests {
             let chunks = (from..groups).flat_map(|g| [footer.chunk(g, 2), footer.chunk(g, 0)]);
             chunks.map(|c| ByteRange { offset: c.start, len: c.len }).collect::<Vec<_>>()
         };
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let read = [(2, Forms::FLAT), (0, Forms::FLAT)];
         let mut state = table.open(&mut context, &read).unwrap();
         let mut batch = RowBatch::new();
@@ -845,7 +849,7 @@ mod tests {
         let env = pipit_testing::env();
         let files = [TYPES];
         let table = open_slices(env, &files).unwrap();
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let read = [(0, Forms::FLAT), (1, Forms::FLAT), (2, Forms::FLAT)];
         let mut state = table.open(&mut context, &read).unwrap();
         let mut batch = RowBatch::new();
@@ -864,7 +868,7 @@ mod tests {
         let env = pipit_testing::env();
         let files = [TYPES];
         let table = open_slices(env, &files).unwrap();
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let read = [(1, Forms::FLAT)];
         let mut state = table.open(&mut context, &read).unwrap();
         let mut batch = RowBatch::new();
@@ -873,7 +877,7 @@ mod tests {
             .unwrap()
         {
             let mut column = batch.column(0).clone();
-            column.make_in(&mut context, Forms::FLAT).unwrap();
+            column.make_in(context.eval(), Forms::FLAT).unwrap();
             values.extend_from_slice(column.int64s());
         }
         assert!(values.iter().copied().eq((0..5000).map(|i| 4_000_000_000 + i)));
@@ -892,7 +896,7 @@ mod tests {
         assert_eq!(names, ["id", "flag", "name", "n"]);
         let skipped: Vec<_> = (0..).map_while(|i| table.unreadable_column(i)).collect();
         assert_eq!(skipped, [("tags", Unreadable::Nested), ("pair", Unreadable::Nested)]);
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let read = [(1, Forms::FLAT), (2, Forms::FLAT), (3, Forms::FLAT)];
         let mut state = table.open(&mut context, &read).unwrap();
         let mut batch = RowBatch::new();
@@ -918,10 +922,10 @@ mod tests {
         table: &ParquetTable<'_>,
         conditions: &[Condition],
         files: &[&[u8]],
-        mut after: impl FnMut(&mut Context, usize),
+        mut after: impl FnMut(&mut ScanContext, usize),
     ) -> Vec<i64> {
         let read = [(0, Forms::FLAT)];
-        let mut context = Context::new(pipit_testing::env(), None);
+        let mut context = ScanContext::new(pipit_testing::env());
         let mut state = table.open_within(&mut context, &read, conditions).unwrap();
         let (mut batch, mut ids, mut read_rows) = (RowBatch::new(), Vec::new(), 0);
         while drive(&mut context, files, |ctx| table.next(ctx, &read, &mut state, &mut batch))
@@ -967,7 +971,7 @@ mod tests {
         let table = open_slices(env, &files).unwrap();
         let read = |conditions: &[Condition]| {
             let cols = [(0, Forms::FLAT)];
-            let mut context = Context::new(env, None);
+            let mut context = ScanContext::new(env);
             let mut state = table.open_within(&mut context, &cols, conditions).unwrap();
             let (mut batch, mut rows) = (RowBatch::new(), 0);
             while drive(&mut context, &files, |ctx| table.next(ctx, &cols, &mut state, &mut batch))
@@ -1033,7 +1037,7 @@ mod tests {
         // `name`, a string column of dictionary pages.
         assert!(table.forms(2).contains(Forms::DICTIONARY));
         let first = |forms: Forms| {
-            let mut context = Context::new(env, None);
+            let mut context = ScanContext::new(env);
             let read = [(2, forms)];
             let mut state = table.open(&mut context, &read).unwrap();
             let mut batch = RowBatch::new();
@@ -1044,7 +1048,7 @@ mod tests {
             let column = batch.column(0).clone();
             let dictionary = matches!(column.form(), pipit_kernel::batch::Form::Dictionary(_));
             let mut flat = column;
-            flat.make_in(&mut context, Forms::FLAT).unwrap();
+            flat.make_in(context.eval(), Forms::FLAT).unwrap();
             let strings = flat.string_values();
             let values: Vec<Vec<u8>> = (0..3).map(|row| strings.get(row).to_vec()).collect();
             (dictionary, values)

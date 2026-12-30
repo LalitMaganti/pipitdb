@@ -2,7 +2,7 @@ extern crate std;
 
 use std::vec::Vec;
 
-use pipit_kernel::batch::Context;
+use pipit_kernel::batch::EvalContext;
 use pipit_kernel::batch::Kept;
 use pipit_kernel::batch::{ColumnView, DataType};
 use pipit_kernel::memory::Buffer;
@@ -47,7 +47,7 @@ impl Catalog for Tables {
 fn int_col(values: &[i64]) -> ColumnView {
     let mut buf = Buffer::allocate(pipit_testing::env(), values.len() * 8).unwrap();
     buf.as_mut_slice::<i64>().copy_from_slice(values);
-    ColumnView::new(&mut Context::new(pipit_testing::env(), None), DataType::Int64, buf, None)
+    ColumnView::new(&mut EvalContext::new(pipit_testing::env()), DataType::Int64, buf, None)
         .unwrap()
 }
 
@@ -64,17 +64,12 @@ fn nullable_int_col(values: &[Option<i64>]) -> ColumnView {
             buf.as_mut_slice::<i64>()[i] = 0;
         }
     }
-    ColumnView::new(
-        &mut Context::new(pipit_testing::env(), None),
-        DataType::Int64,
-        buf,
-        Some(valid),
-    )
-    .unwrap()
+    ColumnView::new(&mut EvalContext::new(pipit_testing::env()), DataType::Int64, buf, Some(valid))
+        .unwrap()
 }
 
 fn str_col(values: &[&[u8]]) -> ColumnView {
-    ColumnView::from_strings(&mut Context::new(pipit_testing::env(), None), values.len(), |i| {
+    ColumnView::from_strings(&mut EvalContext::new(pipit_testing::env()), values.len(), |i| {
         Some(values[i])
     })
     .unwrap()

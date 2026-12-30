@@ -3,9 +3,9 @@
 //! line or the byte order mark. A file isn't over until they add up.
 
 use pipit_kernel::Error as KernelError;
-use pipit_kernel::batch::Context;
 use pipit_kernel::memory::Buffer;
 use pipit_kernel::memory::Env;
+use pipit_kernel::table::ScanContext;
 
 use crate::Error;
 use crate::dialect::{Dialect, Field, Machine, Row};
@@ -104,7 +104,7 @@ impl Rows {
 
     /// Moves what's left to the start of the buffer, if more than half is
     /// used, so a batch's rows have room: only while no rows are held.
-    pub fn compact(&mut self, context: &mut Context) -> Result<(), Error> {
+    pub fn compact(&mut self, context: &mut ScanContext) -> Result<(), Error> {
         if self.filling || (!self.last && self.at > self.buffer.size_bytes() / 2) {
             self.fill(context)?;
         }
@@ -113,7 +113,7 @@ impl Rows {
 
     /// Moves what's left to the start of the buffer, growing it if that's
     /// all of it, and reads more of the file after it.
-    fn fill(&mut self, context: &mut Context) -> Result<(), Error> {
+    fn fill(&mut self, context: &mut ScanContext) -> Result<(), Error> {
         let env = context.env();
         if !self.filling {
             if self.at == 0 && self.len == self.buffer.size_bytes() {
@@ -161,7 +161,7 @@ impl Rows {
     /// `Full` rather than read after moving them.
     pub fn next(
         &mut self,
-        context: &mut Context,
+        context: &mut ScanContext,
         holding: bool,
         mut field: impl FnMut(u32, Field),
     ) -> Result<Step, Error> {

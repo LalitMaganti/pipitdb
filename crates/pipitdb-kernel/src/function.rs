@@ -6,7 +6,7 @@ use core::marker::PhantomData;
 
 use crate::allocator::AllocError;
 use crate::column::ColumnView;
-use crate::context::Context;
+use crate::context::EvalContext;
 use crate::env::Env;
 use crate::erase::{Erased, FunctionTable, Opaque};
 use crate::error::Error;
@@ -18,7 +18,11 @@ pub trait Function {
     /// the types it was bound with: null where any argument is, and only
     /// there, as most of SQLite's functions are. It runs for rows the batch
     /// doesn't keep, so it fails only for memory.
-    fn run(&self, context: &mut Context, arguments: &[&ColumnView]) -> Result<ColumnView, Error>;
+    fn run(
+        &self,
+        context: &mut EvalContext,
+        arguments: &[&ColumnView],
+    ) -> Result<ColumnView, Error>;
 }
 
 /// A `Function` of any type, owned in memory from an `Env`, and its type's
@@ -40,7 +44,7 @@ impl DynFunction {
 
     pub fn run(
         &self,
-        context: &mut Context,
+        context: &mut EvalContext,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, Error> {
         self.0.run(context, arguments)

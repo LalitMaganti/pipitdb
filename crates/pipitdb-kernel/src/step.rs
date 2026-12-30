@@ -372,7 +372,7 @@ impl Source for Values {
         for &value in self.values.iter() {
             let mut values = context.values::<i64>(1)?;
             values.push(value);
-            let column = ColumnView::new(context, DataType::Int64, values.finish(), None)?;
+            let column = ColumnView::new(context.eval(), DataType::Int64, values.finish(), None)?;
             batch.push_column(context.env(), column)?;
         }
         Ok(true)

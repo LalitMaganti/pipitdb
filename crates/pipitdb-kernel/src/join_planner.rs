@@ -2133,7 +2133,7 @@ mod region {
 
         use super::*;
         use crate::column::{Bounds, DataType, Forms};
-        use crate::context::Context;
+        use crate::context::ScanContext;
         use crate::expression::{ExprOp, ExprStep};
         use crate::plan::{ScanColumn, ScanOp, conjuncts_of};
         use crate::row_batch::RowBatch;
@@ -2168,13 +2168,13 @@ mod region {
                 DataType::Int64
             }
 
-            fn open(&self, _: &mut Context, _: &[(u32, Forms)]) -> Result<(), Error> {
+            fn open(&self, _: &mut ScanContext, _: &[(u32, Forms)]) -> Result<(), Error> {
                 Ok(())
             }
 
             fn next(
                 &self,
-                _: &mut Context,
+                _: &mut ScanContext,
                 _: &[(u32, Forms)],
                 (): &mut (),
                 _: &mut RowBatch,

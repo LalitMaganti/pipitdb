@@ -910,14 +910,14 @@ mod tests {
         }
         fn open(
             &self,
-            _: &mut crate::context::Context,
+            _: &mut crate::context::ScanContext,
             _: &[(u32, Forms)],
         ) -> Result<(), crate::error::Error> {
             Ok(())
         }
         fn next(
             &self,
-            _: &mut crate::context::Context,
+            _: &mut crate::context::ScanContext,
             _: &[(u32, Forms)],
             (): &mut (),
             _: &mut crate::row_batch::RowBatch,

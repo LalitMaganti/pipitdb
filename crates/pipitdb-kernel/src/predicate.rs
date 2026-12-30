@@ -549,7 +549,7 @@ mod tests {
 
     fn column_of(cells: &[Option<i64>]) -> ColumnView {
         let context = &mut Context::new(Env::current(), None);
-        ColumnView::from_int64s(context, cells.iter().copied()).unwrap()
+        ColumnView::from_int64s(context.eval(), cells.iter().copied()).unwrap()
     }
 
     /// A condition's nodes, as a plan holds them, added one at a time: each
@@ -852,7 +852,9 @@ mod tests {
         let mut values = Buffer::allocate(env, 48).unwrap();
         values.as_mut_slice::<f64>().copy_from_slice(&cells);
         let double = DataType::Float64;
-        let doubles = ColumnView::new(&mut Context::new(env, None), double, values, None).unwrap();
+        let doubles =
+            ColumnView::new(&mut crate::context::EvalContext::new(env), double, values, None)
+                .unwrap();
         let kept = |op: ExprOp, constant: &dyn Fn(&mut Plan) -> u32, left: bool| {
             let mut plan = Plan::new();
             let (d, constant) = (plan.column(0), constant(&mut plan));
@@ -911,7 +913,7 @@ mod tests {
     fn strings(values: &[Option<&str>]) -> ColumnView {
         let context = &mut Context::new(Env::current(), None);
         let value = |i: usize| values[i].map(str::as_bytes);
-        ColumnView::from_strings(context, values.len(), value).unwrap()
+        ColumnView::from_strings(context.eval(), values.len(), value).unwrap()
     }
 
     /// `values` with `indices` into them, as a dictionary column.
@@ -919,7 +921,7 @@ mod tests {
         let env = Env::current();
         let mut buffer = Buffer::allocate(env, indices.len() * 4).unwrap();
         buffer.as_mut_slice::<u32>().copy_from_slice(indices);
-        ColumnView::dictionary(&mut Context::new(env, None), values, buffer).unwrap()
+        ColumnView::dictionary(&mut crate::context::EvalContext::new(env), values, buffer).unwrap()
     }
 
     /// `x <op> 'b'`, or `NOT` that, of column 0, `b` being literal `b`.
@@ -954,7 +956,7 @@ mod tests {
         let indices = [indices.as_slice(), &[2, 3, 0]].concat();
         let dictionary = indexed(&entries, &indices);
         let mut flat = dictionary.clone();
-        flat.make_in(&mut Context::new(env, None), Forms::FLAT).unwrap();
+        flat.make_in(&mut crate::context::EvalContext::new(env), Forms::FLAT).unwrap();
         let both = |plan: &Plan| {
             let batches: [&[ColumnView]; 2] =
                 [core::slice::from_ref(&flat), core::slice::from_ref(&dictionary)];

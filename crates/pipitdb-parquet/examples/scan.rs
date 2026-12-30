@@ -9,10 +9,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
 
 use pipit_kernel::Error;
-use pipit_kernel::batch::Context;
 use pipit_kernel::batch::RowBatch;
 use pipit_kernel::batch::{DataType, Forms};
 use pipit_kernel::io::drive;
+use pipit_kernel::table::ScanContext;
 use pipit_kernel::table::Scannable;
 use pipit_parquet::{Codecs, ParquetTable};
 
@@ -41,7 +41,7 @@ fn main() -> Result<(), String> {
     )?;
     let start = Instant::now();
     for column in 0..table.column_count() {
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let read = [(column, Forms::FLAT)];
         let mut state = table.open(&mut context, &read).map_err(|e| format!("{e:?}"))?;
         let mut batch = RowBatch::new();
@@ -59,7 +59,7 @@ fn main() -> Result<(), String> {
                 Err(e) => return Err(format!("{}: {e:?}", table.column_name(column))),
             }
             let mut values = batch.column(0).clone();
-            values.make_in(&mut context, Forms::FLAT).map_err(|e| format!("{e:?}"))?;
+            values.make_in(context.eval(), Forms::FLAT).map_err(|e| format!("{e:?}"))?;
             for row in (0..values.row_count()).filter(|&row| !values.is_null(row)) {
                 count += 1;
                 let r = row as usize;

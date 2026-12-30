@@ -5,7 +5,7 @@ use crate::algorithms::ordered::string_key_padded;
 use crate::column::ColumnView;
 use crate::column::{Bounds, DataType};
 use crate::constraints::{Summary, Values, summarize_one};
-use crate::context::Context;
+use crate::context::ScanContext;
 use crate::expression::{ExprOp, ExprStep};
 use crate::filter::{self, Range};
 pub use crate::filter::{float_key, string_key};
@@ -218,7 +218,7 @@ pub struct Dynamic {
 
 impl Dynamic {
     /// The bound published, if any.
-    pub fn bound(self, context: &Context) -> Option<Bound> {
+    pub fn bound(self, context: &ScanContext) -> Option<Bound> {
         context.bound(self.slot)
     }
 
@@ -226,7 +226,7 @@ impl Dynamic {
     /// null, each if known, could meet the bound published, if any.
     pub fn may_keep(
         self,
-        context: &Context,
+        context: &ScanContext,
         bounds: Option<Bounds>,
         nulls: Option<u64>,
         rows: u64,
@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn bounds_skip_only_rows_they_rule_out() {
         let env = Env::current();
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let scan = Dynamic { slot: 2, column: 0 };
         let bounds = Some(Bounds { min: 10, max: 20 });
         // Until one is published, nothing is skipped.

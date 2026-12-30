@@ -194,9 +194,13 @@ mod tests {
             batch.reset(2);
             let mut values = Buffer::allocate(env, 16).unwrap();
             values.as_mut_slice::<i64>().copy_from_slice(&[2 * *i, 2 * *i + 1]);
-            let column =
-                ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, None)
-                    .unwrap();
+            let column = ColumnView::new(
+                &mut crate::context::EvalContext::new(env),
+                DataType::Int64,
+                values,
+                None,
+            )
+            .unwrap();
             assert!(batch.push_column(env, column).is_ok());
             *i += 1;
             Ok(true)

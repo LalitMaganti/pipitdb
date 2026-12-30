@@ -7,7 +7,7 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 
-use pipit_kernel::batch::Context;
+use pipit_kernel::batch::EvalContext;
 use pipit_kernel::batch::{ColumnView, DataType, Forms};
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::function::aggregates::{Avg, Count, Max, Min, Sum};
@@ -40,7 +40,7 @@ pub unsafe extern "C" fn run_kernel(
 }
 
 fn kernel_table<'e>(env: &'e Env, input: &[i64]) -> Option<DynScannable<'e>> {
-    let mut ctx = Context::new(env, None);
+    let mut ctx = EvalContext::new(env);
     let mut ints = ctx.values::<i64>(input.len()).ok()?;
     ints.extend_from_slice(input);
     let int_col = ColumnView::new(&mut ctx, DataType::Int64, ints.finish(), None).ok()?;
@@ -170,7 +170,7 @@ fn run(env: &Env, input: &[i64], mode: u32) -> Option<u64> {
 
 fn hash_rows(env: &Env, session: &mut Session<'_>, prepared: &Prepared<'_>) -> Option<u64> {
     let mut rows = prepared.run(session).ok()?;
-    let mut context = Context::new(env, None);
+    let mut context = EvalContext::new(env);
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mut mix = |word: u64| hash = (hash ^ word).wrapping_mul(0x0100_0000_01b3);
     loop {

@@ -11,12 +11,12 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use pipit_csv::{CsvFile, CsvTable};
-use pipit_kernel::batch::Context;
 use pipit_kernel::batch::{ColumnView, DataType, Forms};
 use pipit_kernel::io::drive;
 use pipit_kernel::memory::Heap;
 use pipit_kernel::memory::{Env, Memory};
 use pipit_kernel::query::{Session, Step};
+use pipit_kernel::table::ScanContext;
 use pipit_kernel::table::{Catalog, DynScannable};
 use pipit_pipesql::stages::{AGGREGATION, JOINS, RELATIONAL};
 use pipit_syntax::compile::compile;
@@ -130,7 +130,7 @@ fn run(
         compile(env, &REGISTRY, &catalog, query.as_bytes()).map_err(|e| format!("{e:?}"))?;
     let prepared = session.prepare(compiled).map_err(|e| format!("{e:?}"))?;
     let mut rows = prepared.run(&mut session).map_err(|e| format!("{e:?}"))?;
-    let mut context = Context::new(env, None);
+    let mut context = ScanContext::new(env);
     let mut out = String::new();
     let mut count = 0;
     loop {
@@ -153,7 +153,7 @@ fn run(
             }
             for (c, column) in prepared.columns().iter().enumerate() {
                 let mut values = batch.column(column.position).clone();
-                values.make_in(&mut context, Forms::FLAT).map_err(|_| "out of memory")?;
+                values.make_in(context.eval(), Forms::FLAT).map_err(|_| "out of memory")?;
                 if c > 0 {
                     out.push('\t');
                 }

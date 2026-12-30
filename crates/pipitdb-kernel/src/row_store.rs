@@ -198,7 +198,7 @@ impl RowStore {
                 })
             };
             let validity = nulls.then(|| bits.finish());
-            return Ok(copied_strings(context, (rows, kept), (strings, total), validity)?);
+            return Ok(copied_strings(context.eval(), (rows, kept), (strings, total), validity)?);
         }
         let mut values = context.values::<i64>(rows)?;
         for i in 0..count {
@@ -213,7 +213,7 @@ impl RowStore {
             }
         }
         let validity = nulls.then(|| bits.finish());
-        Ok(ColumnView::new(context, data_type, values.finish(), validity)?)
+        Ok(ColumnView::new(context.eval(), data_type, values.finish(), validity)?)
     }
 
     /// How many rows are held.
@@ -726,7 +726,7 @@ impl Copies {
             let buffer = at_mut!(self.buffers, k * self.batches + batch);
             if buffer.is_none() {
                 // Zeroed, as rows arrive in any order.
-                *buffer = Some(zeroed(context, len)?);
+                *buffer = Some(zeroed(context.eval(), len)?);
             }
         }
         Ok(())
@@ -800,7 +800,7 @@ impl Copies {
         for (data_type, buffers) in types.zip(self.buffers.chunks_mut(self.batches)) {
             for buffer in buffers {
                 let Some(buffer) = buffer.take() else { failed!() };
-                views.push(ColumnView::new(context, data_type, buffer, None)?)?;
+                views.push(ColumnView::new(context.eval(), data_type, buffer, None)?)?;
             }
         }
         Ok(views)
@@ -833,7 +833,7 @@ struct Packing {
 
 impl Packing {
     fn new(context: &mut Context, data_type: DataType) -> Result<Packing, AllocError> {
-        let packed = Some(Packed::new(context, data_type.has_bytes())?);
+        let packed = Some(Packed::new(context.eval(), data_type.has_bytes())?);
         let mut validity =
             context.small::<u8>(BitSlice::<u8>::words_for(BATCH_ROWS_MAX as usize))?;
         validity.fill(0);
@@ -864,15 +864,15 @@ impl Packing {
         let validity = self.nulls.then(|| self.validity.clone());
         let Some(packed) = self.packed.take() else { failed!() };
         // A batch's worth of words, as `GatherSource::fits` needs.
-        Ok(packed.finish(context, self.data_type, validity)?.slice(0, self.rows))
+        Ok(packed.finish(context.eval(), self.data_type, validity)?.slice(0, self.rows))
     }
 }
 
 /// A batch's worth of zeroed words of `data_type`, never read.
 #[inline(never)]
 fn nothing(context: &mut Context, data_type: DataType) -> Result<ColumnView, AllocError> {
-    let words = zeroed(context, BATCH_ROWS_MAX as usize)?;
-    ColumnView::new(context, data_type, words, None)
+    let words = zeroed(context.eval(), BATCH_ROWS_MAX as usize)?;
+    ColumnView::new(context.eval(), data_type, words, None)
 }
 
 /// A flat column of `data_type` holding, for each row `kept`, the row at
@@ -917,7 +917,13 @@ fn gather(
         // Strings of one batch held keep its bytes; others are copied to new.
         if one && !kept.as_slice().is_empty() {
             let rows_in = || found().map(|(_, _, row)| row);
-            return Ok(shared_strings(context, at!(sources, 0), (rows, kept), rows_in, validity)?);
+            return Ok(shared_strings(
+                context.eval(),
+                at!(sources, 0),
+                (rows, kept),
+                rows_in,
+                validity,
+            )?);
         }
         let strings =
             || found().map(|(_, source, row)| source.string(source.word(row).cast_unsigned()));
@@ -925,12 +931,12 @@ fn gather(
         let total = strings().fold(4_u64, |total, string| total + 4 + string.len() as u64);
         // So no word's offset is past 32 bits.
         let Ok(total) = u32::try_from(total) else { return Err(Error::OutOfMemory) };
-        return Ok(copied_strings(context, (rows, kept), (strings, total), validity)?);
+        return Ok(copied_strings(context.eval(), (rows, kept), (strings, total), validity)?);
     }
     let words = || found().map(|(_, source, row)| source.word(row));
     let values = gather_words(context, (rows, kept), spare, words)?;
     *spare = Some(values.clone());
-    Ok(ColumnView::new(context, data_type, values, validity)?)
+    Ok(ColumnView::new(context.eval(), data_type, values, validity)?)
 }
 
 /// The words of `rows` rows, of which `words` are the kept rows', in
@@ -948,7 +954,7 @@ fn gather_words<W: Iterator<Item = i64>>(
         .filter(|spare| spare.is_unique() && spare.size_bytes() == rows * size_of::<i64>());
     let mut values = match reused {
         Some(values) => values,
-        None => zeroed(context, rows)?,
+        None => zeroed(context.eval(), rows)?,
     };
     kept.scatter(at_mut!(values.as_mut_slice::<i64>(), ..rows), words());
     Ok(values)
@@ -984,11 +990,12 @@ mod tests {
     /// `value`s, keeping the rows `keep` says.
     fn batch(context: &mut Context, base: i64, keep: impl FnMut(u16) -> bool) -> RowBatch<'static> {
         let rows = BATCH_ROWS_MAX;
-        let ints = ColumnView::from_int64s(context, (0..rows).map(|row| value(base, row))).unwrap();
+        let ints =
+            ColumnView::from_int64s(context.eval(), (0..rows).map(|row| value(base, row))).unwrap();
         let strings: Vec<_> =
             (0..rows).map(|row| value(base, row).map(|value| format!("v{value}"))).collect();
         let string = |row: usize| strings[row].as_deref().map(str::as_bytes);
-        let strings = ColumnView::from_strings(context, rows as usize, string).unwrap();
+        let strings = ColumnView::from_strings(context.eval(), rows as usize, string).unwrap();
         let mut batch = RowBatch::new();
         batch.reset(rows);
         batch.push_column(context.env(), ints).ok().unwrap();
@@ -1012,10 +1019,11 @@ mod tests {
     fn batch_without_nulls(context: &mut Context, base: i64) -> RowBatch<'static> {
         let rows = BATCH_ROWS_MAX as usize;
         let values = (0..rows).map(|row| base + i64::try_from(row).unwrap());
-        let ints = ColumnView::from_int64s(context, values.clone().map(Some)).unwrap();
+        let ints = ColumnView::from_int64s(context.eval(), values.clone().map(Some)).unwrap();
         let strings: Vec<_> = values.map(|value| format!("v{value}")).collect();
         let strings =
-            ColumnView::from_strings(context, rows, |row| Some(strings[row].as_bytes())).unwrap();
+            ColumnView::from_strings(context.eval(), rows, |row| Some(strings[row].as_bytes()))
+                .unwrap();
         let mut batch = RowBatch::new();
         batch.reset(BATCH_ROWS_MAX);
         batch.push_column(context.env(), ints).ok().unwrap();
@@ -1153,7 +1161,8 @@ mod tests {
             for data_type in [DataType::Int64, DataType::Float64] {
                 let mut values = context.values::<i64>(BATCH_ROWS_MAX as usize).unwrap();
                 values.fill(0);
-                let view = ColumnView::new(&mut context, data_type, values.finish(), None).unwrap();
+                let view =
+                    ColumnView::new(context.eval(), data_type, values.finish(), None).unwrap();
                 batch.push_column(context.env(), view).ok().unwrap();
             }
             store.append(&mut context, &batch).unwrap();
@@ -1193,7 +1202,7 @@ mod tests {
             for k in 1..3 {
                 let column = batch.column(0).clone();
                 let values = column.int64s().iter().map(|&value| Some(value * 10 + k));
-                let view = ColumnView::from_int64s(&mut context, values).unwrap();
+                let view = ColumnView::from_int64s(context.eval(), values).unwrap();
                 batch.push_column(context.env(), view).ok().unwrap();
             }
             store.append(&mut context, &batch).unwrap();

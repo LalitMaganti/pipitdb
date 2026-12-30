@@ -11,7 +11,7 @@ use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Primitive, Unwritten};
 use crate::column::{ColumnView, DataType, Forms, Validity};
 use crate::containers::FlatHashMap;
-use crate::context::Context;
+use crate::context::{Context, EvalContext};
 use crate::env::Env;
 use crate::error::{Error, TypeError};
 use crate::estimate::Estimate;
@@ -375,11 +375,11 @@ fn repeated_scalar(
         #[expect(clippy::cast_possible_truncation, reason = "StringPool Id is u32")]
         let id = valid.then_some(Id::raw(word.cast_unsigned() as u32));
         let bytes = context.string_bytes(string_from_pool, id)?;
-        return ColumnView::repeated_string_bytes(context, rows, bytes, validity);
+        return ColumnView::repeated_string_bytes(context.eval(), rows, bytes, validity);
     }
     let mut values = context.values::<i64>(rows)?;
     values.fill(if valid { word } else { 0 });
-    ColumnView::new(context, data_type, values.finish(), validity)
+    ColumnView::new(context.eval(), data_type, values.finish(), validity)
 }
 
 /// Widens an `Int64` column (in any form) to a flat `Float64` column, or
@@ -391,7 +391,7 @@ pub(crate) fn widen_int64(
     key: bool,
 ) -> Result<ColumnView, Error> {
     let mut flat = col.clone();
-    flat.make_in(context, Forms::FLAT)?;
+    flat.make_in(context.eval(), Forms::FLAT)?;
     let rows = flat.row_count();
     let mut values = context.values::<i64>(rows as usize)?;
     values.extend(flat.values().words().iter().map(|&x| {
@@ -402,9 +402,9 @@ pub(crate) fn widen_int64(
         let x = x as f64;
         x.to_bits().cast_signed()
     }));
-    let validity = flat.valid_rows(context, &[], rows as usize)?;
+    let validity = flat.valid_rows(context.eval(), &[], rows as usize)?;
     let data_type = if key { DataType::Int64 } else { DataType::Float64 };
-    Ok(ColumnView::new(context, data_type, values.finish(), validity)?)
+    Ok(ColumnView::new(context.eval(), data_type, values.finish(), validity)?)
 }
 
 /// Computes `program`'s steps `steps` that `prepared` says it computes,
@@ -431,7 +431,7 @@ pub(crate) fn run(
                 // Flat, as a filter takes a column it tests in other forms too.
                 let column = at!(columns, step.a as usize);
                 check!(column.data_type() == step.data_type);
-                column.in_forms(context, Forms::FLAT)?.into_owned()
+                column.in_forms(context.eval(), Forms::FLAT)?.into_owned()
             }
             ExprOp::Constant | ExprOp::Null => {
                 let Some(constant) = &at!(prepared, i).constant else { failed!() };
@@ -499,7 +499,7 @@ fn call(
     for argument in at!(program.steps, first..first + count) {
         arguments.push(register(registers, argument.a))?;
     }
-    let result = context.function(step.c).run(context, &arguments)?;
+    let result = context.function(step.c).run(context.eval(), &arguments)?;
     check!(result.data_type() == step.data_type && result.row_count() == rows);
     Ok(result)
 }
@@ -532,7 +532,7 @@ fn arithmetic(
     } else {
         int_arithmetic(step.op, x, y, &mut values)
     };
-    let out = ColumnView::new(context, step.data_type, values.finish(), validity)?;
+    let out = ColumnView::new(context.eval(), step.data_type, values.finish(), validity)?;
     if !all_fit && kept_row_fails(step.op, (x, y), &out, selection) {
         return Err(Error::Overflow);
     }
@@ -608,7 +608,7 @@ fn compare(
     } else {
         compare_numbers(op, a.int64s(), b.int64s(), &mut values);
     }
-    ColumnView::new(context, DataType::Int64, values.finish(), validity)
+    ColumnView::new(context.eval(), DataType::Int64, values.finish(), validity)
 }
 
 /// `x op y` at every row, as 0 or 1, for `op` `Eq`, `Ne`, `Lt` or `Le`.
@@ -657,7 +657,7 @@ fn null_test(
     let rows = a.row_count() as usize;
     let mut values = context.values::<i64>(rows)?;
     present(a.validity(), step.op == ExprOp::IsNull, &mut values);
-    ColumnView::new(context, DataType::Int64, values.finish(), None)
+    ColumnView::new(context.eval(), DataType::Int64, values.finish(), None)
 }
 
 /// Whether `step`'s test, `IN` or `LIKE`, is true of its operand at every
@@ -681,7 +681,7 @@ fn test(
         *at_mut!(out, listed.kept().row(i) as usize) = 1;
     }
     let validity = validity(context, a, None, None)?;
-    ColumnView::new(context, DataType::Int64, values.finish(), validity)
+    ColumnView::new(context.eval(), DataType::Int64, values.finish(), validity)
 }
 
 /// `step`'s `AND`, `OR` or `NOT` at every row, as 0 or 1, or null where
@@ -716,7 +716,7 @@ fn logic(
         i64::from(value == Some(true))
     }));
     let validity = unknown.then(|| validity.finish());
-    ColumnView::new(context, DataType::Int64, values.finish(), validity)
+    ColumnView::new(context.eval(), DataType::Int64, values.finish(), validity)
 }
 
 /// The branch `k` of a choice: its condition, or `None` to take the rows
@@ -778,7 +778,7 @@ fn pick<'r>(
     let validity = if nullable { Some(pack_words(context, rows, present_out)?) } else { None };
     let out = out.finish();
     if !strings {
-        return ColumnView::new(context, otherwise.data_type(), out, validity);
+        return ColumnView::new(context.eval(), otherwise.data_type(), out, validity);
     }
     let column = |k: usize| if k < branches { branch(k).1 } else { otherwise };
     choose_strings(context, &column, out.as_slice(), validity)
@@ -848,8 +848,8 @@ fn choose_strings<'r>(
         let null = column.is_null(row as u32);
         if null { &[][..] } else { column.string_values().get(row) }
     };
-    let built = crate::column::string_buffers(context, rows, &chosen)?;
-    ColumnView::built_strings(context, built, validity)
+    let built = crate::column::string_buffers(context.eval(), rows, &chosen)?;
+    ColumnView::built_strings(context.eval(), built, validity)
 }
 
 /// The loop for each operation and type, kept to the arithmetic itself so
@@ -942,7 +942,7 @@ fn validity(
 /// Which rows of `columns`, of one batch, are null in none of them, or
 /// `None` if none can be: a function's result's, null where an argument is.
 pub fn validity_of(
-    context: &mut Context,
+    context: &mut EvalContext,
     columns: &[&ColumnView],
 ) -> Result<Option<Buffer>, AllocError> {
     let Some(first) = columns.first() else { failed!() };
@@ -1882,7 +1882,7 @@ mod tests {
 
     fn column(cells: &[Option<i64>]) -> ColumnView {
         let context = &mut Context::new(Env::current(), None);
-        ColumnView::from_int64s(context, cells.iter().copied()).unwrap()
+        ColumnView::from_int64s(context.eval(), cells.iter().copied()).unwrap()
     }
 
     fn batch(columns: &[ColumnView]) -> RowBatch<'static> {

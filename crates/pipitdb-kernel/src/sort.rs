@@ -87,10 +87,10 @@ mod tests {
             BitSlice::of_mut(bits.as_mut_slice::<u8>()).set_if(i, key.is_some());
             values.as_mut_slice::<i64>()[i] = value;
         }
-        let keys = ColumnView::new(&mut context, DataType::Int64, keys, Some(bits)).unwrap();
-        let values = ColumnView::new(&mut context, DataType::Int64, values, None).unwrap();
+        let keys = ColumnView::new(context.eval(), DataType::Int64, keys, Some(bits)).unwrap();
+        let values = ColumnView::new(context.eval(), DataType::Int64, values, None).unwrap();
         let name = |i: usize| Some(rows[i].2.as_bytes());
-        let names = ColumnView::from_strings(&mut context, n, name).unwrap();
+        let names = ColumnView::from_strings(context.eval(), n, name).unwrap();
         for column in [keys, values, names] {
             assert!(batch.push_column(context.env(), column).is_ok());
         }
@@ -217,8 +217,12 @@ mod tests {
             for (row, out) in (0..).zip(rows.as_mut_slice::<i64>()) {
                 *out = row;
             }
-            batch.push_column(env, ColumnView::new(context, DataType::Float64, doubles, None)?)?;
-            batch.push_column(env, ColumnView::new(context, DataType::Int64, rows, None)?)?;
+            batch.push_column(
+                env,
+                ColumnView::new(context.eval(), DataType::Float64, doubles, None)?,
+            )?;
+            batch
+                .push_column(env, ColumnView::new(context.eval(), DataType::Int64, rows, None)?)?;
             Ok(true)
         }
     }
@@ -264,7 +268,7 @@ mod tests {
         floats.reset(1);
         let mut values = Buffer::allocate(env, 8).unwrap();
         values.as_mut_slice::<f64>()[0] = 1.0;
-        let column = ColumnView::new(&mut context, DataType::Float64, values, None).unwrap();
+        let column = ColumnView::new(context.eval(), DataType::Float64, values, None).unwrap();
         assert!(floats.push_column(context.env(), column).is_ok());
         assert!(matches!(held.append(&mut context, &floats, &keys), Err(Error::Unsupported)));
     }
@@ -1150,7 +1154,7 @@ pub(crate) mod sorted_rows {
                         nulls.then(|| validity.finish())
                     }
                 };
-                Ok(ColumnView::new(context, data_type, values.finish(), validity)?)
+                Ok(ColumnView::new(context.eval(), data_type, values.finish(), validity)?)
             };
             #[expect(clippy::cast_possible_truncation, reason = "at most a batch's")]
             let all = Selection::all(rows.len().min(BATCH_ROWS_MAX as usize) as u32);

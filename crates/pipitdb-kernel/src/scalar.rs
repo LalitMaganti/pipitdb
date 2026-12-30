@@ -168,7 +168,7 @@ impl Sink for ScalarSink {
         if local.rows + len > 1 {
             return Err(Error::TooManyRows);
         }
-        let col = input.column(self.column).in_forms(context, Forms::FLAT)?;
+        let col = input.column(self.column).in_forms(context.eval(), Forms::FLAT)?;
         let row = input.selection().kept().row(0);
         if !col.is_null(row) {
             let word = match self.data_type {

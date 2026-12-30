@@ -835,7 +835,8 @@ pub(crate) mod tests {
         let env = Env::current();
         let mut buffer = Buffer::allocate(env, values.len() * 8).unwrap();
         buffer.as_mut_slice::<i64>().copy_from_slice(values);
-        ColumnView::new(&mut Context::new(env, None), DataType::Int64, buffer, None).unwrap()
+        ColumnView::new(&mut crate::context::EvalContext::new(env), DataType::Int64, buffer, None)
+            .unwrap()
     }
 
     /// `batches` batches of two rows, with two columns, `[2i, 2i + 1]` and
@@ -999,9 +1000,13 @@ pub(crate) mod tests {
             *made = true;
             batch.reset(1);
             let values = Buffer::allocate(self.live, 8).unwrap();
-            let column =
-                ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, None)
-                    .unwrap();
+            let column = ColumnView::new(
+                &mut crate::context::EvalContext::new(env),
+                DataType::Int64,
+                values,
+                None,
+            )
+            .unwrap();
             assert!(batch.push_column(env, column).is_ok());
             Ok(true)
         }
@@ -1593,7 +1598,7 @@ pub(crate) mod tests {
             }
             let offset = (*state).cast_unsigned() * 8;
             let plan = [crate::bytes::ByteRange { offset, len: 8 }];
-            let buf = context.read_bytes(self.file, offset, 8, 0, &plan)?;
+            let buf = context.scan().read_bytes(self.file, offset, 8, 0, &plan)?;
             assert_eq!(buf.as_slice::<u8>(), &offset.to_le_bytes());
             self.numbers.next(context, state, batch)
         }
@@ -1617,7 +1622,7 @@ pub(crate) mod tests {
             offset: &mut u64,
             _batch: &mut RowBatch,
         ) -> Result<(), Error> {
-            let buf = context.read_bytes(self.file, *offset, 8, 0, &[])?;
+            let buf = context.scan().read_bytes(self.file, *offset, 8, 0, &[])?;
             assert_eq!(buf.as_slice::<u8>(), &offset.to_le_bytes());
             *offset += 8;
             Ok(())

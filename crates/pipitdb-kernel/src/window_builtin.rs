@@ -104,7 +104,7 @@ impl WindowFunction for Ranking {
             };
             out.push(v);
         }
-        Ok(ColumnView::new(context, DataType::Int64, out.finish(), None)?)
+        Ok(ColumnView::new(context.eval(), DataType::Int64, out.finish(), None)?)
     }
 }
 

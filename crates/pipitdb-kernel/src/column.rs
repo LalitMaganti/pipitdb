@@ -12,7 +12,7 @@ use crate::buffer::{
 };
 pub use crate::buffer::{PlainStrings, Strings};
 use crate::containers::RowIndices;
-use crate::context::Context;
+use crate::context::EvalContext;
 use crate::env::MemoryKind;
 use crate::row_batch::BATCH_ROWS_MAX;
 
@@ -234,7 +234,7 @@ pub struct Values<'a> {
 impl ColumnView {
     /// A flat view of every value in `values`.
     pub fn new(
-        context: &mut Context,
+        context: &mut EvalContext,
         data_type: DataType,
         values: Buffer,
         validity: Option<Buffer>,
@@ -250,7 +250,7 @@ impl ColumnView {
     /// `Int64` values, each null if `None`, in buffers of their own: for
     /// tests and tools, which make columns from values they hold.
     pub fn from_int64s(
-        context: &mut Context,
+        context: &mut EvalContext,
         values: impl ExactSizeIterator<Item = Option<i64>>,
     ) -> Result<ColumnView, AllocError> {
         let env = context.env();
@@ -273,7 +273,7 @@ impl ColumnView {
     /// null's word is that of a string too, such as an empty one. Each word
     /// is checked, so strings are read without checks.
     pub fn strings(
-        context: &mut Context,
+        context: &mut EvalContext,
         words: Buffer,
         bytes: Buffer,
         validity: Option<Buffer>,
@@ -284,7 +284,7 @@ impl ColumnView {
     /// `count` strings, string `i` being `string(i)`, null if `None`, in
     /// buffers of their own from `context`.
     pub fn from_strings<'s>(
-        context: &mut Context,
+        context: &mut EvalContext,
         count: usize,
         string: impl Fn(usize) -> Option<&'s [u8]>,
     ) -> Result<ColumnView, AllocError> {
@@ -302,7 +302,7 @@ impl ColumnView {
 
     /// The strings `string_buffers` or `PlainStrings` built.
     pub fn built_strings(
-        context: &mut Context,
+        context: &mut EvalContext,
         built: Built,
         validity: Option<Buffer>,
     ) -> Result<ColumnView, AllocError> {
@@ -321,7 +321,7 @@ impl ColumnView {
 
     /// `rows` rows of `text`, each a word of one copy of it.
     pub(crate) fn repeated_string_bytes(
-        context: &mut Context,
+        context: &mut EvalContext,
         rows: usize,
         bytes: Buffer,
         validity: Option<Buffer>,
@@ -332,7 +332,7 @@ impl ColumnView {
     }
 
     fn flat(
-        context: &mut Context,
+        context: &mut EvalContext,
         data_type: DataType,
         storage: ColumnStorage,
         validity: Option<Buffer>,
@@ -350,7 +350,7 @@ impl ColumnView {
 
     /// `row_count` rows of the one value of `value`, a flat view.
     pub fn constant(
-        context: &mut Context,
+        context: &mut EvalContext,
         value: &ColumnView,
         row_count: u32,
     ) -> Result<ColumnView, AllocError> {
@@ -362,7 +362,7 @@ impl ColumnView {
     /// A row for each of `indices`, a `u32` each, into the values of
     /// `dictionary`, a flat view.
     pub fn dictionary(
-        context: &mut Context,
+        context: &mut EvalContext,
         dictionary: &ColumnView,
         indices: Buffer,
     ) -> Result<ColumnView, AllocError> {
@@ -378,7 +378,7 @@ impl ColumnView {
     /// `row_count` integers from `first`, one more each row, such as ids:
     /// with no values, so they cost nothing to read, and their bounds known.
     pub fn sequence(
-        context: &mut Context,
+        context: &mut EvalContext,
         first: i64,
         row_count: u32,
     ) -> Result<ColumnView, AllocError> {
@@ -407,7 +407,7 @@ impl ColumnView {
     /// of `handle`, which says where they are, for whoever wrote it to load
     /// them.
     pub fn lazy(
-        context: &mut Context,
+        context: &mut EvalContext,
         data_type: DataType,
         handle: &[u8],
         row_count: u32,
@@ -462,7 +462,7 @@ impl ColumnView {
     /// A view of all `row_count` rows of `header`, written into a column
     /// buffer.
     fn with_header(
-        context: &mut Context,
+        context: &mut EvalContext,
         header: Header,
         row_count: u32,
     ) -> Result<ColumnView, AllocError> {
@@ -530,7 +530,7 @@ impl ColumnView {
     /// form is one, or else flat, copying values. A lazy view can't be made
     /// flat without loading, so `forms` must hold `LAZY` for it.
     #[inline]
-    pub fn make_in(&mut self, context: &mut Context, forms: Forms) -> Result<(), AllocError> {
+    pub fn make_in(&mut self, context: &mut EvalContext, forms: Forms) -> Result<(), AllocError> {
         if !self.is_in(forms) {
             self.flatten_in_place(context)?;
         }
@@ -538,7 +538,7 @@ impl ColumnView {
     }
 
     #[inline(never)]
-    fn flatten_in_place(&mut self, context: &mut Context) -> Result<(), AllocError> {
+    fn flatten_in_place(&mut self, context: &mut EvalContext) -> Result<(), AllocError> {
         *self = self.flatten(context)?;
         Ok(())
     }
@@ -549,7 +549,7 @@ impl ColumnView {
     #[inline]
     pub(crate) fn in_forms(
         &self,
-        context: &mut Context,
+        context: &mut EvalContext,
         forms: Forms,
     ) -> Result<Cow<'_, ColumnView>, AllocError> {
         if self.is_in(forms) {
@@ -581,7 +581,7 @@ impl ColumnView {
     /// where, as usually, the view is in a form allowed.
     #[cold]
     #[inline(never)]
-    fn flatten(&self, context: &mut Context) -> Result<ColumnView, AllocError> {
+    fn flatten(&self, context: &mut EvalContext) -> Result<ColumnView, AllocError> {
         let form = self.form();
         if let Form::Sequence(first) = form {
             let mut out = context.values::<i64>(self.row_count as usize)?;
@@ -677,7 +677,7 @@ impl ColumnView {
     /// does.
     pub(crate) fn valid_rows(
         &self,
-        context: &mut Context,
+        context: &mut EvalContext,
         select: &[u16],
         rows: usize,
     ) -> Result<Option<Buffer>, AllocError> {
@@ -785,7 +785,7 @@ pub(crate) enum Packed {
 }
 
 impl Packed {
-    pub(crate) fn new(context: &mut Context, strings: bool) -> Result<Packed, AllocError> {
+    pub(crate) fn new(context: &mut EvalContext, strings: bool) -> Result<Packed, AllocError> {
         let words = context.values::<i64>(BATCH_ROWS_MAX as usize)?;
         if strings {
             Ok(Packed::Strings(StringPacker::new(context.env(), words)?))
@@ -819,7 +819,7 @@ impl Packed {
     /// the rows added zero or empty, with `validity`.
     pub(crate) fn finish(
         self,
-        context: &mut Context,
+        context: &mut EvalContext,
         data_type: DataType,
         validity: Option<Buffer>,
     ) -> Result<ColumnView, AllocError> {
@@ -841,7 +841,7 @@ impl Packed {
 /// order, and the others the first of those. `kept` mustn't be empty. Its
 /// words are `source`'s, so valid.
 pub(crate) fn shared_strings<I: Iterator<Item = u32>>(
-    context: &mut Context,
+    context: &mut EvalContext,
     source: &GatherSource,
     (rows, kept): (usize, &RowIndices),
     rows_in: impl Fn() -> I,
@@ -858,7 +858,7 @@ pub(crate) fn shared_strings<I: Iterator<Item = u32>>(
 /// how many bytes they take, each after its 4-byte length, with 4 for the
 /// empty string, at most 32 bits'.
 pub(crate) fn copied_strings<'s, I: Iterator<Item = &'s [u8]>>(
-    context: &mut Context,
+    context: &mut EvalContext,
     (rows, kept): (usize, &RowIndices),
     (strings, total): (impl Fn() -> I, u32),
     validity: Option<Buffer>,
@@ -872,7 +872,7 @@ pub(crate) fn copied_strings<'s, I: Iterator<Item = &'s [u8]>>(
 /// The words of `column` at the rows `select` keeps: all of them if it's
 /// empty, or else a copy, in `copy`.
 pub(crate) fn gathered<'a>(
-    context: &mut Context,
+    context: &mut EvalContext,
     select: &[u16],
     column: &'a [i64],
     copy: &'a mut Option<Buffer>,
@@ -887,7 +887,7 @@ pub(crate) fn gathered<'a>(
 
 /// `len` words, zeroed.
 #[inline(never)]
-pub(crate) fn zeroed(context: &mut Context, len: usize) -> Result<Buffer, AllocError> {
+pub(crate) fn zeroed(context: &mut EvalContext, len: usize) -> Result<Buffer, AllocError> {
     let mut values = context.values::<i64>(len)?;
     values.fill_zeroed();
     Ok(values.finish())
@@ -902,7 +902,7 @@ pub struct StringsBuilder(StringWriter);
 impl StringsBuilder {
     /// Room for `count` strings and `bytes` bytes of them, counting 4 for
     /// each string's length, and 4 for the empty string.
-    pub fn new(context: &mut Context, count: usize, bytes: usize) -> Result<Self, AllocError> {
+    pub fn new(context: &mut EvalContext, count: usize, bytes: usize) -> Result<Self, AllocError> {
         let words = if count > BATCH_ROWS_MAX as usize {
             context.bytes::<u64>(count)?
         } else {
@@ -934,7 +934,7 @@ impl StringsBuilder {
     /// was made for and not used are zeroed, so every byte is written.
     pub fn finish(
         self,
-        context: &mut Context,
+        context: &mut EvalContext,
         validity: Option<Buffer>,
     ) -> Result<ColumnView, AllocError> {
         ColumnView::built_strings(context, self.0.finish(), validity)
@@ -945,7 +945,7 @@ impl StringsBuilder {
 /// buffers from `context`. Every empty string is one, first in the bytes.
 #[inline(never)]
 pub(crate) fn string_buffers<'s>(
-    context: &mut Context,
+    context: &mut EvalContext,
     count: usize,
     string: &dyn Fn(usize) -> &'s [u8],
 ) -> Result<Built, AllocError> {
@@ -1001,7 +1001,7 @@ impl<'a> Validity<'a> {
 mod tests {
     use super::*;
 
-    use crate::context::Context;
+    use crate::context::EvalContext;
     use crate::env::Env;
 
     /// A dictionary with a null entry, as Parquet's are, has its rows'
@@ -1009,7 +1009,7 @@ mod tests {
     #[test]
     fn finds_the_valid_rows_of_a_dictionary_with_nulls() {
         let env = Env::current();
-        let mut context = Context::new(env, None);
+        let mut context = EvalContext::new(env);
         let mut entries = Buffer::allocate(env, 16).unwrap();
         entries.as_mut_slice::<i64>().copy_from_slice(&[7, 8]);
         let mut validity = Buffer::allocate(env, 1).unwrap();
@@ -1032,7 +1032,7 @@ mod tests {
         validity.as_mut_slice::<u8>()[0] = 0b1011;
 
         let column =
-            ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, Some(validity))
+            ColumnView::new(&mut EvalContext::new(env), DataType::Int64, values, Some(validity))
                 .unwrap();
         assert_eq!(column.int64s(), [1, 2, 3, 4]);
         assert!(column.is_null(2));
@@ -1049,7 +1049,7 @@ mod tests {
     fn reading_the_wrong_type_panics() {
         let env = Env::current();
         let values = Buffer::allocate(env, 8).unwrap();
-        ColumnView::new(&mut Context::new(env, None), DataType::Float64, values, None)
+        ColumnView::new(&mut EvalContext::new(env), DataType::Float64, values, None)
             .unwrap()
             .int64s();
     }
@@ -1057,7 +1057,7 @@ mod tests {
     /// `values`, one after another in a buffer, as strings.
     fn strings(values: &[&str]) -> ColumnView {
         let value = |i: usize| Some(values[i].as_bytes());
-        ColumnView::from_strings(&mut Context::new(Env::current(), None), values.len(), value)
+        ColumnView::from_strings(&mut EvalContext::new(Env::current()), values.len(), value)
             .unwrap()
     }
 
@@ -1065,7 +1065,7 @@ mod tests {
     fn strings_are_bytes() {
         // Not UTF-8: a lone continuation byte, and an overlong encoding.
         let values: [&[u8]; 2] = [&[0x80], &[0xc0, 0x80]];
-        let context = &mut Context::new(Env::current(), None);
+        let context = &mut EvalContext::new(Env::current());
         let column = ColumnView::from_strings(context, 2, |i| Some(values[i])).unwrap();
         let values = column.string_values();
         assert_eq!((values.get(0), values.get(1)), (&[0x80][..], &[0xc0, 0x80][..]));
@@ -1097,7 +1097,7 @@ mod tests {
             buffer.as_mut_slice::<u8>()[0] = bits;
             buffer
         });
-        ColumnView::strings(&mut Context::new(env, None), out, page, validity).unwrap()
+        ColumnView::strings(&mut EvalContext::new(env), out, page, validity).unwrap()
     }
 
     #[test]
@@ -1123,7 +1123,7 @@ mod tests {
     fn strings_need_their_bytes() {
         let env = Env::current();
         let _ = ColumnView::new(
-            &mut Context::new(env, None),
+            &mut EvalContext::new(env),
             DataType::String,
             Buffer::allocate(env, 8).unwrap(),
             None,
@@ -1143,7 +1143,7 @@ mod tests {
             }
             bits
         });
-        ColumnView::new(&mut Context::new(env, None), DataType::Int64, buffer, validity).unwrap()
+        ColumnView::new(&mut EvalContext::new(env), DataType::Int64, buffer, validity).unwrap()
     }
 
     fn indices(indices: &[u32]) -> Buffer {
@@ -1156,12 +1156,12 @@ mod tests {
     #[test]
     fn maps_rows_to_values_in_each_form() {
         let env = Env::current();
-        let mut context = crate::context::Context::new(env, None);
+        let mut context = crate::context::EvalContext::new(env);
         // A dictionary of 10, 20 and a null, as Parquet's nulls point at one.
         let bounds = Bounds { min: 10, max: 20 };
         let dictionary = int64s(&[10, 20, 0], &[2]).with_bounds(bounds);
         let column = ColumnView::dictionary(
-            &mut Context::new(env, None),
+            &mut EvalContext::new(env),
             &dictionary,
             indices(&[1, 0, 2, 1, 1]),
         )
@@ -1170,7 +1170,7 @@ mod tests {
         assert_eq!(column.bounds(), Some(bounds));
         assert_eq!(column.slice(1, 2).flatten(&mut context).unwrap().bounds(), Some(bounds));
         assert_eq!(
-            ColumnView::constant(&mut Context::new(env, None), &dictionary.slice(0, 1), 3)
+            ColumnView::constant(&mut EvalContext::new(env), &dictionary.slice(0, 1), 3)
                 .unwrap()
                 .bounds(),
             Some(bounds)
@@ -1186,11 +1186,11 @@ mod tests {
         assert_eq!(sliced.int64s(), [10, 0, 20]);
 
         let constant =
-            ColumnView::constant(&mut Context::new(env, None), &int64s(&[7], &[]), 4).unwrap();
+            ColumnView::constant(&mut EvalContext::new(env), &int64s(&[7], &[]), 4).unwrap();
         assert!(matches!(constant.form(), Form::Constant));
         assert_eq!(constant.slice(1, 2).flatten(&mut context).unwrap().int64s(), [7, 7]);
         let nulls =
-            ColumnView::constant(&mut Context::new(env, None), &int64s(&[0], &[0]), 3).unwrap();
+            ColumnView::constant(&mut EvalContext::new(env), &int64s(&[0], &[0]), 3).unwrap();
         assert!((0..3).all(|row| nulls.is_null(row)));
     }
 
@@ -1198,8 +1198,7 @@ mod tests {
     fn keeps_a_lazy_views_handle() {
         let env = Env::current();
         let column =
-            ColumnView::lazy(&mut Context::new(env, None), DataType::Int64, &[1, 2, 3], 10)
-                .unwrap();
+            ColumnView::lazy(&mut EvalContext::new(env), DataType::Int64, &[1, 2, 3], 10).unwrap();
         assert!(column.is_lazy());
         assert_eq!(column.handle(), (&[1, 2, 3][..], 0));
         let sliced = column.slice(4, 3);
@@ -1212,17 +1211,17 @@ mod tests {
     fn lazy_views_have_no_values() {
         let env = Env::current();
         let column =
-            ColumnView::lazy(&mut Context::new(env, None), DataType::Int64, &[1], 2).unwrap();
+            ColumnView::lazy(&mut EvalContext::new(env), DataType::Int64, &[1], 2).unwrap();
         let _ = column.values();
     }
 
     #[test]
     fn flattens_strings() {
         let env = Env::current();
-        let mut context = crate::context::Context::new(env, None);
+        let mut context = crate::context::EvalContext::new(env);
         let dictionary = strings(&["ab", "cde"]);
         let column =
-            ColumnView::dictionary(&mut Context::new(env, None), &dictionary, indices(&[1, 1, 0]))
+            ColumnView::dictionary(&mut EvalContext::new(env), &dictionary, indices(&[1, 1, 0]))
                 .unwrap();
         let flat = column.flatten(&mut context).unwrap();
         let strings = flat.string_values();

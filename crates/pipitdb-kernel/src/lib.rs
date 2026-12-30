@@ -75,12 +75,12 @@ pub mod io {
     pub use crate::bytes::{ByteRange, NeedBytes, ReadStep, drive};
 }
 
-/// Columnar batches, column views, selections, and execution context.
+/// Columnar batches, column views, selections, and evaluation context.
 pub mod batch {
     pub use crate::column::{
         ColumnView, DataType, Form, Forms, PlainStrings, Strings, StringsBuilder, Values,
     };
-    pub use crate::context::Context;
+    pub use crate::context::EvalContext;
     pub use crate::row_batch::{BATCH_ROWS_MAX, Kept, RowBatch, Selection};
 }
 
@@ -88,6 +88,7 @@ pub mod batch {
 pub mod table {
     pub use crate::column::Bounds;
     pub use crate::condition::{Bound, CONDITIONS_MAX, Condition, Dynamic, float_key, string_key};
+    pub use crate::context::ScanContext;
     pub use crate::in_memory_table::Table;
     pub use crate::scannable::{Catalog, DynScannable, Key, Scannable, Summary, Unreadable};
 }

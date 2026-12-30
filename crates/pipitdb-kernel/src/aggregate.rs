@@ -56,7 +56,7 @@ use crate::string_pool::CACHED_SLOTS;
 /// values to their groups' accumulators, and `finalize` turns accumulators
 /// into results. Both take a whole batch at a time, so calling them costs
 /// once a batch rather than once a row.
-pub trait AggregateFunction {
+pub(crate) trait AggregateFunction {
     /// Facts about the function that don't depend on the data.
     fn info(&self) -> AggregateInfo;
 
@@ -125,7 +125,7 @@ pub(crate) enum ColumnRead {
 /// A batch of values for `AggregateFunction::update`: each row's group, and
 /// what the function reads from its column, as `ColumnRead` says.
 #[derive(Clone, Copy)]
-pub struct GroupedValues<'a> {
+pub(crate) struct GroupedValues<'a> {
     /// How many rows there are.
     pub(crate) rows: usize,
     /// Each row's group, or `None` if every row is in group 0, as when there
@@ -209,7 +209,7 @@ pub(crate) type ResultOf = fn(u64, &[i64]) -> Option<i64>;
 
 /// One aggregate function's accumulators, one per group, each a few words of
 /// the group's record.
-pub struct Accumulators<'a> {
+pub(crate) struct Accumulators<'a> {
     pub(crate) words: Records<'a, i64>,
     /// Whether a null has arrived, so the function must record which groups
     /// have had a value in its `non_null_word`. Until one does, every group
@@ -289,7 +289,7 @@ impl Accumulators<'_> {
         let all = at!(bits, ..whole).iter().all(|&byte| byte == u8::MAX)
             && (last == 0 || !*at!(bits, whole) & ((1 << last) - 1) == 0);
         let validity = (!all).then(|| valid.finish());
-        Ok(ColumnView::new(context, output, values.finish(), validity)?)
+        Ok(ColumnView::new(context.eval(), output, values.finish(), validity)?)
     }
 
     /// Appends to `words` the first `width` words of the accumulator of each
@@ -797,7 +797,7 @@ impl AggregateCall {
             if reads == ColumnRead::Strings {
                 values.strings = Some((column, select));
             } else {
-                valid = column.valid_rows(context, select, rows)?;
+                valid = column.valid_rows(context.eval(), select, rows)?;
                 values.valid = valid.as_ref().map(Buffer::as_slice);
             }
             if reads == ColumnRead::Values {
@@ -805,7 +805,7 @@ impl AggregateCall {
                     Some(distinct) if column.data_type() == DataType::String => {
                         distinct.string_words(context, column, select, rows, &mut copy)?
                     }
-                    _ => gathered(context, select, column.values().words(), &mut copy)?,
+                    _ => gathered(context.eval(), select, column.values().words(), &mut copy)?,
                 };
             }
             if let Some(distinct) = distinct {
@@ -968,7 +968,7 @@ mod tests {
     /// An `Int64` column of `values`, null where `None`.
     fn column(values: &[Option<i64>]) -> ColumnView {
         let context = &mut Context::new(Env::current(), None);
-        ColumnView::from_int64s(context, values.iter().copied()).unwrap()
+        ColumnView::from_int64s(context.eval(), values.iter().copied()).unwrap()
     }
 
     /// Batches of a key `k` and a value `x`, each a list of rows, keeping
@@ -1008,7 +1008,7 @@ mod tests {
     fn strings(values: &[Option<String>]) -> ColumnView {
         let context = &mut Context::new(Env::current(), None);
         let value = |i: usize| values[i].as_deref().map(str::as_bytes);
-        ColumnView::from_strings(context, values.len(), value).unwrap()
+        ColumnView::from_strings(context.eval(), values.len(), value).unwrap()
     }
 
     /// `Rows`, with its key `k` as a string column, of each key's digits:
@@ -1053,7 +1053,7 @@ mod tests {
             for (index, text) in indices.as_mut_slice::<u32>().iter_mut().zip(&texts) {
                 *index = (0..entries.row_count()).find(|&e| found(text, e)).unwrap();
             }
-            batch.set_column(0, ColumnView::dictionary(context, entries, indices).unwrap());
+            batch.set_column(0, ColumnView::dictionary(context.eval(), entries, indices).unwrap());
             Ok(true)
         }
     }
@@ -1081,7 +1081,7 @@ mod tests {
             let mut values = Buffer::allocate(context.env(), 8 * self.0.len())?;
             values.as_mut_slice::<f64>().copy_from_slice(self.0);
             batch.reset(u32::try_from(self.0.len()).unwrap());
-            let column = ColumnView::new(context, DataType::Float64, values, None)?;
+            let column = ColumnView::new(context.eval(), DataType::Float64, values, None)?;
             batch.push_column(context.env(), column)?;
             Ok(true)
         }
