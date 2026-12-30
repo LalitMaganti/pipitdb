@@ -12,13 +12,13 @@ use crate::buffer::{BUFFER_ALIGNMENT_BYTES, Primitive};
 use crate::env::{Env, MemoryKind};
 /// TODO(#1087)
 pub struct Array<T: Primitive> {
-    /// Where the values start.
+    // Where the values start.
     values: NonNull<T>,
-    /// How many values there are.
+    // How many values there are.
     len: usize,
-    /// What the values came from.
+    // What the values came from.
     env: NonNull<Env>,
-    /// Says it owns `T`s, for the drop checker.
+    // Says it owns Ts, for the drop checker.
     owns: PhantomData<T>,
 }
 
@@ -36,7 +36,7 @@ impl<T: Primitive> Array<T> {
     ) -> Result<Array<T>, AllocError> {
         let array = Array::<T>::allocate(env, len, false)?;
         for i in 0..len {
-            // SAFETY: there's room for `len` values.
+            // SAFETY: there's room for len values.
             unsafe { array.values.as_ptr().add(i).write(value(i)) };
         }
         Ok(array)
@@ -57,10 +57,10 @@ impl<T: Primitive> Array<T> {
         Array::allocate(env, len, false)
     }
 
-    /// The `Env` the values came from, which frees them, and grows a
-    /// `SmallVec`'s.
+    // The Env the values came from, which frees them, and grows a
+    // SmallVec's.
     fn env(&self) -> &Env {
-        // SAFETY: an `Env` outlives what's allocated from it.
+        // SAFETY: an Env outlives what's allocated from it.
         unsafe { self.env.as_ref() }
     }
 
@@ -69,8 +69,8 @@ impl<T: Primitive> Array<T> {
         self.values
     }
 
-    /// Room for `len` values, zeroed if `zeroed`, else unwritten: callers
-    /// that don't zero write each value before it's read.
+    // Room for len values, zeroed if zeroed, else unwritten: callers
+    // that don't zero write each value before it's read.
     fn allocate(env: &Env, len: usize, zeroed: bool) -> Result<Array<T>, AllocError> {
         let bytes = size_of::<T>().checked_mul(len).ok_or(AllocError)?;
         let values = match bytes {
@@ -85,45 +85,45 @@ impl<T: Primitive> Deref for Array<T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
-        // SAFETY: `len` values, all written: zeroed, or by `from_fn`.
+        // SAFETY: len values, all written: zeroed, or by from_fn.
         unsafe { core::slice::from_raw_parts(self.values.as_ptr(), self.len) }
     }
 }
 
 impl<T: Primitive> DerefMut for Array<T> {
     fn deref_mut(&mut self) -> &mut [T] {
-        // SAFETY: as in `deref`, and this is the only reference.
+        // SAFETY: as in deref, and this is the only reference.
         unsafe { core::slice::from_raw_parts_mut(self.values.as_ptr(), self.len) }
     }
 }
 
 impl<T: Primitive> Drop for Array<T> {
-    /// Out of line, so dropping one, or a `SmallVec`, is a call.
+    // Out of line, so dropping one, or a SmallVec, is a call.
     #[inline(never)]
     fn drop(&mut self) {
         let bytes = size_of::<T>() * self.len;
         if bytes != 0 {
-            // SAFETY: allocated by `allocate_bytes`, with these bytes, from
-            // this `Env`, which outlives it.
+            // SAFETY: allocated by allocate_bytes, with these bytes, from
+            // this Env, which outlives it.
             unsafe { free_bytes(self.env.as_ref(), self.values.cast(), bytes) };
         }
     }
 }
 
-/// A type with the strictest alignment an `Array`'s values can have, even
-/// when it holds another type's, as a `SmallVec`'s does. An empty one
-/// allocates nothing, but its values must still start at an aligned
-/// address, as slices of them need: a dangling pointer to this is that
-/// address.
+// A type with the strictest alignment an Array's values can have, even
+// when it holds another type's, as a SmallVec's does. An empty one
+// allocates nothing, but its values must still start at an aligned
+// address, as slices of them need: a dangling pointer to this is that
+// address.
 #[repr(align(64))]
 struct Aligned;
 
-// `repr(align)` takes only a literal, so this checks it's the buffers'
+// repr(align) takes only a literal, so this checks it's the buffers'
 // alignment.
 const _: () = assert!(align_of::<Aligned>() == BUFFER_ALIGNMENT_BYTES);
 
-/// `bytes` of memory, zeroed if `zeroed`. Out of line, and of no type, so
-/// every `Array` and `Box` shares it.
+// bytes of memory, zeroed if zeroed. Out of line, and of no type, so
+// every Array and Box shares it.
 #[inline(never)]
 pub(crate) fn allocate_bytes(
     env: &Env,
@@ -135,11 +135,11 @@ pub(crate) fn allocate_bytes(
     if zeroed { alloc.allocate_zeroed(layout) } else { alloc.allocate(layout) }
 }
 
-/// Frees `bytes` at `values`.
-///
-/// # Safety
-///
-/// They must be from `allocate_bytes`, with `env`.
+// Frees bytes at values.
+//
+// # Safety
+//
+// They must be from allocate_bytes, with env.
 #[inline(never)]
 pub(crate) unsafe fn free_bytes(env: &Env, values: NonNull<u8>, bytes: usize) {
     let Ok(layout) = layout(bytes) else { failed!() };
@@ -160,7 +160,7 @@ impl<T> Box<T> {
             0 => NonNull::dangling(),
             bytes => allocate_bytes(env, bytes, false)?.cast::<T>(),
         };
-        // SAFETY: there's room for a `T`, aligned for it.
+        // SAFETY: there's room for a T, aligned for it.
         unsafe { value_ptr.write(value) };
         Ok(Box { value: value_ptr, env: NonNull::from(env) })
     }
@@ -172,11 +172,11 @@ impl<T> Box<T> {
     }
 }
 
-/// Drops the `T` at `value` and frees its memory.
-///
-/// # Safety
-///
-/// `value` must be a `Box<T>`'s, from `env`, and not used again.
+// Drops the T at value and frees its memory.
+//
+// # Safety
+//
+// value must be a Box<T>'s, from env, and not used again.
 unsafe fn drop_and_free<T>(value: NonNull<()>, env: &Env) {
     let value = value.cast::<T>();
     // SAFETY: as the caller promises.
@@ -192,21 +192,21 @@ impl<T> Deref for Box<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        // SAFETY: the value was written by `new`, and lives as long as `self`.
+        // SAFETY: the value was written by new, and lives as long as self.
         unsafe { self.value.as_ref() }
     }
 }
 
 impl<T> DerefMut for Box<T> {
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: as in `deref`, and this is the only reference.
+        // SAFETY: as in deref, and this is the only reference.
         unsafe { self.value.as_mut() }
     }
 }
 
 impl<T> Drop for Box<T> {
     fn drop(&mut self) {
-        // SAFETY: the value is this `Box`'s, from its `Env`, which outlives
+        // SAFETY: the value is this Box's, from its Env, which outlives
         // it, and isn't used again.
         unsafe { drop_and_free::<T>(self.value.cast(), self.env.as_ref()) };
     }
@@ -214,11 +214,11 @@ impl<T> Drop for Box<T> {
 
 /// TODO(#1087)
 pub struct ErasedBox {
-    /// The value, of the type `drop` was made for.
+    // The value, of the type drop was made for.
     value: NonNull<()>,
-    /// What the value's memory came from.
+    // What the value's memory came from.
     env: NonNull<Env>,
-    /// Drops the value and frees its memory.
+    // Drops the value and frees its memory.
     drop: unsafe fn(NonNull<()>, &Env),
 }
 
@@ -231,8 +231,8 @@ impl ErasedBox {
 
 impl Drop for ErasedBox {
     fn drop(&mut self) {
-        // SAFETY: `drop` was made for the value's type, runs once, and the
-        // `Env` outlives what's allocated from it.
+        // SAFETY: drop was made for the value's type, runs once, and the
+        // Env outlives what's allocated from it.
         unsafe { (self.drop)(self.value, self.env.as_ref()) }
     }
 }
@@ -247,16 +247,16 @@ pub struct SmallVec<T> {
     values: PhantomData<T>,
 }
 
-/// A `SmallVec`'s memory and counts, which don't depend on its values' type.
-/// Its counts are `u32`s, so a `SmallVec` is four words.
+// A SmallVec's memory and counts, which don't depend on its values' type.
+// Its counts are u32s, so a SmallVec is four words.
 pub(crate) struct RawVec {
-    /// Room for a power of two values, or none before any are added, the
-    /// first `len` of them written. Dropped by `SmallVec`'s drop, so a
-    /// `SmallVec` is dropped in one call.
+    // Room for a power of two values, or none before any are added, the
+    // first len of them written. Dropped by SmallVec's drop, so a
+    // SmallVec is dropped in one call.
     memory: ManuallyDrop<Array<u8>>,
-    /// How many values there are.
+    // How many values there are.
     len: u32,
-    /// The most values that can ever fit, a power of two.
+    // The most values that can ever fit, a power of two.
     max: u32,
 }
 
@@ -287,7 +287,7 @@ impl<T> SmallVec<T> {
         const { assert!(size_of::<T>() > 0 && align_of::<T>() <= BUFFER_ALIGNMENT_BYTES) };
         let raw =
             RawVec::new_in(scoped, size_of::<T>(), 0, max, <SmallVec<T> as DeferredDrop>::DROP)?;
-        // SAFETY: `SmallVec<T>` is `#[repr(transparent)]` over `RawVec`.
+        // SAFETY: SmallVec<T> is #[repr(transparent)] over RawVec.
         Ok(unsafe { &mut *raw.cast::<SmallVec<T>>().as_ptr() })
     }
 
@@ -301,7 +301,7 @@ impl<T> SmallVec<T> {
         const { assert!(size_of::<T>() > 0 && align_of::<T>() <= BUFFER_ALIGNMENT_BYTES) };
         let raw =
             RawVec::new_in(scoped, size_of::<T>(), len, len, <SmallVec<T> as DeferredDrop>::DROP)?;
-        // SAFETY: `SmallVec<T>` is `#[repr(transparent)]` over `RawVec`.
+        // SAFETY: SmallVec<T> is #[repr(transparent)] over RawVec.
         Ok(unsafe { &mut *raw.cast::<SmallVec<T>>().as_ptr() })
     }
 
@@ -331,7 +331,7 @@ impl<T> SmallVec<T> {
     #[inline]
     pub fn extend_within(&mut self, values: impl Iterator<Item = T>) {
         for value in values.take(self.capacity() - self.raw.len()) {
-            // SAFETY: `len` is below the capacity.
+            // SAFETY: len is below the capacity.
             unsafe { self.slot(self.raw.len()).write(value) };
             self.raw.len += 1;
         }
@@ -341,15 +341,15 @@ impl<T> SmallVec<T> {
         self.raw.memory.len() / size_of::<T>()
     }
 
-    /// An empty `SmallVec` with room for `capacity` values, 0 or `max`,
-    /// rounded up.
+    // An empty SmallVec with room for capacity values, 0 or max,
+    // rounded up.
     #[inline]
     fn empty(env: &Env, capacity: usize, max: usize) -> Result<SmallVec<T>, AllocError> {
         const { assert!(size_of::<T>() > 0 && align_of::<T>() <= BUFFER_ALIGNMENT_BYTES) };
         Ok(SmallVec { raw: RawVec::new(env, size_of::<T>(), capacity, max)?, values: PhantomData })
     }
 
-    /// Where value `i` goes.
+    // Where value i goes.
     fn slot(&self, i: usize) -> NonNull<T> {
         // SAFETY: callers only ask for places within the capacity.
         unsafe { self.raw.memory.as_non_null().cast::<T>().add(i) }
@@ -358,7 +358,7 @@ impl<T> SmallVec<T> {
     /// TODO(#1087)
     pub fn push(&mut self, value: T) -> Result<(), AllocError> {
         let slot = self.raw.next_slot(size_of::<T>())?;
-        // SAFETY: `next_slot` made room for a value there, and counted it.
+        // SAFETY: next_slot made room for a value there, and counted it.
         unsafe { slot.cast::<T>().write(value) };
         Ok(())
     }
@@ -369,7 +369,7 @@ impl<T> SmallVec<T> {
     where
         T: Copy,
     {
-        // SAFETY: `values` doesn't borrow `self`, and `T: Copy`.
+        // SAFETY: values doesn't borrow self, and T: Copy.
         unsafe { self.raw.extend_bytes(size_of::<T>(), NonNull::from(values).cast(), values.len()) }
     }
 
@@ -401,7 +401,7 @@ impl<T> SmallVec<T> {
     pub fn clear(&mut self) {
         let values = core::ptr::slice_from_raw_parts_mut(self.slot(0).as_ptr(), self.raw.len());
         self.raw.len = 0;
-        // SAFETY: the first `len` values were written, and are no longer
+        // SAFETY: the first len values were written, and are no longer
         // counted, so they're dropped once.
         unsafe { values.drop_in_place() };
     }
@@ -436,13 +436,13 @@ impl<T> SmallVec<T> {
     /// TODO(#1087)
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         let len = self.raw.len();
-        // Counted as empty while values move, so a panic in `keep` leaks
+        // Counted as empty while values move, so a panic in keep leaks
         // rather than drops twice.
         self.raw.len = 0;
         let mut kept = 0;
         for i in 0..len {
-            // SAFETY: values below `len` were written, and each is read or
-            // dropped once here; `kept` never passes `i`.
+            // SAFETY: values below len were written, and each is read or
+            // dropped once here; kept never passes i.
             unsafe {
                 let value = self.slot(i);
                 if keep(value.as_ref()) {
@@ -460,9 +460,9 @@ impl<T> SmallVec<T> {
 }
 
 impl RawVec {
-    /// Room for `capacity` values of `item` bytes, and at most `max`, which
-    /// is at least `capacity`: both rounded up to a power of two, but for a
-    /// `capacity` of 0.
+    // Room for capacity values of item bytes, and at most max, which
+    // is at least capacity: both rounded up to a power of two, but for a
+    // capacity of 0.
     #[inline(never)]
     pub(crate) fn new(
         env: &Env,
@@ -472,13 +472,13 @@ impl RawVec {
     ) -> Result<RawVec, AllocError> {
         let capacity = if capacity == 0 { 0 } else { capacity.next_power_of_two() };
         let Ok(max) = u32::try_from(max.next_power_of_two()) else { return Err(AllocError) };
-        // SAFETY: a `SmallVec` reads only the values below `len`, which it
+        // SAFETY: a SmallVec reads only the values below len, which it
         // has written.
         let memory = unsafe { RawVec::room(env, item, capacity)? };
         Ok(RawVec { memory: ManuallyDrop::new(memory), len: 0, max })
     }
 
-    /// Allocates a `RawVec` in `scoped` and links its destructor.
+    // Allocates a RawVec in scoped and links its destructor.
     #[inline(never)]
     fn new_in(
         scoped: &ScopedAllocator<'_>,
@@ -493,7 +493,7 @@ impl RawVec {
             return Err(AllocError);
         };
         let ptr = slot.cast::<RawVec>();
-        // SAFETY: `ptr` is aligned and writable for one `RawVec`.
+        // SAFETY: ptr is aligned and writable for one RawVec.
         unsafe { ptr.write(raw) };
         Ok(ptr)
     }
@@ -502,14 +502,14 @@ impl RawVec {
         self.len as usize
     }
 
-    /// Frees the memory, without dropping the values in it, for `memory`.
+    // Frees the memory, without dropping the values in it, for memory.
     fn replace(&mut self, memory: Array<u8>) {
         // SAFETY: the old memory isn't used again.
         unsafe { ManuallyDrop::drop(&mut self.memory) };
         self.memory = ManuallyDrop::new(memory);
     }
 
-    /// Counts `len` values, at most `max`.
+    // Counts len values, at most max.
     fn set_len(&mut self, len: usize) {
         check!(len <= self.max as usize);
         #[expect(clippy::cast_possible_truncation, reason = "at most `max`")]
@@ -517,39 +517,39 @@ impl RawVec {
         self.len = len;
     }
 
-    /// Unwritten memory for `capacity` values of `item` bytes.
-    ///
-    /// # Safety
-    ///
-    /// As for `Array::uninit`: no value may be read before it's written.
+    // Unwritten memory for capacity values of item bytes.
+    //
+    // # Safety
+    //
+    // As for Array::uninit: no value may be read before it's written.
     unsafe fn room(env: &Env, item: usize, capacity: usize) -> Result<Array<u8>, AllocError> {
         let bytes = item.checked_mul(capacity).ok_or(AllocError)?;
         // SAFETY: upheld by the caller.
         unsafe { Array::uninit(env, bytes) }
     }
 
-    /// Where the next value of `item` bytes goes, growing if full, and
-    /// counted: the caller writes it. Out of line, so each type's `push` is
-    /// only that write.
+    // Where the next value of item bytes goes, growing if full, and
+    // counted: the caller writes it. Out of line, so each type's push is
+    // only that write.
     #[inline(never)]
     fn next_slot(&mut self, item: usize) -> Result<NonNull<u8>, AllocError> {
         if self.len() * item == self.memory.len() {
             self.make_room(item, 1)?;
         }
-        // SAFETY: there's room for a value at `len`.
+        // SAFETY: there's room for a value at len.
         let slot = unsafe { self.memory.as_non_null().add(self.len() * item) };
         self.len += 1;
         Ok(slot)
     }
 
-    /// Empties it and frees its memory without dropping values.
+    // Empties it and frees its memory without dropping values.
     #[inline(never)]
     pub(crate) fn free(&mut self) {
         self.replace(Array::empty(self.memory.env()));
         self.len = 0;
     }
 
-    /// Keeps the first `len` values without dropping the rest.
+    // Keeps the first len values without dropping the rest.
     #[inline(never)]
     fn truncate(&mut self, len: usize) {
         check!(len <= self.len());
@@ -559,26 +559,26 @@ impl RawVec {
         }
     }
 
-    /// Drops every element using `drop_elem` and frees the backing allocation.
-    ///
-    /// # Safety
-    ///
-    /// `item` must be `size_of::<T>()` and `drop_elem` must be `drop_value::<T>`
-    /// for the `SmallVec<T>` owning this `RawVec`.
+    // Drops every element using drop_elem and frees the backing allocation.
+    //
+    // # Safety
+    //
+    // item must be size_of::<T>() and drop_elem must be drop_value::<T>
+    // for the SmallVec<T> owning this RawVec.
     #[inline(never)]
     unsafe fn drop_elements(&mut self, item: usize, drop_elem: unsafe fn(NonNull<()>)) {
         let base = self.memory.as_non_null();
         let len = self.len();
         self.len = 0;
         for i in 0..len {
-            // SAFETY: element `i` was initialized and is dropped once.
+            // SAFETY: element i was initialized and is dropped once.
             unsafe { drop_elem(base.add(i * item).cast()) };
         }
         // SAFETY: backing memory is freed once after elements are dropped.
         unsafe { ManuallyDrop::drop(&mut self.memory) };
     }
 
-    /// Makes room for `additional` more values of `item` bytes.
+    // Makes room for additional more values of item bytes.
     #[inline(never)]
     fn reserve(&mut self, item: usize, additional: usize) -> Result<(), AllocError> {
         if additional > self.memory.len() / item - self.len() {
@@ -587,23 +587,23 @@ impl RawVec {
         Ok(())
     }
 
-    /// Makes room for `count` more values of `item` bytes and returns where
-    /// they go, advancing `len`.
+    // Makes room for count more values of item bytes and returns where
+    // they go, advancing len.
     #[inline(never)]
     fn extend_slots(&mut self, item: usize, count: usize) -> Result<NonNull<u8>, AllocError> {
         self.reserve(item, count)?;
         let at = self.len();
-        // SAFETY: `reserve` ensured room for `count` values from `at`.
+        // SAFETY: reserve ensured room for count values from at.
         let slot = unsafe { self.memory.as_non_null().add(at * item) };
         self.set_len(at + count);
         Ok(slot)
     }
 
-    /// Copies `count` values of `item` bytes from `src` to the end.
-    ///
-    /// # Safety
-    ///
-    /// `src` must be valid for `count * item` bytes and not overlap `self`.
+    // Copies count values of item bytes from src to the end.
+    //
+    // # Safety
+    //
+    // src must be valid for count * item bytes and not overlap self.
     #[inline(never)]
     unsafe fn extend_bytes(
         &mut self,
@@ -612,23 +612,23 @@ impl RawVec {
         count: usize,
     ) -> Result<(), AllocError> {
         let dst = self.extend_slots(item, count)?;
-        // SAFETY: `extend_slots` made room for `count * item` bytes, and `src`
+        // SAFETY: extend_slots made room for count * item bytes, and src
         // satisfies the caller's contract.
         unsafe { dst.copy_from_nonoverlapping(src, count * item) };
         Ok(())
     }
 
-    /// Appends `count` zeroed values of `item` bytes.
+    // Appends count zeroed values of item bytes.
     #[inline(never)]
     fn extend_zeroed_bytes(&mut self, item: usize, count: usize) -> Result<(), AllocError> {
         let dst = self.extend_slots(item, count)?;
-        // SAFETY: `extend_slots` made room for `count * item` bytes.
+        // SAFETY: extend_slots made room for count * item bytes.
         unsafe { dst.write_bytes(0, count * item) };
         Ok(())
     }
 
-    /// Grows so `additional` more values of `item` bytes fit, unless that's
-    /// past `max`.
+    // Grows so additional more values of item bytes fit, unless that's
+    // past max.
     #[cold]
     #[inline(never)]
     fn make_room(&mut self, item: usize, additional: usize) -> Result<(), AllocError> {
@@ -636,14 +636,14 @@ impl RawVec {
         if needed > self.max as usize {
             return Err(AllocError);
         }
-        // Powers of two up to `max` stay powers of two up to `max`.
+        // Powers of two up to max stay powers of two up to max.
         let capacity = self.memory.len() / item;
         let doubled = if capacity == 0 { 4 } else { capacity * 2 };
         let capacity = doubled.max(needed.next_power_of_two()).min(self.max as usize);
-        // SAFETY: the first `len` values are copied in below, and the rest
+        // SAFETY: the first len values are copied in below, and the rest
         // are read only once written.
         let to = unsafe { RawVec::room(self.memory.env(), item, capacity)? };
-        // SAFETY: both hold at least `len` values. They're moved, not
+        // SAFETY: both hold at least len values. They're moved, not
         // dropped, and the old memory is freed when replaced.
         unsafe {
             to.as_non_null().copy_from_nonoverlapping(self.memory.as_non_null(), self.len() * item);
@@ -655,7 +655,7 @@ impl RawVec {
 
 /// TODO(#1087)
 pub struct SmallString {
-    /// The bytes of the `str`s appended.
+    // The bytes of the strs appended.
     bytes: SmallVec<u8>,
 }
 
@@ -690,7 +690,7 @@ impl SmallString {
     }
 
     pub fn as_str(&self) -> &str {
-        // SAFETY: the bytes are whole `str`s appended one after another.
+        // SAFETY: the bytes are whole strs appended one after another.
         unsafe { core::str::from_utf8_unchecked(&self.bytes) }
     }
 }
@@ -699,25 +699,25 @@ impl<T> Deref for SmallVec<T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
-        // SAFETY: the first `len` values were written by `push`.
+        // SAFETY: the first len values were written by push.
         unsafe { core::slice::from_raw_parts(self.slot(0).as_ptr(), self.raw.len()) }
     }
 }
 
 impl<T> DerefMut for SmallVec<T> {
     fn deref_mut(&mut self) -> &mut [T] {
-        // SAFETY: as in `deref`, and this is the only reference.
+        // SAFETY: as in deref, and this is the only reference.
         unsafe { core::slice::from_raw_parts_mut(self.slot(0).as_ptr(), self.raw.len()) }
     }
 }
 
-/// Frees a `RawVec`'s backing buffer without dropping its elements. Shared by
-/// every `SmallVec<T>` whose `T` has no destructor.
-///
-/// # Safety
-///
-/// `this` must point to an initialized `RawVec` (or `SmallVec<T>` where
-/// `!core::mem::needs_drop::<T>()`) and must not be used after.
+// Frees a RawVec's backing buffer without dropping its elements. Shared by
+// every SmallVec<T> whose T has no destructor.
+//
+// # Safety
+//
+// this must point to an initialized RawVec (or SmallVec<T> where
+// !core::mem::needs_drop::<T>()) and must not be used after.
 #[inline(never)]
 unsafe fn drop_raw_vec(this: NonNull<()>) {
     // SAFETY: upheld by the caller.
@@ -733,7 +733,7 @@ impl<T> Drop for SmallVec<T> {
     #[inline(never)]
     fn drop(&mut self) {
         if const { core::mem::needs_drop::<T>() } {
-            // SAFETY: `size_of::<T>()` and `drop_value::<T>` match `self`.
+            // SAFETY: size_of::<T>() and drop_value::<T> match self.
             unsafe { self.raw.drop_elements(size_of::<T>(), drop_value::<T>) };
         } else {
             // SAFETY: elements need no drop; memory is freed once.
@@ -744,17 +744,17 @@ impl<T> Drop for SmallVec<T> {
 
 /// TODO(#1087)
 pub struct BlockList<T: Copy, const N: usize> {
-    /// The first block, held directly, so reading it is the fast path.
+    // The first block, held directly, so reading it is the fast path.
     first: Array<u8>,
-    /// The blocks after the first.
+    // The blocks after the first.
     rest: SmallVec<Array<u8>>,
-    /// The last block, which is being filled.
+    // The last block, which is being filled.
     current: NonNull<T>,
-    /// How many values were pushed, counting any past the room.
+    // How many values were pushed, counting any past the room.
     len: u32,
-    /// How many values the blocks have room for.
+    // How many values the blocks have room for.
     room: u32,
-    /// The type of its values, which its blocks hold as bytes.
+    // The type of its values, which its blocks hold as bytes.
     values: PhantomData<T>,
 }
 
@@ -774,9 +774,9 @@ impl<T: Copy, const N: usize> BlockList<T, N> {
         Ok(BlockList { first, rest, current, len: 0, room, values: PhantomData })
     }
 
-    /// A block's memory, not written.
+    // A block's memory, not written.
     fn block(env: &Env) -> Result<Array<u8>, AllocError> {
-        // SAFETY: values are read only below `len`, once written.
+        // SAFETY: values are read only below len, once written.
         unsafe { Array::uninit(env, N * size_of::<T>()) }
     }
 
@@ -832,7 +832,7 @@ impl<T: Copy, const N: usize> BlockList<T, N> {
             0 => &self.first,
             block => at!(self.rest, block - 1),
         };
-        // SAFETY: values below `len` and `room` are written, each in its
+        // SAFETY: values below len and room are written, each in its
         // block, as a block is added only once the ones before are full.
         unsafe { block.as_non_null().cast::<T>().add(index & (N - 1)).read() }
     }
@@ -884,32 +884,32 @@ impl<T: Copy + Default, const N: usize> DerefMut for InlineVec<T, N> {
 
 /// TODO(#1087)
 pub struct SpillVec<'e, T: Copy, const N: usize> {
-    /// The values, until it has more than `N`: the first `len` are written.
+    // The values, until it has more than N: the first len are written.
     inline: [MaybeUninit<T>; N],
-    /// How many values `inline` holds.
+    // How many values inline holds.
     len: u32,
-    /// Every value, once it has more than `N`.
+    // Every value, once it has more than N.
     spilled: Option<Spilled>,
-    /// What it spills into.
+    // What it spills into.
     env: &'e Env,
-    /// The most values it can hold, a power of two.
+    // The most values it can hold, a power of two.
     max: usize,
-    /// The type of its values, which `spilled` holds as bytes.
+    // The type of its values, which spilled holds as bytes.
     values: PhantomData<T>,
 }
 
-/// A `SpillVec`'s values once spilled, of no type, so every `SpillVec`
-/// shares the code that grows and frees them. They're `Copy`, so freeing
-/// drops none.
+// A SpillVec's values once spilled, of no type, so every SpillVec
+// shares the code that grows and frees them. They're Copy, so freeing
+// drops none.
 struct Spilled(RawVec);
 
 impl Spilled {
-    /// Spills the `count` values of `item` bytes at `values` into `into`,
-    /// with room for twice as many, and at most `max`.
-    ///
-    /// # Safety
-    ///
-    /// `values` must point to `count` values of `item` bytes.
+    // Spills the count values of item bytes at values into into,
+    // with room for twice as many, and at most max.
+    //
+    // # Safety
+    //
+    // values must point to count values of item bytes.
     #[cold]
     #[inline(never)]
     unsafe fn spill(
@@ -919,14 +919,14 @@ impl Spilled {
         (values, count): (NonNull<u8>, usize),
     ) -> Result<(), AllocError> {
         let room = Spilled::room(into, env, (item, max), (count, 2 * count))?;
-        // SAFETY: there's room for `count` values, guaranteed by the caller
-        // to be at `values`.
+        // SAFETY: there's room for count values, guaranteed by the caller
+        // to be at values.
         unsafe { room.copy_from_nonoverlapping(values, count * item) };
         Ok(())
     }
 
-    /// Room in `into` for `capacity` values of `item` bytes, and at most
-    /// `max`, of which the first `len` are counted but not written.
+    // Room in into for capacity values of item bytes, and at most
+    // max, of which the first len are counted but not written.
     #[cold]
     #[inline(never)]
     fn room(
@@ -976,7 +976,7 @@ impl<'e, T: Copy, const N: usize> SpillVec<'e, T, N> {
             Spilled::room(&mut list.spilled, env, room, (len, len))?.cast().as_ptr()
         };
         for i in 0..len {
-            // SAFETY: there's room for `len` values at `slots`, and `list`
+            // SAFETY: there's room for len values at slots, and list
             // doesn't move until they're written.
             unsafe { slots.add(i).write(value) };
         }
@@ -996,25 +996,25 @@ impl<'e, T: Copy, const N: usize> SpillVec<'e, T, N> {
         }
         let Some(Spilled(raw)) = &mut self.spilled else { failed!() };
         let slot = raw.next_slot(size_of::<T>())?;
-        // SAFETY: `next_slot` made room for a value there, and counted it.
+        // SAFETY: next_slot made room for a value there, and counted it.
         unsafe { slot.cast::<T>().write(value) };
         Ok(())
     }
 
-    /// Moves the values into memory from the `Env`, which holds them from
-    /// then on. `Spilled::spill` does the work, for every type.
+    // Moves the values into memory from the Env, which holds them from
+    // then on. Spilled::spill does the work, for every type.
     #[cold]
     fn spill(&mut self) -> Result<(), AllocError> {
         let values = (NonNull::from(&self.inline).cast::<u8>(), self.len as usize);
-        // SAFETY: the first `len` values are written, and are `Copy`.
+        // SAFETY: the first len values are written, and are Copy.
         unsafe { Spilled::spill(&mut self.spilled, self.env, (size_of::<T>(), self.max), values) }
     }
 
-    /// The values `inline` holds.
+    // The values inline holds.
     fn held(&self) -> &[T] {
         let written = at!(self.inline, ..self.len as usize);
-        // SAFETY: the first `len` were written, and `MaybeUninit<T>` is laid
-        // out as `T`.
+        // SAFETY: the first len were written, and MaybeUninit<T> is laid
+        // out as T.
         unsafe { &*(core::ptr::from_ref(written) as *const [T]) }
     }
 
@@ -1041,7 +1041,7 @@ impl<T: Copy, const N: usize> Deref for SpillVec<'_, T, N> {
 
     fn deref(&self) -> &[T] {
         match &self.spilled {
-            // SAFETY: the first `len` values were written, as `T`s.
+            // SAFETY: the first len values were written, as Ts.
             Some(Spilled(raw)) => unsafe {
                 core::slice::from_raw_parts(raw.memory.as_non_null().cast().as_ptr(), raw.len())
             },
@@ -1054,33 +1054,33 @@ impl<T: Copy, const N: usize> DerefMut for SpillVec<'_, T, N> {
     fn deref_mut(&mut self) -> &mut [T] {
         if let Some(Spilled(raw)) = &mut self.spilled {
             let values = raw.memory.as_non_null().cast().as_ptr();
-            // SAFETY: as in `deref`, and the borrow is unique.
+            // SAFETY: as in deref, and the borrow is unique.
             return unsafe { core::slice::from_raw_parts_mut(values, raw.len()) };
         }
         let written = at_mut!(self.inline, ..self.len as usize);
-        // SAFETY: as in `held`.
+        // SAFETY: as in held.
         unsafe { &mut *(core::ptr::from_mut(written) as *mut [T]) }
     }
 }
 
-/// How many records a block holds, as a power of two, so a record's block
-/// is its number shifted. A block of 8-byte values is `width` times 2 MB, so
-/// huge pages back it whole.
+// How many records a block holds, as a power of two, so a record's block
+// is its number shifted. A block of 8-byte values is width times 2 MB, so
+// huge pages back it whole.
 pub(crate) const BLOCK_SHIFT: u32 = if cfg!(test) { 2 } else { 18 };
 const BLOCK_RECORDS: usize = 1 << BLOCK_SHIFT;
 
-/// How many records the first block holds at first. It doubles from there
-/// until it's a whole block, so small data stays small.
+// How many records the first block holds at first. It doubles from there
+// until it's a whole block, so small data stays small.
 const FIRST_RECORDS: usize = if cfg!(test) { 1 } else { 1 << 10 };
 
-/// The most blocks there can be.
+// The most blocks there can be.
 const BLOCKS_MAX: usize = 1 << 16;
 
-/// Where record `i` of `width` values starts, given where each block starts.
-///
-/// # Safety
-///
-/// Record `i`'s block must exist.
+// Where record i of width values starts, given where each block starts.
+//
+// # Safety
+//
+// Record i's block must exist.
 #[inline]
 unsafe fn address<T>(starts: &[*mut T], width: usize, i: usize) -> *mut T {
     if cfg!(debug_assertions) {
@@ -1090,33 +1090,33 @@ unsafe fn address<T>(starts: &[*mut T], width: usize, i: usize) -> *mut T {
     unsafe { starts.get_unchecked(i >> BLOCK_SHIFT).add((i & (BLOCK_RECORDS - 1)) * width) }
 }
 
-/// Data that grows, as records of `width` values each, in blocks that never
-/// move, so growing never holds the old and the new at once.
+// Data that grows, as records of width values each, in blocks that never
+// move, so growing never holds the old and the new at once.
 pub(crate) struct Blocks<T: Primitive> {
-    /// The blocks, as bytes.
+    // The blocks, as bytes.
     raw: RawBlocks,
-    /// How many values a record is.
+    // How many values a record is.
     width: usize,
-    /// Says it holds `T`s.
+    // Says it holds Ts.
     holds: PhantomData<T>,
 }
 
-/// What `Blocks` keeps that doesn't depend on its values' type, shared by
-/// every `Blocks`, as `SmallVec` shares its code.
+// What Blocks keeps that doesn't depend on its values' type, shared by
+// every Blocks, as SmallVec shares its code.
 struct RawBlocks {
-    /// The blocks, as bytes: their alignment suits any `Primitive`. `None`
-    /// once let go of by `let_go_below` or `free`.
+    // The blocks, as bytes: their alignment suits any Primitive. None
+    // once let go of by let_go_below or free.
     arrays: SmallVec<Option<Array<u8>>>,
-    /// Where each of `arrays` starts.
+    // Where each of arrays starts.
     starts: SmallVec<*mut u8>,
-    /// How many bytes a record is.
+    // How many bytes a record is.
     record_bytes: usize,
-    /// How many records the first block has room for: `BLOCK_RECORDS` once
-    /// there's a second.
+    // How many records the first block has room for: BLOCK_RECORDS once
+    // there's a second.
     first: usize,
-    /// The first block not let go of.
+    // The first block not let go of.
     kept: usize,
-    /// How many records there are.
+    // How many records there are.
     len: usize,
 }
 
@@ -1125,8 +1125,8 @@ impl RawBlocks {
         self.first + self.arrays.len().saturating_sub(1) * BLOCK_RECORDS
     }
 
-    /// As `Blocks::reserve`, with a first block of at least `least`
-    /// records.
+    // As Blocks::reserve, with a first block of at least least
+    // records.
     #[inline(never)]
     fn reserve(&mut self, env: &Env, len: usize, least: usize) -> Result<(), AllocError> {
         while self.capacity() < len {
@@ -1145,7 +1145,7 @@ impl RawBlocks {
             if grow && let Some(Some(old)) = self.arrays.pop() {
                 self.starts.pop();
                 // All of it, not just the records pushed: any in the room
-                // `reserve` made can be written, through `record_ptr`.
+                // reserve made can be written, through record_ptr.
                 at_mut!(block, ..old.len()).copy_from_slice(&old);
             }
             if grow {
@@ -1206,8 +1206,8 @@ impl<T: Primitive> Blocks<T> {
         Ok(Blocks { raw, width, holds: PhantomData })
     }
 
-    /// One record, zeroed, in a block of its own size, as a lone group's
-    /// states are.
+    // One record, zeroed, in a block of its own size, as a lone group's
+    // states are.
     pub(crate) fn one(env: &Env, width: usize) -> Result<Blocks<T>, AllocError> {
         let mut blocks = Blocks::new(env, width)?;
         blocks.raw.reserve(env, 1, 1)?;
@@ -1219,22 +1219,22 @@ impl<T: Primitive> Blocks<T> {
         self.raw.len
     }
 
-    /// Where each block starts: record `i` is `width * (i % BLOCK_RECORDS)`
-    /// values into block `i >> BLOCK_SHIFT`.
+    // Where each block starts: record i is width * (i % BLOCK_RECORDS)
+    // values into block i >> BLOCK_SHIFT.
     fn starts(&self) -> &[*mut T] {
         let starts = &self.raw.starts;
-        // SAFETY: pointers to bytes and to `T`s are alike, and every block
-        // is aligned for any `Primitive`.
+        // SAFETY: pointers to bytes and to Ts are alike, and every block
+        // is aligned for any Primitive.
         unsafe { core::slice::from_raw_parts(starts.as_ptr().cast(), starts.len()) }
     }
 
-    /// Drops all records without freeing the backing blocks, re-zeroing
-    /// the used portion so future records start zeroed.
+    // Drops all records without freeing the backing blocks, re-zeroing
+    // the used portion so future records start zeroed.
     pub(crate) fn clear(&mut self) {
         self.raw.clear();
     }
 
-    /// Extends to at least `len` records, zeroed.
+    // Extends to at least len records, zeroed.
     pub(crate) fn extend_zeroed(&mut self, env: &Env, len: usize) -> Result<(), AllocError> {
         if len > self.raw.len {
             self.reserve(env, len)?;
@@ -1243,22 +1243,22 @@ impl<T: Primitive> Blocks<T> {
         Ok(())
     }
 
-    /// How many records there's room for.
+    // How many records there's room for.
     pub(crate) fn capacity(&self) -> usize {
         self.raw.capacity()
     }
 
-    /// Makes room for `len` records, zeroed: the first block grows by
-    /// doubling until it's whole, then whole blocks are added.
+    // Makes room for len records, zeroed: the first block grows by
+    // doubling until it's whole, then whole blocks are added.
     pub(crate) fn reserve(&mut self, env: &Env, len: usize) -> Result<(), AllocError> {
         self.raw.reserve(env, len, FIRST_RECORDS)
     }
 
-    /// Record `i`'s first value.
-    ///
-    /// # Safety
-    ///
-    /// `i` must be below the capacity.
+    // Record i's first value.
+    //
+    // # Safety
+    //
+    // i must be below the capacity.
     #[inline]
     unsafe fn record_ptr(&self, i: usize) -> *mut T {
         if cfg!(debug_assertions) {
@@ -1274,7 +1274,7 @@ impl<T: Primitive> Blocks<T> {
         unsafe { core::slice::from_raw_parts(self.record_ptr(i), self.width) }
     }
 
-    /// As `record`, to change it.
+    // As record, to change it.
     pub(crate) fn record_mut(&mut self, i: usize) -> &mut [T] {
         check!(i >= self.raw.kept * BLOCK_RECORDS && i < self.raw.len);
         // SAFETY: the record exists, its block hasn't been let go of, and the
@@ -1286,23 +1286,23 @@ impl<T: Primitive> Blocks<T> {
         self.width
     }
 
-    /// Lets go of every block whose records are all below `row`.
+    // Lets go of every block whose records are all below row.
     pub(crate) fn let_go_below(&mut self, row: usize) {
         self.raw.let_go_below(row);
     }
 
-    /// Lets go of every block.
+    // Lets go of every block.
     pub(crate) fn free(&mut self) {
         self.raw.free();
     }
 
-    /// Every record there's room for, to read and change by number, and to
-    /// add to.
+    // Every record there's room for, to read and change by number, and to
+    // add to.
     pub(crate) fn records(&mut self) -> Records<'_, T> {
         check!(self.raw.kept == 0);
         let capacity = self.capacity();
         let RawBlocks { starts, len, .. } = &mut self.raw;
-        // SAFETY: as in `starts`, and `kept == 0` so no block was let go of.
+        // SAFETY: as in starts, and kept == 0 so no block was let go of.
         let starts = unsafe { core::slice::from_raw_parts(starts.as_ptr().cast(), starts.len()) };
         let width = self.width;
         Records { starts, stride: width, offset: 0, width, capacity, len, borrows: PhantomData }
@@ -1310,8 +1310,8 @@ impl<T: Primitive> Blocks<T> {
 }
 
 impl Blocks<u8> {
-    /// Appends `count` records, passing each block's slice of whole records
-    /// and its first record's number to `write`.
+    // Appends count records, passing each block's slice of whole records
+    // and its first record's number to write.
     pub(crate) fn extend(
         &mut self,
         env: &Env,
@@ -1336,8 +1336,8 @@ impl Blocks<u8> {
         Ok(())
     }
 
-    /// Calls `write` with the written records of each block and its first
-    /// record's number.
+    // Calls write with the written records of each block and its first
+    // record's number.
     pub(crate) fn for_each_block_mut(&mut self, mut write: impl FnMut(u32, &mut [u8])) {
         check!(self.raw.kept == 0);
         let stride = self.width;
@@ -1357,42 +1357,42 @@ impl Blocks<u8> {
     }
 }
 
-/// The greatest of `numbers`, or 0: out of line, so each loop that checks
-/// numbers shares one copy of its vectorized loop.
+// The greatest of numbers, or 0: out of line, so each loop that checks
+// numbers shares one copy of its vectorized loop.
 #[inline(never)]
 fn most(numbers: &[u32]) -> usize {
     numbers.iter().fold(0, |max, &i| max.max(i)) as usize
 }
 
-/// The records a `Blocks` has room for, borrowed to read and change by
-/// number: `width` values of each from `offset`. Every one exists, zeroed
-/// until written, so a batch's numbers are checked once, against how many
-/// there are, and each record is then reached without a check.
+// The records a Blocks has room for, borrowed to read and change by
+// number: width values of each from offset. Every one exists, zeroed
+// until written, so a batch's numbers are checked once, against how many
+// there are, and each record is then reached without a check.
 pub(crate) struct Records<'a, T: Primitive> {
-    /// Where each block starts, as `Blocks::starts` says.
+    // Where each block starts, as Blocks::starts says.
     starts: &'a [*mut T],
-    /// How many values a whole record is.
+    // How many values a whole record is.
     stride: usize,
-    /// Where in a record the values reached start.
+    // Where in a record the values reached start.
     offset: usize,
-    /// How many values of each record are reached.
+    // How many values of each record are reached.
     width: usize,
-    /// How many records there's room for.
+    // How many records there's room for.
     capacity: usize,
-    /// How many records have been added.
+    // How many records have been added.
     len: &'a mut usize,
-    /// Borrows the records, uniquely.
+    // Borrows the records, uniquely.
     borrows: PhantomData<&'a mut T>,
 }
 
 impl<'a, T: Primitive> Records<'a, T> {
-    /// The `width` values from `offset` of each record reached.
+    // The width values from offset of each record reached.
     pub(crate) fn fields(self, offset: usize, width: usize) -> Records<'a, T> {
         check!(offset + width <= self.width);
         Records { offset: self.offset + offset, width, ..self }
     }
 
-    /// The same records, borrowed for less long.
+    // The same records, borrowed for less long.
     pub(crate) fn reborrow(&mut self) -> Records<'_, T> {
         Records {
             starts: self.starts,
@@ -1405,17 +1405,17 @@ impl<'a, T: Primitive> Records<'a, T> {
         }
     }
 
-    /// How many records have been added.
+    // How many records have been added.
     pub(crate) fn len(&self) -> usize {
         *self.len
     }
 
-    /// How many values each record reached has.
+    // How many values each record reached has.
     pub(crate) fn width(&self) -> usize {
         self.width
     }
 
-    /// Adds a record, zeroed, in the room there is, and returns its values.
+    // Adds a record, zeroed, in the room there is, and returns its values.
     pub(crate) fn push(&mut self) -> &mut [T] {
         let i = *self.len;
         check!(i < self.capacity);
@@ -1424,28 +1424,28 @@ impl<'a, T: Primitive> Records<'a, T> {
         unsafe { core::slice::from_raw_parts_mut(self.at(i), self.width) }
     }
 
-    /// Record `i`'s values.
+    // Record i's values.
     pub(crate) fn get(&self, i: usize) -> &[T] {
         check!(i < self.capacity);
         // SAFETY: the record exists, checked above.
         unsafe { core::slice::from_raw_parts(self.at(i), self.width) }
     }
 
-    /// As `get`, to change them.
+    // As get, to change them.
     pub(crate) fn get_mut(&mut self, i: usize) -> &mut [T] {
         check!(i < self.capacity);
         // SAFETY: the record exists, checked above, and the borrow is unique.
         unsafe { core::slice::from_raw_parts_mut(self.at(i), self.width) }
     }
 
-    /// Copies record `from`'s values into record `to`.
+    // Copies record from's values into record to.
     pub(crate) fn copy_within(&mut self, from: usize, to: usize) {
         check!(from < self.capacity && to < self.capacity);
-        // SAFETY: both records exist, checked above, and `copy` handles overlap.
+        // SAFETY: both records exist, checked above, and copy handles overlap.
         unsafe { core::ptr::copy(self.at(from), self.at(to), self.width) }
     }
 
-    /// The first `width` values of the record of each of `numbers`.
+    // The first width values of the record of each of numbers.
     #[inline]
     pub(crate) fn each<'s>(
         &'s self,
@@ -1453,14 +1453,14 @@ impl<'a, T: Primitive> Records<'a, T> {
         width: usize,
     ) -> impl Iterator<Item = &'s [T]> + 's {
         self.check(numbers, width);
-        // SAFETY: each record exists and has `width` values, checked above.
+        // SAFETY: each record exists and has width values, checked above.
         numbers
             .iter()
             .map(move |&i| unsafe { core::slice::from_raw_parts(self.at(i as usize), width) })
     }
 
-    /// Calls `f` with the first `width` values of the record of each of
-    /// `numbers`, to change them, and the item of `items` for its row.
+    // Calls f with the first width values of the record of each of
+    // numbers, to change them, and the item of items for its row.
     #[inline]
     pub(crate) fn each_mut<X>(
         &mut self,
@@ -1471,24 +1471,24 @@ impl<'a, T: Primitive> Records<'a, T> {
     ) {
         self.check(numbers, width);
         for (&i, item) in numbers.iter().zip(items) {
-            // SAFETY: as in `each`, and the borrow is unique: each record is
+            // SAFETY: as in each, and the borrow is unique: each record is
             // let go of before the next is reached.
             f(unsafe { core::slice::from_raw_parts_mut(self.at(i as usize), width) }, item);
         }
     }
 
-    /// Checks every one of `numbers` is a record's, and `width` values of it
-    /// are reached: together, so the loop over them needn't.
+    // Checks every one of numbers is a record's, and width values of it
+    // are reached: together, so the loop over them needn't.
     #[inline]
     fn check(&self, numbers: &[u32], width: usize) {
         check!(width <= self.width && (numbers.is_empty() || most(numbers) < self.capacity));
     }
 
-    /// Where record `i`'s values start.
-    ///
-    /// # Safety
-    ///
-    /// `i` must be below the capacity.
+    // Where record i's values start.
+    //
+    // # Safety
+    //
+    // i must be below the capacity.
     #[inline]
     unsafe fn at(&self, i: usize) -> *mut T {
         // SAFETY: below the capacity, so its block exists, with its record.
@@ -1497,7 +1497,7 @@ impl<'a, T: Primitive> Records<'a, T> {
 }
 
 // Bitmaps: bits packed in words, the lowest first, as a column's validity
-// is, a byte at a time, and a join's matches are, a `u64` at a time.
+// is, a byte at a time, and a join's matches are, a u64 at a time.
 
 /// TODO(#1087)
 pub trait Word: Copy {
@@ -1550,27 +1550,27 @@ word!(u8, u64);
 #[repr(transparent)]
 pub struct BitSlice<W: Word = u64>([W]);
 
-/// How many records a `HashedRecords` can hold: a slot keeps a record's
-/// number plus one in its low `NUMBER_BITS` bits.
+// How many records a HashedRecords can hold: a slot keeps a record's
+// number plus one in its low NUMBER_BITS bits.
 pub(crate) const HASHED_MAX: usize = 1 << 26;
 
-/// How many of a slot's low bits hold its record's number plus one.
+// How many of a slot's low bits hold its record's number plus one.
 const NUMBER_BITS: u32 = 27;
 
-/// How many rows ahead `HashedRecords::find_or_add` fetches a row's slot,
-/// and its record.
+// How many rows ahead HashedRecords::find_or_add fetches a row's slot,
+// and its record.
 const SLOT_AHEAD: usize = 16;
 const RECORD_AHEAD: usize = 8;
 
-/// The top bits of a hash, which a slot keeps.
+// The top bits of a hash, which a slot keeps.
 #[inline]
 fn salt(hash: u64) -> u64 {
     hash >> NUMBER_BITS << NUMBER_BITS
 }
 
-/// The slot that `hash` starts probing from, out of `slots`, a power of two,
-/// so below it. It's picked by the hash's top bits, which a slot stores, so
-/// growing doesn't need to hash any key again.
+// The slot that hash starts probing from, out of slots, a power of two,
+// so below it. It's picked by the hash's top bits, which a slot stores, so
+// growing doesn't need to hash any key again.
 #[inline]
 fn slot_of(hash: u64, slots: usize) -> usize {
     #[expect(clippy::cast_possible_truncation, reason = "below `slots`")]
@@ -1578,20 +1578,20 @@ fn slot_of(hash: u64, slots: usize) -> usize {
     at
 }
 
-/// Records found by their hashes, as a group table's groups are: slots, a
-/// power of two many, each 0 or a record's number plus one under its hash's
-/// top bits, and the records. Only this writes slots, each as its record is
-/// added, and records are never taken away, so every slot names a record,
-/// and probing reaches records from slots without a check.
+// Records found by their hashes, as a group table's groups are: slots, a
+// power of two many, each 0 or a record's number plus one under its hash's
+// top bits, and the records. Only this writes slots, each as its record is
+// added, and records are never taken away, so every slot names a record,
+// and probing reaches records from slots without a check.
 pub(crate) struct HashedRecords {
-    /// Each slot: 0, or a hash's top bits and a record's number plus one.
+    // Each slot: 0, or a hash's top bits and a record's number plus one.
     slots: Array<u64>,
-    /// The records, of which those named by slots were added by `find_or_add`.
+    // The records, of which those named by slots were added by find_or_add.
     records: Blocks<i64>,
 }
 
 impl HashedRecords {
-    /// No records yet, each of `width` words.
+    // No records yet, each of width words.
     pub(crate) fn new(env: &Env, width: usize) -> Result<HashedRecords, AllocError> {
         Ok(HashedRecords { slots: Array::zeroed(env, 0)?, records: Blocks::new(env, width)? })
     }
@@ -1608,24 +1608,24 @@ impl HashedRecords {
         self.records.record(i)
     }
 
-    /// As `record`, to change it.
+    // As record, to change it.
     pub(crate) fn record_mut(&mut self, i: usize) -> &mut [i64] {
         self.records.record_mut(i)
     }
 
-    /// The records, to read and change by number, and add to without a slot.
+    // The records, to read and change by number, and add to without a slot.
     pub(crate) fn records(&mut self) -> Records<'_, i64> {
         self.records.records()
     }
 
-    /// Makes room for `len` records.
+    // Makes room for len records.
     pub(crate) fn reserve(&mut self, env: &Env, len: usize) -> Result<(), AllocError> {
         self.records.reserve(env, len)
     }
 
-    /// Makes room for `len` records, at most `HASHED_MAX`, and doubles the
-    /// slots until at most two thirds are used by them, at least `least`,
-    /// putting each slot back where it goes.
+    // Makes room for len records, at most HASHED_MAX, and doubles the
+    // slots until at most two thirds are used by them, at least least,
+    // putting each slot back where it goes.
     pub(crate) fn grow(&mut self, env: &Env, len: usize, least: usize) -> Result<(), AllocError> {
         self.records.reserve(env, len.min(HASHED_MAX))?;
         let mut capacity = if self.slots.is_empty() { least } else { self.slots.len() };
@@ -1637,7 +1637,7 @@ impl HashedRecords {
         }
         let mut slots = Array::zeroed(env, capacity)?;
         let mask = capacity - 1;
-        // No need to hash the keys again: `slot_of` only uses bits a slot has.
+        // No need to hash the keys again: slot_of only uses bits a slot has.
         for &slot in self.slots.iter().filter(|&&slot| slot != 0) {
             let mut at = slot_of(slot, capacity);
             while *at!(slots, at) != 0 {
@@ -1649,12 +1649,12 @@ impl HashedRecords {
         Ok(())
     }
 
-    /// Finds the record of each row, given its hash in `hashes`, and writes
-    /// its number to `groups`: the one `equal(key(row), record)` says is
-    /// its, of the first `width` words, or else a new one, which
-    /// `add(key(row), row, record)` writes, or `u32::MAX` if `frozen`.
-    /// Fetches rows ahead if `ahead`, for a table too big for the cache.
-    /// Room must have been made for every row's record, by `grow`.
+    // Finds the record of each row, given its hash in hashes, and writes
+    // its number to groups: the one equal(key(row), record) says is
+    // its, of the first width words, or else a new one, which
+    // add(key(row), row, record) writes, or u32::MAX if frozen.
+    // Fetches rows ahead if ahead, for a table too big for the cache.
+    // Room must have been made for every row's record, by grow.
     #[inline]
     pub(crate) fn find_or_add<K>(
         &mut self,
@@ -1680,8 +1680,8 @@ impl HashedRecords {
             let key = key(row);
             let mut at = slot_of(hash, slots.len());
             *group = loop {
-                // SAFETY: `at` is below the slots' count, a power of two, as
-                // `slot_of` and the mask make it.
+                // SAFETY: at is below the slots' count, a power of two, as
+                // slot_of and the mask make it.
                 let slot = unsafe { *slots.get_unchecked(at) };
                 if slot == 0 {
                     if frozen {
@@ -1701,7 +1701,7 @@ impl HashedRecords {
                 #[expect(clippy::cast_possible_truncation, reason = "below `HASHED_MAX`")]
                 let number = (slot & !salt(slot)) as u32 - 1;
                 if salt(slot) == salt(hash) {
-                    // SAFETY: every slot names a record, which has `width`
+                    // SAFETY: every slot names a record, which has width
                     // words, checked above.
                     let stored =
                         unsafe { core::slice::from_raw_parts(records.at(number as usize), width) };
@@ -1716,16 +1716,16 @@ impl HashedRecords {
     }
 }
 
-/// Fetches the slot of the row `SLOT_AHEAD` rows after row `row`, and the
-/// record of the slot of the row `RECORD_AHEAD` after: a table too big for
-/// the cache misses it twice a row, for its slot and then its record.
+// Fetches the slot of the row SLOT_AHEAD rows after row row, and the
+// record of the slot of the row RECORD_AHEAD after: a table too big for
+// the cache misses it twice a row, for its slot and then its record.
 #[inline]
 fn fetch_ahead(slots: &[u64], records: &Records<i64>, hashes: &[u64], row: usize) {
     if let Some(&next) = hashes.get(row + SLOT_AHEAD) {
         flat_hash_map::prefetch(slots.as_ptr().wrapping_add(slot_of(next, slots.len())));
     }
     if let Some(&next) = hashes.get(row + RECORD_AHEAD) {
-        // SAFETY: below the slots' count, as `slot_of` makes it.
+        // SAFETY: below the slots' count, as slot_of makes it.
         let slot = unsafe { *slots.get_unchecked(slot_of(next, slots.len())) };
         #[expect(clippy::cast_possible_truncation, reason = "below `HASHED_MAX`")]
         let number = (slot & !salt(slot)) as usize;
@@ -1736,13 +1736,13 @@ fn fetch_ahead(slots: &[u64], records: &Records<i64>, hashes: &[u64], row: usize
     }
 }
 
-/// Writes the index of each of `values` that isn't zero to the front of
-/// `values`, in order, and returns how many there are: each index is written
-/// at or before where its value was read, so none is written over first.
+// Writes the index of each of values that isn't zero to the front of
+// values, in order, and returns how many there are: each index is written
+// at or before where its value was read, so none is written over first.
 pub(crate) fn compact_nonzero(values: &mut [u32]) -> usize {
     let mut kept = 0;
     for row in 0..values.len() {
-        // SAFETY: `kept` is at most `row`, which is below the length.
+        // SAFETY: kept is at most row, which is below the length.
         unsafe {
             let keep = *values.get_unchecked(row) != 0;
             #[expect(clippy::cast_possible_truncation, reason = "at most a batch's rows")]
@@ -1754,7 +1754,7 @@ pub(crate) fn compact_nonzero(values: &mut [u32]) -> usize {
     kept
 }
 
-/// `words` as signed words.
+// words as signed words.
 pub(crate) fn as_signed(words: &[u64]) -> &[i64] {
     // SAFETY: of one size and alignment, with every bit pattern valid.
     unsafe { core::slice::from_raw_parts(words.as_ptr().cast(), words.len()) }
@@ -1763,9 +1763,9 @@ pub(crate) fn as_signed(words: &[u64]) -> &[i64] {
 /// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Prefix<'a, W: Word> {
-    /// The words the bits are in, at least `len` bits of them.
+    // The words the bits are in, at least len bits of them.
     words: &'a [W],
-    /// How many bits there are.
+    // How many bits there are.
     len: usize,
 }
 
@@ -1774,7 +1774,7 @@ impl<W: Word> Prefix<'_, W> {
     #[inline]
     pub fn get(self, at: usize) -> bool {
         check!(at < self.len);
-        // SAFETY: below `len`, which the words cover, checked by `prefix`.
+        // SAFETY: below len, which the words cover, checked by prefix.
         unsafe { self.words.get_unchecked(at / W::BITS) }.bit(at % W::BITS)
     }
 }
@@ -1783,14 +1783,14 @@ impl<W: Word> BitSlice<W> {
     /// TODO(#1087)
     #[inline]
     pub fn of(words: &[W]) -> &BitSlice<W> {
-        // SAFETY: `BitSlice` is `[W]`, by `repr(transparent)`.
+        // SAFETY: BitSlice is [W], by repr(transparent).
         unsafe { &*(core::ptr::from_ref(words) as *const BitSlice<W>) }
     }
 
     /// TODO(#1087)
     #[inline]
     pub fn of_mut(words: &mut [W]) -> &mut BitSlice<W> {
-        // SAFETY: as in `of`, and the borrow is unique.
+        // SAFETY: as in of, and the borrow is unique.
         unsafe { &mut *(core::ptr::from_mut(words) as *mut BitSlice<W>) }
     }
 
@@ -1978,15 +1978,15 @@ mod tests {
         assert_eq!(super::slot_of((1 << 52) - 1, 4096), 0);
     }
 
-    /// Allows `left` allocations, counting those still live. An `Env`
-    /// over it takes one, for itself, and holds it while it lives.
+    // Allows left allocations, counting those still live. An Env
+    // over it takes one, for itself, and holds it while it lives.
     #[derive(Clone)]
     struct Limited {
         left: Rc<Cell<u32>>,
         live: Rc<Cell<u32>>,
     }
 
-    // SAFETY: forwards to `Heap`.
+    // SAFETY: forwards to Heap.
     unsafe impl Allocator for Limited {
         fn allocate(&self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
             if self.left.get() == 0 {
@@ -2039,7 +2039,7 @@ mod tests {
             let env = Env::current();
             let live = Rc::new(());
             let erased = Box::new(env, live.clone()).unwrap().erase();
-            // SAFETY: it holds an `Rc<()>`.
+            // SAFETY: it holds an Rc<()>.
             assert_eq!(unsafe { erased.as_ptr().cast::<Rc<()>>().as_ref() }, &live);
             assert_eq!(Rc::strong_count(&live), 2);
             drop(erased);
@@ -2088,7 +2088,7 @@ mod tests {
 
         #[test]
         fn gives_the_value_back_if_it_cant_grow() {
-            // An empty `SmallVec` allocates nothing; the second is the room for
+            // An empty SmallVec allocates nothing; the second is the room for
             // four.
             let left = Rc::new(Cell::new(2));
             let allocator = Limited { left, live: Rc::new(Cell::new(0)) };
@@ -2116,10 +2116,10 @@ mod tests {
             assert_eq!(values.capacity(), 4);
         }
 
-        /// Records the layouts asked for.
+        // Records the layouts asked for.
         struct Layouts(Rc<RefCell<StdVec<Layout>>>);
 
-        // SAFETY: forwards to `Heap`.
+        // SAFETY: forwards to Heap.
         unsafe impl Allocator for Layouts {
             fn allocate(&self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
                 self.0.borrow_mut().push(layout);
@@ -2139,7 +2139,7 @@ mod tests {
                 Env::new(crate::env::Memory::new(Layouts(layouts.clone()), usize::MAX)).unwrap();
             drop(SmallVec::<u64>::fixed(&env, 100).unwrap());
             drop(SmallVec::<u64>::fixed(&env, 1 << 15).unwrap());
-            // After the `Env`'s own.
+            // After the Env's own.
             let asked: StdVec<_> =
                 layouts.borrow()[1..].iter().map(|l| (l.size(), l.align())).collect();
             assert_eq!(asked, [(128 * 8, 64), (1 << 18, PAGE_BYTES)]);
@@ -2339,7 +2339,7 @@ mod tests {
 
         #[test]
         fn has_no_room_it_failed_to_make() {
-            // The `Env`'s own, then the block, its start, and not its array.
+            // The Env's own, then the block, its start, and not its array.
             for left in 1..4 {
                 let allocator = Limited { left: Rc::new(Cell::new(left)), live: Rc::default() };
                 let env = Env::new(crate::env::Memory::new(allocator, usize::MAX)).unwrap();
@@ -2393,7 +2393,7 @@ mod tests {
 pub(crate) use flat_hash_map::{FlatHashMap, Key, prefetch};
 pub(crate) use row_indices::RowIndices;
 
-/// Swiss-table hash map.
+// Swiss-table hash map.
 mod flat_hash_map {
     use core::alloc::Layout;
     use core::marker::PhantomData;
@@ -2406,7 +2406,7 @@ mod flat_hash_map {
     use crate::containers::Array;
     use crate::env::Env;
 
-    /// A key: compared, and hashed as Perfetto's `MurmurHash` hashes it.
+    // A key: compared, and hashed as Perfetto's MurmurHash hashes it.
     pub trait Key: Copy + Eq {
         fn hash(&self) -> u64;
     }
@@ -2425,34 +2425,34 @@ mod flat_hash_map {
         }
     }
 
-    /// The control byte of a free slot.
+    // The control byte of a free slot.
     const FREE_SLOT: u8 = 0x80;
 
-    /// The control byte of a slot whose key was erased.
+    // The control byte of a slot whose key was erased.
     const TOMBSTONE: u8 = 0xFE;
 
-    /// How full a table gets before it grows, as a percentage.
+    // How full a table gets before it grows, as a percentage.
     const LOAD_LIMIT_PERCENT: usize = 75;
 
-    /// The fewest slots a table has.
+    // The fewest slots a table has.
     const CAPACITY_MIN: usize = 128;
 
-    /// How many control bytes are copied after the last.
+    // How many control bytes are copied after the last.
     const CLONES: usize = group::SIZE - 1;
 
-    /// Which slot a probe starts at, before masking.
+    // Which slot a probe starts at, before masking.
     #[inline]
     fn h1(hash: u64) -> usize {
         (hash >> 7) as usize
     }
 
-    /// What a used slot's control byte is.
+    // What a used slot's control byte is.
     #[inline]
     fn h2(hash: u64) -> u8 {
         (hash & 0x7f) as u8
     }
 
-    /// Positions in a group: each set bit of the mask, `STRIDE` bits apart.
+    // Positions in a group: each set bit of the mask, STRIDE bits apart.
     struct Matches(group::Mask);
 
     impl Iterator for Matches {
@@ -2469,8 +2469,8 @@ mod flat_hash_map {
         }
     }
 
-    /// A group of 16 control bytes, compared with SSE, as Perfetto's x64 builds
-    /// do.
+    // A group of 16 control bytes, compared with SSE, as Perfetto's x64 builds
+    // do.
     #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
     mod group {
         use core::arch::x86_64::{
@@ -2487,9 +2487,9 @@ mod flat_hash_map {
         pub(super) struct Group(__m128i);
 
         impl Group {
-            /// # Safety
-            ///
-            /// `ctrl` must have `SIZE` bytes from `at`.
+            // # Safety
+            //
+            // ctrl must have SIZE bytes from at.
             #[inline]
             pub(super) unsafe fn load(ctrl: &[u8], at: usize) -> Group {
                 #[expect(clippy::cast_ptr_alignment, reason = "an unaligned load")]
@@ -2497,22 +2497,22 @@ mod flat_hash_map {
                 Group(unsafe { _mm_loadu_si128(ctrl.as_ptr().add(at).cast::<__m128i>()) })
             }
 
-            /// The bytes that are `h2`.
+            // The bytes that are h2.
             #[inline]
             pub(super) fn matching(&self, h2: u8) -> Matches {
                 // SAFETY: the build has SSE2.
                 mask(unsafe { _mm_cmpeq_epi8(self.0, _mm_set1_epi8(h2.cast_signed())) })
             }
 
-            /// The bytes of free slots: the only bytes `sign` leaves negative.
+            // The bytes of free slots: the only bytes sign leaves negative.
             #[inline]
             pub(super) fn free(&self) -> Matches {
                 // SAFETY: the build has SSSE3.
                 mask(unsafe { _mm_sign_epi8(self.0, self.0) })
             }
 
-            /// The bytes of free slots and tombstones: those with their top bit
-            /// set.
+            // The bytes of free slots and tombstones: those with their top bit
+            // set.
             #[inline]
             pub(super) fn free_or_tombstone(&self) -> Matches {
                 mask(self.0)
@@ -2527,8 +2527,8 @@ mod flat_hash_map {
         }
     }
 
-    /// A group of 8 control bytes, compared in a word, as Perfetto's builds
-    /// without SSE do.
+    // A group of 8 control bytes, compared in a word, as Perfetto's builds
+    // without SSE do.
     #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
     mod group {
         use super::Matches;
@@ -2540,13 +2540,13 @@ mod flat_hash_map {
         const LSBS: u64 = 0x0101_0101_0101_0101;
         const MSBS: u64 = 0x8080_8080_8080_8080;
 
-        /// The bytes, little-endian.
+        // The bytes, little-endian.
         pub(super) struct Group(u64);
 
         impl Group {
-            /// # Safety
-            ///
-            /// `ctrl` must have `SIZE` bytes from `at`.
+            // # Safety
+            //
+            // ctrl must have SIZE bytes from at.
             #[inline]
             pub(super) unsafe fn load(ctrl: &[u8], at: usize) -> Group {
                 // SAFETY: as the caller promises.
@@ -2554,22 +2554,22 @@ mod flat_hash_map {
                 Group(u64::from_le(word))
             }
 
-            /// The bytes that may be `h2`: maybe more, but never fewer.
+            // The bytes that may be h2: maybe more, but never fewer.
             #[inline]
             pub(super) fn matching(&self, h2: u8) -> Matches {
                 let x = self.0 ^ (LSBS * u64::from(h2));
                 Matches(x.wrapping_sub(LSBS) & !x & MSBS)
             }
 
-            /// The bytes of free slots: of those with their top bit set, the ones
-            /// whose bit 1 is clear.
+            // The bytes of free slots: of those with their top bit set, the ones
+            // whose bit 1 is clear.
             #[inline]
             pub(super) fn free(&self) -> Matches {
                 Matches(self.0 & !(self.0 << 6) & MSBS)
             }
 
-            /// The bytes of free slots and tombstones: of those with their top
-            /// bit set, the ones whose bit 0 is clear.
+            // The bytes of free slots and tombstones: of those with their top
+            // bit set, the ones whose bit 0 is clear.
             #[inline]
             pub(super) fn free_or_tombstone(&self) -> Matches {
                 Matches(self.0 & !(self.0 << 7) & MSBS)
@@ -2579,7 +2579,7 @@ mod flat_hash_map {
 
     use group::Group;
 
-    /// Asks for the cache line at `at` to be loaded, where the target can.
+    // Asks for the cache line at at to be loaded, where the target can.
     #[inline]
     pub(crate) fn prefetch<T>(at: *const T) {
         #[cfg(target_arch = "x86_64")]
@@ -2591,33 +2591,33 @@ mod flat_hash_map {
         let _ = at;
     }
 
-    /// What doesn't depend on a map's key and value types, compiled once for
-    /// every map, as Perfetto's `FlatHashMapV2Base` is: its memory, its counts,
-    /// and finding free slots.
+    // What doesn't depend on a map's key and value types, compiled once for
+    // every map, as Perfetto's FlatHashMapV2Base is: its memory, its counts,
+    // and finding free slots.
     struct Base {
-        /// A control byte for each slot, then copies of the first `CLONES`, then
-        /// the slots: owned here, and reached through `ctrl` and `slots`.
+        // A control byte for each slot, then copies of the first CLONES, then
+        // the slots: owned here, and reached through ctrl and slots.
         #[expect(dead_code, reason = "owns the memory")]
         storage: Array<u8>,
-        /// Where the control bytes start in `storage`, kept as Perfetto keeps
-        /// `ctrl_`, so lookups needn't find them.
+        // Where the control bytes start in storage, kept as Perfetto keeps
+        // ctrl_, so lookups needn't find them.
         ctrl: NonNull<u8>,
-        /// Where the slots start in `storage`.
+        // Where the slots start in storage.
         slots: NonNull<u8>,
-        /// How many slots there are: a power of two.
+        // How many slots there are: a power of two.
         capacity: usize,
-        /// How many keys there are.
+        // How many keys there are.
         len: usize,
-        /// How many more free slots can be filled before it grows.
+        // How many more free slots can be filled before it grows.
         growth_left: usize,
-        /// Whether any slot is a tombstone.
+        // Whether any slot is a tombstone.
         has_tombstones: bool,
     }
 
     impl Base {
-        /// An empty table of `capacity` slots, a power of two, or of 128 if more,
-        /// each laid out as `slot`. Out of line, as is all of `Base` that isn't
-        /// on a lookup's path, as Perfetto's is in `flat_hash_map.cc`.
+        // An empty table of capacity slots, a power of two, or of 128 if more,
+        // each laid out as slot. Out of line, as is all of Base that isn't
+        // on a lookup's path, as Perfetto's is in flat_hash_map.cc.
         #[inline(never)]
         fn new(env: &Env, capacity: usize, slot: Layout) -> Result<Base, AllocError> {
             check!(capacity.is_power_of_two() && slot.align() <= BUFFER_ALIGNMENT_BYTES);
@@ -2644,7 +2644,7 @@ mod flat_hash_map {
             Ok(base)
         }
 
-        /// Empties it, keeping its memory.
+        // Empties it, keeping its memory.
         #[inline(never)]
         fn reset(&mut self) {
             let capacity = self.capacity;
@@ -2655,21 +2655,21 @@ mod flat_hash_map {
             self.has_tombstones = false;
         }
 
-        /// The control bytes, with the copies after the last.
+        // The control bytes, with the copies after the last.
         #[inline]
         fn ctrl(&self) -> &[u8] {
             // SAFETY: the control bytes are written when it's made.
             unsafe { core::slice::from_raw_parts(self.ctrl.as_ptr(), self.capacity + CLONES) }
         }
 
-        /// Where slot `at` is, laid out as `T`.
+        // Where slot at is, laid out as T.
         #[inline]
         fn slot<T>(&self, at: usize) -> *mut T {
-            // SAFETY: slots are within the storage, and `at` is masked by callers.
+            // SAFETY: slots are within the storage, and at is masked by callers.
             unsafe { self.slots.as_ptr().cast::<T>().add(at) }
         }
 
-        /// The first free slot or tombstone the probe for `hash` reaches.
+        // The first free slot or tombstone the probe for hash reaches.
         #[inline(never)]
         fn first_free_or_tombstone(&self, hash: u64) -> usize {
             self.first_free_or_tombstone_inline(hash)
@@ -2681,7 +2681,7 @@ mod flat_hash_map {
             let mut offset = h1(hash) & mask;
             let mut probe = 0;
             loop {
-                // SAFETY: as in `FlatHashMap::find_slot`.
+                // SAFETY: as in FlatHashMap::find_slot.
                 let group = unsafe { Group::load(self.ctrl(), offset) };
                 if let Some(i) = group.free_or_tombstone().next() {
                     return (offset + i) & mask;
@@ -2691,7 +2691,7 @@ mod flat_hash_map {
             }
         }
 
-        /// Sets slot `at`'s control byte, and its copy, if it has one.
+        // Sets slot at's control byte, and its copy, if it has one.
         #[inline]
         fn set_ctrl(&mut self, at: usize, ctrl: u8) {
             check!(at < self.capacity);
@@ -2704,15 +2704,15 @@ mod flat_hash_map {
             }
         }
 
-        /// Replaces this with an empty table of twice the slots, laid out as
-        /// `slot`, and returns the old one, whose keys the caller moves over.
+        // Replaces this with an empty table of twice the slots, laid out as
+        // slot, and returns the old one, whose keys the caller moves over.
         #[inline(never)]
         fn grow(&mut self, env: &Env, slot: Layout) -> Result<Base, AllocError> {
             let grown = Base::new(env, self.capacity * 2, slot)?;
             Ok(mem::replace(self, grown))
         }
 
-        /// Counts the `len` keys moved over by `grow`.
+        // Counts the len keys moved over by grow.
         fn finish_grow(&mut self, len: usize) {
             check!(self.growth_left >= len);
             self.len = len;
@@ -2720,28 +2720,28 @@ mod flat_hash_map {
         }
     }
 
-    /// Whether a control byte is a used slot's.
+    // Whether a control byte is a used slot's.
     #[inline]
     fn is_used(ctrl: u8) -> bool {
         ctrl != FREE_SLOT && ctrl != TOMBSTONE
     }
 
-    /// Keys and values are copied in and out, never dropped.
+    // Keys and values are copied in and out, never dropped.
     pub struct FlatHashMap<K, V> {
         base: Base,
         slots: PhantomData<(K, V)>,
     }
 
     impl<K: Key, V: Copy> FlatHashMap<K, V> {
-        /// How a slot is laid out.
+        // How a slot is laid out.
         const SLOT: Layout = Layout::new::<(K, V)>();
 
-        /// An empty map of `capacity` slots, a power of two, or 128 if more.
+        // An empty map of capacity slots, a power of two, or 128 if more.
         pub fn new(env: &Env, capacity: usize) -> Result<Self, AllocError> {
             Ok(FlatHashMap { base: Base::new(env, capacity, Self::SLOT)?, slots: PhantomData })
         }
 
-        /// An empty map with room for `len` keys before it grows.
+        // An empty map with room for len keys before it grows.
         pub fn for_len(env: &Env, len: usize) -> Result<Self, AllocError> {
             FlatHashMap::new(env, (len * 100 / LOAD_LIMIT_PERCENT + 1).next_power_of_two())
         }
@@ -2754,30 +2754,30 @@ mod flat_hash_map {
             self.base.len == 0
         }
 
-        /// How many slots it has.
+        // How many slots it has.
         pub fn capacity(&self) -> usize {
             self.base.capacity
         }
 
-        /// The value of `key`, if it has it. Out of line, as Perfetto's is, so
-        /// each call site is a call: it's compiled once for each map type.
+        // The value of key, if it has it. Out of line, as Perfetto's is, so
+        // each call site is a call: it's compiled once for each map type.
         #[inline(never)]
         pub fn find(&self, key: K) -> Option<&V> {
             let at = self.find_slot::<false>(key.hash(), |&held| held == key).ok()?;
             Some(&self.slot(at).1)
         }
 
-        /// The value of the key hashed as `hash` that `equal` is true for, if it
-        /// has one: for finding keys by what they stand for, as Perfetto's maps
-        /// do with a transparent hasher.
+        // The value of the key hashed as hash that equal is true for, if it
+        // has one: for finding keys by what they stand for, as Perfetto's maps
+        // do with a transparent hasher.
         #[inline(never)]
         pub fn find_by(&self, hash: u64, equal: impl Fn(&K) -> bool) -> Option<&V> {
             let at = self.find_slot::<false>(hash, equal).ok()?;
             Some(&self.slot(at).1)
         }
 
-        /// Starts loading where the probe for `hash` begins, so a lookup of it
-        /// soon after finds that in cache.
+        // Starts loading where the probe for hash begins, so a lookup of it
+        // soon after finds that in cache.
         #[inline]
         pub fn prefetch(&self, hash: u64) {
             let at = h1(hash) & (self.capacity() - 1);
@@ -2785,15 +2785,15 @@ mod flat_hash_map {
             prefetch(self.base.slot::<(K, V)>(at));
         }
 
-        /// As `find_by`, the key found.
+        // As find_by, the key found.
         #[inline]
         pub fn find_key_by(&self, hash: u64, equal: impl Fn(&K) -> bool) -> Option<&K> {
             let at = self.find_slot::<false>(hash, equal).ok()?;
             Some(&self.slot(at).0)
         }
 
-        /// Adds `key` with `value`, unless it has it. Returns its value, and
-        /// whether it was added. Grows, allocating from `env`, if full.
+        // Adds key with value, unless it has it. Returns its value, and
+        // whether it was added. Grows, allocating from env, if full.
         #[inline]
         pub fn insert(
             &mut self,
@@ -2804,7 +2804,7 @@ mod flat_hash_map {
             let (at, added) = self.find_or_prepare_insert(env, key)?;
             let slot = self.base.slot::<(K, V)>(at);
             if added {
-                // SAFETY: a slot of this map, claimed for `key`.
+                // SAFETY: a slot of this map, claimed for key.
                 unsafe { slot.write((key, value)) };
             }
             // SAFETY: the slot holds a key and value, and the map is borrowed
@@ -2812,9 +2812,9 @@ mod flat_hash_map {
             Ok((unsafe { &mut (*slot).1 }, added))
         }
 
-        /// As `insert`, for a key found by `equal` among those hashed as `hash`,
-        /// as `find_by` finds it: adds `key`, hashed as `hash`, and `value` if
-        /// there's none. Returns the key and value, and whether they were added.
+        // As insert, for a key found by equal among those hashed as hash,
+        // as find_by finds it: adds key, hashed as hash, and value if
+        // there's none. Returns the key and value, and whether they were added.
         #[inline]
         pub fn insert_by(
             &mut self,
@@ -2828,7 +2828,7 @@ mod flat_hash_map {
             let (at, added) = self.find_or_prepare_insert_by(env, hash, equal)?;
             let slot = self.base.slot::<(K, V)>(at);
             if added {
-                // SAFETY: a slot of this map, claimed for `key`.
+                // SAFETY: a slot of this map, claimed for key.
                 unsafe { slot.write((key, value)) };
             }
             // SAFETY: the slot holds a key and value, and the map is borrowed
@@ -2836,7 +2836,7 @@ mod flat_hash_map {
             Ok((unsafe { &mut *slot }, added))
         }
 
-        /// Removes `key`, returning whether it had it.
+        // Removes key, returning whether it had it.
         #[inline(never)]
         pub fn erase(&mut self, key: K) -> bool {
             let Ok(at) = self.find_slot::<false>(key.hash(), |&held| held == key) else {
@@ -2848,27 +2848,27 @@ mod flat_hash_map {
             true
         }
 
-        /// Removes every key, keeping the memory.
+        // Removes every key, keeping the memory.
         pub fn clear(&mut self) {
             self.base.reset();
         }
 
-        /// Its keys and values, in no order.
+        // Its keys and values, in no order.
         pub fn iter(&self) -> impl Iterator<Item = &(K, V)> {
             let used = (0..self.capacity()).filter(|&at| is_used(*at!(self.base.ctrl(), at)));
             used.map(|at| self.slot(at))
         }
 
-        /// Slot `at`, which holds a key.
+        // Slot at, which holds a key.
         #[inline]
         fn slot(&self, at: usize) -> &(K, V) {
             // SAFETY: a used slot holds a key and value.
             unsafe { &*self.base.slot::<(K, V)>(at) }
         }
 
-        /// The slot holding the key hashed as `hash` that `equal` is true for,
-        /// or else, if `FOR_INSERT`, the first free slot its probe reaches.
-        /// Tombstones are passed over.
+        // The slot holding the key hashed as hash that equal is true for,
+        // or else, if FOR_INSERT, the first free slot its probe reaches.
+        // Tombstones are passed over.
         #[inline]
         fn find_slot<const FOR_INSERT: bool>(
             &self,
@@ -2882,11 +2882,11 @@ mod flat_hash_map {
             prefetch(ctrl.as_ptr().wrapping_add(offset));
             loop {
                 prefetch(self.base.slot::<(K, V)>(offset));
-                // SAFETY: `offset` is a slot, and the control bytes have a group
+                // SAFETY: offset is a slot, and the control bytes have a group
                 // from each, with the copies after the last.
                 let group = unsafe { Group::load(ctrl, offset) };
                 // Every byte that matches is a used slot's: a free slot's and a
-                // tombstone's have their top bit set, and `h2`'s doesn't.
+                // tombstone's have their top bit set, and h2's doesn't.
                 for i in group.matching(h2(hash)) {
                     let at = (offset + i) & mask;
                     if equal(&self.slot(at).0) {
@@ -2902,8 +2902,8 @@ mod flat_hash_map {
             }
         }
 
-        /// The slot holding `key`, and false, or else a slot claimed for it, and
-        /// true. Out of line, as Perfetto's is: compiled once for each map type.
+        // The slot holding key, and false, or else a slot claimed for it, and
+        // true. Out of line, as Perfetto's is: compiled once for each map type.
         #[inline(never)]
         fn find_or_prepare_insert(
             &mut self,
@@ -2913,8 +2913,8 @@ mod flat_hash_map {
             self.find_or_prepare_insert_by(env, key.hash(), |&held| held == key)
         }
 
-        /// As `find_or_prepare_insert`, for the key hashed as `hash` that `equal`
-        /// is true for.
+        // As find_or_prepare_insert, for the key hashed as hash that equal
+        // is true for.
         #[inline]
         fn find_or_prepare_insert_by(
             &mut self,
@@ -2943,9 +2943,9 @@ mod flat_hash_map {
             Ok((at, true))
         }
 
-        /// Moves the keys to a table twice the size, which has no tombstones.
-        /// Allocating it is shared by every map, in `Base::grow`: only moving the
-        /// keys over is compiled for each map type.
+        // Moves the keys to a table twice the size, which has no tombstones.
+        // Allocating it is shared by every map, in Base::grow: only moving the
+        // keys over is compiled for each map type.
         #[inline(never)]
         fn grow_and_rehash(&mut self, env: &Env) -> Result<(), AllocError> {
             let old = self.base.grow(env, Self::SLOT)?;
@@ -2972,7 +2972,7 @@ mod flat_hash_map {
         use super::*;
         use crate::allocator::Heap;
 
-        /// A key whose hash is its top half, so keys can share one.
+        // A key whose hash is its top half, so keys can share one.
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         struct Halves(u64);
 
@@ -3059,7 +3059,7 @@ mod flat_hash_map {
     }
 }
 
-/// Validated batch row indices.
+// Validated batch row indices.
 mod row_indices {
     use core::mem::MaybeUninit;
 
@@ -3067,16 +3067,16 @@ mod row_indices {
     use crate::row_batch::BATCH_ROWS_MAX;
     use crate::simd::Halves;
 
-    /// For each 4 bits, the rows of four they keep, for the first four of
-    /// eight, then for the last, and how many. One table, so a loop holds one
-    /// address for both.
+    // For each 4 bits, the rows of four they keep, for the first four of
+    // eight, then for the last, and how many. One table, so a loop holds one
+    // address for both.
     struct Positions {
-        /// The positions of those set, from the lowest, then zeros, each in 16
-        /// bits; for the last four, 4 more. Adding the eight's first row to each
-        /// lane at once gives the rows.
+        // The positions of those set, from the lowest, then zeros, each in 16
+        // bits; for the last four, 4 more. Adding the eight's first row to each
+        // lane at once gives the rows.
         rows: [u64; 32],
-        /// How many are set: a load, where `count_ones` can cost an instruction
-        /// more to break a dependency.
+        // How many are set: a load, where count_ones can cost an instruction
+        // more to break a dependency.
         counts: [u8; 32],
     }
 
@@ -3102,8 +3102,8 @@ mod row_indices {
         table
     }
 
-    /// Up to a batch of row indices, each below `bound`, of which the first `len`
-    /// are written.
+    // Up to a batch of row indices, each below bound, of which the first len
+    // are written.
     pub(crate) struct RowIndices {
         len: u32,
         bound: u32,
@@ -3111,22 +3111,22 @@ mod row_indices {
     }
 
     impl RowIndices {
-        /// None written, each to be below `bound`.
+        // None written, each to be below bound.
         pub(crate) fn new(bound: u32) -> RowIndices {
             check!(bound <= BATCH_ROWS_MAX);
             let indices = [MaybeUninit::uninit(); BATCH_ROWS_MAX as usize];
             RowIndices { len: 0, bound, indices }
         }
 
-        /// Back to none, each to be below `bound`.
+        // Back to none, each to be below bound.
         pub(crate) fn reset(&mut self, bound: u32) {
             check!(bound <= BATCH_ROWS_MAX);
             self.len = 0;
             self.bound = bound;
         }
 
-        /// What every index is below: at most a batch, as only `new` and
-        /// `reset`, which check it, and `copy_from` set it.
+        // What every index is below: at most a batch, as only new and
+        // reset, which check it, and copy_from set it.
         pub(crate) fn bound(&self) -> u32 {
             // SAFETY: as above.
             unsafe { core::hint::assert_unchecked(self.bound <= BATCH_ROWS_MAX) };
@@ -3134,19 +3134,19 @@ mod row_indices {
         }
 
         pub(crate) fn as_slice(&self) -> &[u16] {
-            // SAFETY: `len` is at most the indices' length, and the first `len`
+            // SAFETY: len is at most the indices' length, and the first len
             // are written: each change to it keeps both.
             unsafe { core::slice::from_raw_parts(self.indices.as_ptr().cast(), self.len as usize) }
         }
 
-        /// Keeps the first `len` indices.
+        // Keeps the first len indices.
         pub(crate) fn truncate(&mut self, len: u32) {
             self.len = self.len.min(len);
         }
 
-        /// Keeps, in order, the rows `keep` says to of the first `len`, which
-        /// are the rows `0..len` if `prefix`, else the first `len` indices;
-        /// they become the indices, and returns how many.
+        // Keeps, in order, the rows keep says to of the first len, which
+        // are the rows 0..len if prefix, else the first len indices;
+        // they become the indices, and returns how many.
         #[expect(clippy::cast_possible_truncation, reason = "rows are below `BATCH_ROWS_MAX`")]
         #[inline]
         pub(crate) fn retain(
@@ -3159,9 +3159,9 @@ mod row_indices {
             let len = len as usize;
             let indices = self.indices.as_mut_ptr().cast::<u16>();
             let mut kept = 0;
-            // `kept` never passes `i`, which is below `len`, at most a batch, so
-            // every index is in bounds; unless `prefix` the first `len` are
-            // written, and each row is below `bound`.
+            // kept never passes i, which is below len, at most a batch, so
+            // every index is in bounds; unless prefix the first len are
+            // written, and each row is below bound.
             for i in 0..len {
                 // SAFETY: see above.
                 let row = if prefix { i as u16 } else { unsafe { indices.add(i).read() } };
@@ -3170,13 +3170,13 @@ mod row_indices {
                 kept += usize::from(keep(row));
             }
             // SAFETY: each row kept was written, from the first, and at most
-            // one row was kept for each read, below `len`.
+            // one row was kept for each read, below len.
             unsafe { self.kept(kept) };
             kept as u32
         }
 
-        /// As `retain`, giving `keep` each row's value of `cells`, which must
-        /// cover `bound`, read without checking each row.
+        // As retain, giving keep each row's value of cells, which must
+        // cover bound, read without checking each row.
         #[inline]
         pub(crate) fn retain_cells<T: Copy>(
             &mut self,
@@ -3186,13 +3186,13 @@ mod row_indices {
             mut keep: impl FnMut(T) -> bool,
         ) -> u32 {
             check!(cells.len() >= self.bound() as usize);
-            // SAFETY: every row is below `bound`, which `cells` covers.
+            // SAFETY: every row is below bound, which cells covers.
             self.retain(prefix, len, |row| keep(unsafe { *cells.get_unchecked(usize::from(row)) }))
         }
 
-        /// As `retain`, keeping the rows whose bit of `bits` is set at their
-        /// value of `cells`, which must cover `bound`, and each of whose values
-        /// below `bound` must have a bit: read without checking each row.
+        // As retain, keeping the rows whose bit of bits is set at their
+        // value of cells, which must cover bound, and each of whose values
+        // below bound must have a bit: read without checking each row.
         #[inline]
         pub(crate) fn retain_bits_at(
             &mut self,
@@ -3206,14 +3206,14 @@ mod row_indices {
             check!(cells.is_empty() || (max as usize) < bits.len() * 64);
             let bits = BitSlice::of(bits);
             self.retain(prefix, len, |row| {
-                // SAFETY: every row is below `bound`, which `cells` covers, and
-                // every value of `cells` has a bit, checked above.
+                // SAFETY: every row is below bound, which cells covers, and
+                // every value of cells has a bit, checked above.
                 unsafe { bits.get_unchecked(*cells.get_unchecked(usize::from(row)) as usize) }
             })
         }
 
-        /// As `retain`, giving `keep` each row's bit of `bits` from bit
-        /// `start`, which must cover `bound`, read without checking each row.
+        // As retain, giving keep each row's bit of bits from bit
+        // start, which must cover bound, read without checking each row.
         #[inline]
         pub(crate) fn retain_bits(
             &mut self,
@@ -3225,16 +3225,16 @@ mod row_indices {
             check!(bits.len() * 8 >= (start + self.bound()) as usize);
             let bits = BitSlice::of(bits);
             self.retain(prefix, len, |row| {
-                // SAFETY: every row is below `bound`, whose bits `bits` covers.
+                // SAFETY: every row is below bound, whose bits bits covers.
                 keep(unsafe { bits.get_unchecked((start + u32::from(row)) as usize) })
             })
         }
 
-        /// Keeps of the rows `0..len` those `eights` says to of each whole
-        /// eight, as `Halves`, and those `one(row)` says to after the last
-        /// eight; writes them from the first, and returns how many. Each eight's
-        /// rows are written together, at a cost that doesn't depend on how many
-        /// are kept.
+        // Keeps of the rows 0..len those eights says to of each whole
+        // eight, as Halves, and those one(row) says to after the last
+        // eight; writes them from the first, and returns how many. Each eight's
+        // rows are written together, at a cost that doesn't depend on how many
+        // are kept.
         #[expect(clippy::cast_possible_truncation, reason = "rows are below `BATCH_ROWS_MAX`")]
         #[expect(clippy::inline_always, reason = "its loop compiles 12% better in its caller")]
         #[inline(always)]
@@ -3258,9 +3258,9 @@ mod row_indices {
                 let mut write = |half: usize, bits: u8| {
                     let entry = half + usize::from(bits);
                     let rows = at!(POSITIONS.rows, entry) + first;
-                    // SAFETY: `kept` is at most `at`, or `at + 4` for the last
-                    // four, so the four are below `at + 8`, at most `len`, and
-                    // each row is below `at + 8`, so below `bound`.
+                    // SAFETY: kept is at most at, or at + 4 for the last
+                    // four, so the four are below at + 8, at most len, and
+                    // each row is below at + 8, so below bound.
                     unsafe { indices.add(kept).cast::<u64>().write_unaligned(rows.to_le()) };
                     kept += usize::from(*at!(POSITIONS.counts, entry));
                 };
@@ -3275,14 +3275,14 @@ mod row_indices {
                 kept += usize::from(one(row));
             }
             // SAFETY: each row kept was written, from the first, and at most
-            // one row was kept for each read, below `len`.
+            // one row was kept for each read, below len.
             unsafe { self.kept(kept) };
             kept as u32
         }
 
-        /// Keeps the rows below `len` whose bits in `marked` are set, finding
-        /// each from the last; writes them from the first, and returns how
-        /// many.
+        // Keeps the rows below len whose bits in marked are set, finding
+        // each from the last; writes them from the first, and returns how
+        // many.
         #[expect(clippy::cast_possible_truncation, reason = "rows are below `BATCH_ROWS_MAX`")]
         pub(crate) fn keep_marked(&mut self, len: u32, marked: &[u8]) -> u32 {
             check!(len <= self.bound());
@@ -3295,45 +3295,45 @@ mod row_indices {
                     if row >= len as usize {
                         break;
                     }
-                    // SAFETY: rows are kept in order, each at most `row`, below
-                    // `len`, so `kept` is below `len` too, and the row below
-                    // `bound`.
+                    // SAFETY: rows are kept in order, each at most row, below
+                    // len, so kept is below len too, and the row below
+                    // bound.
                     unsafe { indices.add(kept).write(row as u16) };
                     kept += 1;
                     word &= word - 1;
                 }
             }
             // SAFETY: each row kept was written, from the first, and at most
-            // one row was kept for each read, below `len`.
+            // one row was kept for each read, below len.
             unsafe { self.kept(kept) };
             kept as u32
         }
 
-        /// Keeps `count` of the rows, from the `first`: the rows from `first` if
-        /// `prefix`, else the indices from the `first`. Writes them from the
-        /// first.
+        // Keeps count of the rows, from the first: the rows from first if
+        // prefix, else the indices from the first. Writes them from the
+        // first.
         #[expect(clippy::cast_possible_truncation, reason = "rows are below `BATCH_ROWS_MAX`")]
         pub(crate) fn keep_range(&mut self, prefix: bool, first: u32, count: u32) {
             check!(first + count <= if prefix { self.bound() } else { self.len() });
             let indices = self.indices.as_mut_ptr().cast::<u16>();
             for i in 0..count as usize {
                 let at = first as usize + i;
-                // SAFETY: `at` and `i` are below the checked end, within the
-                // indices, and unless `prefix` written. Each is written at or
-                // before where it's read, and each row is below `bound`.
+                // SAFETY: at and i are below the checked end, within the
+                // indices, and unless prefix written. Each is written at or
+                // before where it's read, and each row is below bound.
                 unsafe {
                     let row = if prefix { at as u16 } else { indices.add(at).read() };
                     indices.add(i).write(row);
                 }
             }
-            // SAFETY: the first `count` were just written.
+            // SAFETY: the first count were just written.
             unsafe { self.kept(count as usize) };
         }
 
-        /// Writes from the first the rows of both these, `mine` of them, and
-        /// `added`'s, `theirs`: each the rows `0..len` if a prefix, else the
-        /// first `len` indices. Both are in increasing order, and so is what's
-        /// written; returns how many.
+        // Writes from the first the rows of both these, mine of them, and
+        // added's, theirs: each the rows 0..len if a prefix, else the
+        // first len indices. Both are in increasing order, and so is what's
+        // written; returns how many.
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_possible_wrap,
@@ -3352,12 +3352,12 @@ mod row_indices {
             let (mine, theirs) = (mine as usize, theirs as usize);
             let indices = self.indices.as_mut_ptr().cast::<u16>();
             let added_at = added.indices.as_ptr().cast::<u16>();
-            // The `i`th row of each, a prefix's its position, or -1 before row 0.
+            // The ith row of each, a prefix's its position, or -1 before row 0.
             let at = |indices: *const u16, prefix: bool, i: usize| match i.checked_sub(1) {
                 None => -1,
                 Some(i) if prefix => i as i32,
-                // SAFETY: `i` is below the `len` checked above, and unless a
-                // prefix, the first `len` indices were written.
+                // SAFETY: i is below the len checked above, and unless a
+                // prefix, the first len indices were written.
                 Some(i) => i32::from(unsafe { indices.add(i).read() }),
             };
             let mine_at = |i| at(indices, my_prefix, i);
@@ -3378,16 +3378,16 @@ mod row_indices {
                 let row = a.max(b);
                 i -= usize::from(a == row);
                 j -= usize::from(b == row);
-                // SAFETY: `out` is below `total`, within the indices, and `row` is
-                // one of either's, so not -1, and below `bound`.
+                // SAFETY: out is below total, within the indices, and row is
+                // one of either's, so not -1, and below bound.
                 unsafe { indices.add(out).write(row as u16) };
             }
-            // SAFETY: the first `total` were just written, below `bound`.
+            // SAFETY: the first total were just written, below bound.
             unsafe { self.kept(total) };
             total as u32
         }
 
-        /// Becomes the rows `0..len`, each below `bound`.
+        // Becomes the rows 0..len, each below bound.
         #[expect(clippy::cast_possible_truncation, reason = "rows are below `BATCH_ROWS_MAX`")]
         pub(crate) fn write_first(&mut self, bound: u32, len: u32) {
             check!(len <= bound);
@@ -3396,13 +3396,13 @@ mod row_indices {
             for (row, slot) in at_mut!(self.indices, ..len).iter_mut().enumerate() {
                 slot.write(row as u16);
             }
-            // SAFETY: the first `len` were just written, each below `len`, at
-            // most `bound`.
+            // SAFETY: the first len were just written, each below len, at
+            // most bound.
             unsafe { self.kept(len) };
         }
 
-        /// Each index, and its value of `cells`, which must cover `bound`, read
-        /// without checking each.
+        // Each index, and its value of cells, which must cover bound, read
+        // without checking each.
         #[inline]
         pub(crate) fn cells<'a, T: Copy>(
             &'a self,
@@ -3410,41 +3410,41 @@ mod row_indices {
         ) -> impl Iterator<Item = (u16, T)> + use<'a, T> {
             check!(cells.len() >= self.bound() as usize);
             self.as_slice().iter().map(move |&row| {
-                // SAFETY: every index is below `bound`, which `cells` covers.
+                // SAFETY: every index is below bound, which cells covers.
                 (row, unsafe { *cells.get_unchecked(usize::from(row)) })
             })
         }
 
-        /// Writes each of `values`, one an index, to that index of `out`, which
-        /// must cover `bound`, without checking each.
+        // Writes each of values, one an index, to that index of out, which
+        // must cover bound, without checking each.
         #[inline]
         pub(crate) fn scatter<T>(&self, out: &mut [T], values: impl Iterator<Item = T>) {
             check!(out.len() >= self.bound() as usize);
             for (&row, value) in self.as_slice().iter().zip(values) {
-                // SAFETY: every index is below `bound`, which `out` covers.
+                // SAFETY: every index is below bound, which out covers.
                 *unsafe { out.get_unchecked_mut(usize::from(row)) } = value;
             }
         }
 
-        /// Becomes a copy of `other`.
+        // Becomes a copy of other.
         pub(crate) fn copy_from(&mut self, other: &RowIndices) {
             let rows = other.as_slice();
             at_mut!(self.indices, ..rows.len()).write_copy_of_slice(rows);
             (self.len, self.bound) = (other.len, other.bound);
         }
 
-        /// How many indices there are: at most a batch.
+        // How many indices there are: at most a batch.
         fn len(&self) -> u32 {
-            // SAFETY: as `as_slice` says.
+            // SAFETY: as as_slice says.
             unsafe { core::hint::assert_unchecked(self.len <= BATCH_ROWS_MAX) };
             self.len
         }
 
-        /// Makes the first `kept` indices the indices.
-        ///
-        /// # Safety
-        ///
-        /// They must be written, and below `bound`, so `kept` is at most it.
+        // Makes the first kept indices the indices.
+        //
+        // # Safety
+        //
+        // They must be written, and below bound, so kept is at most it.
         unsafe fn kept(&mut self, kept: usize) {
             #[expect(clippy::cast_possible_truncation, reason = "at most a batch")]
             let kept = kept as u32;

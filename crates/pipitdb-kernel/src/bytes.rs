@@ -9,19 +9,19 @@ pub struct ByteRange {
     pub len: u64,
 }
 
-/// An in-flight byte range read requested by a step, held in [`Context`].
+// An in-flight byte range read requested by a step, held in Context.
 pub(crate) struct PendingIo {
-    /// Opaque file identifier chosen by the table or caller.
+    // Opaque file identifier chosen by the table or caller.
     pub(crate) file: u32,
-    /// Byte offset in `file`.
+    // Byte offset in file.
     pub(crate) offset: u64,
-    /// Destination buffer allocated from `Env`; `0..len` is filled by caller.
+    // Destination buffer allocated from Env; 0..len is filled by caller.
     pub(crate) buffer: Buffer,
-    /// Number of bytes to fill in `buffer` (`len <= buffer.size_bytes()`).
+    // Number of bytes to fill in buffer (len <= buffer.size_bytes()).
     pub(crate) len: usize,
-    /// Optional upcoming ranges the reader expects to read next.
+    // Optional upcoming ranges the reader expects to read next.
     pub(crate) plan: SmallVec<ByteRange>,
-    /// Whether the caller has filled `buffer[..len]`.
+    // Whether the caller has filled buffer[..len].
     pub(crate) filled: bool,
 }
 

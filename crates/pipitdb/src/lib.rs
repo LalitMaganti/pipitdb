@@ -42,8 +42,8 @@ static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
     pipit_pipesql::stages::JOINS,
 ]);
 
-/// Every stage and function PipeSQL has, plain SQL if enabled, and the
-/// string, date and math functions.
+// Every stage and function PipeSQL has, plain SQL if enabled, and the
+// string, date and math functions.
 static REGISTRY: Registry = Registry::new(&[
     &PIPESQL,
     #[cfg(feature = "sql")]
@@ -138,7 +138,7 @@ impl From<pipit_kernel::allocator::AllocError> for Error {
     }
 }
 
-/// What `error` means, in words.
+// What error means, in words.
 fn describe(error: KernelError) -> &'static str {
     match error {
         KernelError::OutOfMemory => "out of memory",
@@ -186,29 +186,29 @@ pub struct Output {
     pub rows: Vec<Vec<Value>>,
 }
 
-/// Opens a location's files, for a scheme of the builder's.
+// Opens a location's files, for a scheme of the builder's.
 type Opener = dyn Fn(&str) -> Result<Vec<Box<dyn Source>>, Error>;
 
 /// TODO(#1087)
 pub struct Database<'e> {
-    /// Sans-I/O database holding the registered tables and `Env`.
+    // Sans-I/O database holding the registered tables and Env.
     inner: sansio::Database<'e>,
-    /// Opened backing files, indexed by sans-I/O file id.
+    // Opened backing files, indexed by sans-I/O file id.
     files: Vec<Box<dyn Source>>,
-    /// How files are opened for schemes of the builder's.
+    // How files are opened for schemes of the builder's.
     openers: Vec<(String, Box<Opener>)>,
-    /// How remote files are fetched, if there's a way.
+    // How remote files are fetched, if there's a way.
     #[cfg(feature = "http")]
     transport: Option<Arc<dyn Transport>>,
 }
 
 /// TODO(#1087)
 pub struct Builder<'e> {
-    /// What the database's tables and queries take memory from.
+    // What the database's tables and queries take memory from.
     env: &'e Env,
-    /// How files are opened for schemes of its own.
+    // How files are opened for schemes of its own.
     openers: Vec<(String, Box<Opener>)>,
-    /// How remote files are fetched, if there's a way.
+    // How remote files are fetched, if there's a way.
     #[cfg(feature = "http")]
     transport: Option<Arc<dyn Transport>>,
 }
@@ -273,10 +273,10 @@ impl Database<'static> {
     }
 }
 
-/// This thread's `Env` for databases, from the heap, without a limit, made
-/// the first time it's asked for and never freed, so it can be lent for the
-/// rest of the program. An `Env` can't be shared between threads, so each
-/// has its own.
+// This thread's Env for databases, from the heap, without a limit, made
+// the first time it's asked for and never freed, so it can be lent for the
+// rest of the program. An Env can't be shared between threads, so each
+// has its own.
 #[cfg(feature = "std")]
 fn thread_env() -> &'static Env {
     std::thread_local! {
@@ -355,7 +355,7 @@ impl<'e> Database<'e> {
         Ok(output)
     }
 
-    /// The files at `location`, by its scheme.
+    // The files at location, by its scheme.
     fn open(&self, location: &str) -> Result<Vec<Box<dyn Source>>, Error> {
         let fail = |why: &dyn fmt::Display| Error::Open(format!("{location}: {why}"));
         let scheme = location.split_once("://").map(|(scheme, _)| scheme);
@@ -382,7 +382,7 @@ impl<'e> Database<'e> {
         }
     }
 
-    /// How to fetch `location`, whose scheme is `scheme`, a remote one.
+    // How to fetch location, whose scheme is scheme, a remote one.
     #[cfg(feature = "http")]
     fn transport(&self, location: &str, scheme: &str) -> Result<Arc<dyn Transport>, Error> {
         self.transport.clone().ok_or_else(|| {
@@ -394,7 +394,7 @@ impl<'e> Database<'e> {
     }
 }
 
-/// What a CSV open error means, in words.
+// What a CSV open error means, in words.
 #[cfg(feature = "csv")]
 fn describe_csv(error: pipit_csv::Error) -> &'static str {
     match error {
@@ -410,8 +410,8 @@ fn describe_csv(error: pipit_csv::Error) -> &'static str {
     }
 }
 
-/// The format of the files at `location`, by its extension or, failing that,
-/// by `first`'s first bytes.
+// The format of the files at location, by its extension or, failing that,
+// by first's first bytes.
 fn format(location: &str, first: &dyn Source) -> Result<sansio::Format, Error> {
     let path = location.split(['?', '#']).next().unwrap_or(location);
     let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
@@ -460,11 +460,11 @@ pub struct Column<'a> {
 
 /// TODO(#1087)
 pub struct Statement<'db> {
-    /// Sans-I/O statement.
+    // Sans-I/O statement.
     inner: sansio::Statement<'db>,
-    /// Allocator for prefetching in blocking sources.
+    // Allocator for prefetching in blocking sources.
     env: &'db Env,
-    /// Backing files indexed by sans-I/O file id.
+    // Backing files indexed by sans-I/O file id.
     files: &'db [Box<dyn Source>],
 }
 
@@ -483,11 +483,11 @@ impl Statement<'_> {
 
 /// TODO(#1087)
 pub struct Rows<'s> {
-    /// Sans-I/O run driven synchronously.
+    // Sans-I/O run driven synchronously.
     run: sansio::Run<'s>,
-    /// Allocator for prefetching in blocking sources.
+    // Allocator for prefetching in blocking sources.
     env: &'s Env,
-    /// Backing files indexed by sans-I/O file id.
+    // Backing files indexed by sans-I/O file id.
     files: &'s [Box<dyn Source>],
 }
 
@@ -505,15 +505,15 @@ impl Rows<'_> {
 
 /// TODO(#1087)
 pub struct Row<'r> {
-    /// Its batch.
+    // Its batch.
     batch: &'r RowBatch<'r>,
-    /// Where the result's columns are in the batch.
+    // Where the result's columns are in the batch.
     columns: &'r [OutputColumn],
-    /// Where it is in the batch.
+    // Where it is in the batch.
     at: u32,
 }
 
-/// A row's value, borrowed from its batch.
+// A row's value, borrowed from its batch.
 enum Cell<'r> {
     Null,
     Int64(i64),
@@ -561,7 +561,7 @@ impl<'r> Row<'r> {
         }
     }
 
-    /// Its value of column `column`, read through the column's form.
+    // Its value of column column, read through the column's form.
     fn cell(&self, column: usize) -> Result<Cell<'r>, Error> {
         let Some(at) = self.columns.get(column) else {
             let count = self.columns.len();
@@ -586,7 +586,7 @@ impl<'r> Row<'r> {
     }
 }
 
-/// That column `column`'s value, `cell`, isn't `wanted`.
+// That column column's value, cell, isn't wanted.
 fn wrong(column: usize, cell: &Cell, wanted: &str) -> Error {
     let found = match cell {
         Cell::Null => "NULL",
@@ -610,8 +610,8 @@ mod tests {
 
     use super::*;
 
-    /// `ids`: `id` 10, 11 and 12, as a sequence, and `v` 1, 2 and 3; and
-    /// Parquet files in memory, by name, as `memory://small.parquet`.
+    // ids: id 10, 11 and 12, as a sequence, and v 1, 2 and 3; and
+    // Parquet files in memory, by name, as memory://small.parquet.
     fn database() -> Database<'static> {
         let env = pipit_testing::env();
         let id = ColumnView::sequence(&mut Context::new(env, None), 10, 3).unwrap();
@@ -645,8 +645,8 @@ mod tests {
         db
     }
 
-    /// Found by fuzzing: a scan nothing read a column of kept one anyway,
-    /// lazy, which a sort above a join met and held.
+    // Found by fuzzing: a scan nothing read a column of kept one anyway,
+    // lazy, which a sort above a join met and held.
     #[test]
     #[cfg(feature = "parquet")]
     fn sorts_what_reads_no_column_of_a_table() {
@@ -660,8 +660,8 @@ mod tests {
         );
     }
 
-    /// A file compressed with a codec this build lacks, the second here,
-    /// fails as it's added, saying which and with what.
+    // A file compressed with a codec this build lacks, the second here,
+    // fails as it's added, saying which and with what.
     #[test]
     #[cfg(feature = "parquet")]
     fn names_a_file_of_a_codec_it_lacks() {
@@ -683,16 +683,16 @@ mod tests {
         assert_eq!(out.rows, [[Value::Int64(45)]]);
     }
 
-    /// A cross join of tables nothing reads a column of makes batches of no
-    /// columns, which `count(*)` read its column of anyway.
+    // A cross join of tables nothing reads a column of makes batches of no
+    // columns, which count(*) read its column of anyway.
     #[test]
     fn counts_a_cross_join_of_no_columns() {
         let output = database().query("FROM ids |> CROSS JOIN ids AS u |> AGGREGATE count(*) AS n");
         assert_eq!(output.unwrap().rows, [[Value::Int64(9)]]);
     }
 
-    /// A table's name, or its alias, can be quoted wherever it's written,
-    /// with any bytes but a quote, dots too, as qualified names' halves.
+    // A table's name, or its alias, can be quoted wherever it's written,
+    // with any bytes but a quote, dots too, as qualified names' halves.
     #[test]
     fn reads_tables_by_quoted_names() {
         let mut db = database();
@@ -761,7 +761,7 @@ mod tests {
         );
     }
 
-    /// The string and math functions are there to call.
+    // The string and math functions are there to call.
     #[test]
     #[cfg(feature = "math")]
     fn computes_functions() {
@@ -789,8 +789,8 @@ mod tests {
         );
     }
 
-    /// A statement's rows are read one at a time, through each batch's
-    /// selection, each value as its type, and it runs again from the start.
+    // A statement's rows are read one at a time, through each batch's
+    // selection, each value as its type, and it runs again from the start.
     #[test]
     fn reads_rows_of_a_statement() {
         let db = database();
@@ -911,8 +911,8 @@ mod tests {
         assert_eq!(db.add("t", location), Err(Error::Open(needs)));
     }
 
-    /// Tables and queries take memory from the caller's `Env`, within its
-    /// budget.
+    // Tables and queries take memory from the caller's Env, within its
+    // budget.
     #[test]
     fn runs_out_of_the_memory_it_is_given() {
         let env = Env::new(Memory::new(Heap, 256 << 10)).unwrap();

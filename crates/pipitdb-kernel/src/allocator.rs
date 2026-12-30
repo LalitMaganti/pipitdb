@@ -14,27 +14,27 @@ use crate::row_batch::BATCH_ROWS_MAX;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AllocError;
 
-/// 16 KB: the largest memory page among the systems we run on (Apple's
-/// are 16 KB, most others' 4 KB), so memory aligned to it starts on a page
-/// everywhere.
+// 16 KB: the largest memory page among the systems we run on (Apple's
+// are 16 KB, most others' 4 KB), so memory aligned to it starts on a page
+// everywhere.
 pub(crate) const PAGE_BYTES: usize = 1 << 14;
 
-/// 256 KB: memory this big or bigger is aligned to a page.
+// 256 KB: memory this big or bigger is aligned to a page.
 const LARGE_BYTES: usize = 1 << 18;
 
-/// 2 MB: Linux's huge page on x86 and on most ARM systems.
+// 2 MB: Linux's huge page on x86 and on most ARM systems.
 const HUGE_PAGE_BYTES: usize = 1 << 21;
 
-/// The layout of `bytes` of memory that one owner holds, such as an
-/// `Array`'s or a `SmallVec`'s.
-///
-/// From `LARGE_BYTES` up, it's aligned to a page, as a hint to the
-/// allocator: a big block that one owner keeps for a long time, such as a
-/// hash table, is best taken from the system as whole pages and given back
-/// when freed, rather than kept in a heap. On Linux, from a huge page up,
-/// it's aligned to one, so the system backs it with huge pages and reading
-/// it at random doesn't also miss the TLB. Elsewhere that would only waste
-/// memory, as WebAssembly's, which is all one heap.
+// The layout of bytes of memory that one owner holds, such as an
+// Array's or a SmallVec's.
+//
+// From LARGE_BYTES up, it's aligned to a page, as a hint to the
+// allocator: a big block that one owner keeps for a long time, such as a
+// hash table, is best taken from the system as whole pages and given back
+// when freed, rather than kept in a heap. On Linux, from a huge page up,
+// it's aligned to one, so the system backs it with huge pages and reading
+// it at random doesn't also miss the TLB. Elsewhere that would only waste
+// memory, as WebAssembly's, which is all one heap.
 pub(crate) fn layout(bytes: usize) -> Result<Layout, AllocError> {
     let huge = cfg!(any(target_os = "linux", target_os = "android")) && bytes >= HUGE_PAGE_BYTES;
     let align = match bytes {
@@ -56,7 +56,7 @@ pub unsafe trait Allocator {
     /// TODO(#1087)
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
         let ptr = self.allocate(layout)?;
-        // SAFETY: the allocation holds `layout.size()` bytes.
+        // SAFETY: the allocation holds layout.size() bytes.
         unsafe { ptr.write_bytes(0, layout.size()) };
         Ok(ptr)
     }
@@ -99,38 +99,38 @@ unsafe impl Allocator for Heap {
     }
 }
 
-/// Hands out slots of one size, carved from slabs taken from the
-/// allocator under it, and takes each back to hand out again, the last
-/// freed first, while it's likely still in cache. Slabs are given back
-/// when it's dropped, which must be after every slot is freed.
-///
-/// Any layout up to its slot size gets a whole slot. It's one type for
-/// every size, so its code isn't copied for each.
+// Hands out slots of one size, carved from slabs taken from the
+// allocator under it, and takes each back to hand out again, the last
+// freed first, while it's likely still in cache. Slabs are given back
+// when it's dropped, which must be after every slot is freed.
+//
+// Any layout up to its slot size gets a whole slot. It's one type for
+// every size, so its code isn't copied for each.
 pub(crate) struct SlabAllocator<'a> {
-    /// What slabs are taken from.
+    // What slabs are taken from.
     allocator: &'a dyn Allocator,
-    /// How many bytes each slot has.
+    // How many bytes each slot has.
     slot_bytes: usize,
-    /// Slots freed, each holding the next.
+    // Slots freed, each holding the next.
     free: Cell<Option<NonNull<u8>>>,
-    /// Where the next slot is carved from in the newest slab, and how
-    /// many bytes are left after it.
+    // Where the next slot is carved from in the newest slab, and how
+    // many bytes are left after it.
     next: Cell<Option<(NonNull<u8>, usize)>>,
-    /// The newest slab, which holds the one before it, and so on.
+    // The newest slab, which holds the one before it, and so on.
     slabs: Cell<Option<NonNull<u8>>>,
-    /// How many slabs were taken: each is twice the one before, up to
-    /// `SLAB_BYTES_MAX`, so a short run takes little and a long one few.
+    // How many slabs were taken: each is twice the one before, up to
+    // SLAB_BYTES_MAX, so a short run takes little and a long one few.
     slab_count: Cell<u8>,
-    /// Slots handed out and not freed.
+    // Slots handed out and not freed.
     live: Cell<usize>,
 }
 
-/// A first slab's size, at least, and the most a slab takes, at least a
-/// slot's size more.
+// A first slab's size, at least, and the most a slab takes, at least a
+// slot's size more.
 const SLAB_BYTES_MIN: usize = 4 << 10;
 const SLAB_BYTES_MAX: usize = 1 << 20;
 
-/// What a slab's first bytes hold: the slab taken before it, and its size.
+// What a slab's first bytes hold: the slab taken before it, and its size.
 type Link = (Option<NonNull<u8>>, usize);
 
 impl<'a> SlabAllocator<'a> {
@@ -147,13 +147,13 @@ impl<'a> SlabAllocator<'a> {
         }
     }
 
-    /// Whether no slot is handed out, and so the bytes it holds are all
-    /// its slabs', `slab_bytes`.
+    // Whether no slot is handed out, and so the bytes it holds are all
+    // its slabs', slab_bytes.
     pub(crate) fn is_idle(&self) -> bool {
         self.live.get() == 0
     }
 
-    /// The bytes of the slabs it took.
+    // The bytes of the slabs it took.
     pub(crate) fn slab_bytes(&self) -> usize {
         let (mut bytes, mut slab) = (0, self.slabs.get());
         while let Some(at) = slab {
@@ -164,8 +164,8 @@ impl<'a> SlabAllocator<'a> {
         bytes
     }
 
-    /// The layout of the `slab_count`th slab: four slots, and the link,
-    /// at first, then twice the one before.
+    // The layout of the slab_countth slab: four slots, and the link,
+    // at first, then twice the one before.
     fn slab_layout(&self) -> Layout {
         let first = (4 * self.slot_bytes + BUFFER_ALIGNMENT_BYTES).max(SLAB_BYTES_MIN);
         let max = SLAB_BYTES_MAX.max(first);
@@ -174,8 +174,8 @@ impl<'a> SlabAllocator<'a> {
         layout
     }
 
-    /// Takes a new slab, and returns where its first slot is and the
-    /// bytes after it.
+    // Takes a new slab, and returns where its first slot is and the
+    // bytes after it.
     #[cold]
     fn take_slab(&self) -> Result<(NonNull<u8>, usize), AllocError> {
         let layout = self.slab_layout();
@@ -194,7 +194,7 @@ impl<'a> SlabAllocator<'a> {
 unsafe impl Allocator for SlabAllocator<'_> {
     fn allocate(&self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
         // Asking for more than a slot is a caller's mistake, not running out
-        // of memory, which `AllocError` would say, and spilling can't fix.
+        // of memory, which AllocError would say, and spilling can't fix.
         check!(layout.size() <= self.slot_bytes && layout.align() <= BUFFER_ALIGNMENT_BYTES);
         let slot = if let Some(slot) = self.free.get() {
             // SAFETY: a freed slot holds the next one.
@@ -205,7 +205,7 @@ unsafe impl Allocator for SlabAllocator<'_> {
                 Some((next, left)) if left >= self.slot_bytes => (next, left),
                 _ => self.take_slab()?,
             };
-            // SAFETY: a slot's bytes are left after `next`, in its slab.
+            // SAFETY: a slot's bytes are left after next, in its slab.
             let after = unsafe { next.add(self.slot_bytes) };
             self.next.set(Some((after, left - self.slot_bytes)));
             next
@@ -244,20 +244,20 @@ impl Drop for SlabAllocator<'_> {
     }
 }
 
-/// A slot for a batch's 8-byte values, with their buffer's header.
+// A slot for a batch's 8-byte values, with their buffer's header.
 pub(crate) const VALUES_BYTES: usize = HEADER_BYTES + BATCH_ROWS_MAX as usize * 8;
 
-/// A slot for a batch's 4-byte values, such as dictionary indices, or
-/// string offsets, of which there's one more than rows.
+// A slot for a batch's 4-byte values, such as dictionary indices, or
+// string offsets, of which there's one more than rows.
 pub(crate) const INDICES_BYTES: usize =
     (HEADER_BYTES + (BATCH_ROWS_MAX as usize + 1) * 4).next_multiple_of(BUFFER_ALIGNMENT_BYTES);
 
-/// A slot for the small things a batch's columns need: their headers,
-/// validity bitmaps, lazy columns' handles.
+// A slot for the small things a batch's columns need: their headers,
+// validity bitmaps, lazy columns' handles.
 pub(crate) const SMALL_BYTES: usize = 512;
 
-/// Allocates from a base allocator while total allocated bytes stay within
-/// `limit`, tracking current usage and peak.
+// Allocates from a base allocator while total allocated bytes stay within
+// limit, tracking current usage and peak.
 pub(crate) struct Budget {
     base: NonNull<dyn Allocator>,
     limit: usize,
@@ -271,7 +271,7 @@ impl Budget {
         if used > self.limit {
             return Err(AllocError);
         }
-        // SAFETY: `base` lives in the same `SelfAllocation` as this `Budget`.
+        // SAFETY: base lives in the same SelfAllocation as this Budget.
         let base = unsafe { self.base.as_ref() };
         let ptr = if zeroed { base.allocate_zeroed(layout) } else { base.allocate(layout) }?;
         self.used.set(used);
@@ -292,7 +292,7 @@ impl Budget {
     }
 }
 
-// SAFETY: forwards to the backing allocator in the same `SelfAllocation`.
+// SAFETY: forwards to the backing allocator in the same SelfAllocation.
 unsafe impl Allocator for Budget {
     fn allocate(&self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
         self.charge(layout, false)
@@ -303,20 +303,20 @@ unsafe impl Allocator for Budget {
     }
 
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        // SAFETY: forwarded from the caller; `base` lives as long as `self`.
+        // SAFETY: forwarded from the caller; base lives as long as self.
         unsafe { self.base.as_ref().deallocate(ptr, layout) };
         self.used.set(self.used.get() - layout.size());
     }
 
     unsafe fn discard(&self, ptr: NonNull<u8>, len: usize) {
-        // SAFETY: forwarded from the caller; `base` lives as long as `self`.
+        // SAFETY: forwarded from the caller; base lives as long as self.
         unsafe { self.base.as_ref().discard(ptr, len) }
     }
 }
 
-/// `value`, its `Budget`, and the `base` allocator it was allocated from, in
-/// one pinned allocation. `value` comes first so `NonNull<T>` points directly
-/// to the allocation.
+// value, its Budget, and the base allocator it was allocated from, in
+// one pinned allocation. value comes first so NonNull<T> points directly
+// to the allocation.
 #[repr(C)]
 struct SelfAllocation<A, T> {
     value: T,
@@ -324,8 +324,8 @@ struct SelfAllocation<A, T> {
     base: A,
 }
 
-/// Owns a `T` allocated together with a `Budget` and its backing allocator `A`
-/// in a single pinned allocation from `A`.
+// Owns a T allocated together with a Budget and its backing allocator A
+// in a single pinned allocation from A.
 pub(crate) struct SelfOwned<T> {
     value: NonNull<T>,
     is_idle: fn(&T) -> bool,
@@ -333,9 +333,9 @@ pub(crate) struct SelfOwned<T> {
 }
 
 impl<T> SelfOwned<T> {
-    /// Allocates `T` alongside a `Budget` backed by `base` (up to `limit`
-    /// bytes, including this allocation). Calls `init` with the pinned
-    /// `Budget` and the allocation's byte size.
+    // Allocates T alongside a Budget backed by base (up to limit
+    // bytes, including this allocation). Calls init with the pinned
+    // Budget and the allocation's byte size.
     pub(crate) fn new<A: Allocator + 'static>(
         base: A,
         limit: usize,
@@ -347,9 +347,9 @@ impl<T> SelfOwned<T> {
             return Err(AllocError);
         }
         let allocation = base.allocate(layout)?.cast::<SelfAllocation<A, T>>();
-        // SAFETY: `allocation` holds a `SelfAllocation<A, T>`, each field is
-        // written before being read, and `budget` lives until `free_self`
-        // drops `value` first and then frees the allocation.
+        // SAFETY: allocation holds a SelfAllocation<A, T>, each field is
+        // written before being read, and budget lives until free_self
+        // drops value first and then frees the allocation.
         unsafe {
             let at = allocation.as_ptr();
             (&raw mut (*at).base).write(base);
@@ -367,8 +367,8 @@ impl<T> SelfOwned<T> {
         Ok(SelfOwned { value: allocation.cast(), is_idle, free: free_self::<A, T> })
     }
 
-    /// Drops and frees the allocation if `is_idle`, or leaks it for good if
-    /// something allocated from it is still held.
+    // Drops and frees the allocation if is_idle, or leaks it for good if
+    // something allocated from it is still held.
     pub(crate) fn release(self) {
         if !(self.is_idle)(&self) {
             core::mem::forget(self);
@@ -380,7 +380,7 @@ impl<T> core::ops::Deref for SelfOwned<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        // SAFETY: `self` owns the live `T` until dropped.
+        // SAFETY: self owns the live T until dropped.
         unsafe { self.value.as_ref() }
     }
 }
@@ -390,22 +390,22 @@ impl<T> Drop for SelfOwned<T> {
     fn drop(&mut self) {
         // Checked before freeing so anything still live never dangles.
         check!((self.is_idle)(self));
-        // SAFETY: `free` matches this allocation and nothing is still held.
+        // SAFETY: free matches this allocation and nothing is still held.
         unsafe { (self.free)(self.value) }
     }
 }
 
-/// Drops `value` in place and deallocates the enclosing `SelfAllocation<A, T>`
-/// using its `base` allocator.
-///
-/// # Safety
-///
-/// `value` must come from `SelfOwned::new::<A>` with nothing still allocated
-/// from its `Budget`.
+// Drops value in place and deallocates the enclosing SelfAllocation<A, T>
+// using its base allocator.
+//
+// # Safety
+//
+// value must come from SelfOwned::new::<A> with nothing still allocated
+// from its Budget.
 unsafe fn free_self<A: Allocator, T>(value: NonNull<T>) {
     let allocation = value.cast::<SelfAllocation<A, T>>();
-    // SAFETY: `value` is dropped first (returning any slab memory to `budget`),
-    // then `base` is moved out and frees the allocation.
+    // SAFETY: value is dropped first (returning any slab memory to budget),
+    // then base is moved out and frees the allocation.
     unsafe {
         (&raw mut (*allocation.as_ptr()).value).drop_in_place();
         let base = (&raw const (*allocation.as_ptr()).base).read();
@@ -413,8 +413,8 @@ unsafe fn free_self<A: Allocator, T>(value: NonNull<T>) {
     }
 }
 
-/// Holds a `SelfOwned<T>` in a `thread_local!`, lending `&'static T` while the
-/// thread lives and calling `release` on thread exit.
+// Holds a SelfOwned<T> in a thread_local!, lending &'static T while the
+// thread lives and calling release on thread exit.
 #[cfg(test)]
 pub(crate) struct ThreadPinned<T>(core::mem::ManuallyDrop<SelfOwned<T>>);
 
@@ -444,26 +444,26 @@ pub trait DeferredDrop: Sized {
     const DROP: unsafe fn(NonNull<()>) = drop_value::<Self>;
 }
 
-/// Drops a value of `T` in place.
-///
-/// # Safety
-///
-/// `this` must point to an initialized `T` and must not be used after.
+// Drops a value of T in place.
+//
+// # Safety
+//
+// this must point to an initialized T and must not be used after.
 pub(crate) unsafe fn drop_value<T>(this: NonNull<()>) {
     // SAFETY: upheld by the caller.
     unsafe { this.cast::<T>().drop_in_place() };
 }
 
-/// Header placed before every allocation owned by a `ScopedAllocator`.
-/// Aligned to `BUFFER_ALIGNMENT_BYTES` so the payload immediately following
-/// it satisfies any alignment up to `BUFFER_ALIGNMENT_BYTES`.
+// Header placed before every allocation owned by a ScopedAllocator.
+// Aligned to BUFFER_ALIGNMENT_BYTES so the payload immediately following
+// it satisfies any alignment up to BUFFER_ALIGNMENT_BYTES.
 #[repr(C, align(64))]
 struct ScopedHeader {
-    /// Previously allocated node, if any.
+    // Previously allocated node, if any.
     prev: Option<NonNull<ScopedHeader>>,
-    /// Total allocated size in bytes, including this header.
+    // Total allocated size in bytes, including this header.
     bytes: usize,
-    /// Virtual destructor for the payload, if any.
+    // Virtual destructor for the payload, if any.
     drop: Option<unsafe fn(NonNull<()>)>,
 }
 
@@ -471,9 +471,9 @@ const _: () = assert!(size_of::<ScopedHeader>() == BUFFER_ALIGNMENT_BYTES);
 
 /// TODO(#1087)
 pub struct ScopedAllocator<'e> {
-    /// The `Env` every allocation comes from and returns to.
+    // The Env every allocation comes from and returns to.
     env: &'e Env,
-    /// Most recent allocation, if any.
+    // Most recent allocation, if any.
     head: Cell<Option<NonNull<ScopedHeader>>>,
 }
 
@@ -490,8 +490,8 @@ impl<'e> ScopedAllocator<'e> {
         const { assert!(align_of::<T>() <= BUFFER_ALIGNMENT_BYTES) };
         let drop = if const { core::mem::needs_drop::<T>() } { Some(T::DROP) } else { None };
         let ptr = self.alloc_node(size_of::<T>(), false, drop)?.cast::<T>();
-        // SAFETY: `ptr` is aligned and writable for one `T`, and lives until
-        // `self` drops.
+        // SAFETY: ptr is aligned and writable for one T, and lives until
+        // self drops.
         unsafe {
             ptr.write(value);
             Ok(&mut *ptr.as_ptr())
@@ -504,7 +504,7 @@ impl<'e> ScopedAllocator<'e> {
     pub fn slice_zeroed<T: Primitive>(&self, len: usize) -> Result<&mut [T], AllocError> {
         const { assert!(align_of::<T>() <= BUFFER_ALIGNMENT_BYTES) };
         let ptr = self.alloc_slice(len, size_of::<T>(), true)?;
-        // SAFETY: `ptr` points to `len` zeroed `T`s, valid until `self` drops.
+        // SAFETY: ptr points to len zeroed Ts, valid until self drops.
         Ok(unsafe { core::slice::from_raw_parts_mut(ptr.cast::<T>().as_ptr(), len) })
     }
 
@@ -515,19 +515,19 @@ impl<'e> ScopedAllocator<'e> {
         const { assert!(align_of::<T>() <= BUFFER_ALIGNMENT_BYTES) };
         let ptr = self.alloc_slice(len, size_of::<T>(), false)?.cast::<T>();
         for i in 0..len {
-            // SAFETY: `ptr` has room for `len` `T`s.
+            // SAFETY: ptr has room for len Ts.
             unsafe { ptr.as_ptr().add(i).write(value) };
         }
-        // SAFETY: all `len` elements were just written.
+        // SAFETY: all len elements were just written.
         Ok(unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), len) })
     }
 
-    /// Underlying `Env`, visible only to container constructors in this crate.
+    // Underlying Env, visible only to container constructors in this crate.
     pub(crate) fn env_for_container(&self) -> &'e Env {
         self.env
     }
 
-    /// Allocates space for `len` elements of `size` bytes.
+    // Allocates space for len elements of size bytes.
     #[inline(never)]
     fn alloc_slice(
         &self,
@@ -539,8 +539,8 @@ impl<'e> ScopedAllocator<'e> {
         self.alloc_node(bytes, zeroed, None)
     }
 
-    /// Allocates `bytes` of payload preceded by a `ScopedHeader` and links it at
-    /// `self.head`.
+    // Allocates bytes of payload preceded by a ScopedHeader and links it at
+    // self.head.
     #[inline(never)]
     pub(crate) fn alloc_node(
         &self,
@@ -549,21 +549,21 @@ impl<'e> ScopedAllocator<'e> {
         drop: Option<unsafe fn(NonNull<()>)>,
     ) -> Result<NonNull<u8>, AllocError> {
         if bytes == 0 && drop.is_none() {
-            // SAFETY: `BUFFER_ALIGNMENT_BYTES` is non-zero and aligned for
-            // every `T` accepted by `ScopedAllocator`.
+            // SAFETY: BUFFER_ALIGNMENT_BYTES is non-zero and aligned for
+            // every T accepted by ScopedAllocator.
             return Ok(unsafe { NonNull::new_unchecked(BUFFER_ALIGNMENT_BYTES as *mut u8) });
         }
         let total = size_of::<ScopedHeader>().checked_add(bytes).ok_or(AllocError)?;
         let raw = allocate_bytes(self.env, total, zeroed)?;
         let header = raw.cast::<ScopedHeader>();
         let prev = self.head.get();
-        // SAFETY: `raw` is 64-byte aligned and at least `size_of::<ScopedHeader>()`
+        // SAFETY: raw is 64-byte aligned and at least size_of::<ScopedHeader>()
         // bytes.
         unsafe {
             header.write(ScopedHeader { prev, bytes: total, drop });
         }
         self.head.set(Some(header));
-        // SAFETY: payload begins immediately after `ScopedHeader`.
+        // SAFETY: payload begins immediately after ScopedHeader.
         Ok(unsafe { NonNull::new_unchecked(header.as_ptr().add(1).cast()) })
     }
 }
@@ -573,8 +573,8 @@ impl Drop for ScopedAllocator<'_> {
     fn drop(&mut self) {
         let mut cur = self.head.get();
         while let Some(header) = cur {
-            // SAFETY: every node was allocated by `alloc_node` from `self.env`
-            // and no references to its payload remain (`&mut self`).
+            // SAFETY: every node was allocated by alloc_node from self.env
+            // and no references to its payload remain (&mut self).
             unsafe {
                 let record = header.read();
                 cur = record.prev;
@@ -718,8 +718,8 @@ mod tests {
         assert_eq!(log.get(), [3, 2, 1, 0]);
     }
 
-    /// A static block, which `Bump` hands out, so what's allocated from it
-    /// can be kept for good without leaking heap memory.
+    // A static block, which Bump hands out, so what's allocated from it
+    // can be kept for good without leaking heap memory.
     #[repr(align(64))]
     struct Arena {
         bytes: core::cell::UnsafeCell<[u8; 4096]>,
@@ -738,7 +738,7 @@ mod tests {
         }
     }
 
-    /// Hands out an `Arena`, bump by bump, and never takes any back.
+    // Hands out an Arena, bump by bump, and never takes any back.
     struct Bump(&'static Arena);
 
     // SAFETY: each allocation is a distinct part of the arena, which lives

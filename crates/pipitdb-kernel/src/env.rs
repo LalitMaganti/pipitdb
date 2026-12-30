@@ -9,16 +9,16 @@ use crate::allocator::{
 
 /// TODO(#1087)
 pub struct Env {
-    /// Where plans, states, lists and column data of no fixed size come
-    /// from, and the slab allocators' slabs.
+    // Where plans, states, lists and column data of no fixed size come
+    // from, and the slab allocators' slabs.
     budget: &'static Budget,
-    /// Slots for a batch's 8-byte values.
+    // Slots for a batch's 8-byte values.
     values: SlabAllocator<'static>,
-    /// Slots for a batch's 4-byte values.
+    // Slots for a batch's 4-byte values.
     indices: SlabAllocator<'static>,
-    /// Slots for the small things a batch's columns need.
+    // Slots for the small things a batch's columns need.
     small: SlabAllocator<'static>,
-    /// The bytes of the allocation this is in.
+    // The bytes of the allocation this is in.
     allocation_bytes: usize,
 }
 
@@ -38,9 +38,9 @@ pub enum MemoryKind {
 
 /// TODO(#1087)
 pub struct Memory<A> {
-    /// Where the memory comes from.
+    // Where the memory comes from.
     allocator: A,
-    /// The most bytes taken at once.
+    // The most bytes taken at once.
     limit: usize,
 }
 
@@ -69,10 +69,10 @@ impl Env {
         Ok(OwnedEnv(owned))
     }
 
-    /// This thread's `Env`, for the kernel's own tests, which can't use
-    /// `pipitdb-testing`'s: it's made from the system's heap, without a
-    /// limit, the first time it's asked for, and freed when the thread exits
-    /// unless something allocated from it is still held.
+    // This thread's Env, for the kernel's own tests, which can't use
+    // pipitdb-testing's: it's made from the system's heap, without a
+    // limit, the first time it's asked for, and freed when the thread exits
+    // unless something allocated from it is still held.
     #[cfg(test)]
     pub(crate) fn current() -> &'static Env {
         use crate::allocator::{Heap, ThreadPinned};
@@ -85,7 +85,7 @@ impl Env {
         CURRENT.with(ThreadPinned::get)
     }
 
-    /// The allocator memory of `kind` comes from.
+    // The allocator memory of kind comes from.
     pub(crate) fn allocator(&self, kind: MemoryKind) -> &dyn Allocator {
         match kind {
             MemoryKind::Base => self.budget,
@@ -95,8 +95,8 @@ impl Env {
         }
     }
 
-    /// Whether nothing allocated from it is held: only its own allocation and
-    /// its slab allocators' slabs are.
+    // Whether nothing allocated from it is held: only its own allocation and
+    // its slab allocators' slabs are.
     pub(crate) fn holds_nothing(&self) -> bool {
         let fixed = [&self.values, &self.indices, &self.small];
         let slabs: usize = fixed.iter().map(|fixed| fixed.slab_bytes()).sum();

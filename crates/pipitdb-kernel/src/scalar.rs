@@ -1,7 +1,7 @@
-//! Computed scalars: `BindScalarOp` runs an uncorrelated 1-column subquery as
-//! a side pipeline (`ScalarSink`) before the outer pipeline's source runs,
-//! writing its single value (or `NULL` if empty) into a `Context` scalar slot
-//! read by `ExprOp::Bound`.
+// Computed scalars: BindScalarOp runs an uncorrelated 1-column subquery as
+// a side pipeline (ScalarSink) before the outer pipeline's source runs,
+// writing its single value (or NULL if empty) into a Context scalar slot
+// read by ExprOp::Bound.
 
 use crate::column::{DataType, Forms};
 use crate::context::{BoundSlot, Context};
@@ -15,9 +15,9 @@ use crate::plan::{ColumnId, Op, PlanNode, Scope};
 use crate::row_batch::RowBatch;
 use crate::step::Sink;
 
-/// A non-negative integer count or offset in the logical plan (such as a
-/// `LIMIT`, `OFFSET`, or `LAG`/`LEAD` offset): a literal, a bound parameter
-/// slot, or a computed scalar index.
+// A non-negative integer count or offset in the logical plan (such as a
+// LIMIT, OFFSET, or LAG/LEAD offset): a literal, a bound parameter
+// slot, or a computed scalar index.
 #[derive(Clone, Copy)]
 pub(crate) enum CountSpec {
     Literal(u64),
@@ -25,8 +25,8 @@ pub(crate) enum CountSpec {
     Scalar(u32),
 }
 
-/// A lowered [`CountSpec`]: either a literal or a `Context` parameter/scalar
-/// slot read at execution time.
+// A lowered CountSpec: either a literal or a Context parameter/scalar
+// slot read at execution time.
 #[derive(Clone, Copy)]
 pub(crate) enum BoundCount {
     Literal(u64),
@@ -34,8 +34,8 @@ pub(crate) enum BoundCount {
 }
 
 impl BoundCount {
-    /// Lowers `spec`, recording a pipeline dependency if it reads a computed
-    /// scalar.
+    // Lowers spec, recording a pipeline dependency if it reads a computed
+    // scalar.
     pub(crate) fn lower(
         lowering: &mut Lowering<'_, '_, '_>,
         spec: CountSpec,
@@ -51,8 +51,8 @@ impl BoundCount {
         })
     }
 
-    /// Reads the count, returning `null_default` when the slot is `NULL` or
-    /// [`Error::NegativeLimit`] if it is negative.
+    // Reads the count, returning null_default when the slot is NULL or
+    // Error::NegativeLimit if it is negative.
     pub(crate) fn read(self, context: &Context, null_default: u64) -> Result<u64, Error> {
         match self {
             BoundCount::Literal(n) => Ok(n),
@@ -68,15 +68,15 @@ impl BoundCount {
     }
 }
 
-/// Runs child 1 (a 1-column subquery) into `ScalarSink` to populate computed
-/// scalar slot `scalar`, while passing child 0's rows through unchanged.
+// Runs child 1 (a 1-column subquery) into ScalarSink to populate computed
+// scalar slot scalar, while passing child 0's rows through unchanged.
 pub(crate) struct BindScalarOp {
-    /// The one column child 1 outputs.
+    // The one column child 1 outputs.
     pub(crate) column: ColumnId,
-    /// The column's type.
+    // The column's type.
     pub(crate) data_type: DataType,
-    /// Computed scalar index (`0..scalars`), mapped to `Context` slot
-    /// `declared_params + scalar` during lowering.
+    // Computed scalar index (0..scalars), mapped to Context slot
+    // declared_params + scalar during lowering.
     pub(crate) scalar: u32,
 }
 
@@ -128,8 +128,8 @@ impl<'c> Op<'c> for BindScalarOp {
     }
 }
 
-/// Consumes at most one row of one column and publishes its value into
-/// `Context` scalar `slot` on finalize.
+// Consumes at most one row of one column and publishes its value into
+// Context scalar slot on finalize.
 struct ScalarSink {
     column: u32,
     data_type: DataType,

@@ -5,7 +5,7 @@ use pipit_kernel::buffer::Unwritten;
 
 use crate::{Codec, Error};
 
-/// Parquet's codec numbers.
+// Parquet's codec numbers.
 #[cfg(feature = "snappy")]
 const SNAPPY: u8 = 1;
 #[cfg(feature = "zstd")]
@@ -28,8 +28,8 @@ impl Codec for Codecs {
         Err(Error::Unsupported)
     }
 
-    /// With Google's library, writes into the room directly, rather than
-    /// zeroing it first.
+    // With Google's library, writes into the room directly, rather than
+    // zeroing it first.
     #[cfg(all(feature = "snappy-cpp", not(target_family = "wasm")))]
     fn decompress_into(
         &self,
@@ -65,7 +65,7 @@ impl Codec for Codecs {
     }
 }
 
-/// Decompresses Snappy's `input` into all of `output`, or says it couldn't.
+// Decompresses Snappy's input into all of output, or says it couldn't.
 #[cfg(all(feature = "snappy", not(all(feature = "snappy-cpp", not(target_family = "wasm")))))]
 fn snappy(input: &[u8], output: &mut [u8]) -> bool {
     snap::raw::Decoder::new().decompress(input, output).is_ok_and(|len| len == output.len())
@@ -74,7 +74,7 @@ fn snappy(input: &[u8], output: &mut [u8]) -> bool {
 #[cfg(all(feature = "snappy-cpp", not(target_family = "wasm")))]
 use crate::ffi::{snappy, snappy_into};
 
-/// Decompresses ZSTD's `input` into all of `output`, or says it couldn't.
+// Decompresses ZSTD's input into all of output, or says it couldn't.
 #[cfg(feature = "zstd")]
 fn zstd(input: &[u8], output: &mut [u8]) -> bool {
     zstd_safe::decompress(output, input).is_ok_and(|len| len == output.len())
@@ -97,9 +97,9 @@ mod tests {
     use crate::Uncompressed;
     use crate::table::ParquetTable;
 
-    /// 5000 rows: `id` is the row, null every 7th from the 3rd, and `name`
-    /// "name" and the row mod 13, null every 11th from the 2nd, compressed
-    /// with Snappy, plain and dictionary-encoded as DuckDB writes them.
+    // 5000 rows: id is the row, null every 7th from the 3rd, and name
+    // "name" and the row mod 13, null every 11th from the 2nd, compressed
+    // with Snappy, plain and dictionary-encoded as DuckDB writes them.
     const SNAPPY_FILE: &[u8] = include_bytes!("../tests/data/snappy.parquet");
 
     #[test]

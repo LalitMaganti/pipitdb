@@ -1,9 +1,9 @@
-//! Instruction-count benchmarks, run under Valgrind by gungraun. CI fails a PR
-//! that makes any of them slower than its base by more than the set limit.
-//!
-//! Each runs whole queries, small and big, as a user would: what users wait
-//! for. Parts measured alone, such as one operator over a few batches, belong
-//! in `wall_clock.rs`, to investigate with, not here.
+// Instruction-count benchmarks, run under Valgrind by gungraun. CI fails a PR
+// that makes any of them slower than its base by more than the set limit.
+//
+// Each runs whole queries, small and big, as a user would: what users wait
+// for. Parts measured alone, such as one operator over a few batches, belong
+// in wall_clock.rs, to investigate with, not here.
 
 use std::hint::black_box;
 
@@ -22,21 +22,21 @@ fn query(source: String) -> u32 {
 
 library_benchmark_group!(name = parser_group, benchmarks = [query]);
 
-/// Finds one row of a small table by its id, from the query's text.
+// Finds one row of a small table by its id, from the query's text.
 const POINT: &str = "FROM t |> WHERE id = 42 |> SELECT a, b";
 
-/// Joins a small table to itself: what a join costs besides its rows.
+// Joins a small table to itself: what a join costs besides its rows.
 const JOIN: &str = "FROM t |> JOIN (FROM t |> SELECT id AS k, c AS d) ON b = k |> SELECT a, d";
 
-/// Finds one row by its id, then joins it.
+// Finds one row by its id, then joins it.
 const POINT_JOIN: &str = "FROM t |> WHERE id = 42 \
     |> JOIN (FROM t |> SELECT id AS k, c AS d) ON b = k |> SELECT a, d";
 
-/// As `JOIN`, with a build side of no rows.
+// As JOIN, with a build side of no rows.
 const JOIN_EMPTY: &str =
     "FROM t |> JOIN (FROM t |> WHERE id < 0 |> SELECT id AS k, c AS d) ON b = k |> SELECT a, d";
 
-// `empty` reads every column of a table of no rows: what any query costs
+// empty reads every column of a table of no rows: what any query costs
 // before it reads a row.
 #[library_benchmark]
 #[bench::empty(pipitdb_bench::small_table(0), "FROM t")]
@@ -50,7 +50,7 @@ fn small(catalog: &'static dyn Catalog, query: &str) -> u64 {
 
 library_benchmark_group!(name = small_group, benchmarks = [small]);
 
-// Perfetto's `filter_benchmark.cc`, on the same 2^20 rows, planned first.
+// Perfetto's filter_benchmark.cc, on the same 2^20 rows, planned first.
 #[library_benchmark]
 #[bench::eq_uint32(pipitdb_bench::perfetto_filter_plan(0))]
 #[bench::lt_int64(pipitdb_bench::perfetto_filter_plan(1))]
@@ -74,7 +74,7 @@ fn join(mut ready: Ready) -> u64 {
 
 library_benchmark_group!(name = join_group, benchmarks = [join]);
 
-/// The table `hits`, over ClickBench's first file.
+// The table hits, over ClickBench's first file.
 struct Hits(DynScannable<'static>);
 
 impl Catalog for Hits {
@@ -83,12 +83,12 @@ impl Catalog for Hits {
     }
 }
 
-/// The query called `name` in `clickbench/queries.tsv`, over ClickBench's
-/// first file as `hits`, compiled and lowered. The file is `hits_0.parquet`
-/// in `$PIPIT_CLICKBENCH`, by default `target/clickbench`, where
-/// `clickbench/fetch.sh` downloads and checks it. `None` without it, unless
-/// `$PIPIT_CLICKBENCH` says where it should be, as in CI: anything else
-/// failing is a broken benchmark, not one to skip.
+// The query called name in clickbench/queries.tsv, over ClickBench's
+// first file as hits, compiled and lowered. The file is hits_0.parquet
+// in $PIPIT_CLICKBENCH, by default target/clickbench, where
+// clickbench/fetch.sh downloads and checks it. None without it, unless
+// $PIPIT_CLICKBENCH says where it should be, as in CI: anything else
+// failing is a broken benchmark, not one to skip.
 #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
 fn hits_query(name: &str) -> Option<Ready> {
     let set = std::env::var("PIPIT_CLICKBENCH").ok();
@@ -116,8 +116,8 @@ fn hits_query(name: &str) -> Option<Ready> {
 }
 
 // ClickBench's filters and aggregations over its first file, a million rows. 0 without the
-// file, which CI fetches. The file is sorted by `CounterID`, so `fCounter`'s
-// 78,186 rows and `fCounterFew`'s 10 are each one run. (gungraun allows no
+// file, which CI fetches. The file is sorted by CounterID, so fCounter's
+// 78,186 rows and fCounterFew's 10 are each one run. (gungraun allows no
 // doc comment here.)
 #[library_benchmark]
 #[bench::f1(hits_query("f1"))]
@@ -146,7 +146,7 @@ fn clickbench(ready: Option<Ready>) -> u64 {
 }
 
 library_benchmark_group!(name = clickbench_group, benchmarks = [clickbench]);
-/// Tables by name, each the Parquet files named after it.
+// Tables by name, each the Parquet files named after it.
 struct Tables(Vec<(String, DynScannable<'static>)>);
 
 impl Catalog for Tables {
@@ -155,10 +155,10 @@ impl Catalog for Tables {
     }
 }
 
-/// The tables of TPC suite `suite`, `tpch` or `tpcds`, and the PipeSQL of its
-/// query `number`. The tables are `tpc/generate.py`'s Parquet files at scale
-/// 0.01, in `$PIPIT_TPC/SUITE`, by default `target/tpc`. `None` without them,
-/// unless `$PIPIT_TPC` says where they should be, as in CI.
+// The tables of TPC suite suite, tpch or tpcds, and the PipeSQL of its
+// query number. The tables are tpc/generate.py's Parquet files at scale
+// 0.01, in $PIPIT_TPC/SUITE, by default target/tpc. None without them,
+// unless $PIPIT_TPC says where they should be, as in CI.
 #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
 fn tpc(
     suite: &str,
@@ -194,7 +194,7 @@ fn tpc(
     Some((Box::leak(Box::new(Tables(tables))), files, query))
 }
 
-/// Compiles, plans and runs `query` over `catalog`, as a user would.
+// Compiles, plans and runs query over catalog, as a user would.
 #[expect(clippy::expect_used, reason = "a benchmark of a query that fails is broken")]
 fn run_query(catalog: &'static dyn Catalog, files: Vec<&'static dyn Source>, query: &str) -> u64 {
     let mut ready = pipitdb_bench::plan_with_files(black_box(catalog), files, black_box(query))
@@ -239,7 +239,7 @@ fn tpcds(query: Option<TpcInput>) -> u64 {
 }
 
 library_benchmark_group!(name = tpc_group, benchmarks = [tpch, tpcds]);
-// gungraun clears benchmarks' environment: `PIPIT_CLICKBENCH` and `PIPIT_TPC`
+// gungraun clears benchmarks' environment: PIPIT_CLICKBENCH and PIPIT_TPC
 // say where the ClickBench file and the TPC data are, and that they must be
 // there.
 main!(

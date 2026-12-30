@@ -45,9 +45,9 @@ pub fn value(
     }
 }
 
-/// `error`, unless it's of a name the subquery doesn't have but the query
-/// it's in, whose scope is back, does: a correlation, which isn't taken
-/// yet. Each query a subquery is within checks as the error leaves it.
+// error, unless it's of a name the subquery doesn't have but the query
+// it's in, whose scope is back, does: a correlation, which isn't taken
+// yet. Each query a subquery is within checks as the error leaves it.
 #[cold]
 fn correlated(compiler: &Compiler<'_, '_>, error: Error) -> Error {
     if error.code != ErrorCode::UnknownColumn {
@@ -93,7 +93,7 @@ pub fn add_mark(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Added, Er
     let mut subquery = compiler.compile_subquery(query)?;
     let mut condition = None;
     if let Some(x) = x {
-        // Hashed by `x` and its one column, which must be of one type.
+        // Hashed by x and its one column, which must be of one type.
         let &[value] = &subquery.columns[..] else {
             return Err(Error::unsupported(Unsupported::Subquery, compiler.span(query)));
         };

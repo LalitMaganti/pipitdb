@@ -1,6 +1,6 @@
-//! `Rows`: a file's rows, found in a window of its bytes that's moved along
-//! it as they're used. Every byte is accounted for: in a row, an empty
-//! line or the byte order mark. A file isn't over until they add up.
+// Rows: a file's rows, found in a window of its bytes that's moved along
+// it as they're used. Every byte is accounted for: in a row, an empty
+// line or the byte order mark. A file isn't over until they add up.
 
 use pipit_kernel::buffer::Buffer;
 use pipit_kernel::context::Context;
@@ -15,22 +15,22 @@ pub struct Rows {
     file: u32,
     file_len: u64,
     machine: Machine,
-    /// Bytes of the file from `offset`: `len` of them, used up to `at`.
+    // Bytes of the file from offset: len of them, used up to at.
     buffer: Buffer,
     len: usize,
     at: usize,
     offset: u64,
-    /// Number of line endings before `offset`, and whether the last byte before
-    /// `offset` was `\r`.
+    // Number of line endings before offset, and whether the last byte before
+    // offset was `\r`.
     lines_before: u64,
     last_cr: bool,
-    /// Whether a `fill` suspended on `Error::Pending` and must resume first.
+    // Whether a fill suspended on Error::Pending and must resume first.
     filling: bool,
-    /// Whether the buffer holds the end of the file.
+    // Whether the buffer holds the end of the file.
     last: bool,
-    /// Whether the leading UTF-8 BOM has been checked yet.
+    // Whether the leading UTF-8 BOM has been checked yet.
     bom_checked: bool,
-    /// How many bytes rows, empty lines and the byte order mark took.
+    // How many bytes rows, empty lines and the byte order mark took.
     accounted: u64,
     /// TODO(#1087)
     pub row: u64,
@@ -107,8 +107,8 @@ impl Rows {
         Ok(())
     }
 
-    /// Moves what's left to the start of the buffer, growing it if that's
-    /// all of it, and reads more of the file after it.
+    // Moves what's left to the start of the buffer, growing it if that's
+    // all of it, and reads more of the file after it.
     fn fill(&mut self, context: &mut Context) -> Result<(), Error> {
         let env = context.env();
         if !self.filling {
@@ -203,8 +203,8 @@ impl Rows {
     }
 }
 
-/// Counts `\n`, `\r\n`, and lone `\r` line endings in `bytes`, given whether
-/// the preceding byte was `\r`.
+// Counts `\n`, \r\n, and lone `\r` line endings in bytes, given whether
+// the preceding byte was `\r`.
 pub(crate) fn count_lines_in(bytes: &[u8], mut cr: bool) -> (u64, bool) {
     let mut lines = 0_u64;
     for &b in bytes {

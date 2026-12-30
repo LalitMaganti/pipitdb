@@ -1,12 +1,12 @@
-//! Thrift's compact protocol, as Parquet's footer and page headers use it:
-//! only what reading them needs.
+// Thrift's compact protocol, as Parquet's footer and page headers use it:
+// only what reading them needs.
 
 pub const BINARY: u8 = 8;
 pub const LIST: u8 = 9;
 pub const STRUCT: u8 = 12;
 
-/// How deep `skip` follows nested values before giving up, so a damaged
-/// file can't exhaust the stack.
+// How deep skip follows nested values before giving up, so a damaged
+// file can't exhaust the stack.
 const DEPTH_MAX: u32 = 32;
 
 /// TODO(#1087)
@@ -143,7 +143,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// Skips a scalar of type `kind`: `None` if it isn't one.
+    // Skips a scalar of type kind: None if it isn't one.
     #[inline(always)]
     #[expect(clippy::inline_always, reason = "#[inline] isn't, with 10% more instructions")]
     #[expect(clippy::option_option, reason = "damaged, or not a scalar")]

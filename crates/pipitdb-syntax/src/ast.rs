@@ -73,7 +73,7 @@ impl Tag {
     }
 }
 
-// `from_u8` gives each tag for its own value.
+// from_u8 gives each tag for its own value.
 const _: () = {
     let mut value = 0;
     while value <= u8::MAX as usize {
@@ -168,7 +168,7 @@ impl Operator {
     }
 }
 
-// `from_u8` gives each operator for its own value.
+// from_u8 gives each operator for its own value.
 const _: () = {
     let mut value = 0;
     while value <= u8::MAX as usize {
@@ -355,7 +355,7 @@ impl core::fmt::Debug for Ast {
     }
 }
 
-/// The tree's nodes, in equal-sized blocks.
+// The tree's nodes, in equal-sized blocks.
 pub(crate) struct Nodes(BlockList<Node, BLOCK_NODES>);
 
 impl Nodes {
@@ -371,13 +371,13 @@ impl Nodes {
         self.0.push(node);
     }
 
-    /// Whether the block being filled just became full, so `grow` must come
-    /// before the next `push`.
+    // Whether the block being filled just became full, so grow must come
+    // before the next push.
     pub(crate) fn needs_block(&self) -> bool {
         self.0.needs_block()
     }
 
-    /// Allocates the next block, from `env`, which the first came from.
+    // Allocates the next block, from env, which the first came from.
     #[cold]
     pub(crate) fn grow(&mut self, env: &Env) -> Result<(), ErrorCode> {
         if self.0.blocks() == BLOCK_SLOTS {

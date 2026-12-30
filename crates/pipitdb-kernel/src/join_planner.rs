@@ -1,5 +1,5 @@
-//! The join planner: it chooses the order a join region's relations are
-//! joined in.
+// The join planner: it chooses the order a join region's relations are
+// joined in.
 
 pub use estimate::Estimator;
 pub use graph::{EquivalenceSet, JoinEdge, QueryGraph, Relation};
@@ -9,8 +9,8 @@ pub use tree::{JoinNode, JoinTree};
 use crate::allocator::ScopedAllocator;
 use crate::error::Error;
 
-/// The most work greedy ordering and windows do, in edges read. The slowest
-/// plan, of 64 relations, finishes in milliseconds; a soft target.
+// The most work greedy ordering and windows do, in edges read. The slowest
+// plan, of 64 relations, finishes in milliseconds; a soft target.
 const WORK_MAX: usize = 1 << 27;
 
 /// TODO(#1087)
@@ -35,69 +35,69 @@ pub fn plan<'p>(
     Ok(Some(tree))
 }
 
-/// Estimates a join's rows from its inputs' rows and the domains of the
-/// equivalence sets it joins on.
+// Estimates a join's rows from its inputs' rows and the domains of the
+// equivalence sets it joins on.
 mod estimate {
     use super::graph::{EquivalenceSet, JoinEdge, QueryGraph, Relation};
 
-    /// The most rows an estimate reaches.
+    // The most rows an estimate reaches.
     #[expect(clippy::cast_precision_loss, reason = "a limit, not a count")]
     pub const ROWS_MAX: f64 = u64::MAX as f64;
 
-    /// The most pairs of relations a join's estimate tracks for composite keys.
+    // The most pairs of relations a join's estimate tracks for composite keys.
     const PAIRS_MAX: usize = 8;
 
-    /// How many times its largest domain a composite key's cap can be: past it,
-    /// the join is taken to be between broad tables, not on a key.
+    // How many times its largest domain a composite key's cap can be: past it,
+    // the join is taken to be between broad tables, not on a key.
     const CAP_RATIO_MAX: f64 = 8.0;
 
-    /// The domains a join divided by, of edges between one pair of relations.
+    // The domains a join divided by, of edges between one pair of relations.
     #[derive(Clone, Copy)]
     struct Pair {
-        /// The relations, the lesser first.
+        // The relations, the lesser first.
         relations: [u32; 2],
-        /// The product of the domains.
+        // The product of the domains.
         product: f64,
-        /// The largest of them.
+        // The largest of them.
         largest: f64,
-        /// How many there are.
+        // How many there are.
         count: u32,
     }
 
-    /// Estimates the rows of joins, with memory it's given and reuses from one
-    /// join to the next. A join is estimated by `start`, then `apply` for each
-    /// edge it applies, then `finish`.
+    // Estimates the rows of joins, with memory it's given and reuses from one
+    // join to the next. A join is estimated by start, then apply for each
+    // edge it applies, then finish.
     pub struct Estimator<'a> {
-        /// The equivalence sets of the graph whose joins it estimates.
+        // The equivalence sets of the graph whose joins it estimates.
         equivalences: &'a [EquivalenceSet],
-        /// The graph's relations.
+        // The graph's relations.
         relations: &'a [Relation],
-        /// The first `pairs_len` are the pairs of relations the join's edges
-        /// joined, by the domains each divided by.
+        // The first pairs_len are the pairs of relations the join's edges
+        // joined, by the domains each divided by.
         pairs: [Pair; PAIRS_MAX],
-        /// How many pairs there are.
+        // How many pairs there are.
         pairs_len: usize,
-        /// The first 64 equivalence sets the join has divided by, as bits, so
-        /// that it divides by each once.
+        // The first 64 equivalence sets the join has divided by, as bits, so
+        // that it divides by each once.
         divided: u64,
-        /// For each later equivalence set, the last join (`stamp`) that divided
-        /// by it.
+        // For each later equivalence set, the last join (stamp) that divided
+        // by it.
         stamps: &'a mut [u64],
-        /// The join being estimated, numbered from 1.
+        // The join being estimated, numbered from 1.
         stamp: u64,
-        /// The join's rows by the edges applied so far.
+        // The join's rows by the edges applied so far.
         rows: f64,
     }
 
     impl<'a> Estimator<'a> {
-        /// How many stamps an estimator of joins on `equivalences` equivalence
-        /// sets needs.
+        // How many stamps an estimator of joins on equivalences equivalence
+        // sets needs.
         pub fn stamps(equivalences: usize) -> usize {
             equivalences.saturating_sub(64)
         }
 
-        /// Estimates joins of `graph`, with `stamps`, as many as
-        /// `Estimator::stamps` says.
+        // Estimates joins of graph, with stamps, as many as
+        // Estimator::stamps says.
         pub fn new(graph: &'a QueryGraph<'_>, stamps: &'a mut [u64]) -> Estimator<'a> {
             stamps.fill(0);
             let (divided, stamp, rows) = (0, 0, 0.0);
@@ -107,15 +107,15 @@ mod estimate {
             Estimator { equivalences, relations, pairs, pairs_len, divided, stamps, stamp, rows }
         }
 
-        /// Starts estimating a join of sides of `left_rows` and `right_rows`.
-        /// Until an edge applies, it's a cross product: left × right.
+        // Starts estimating a join of sides of left_rows and right_rows.
+        // Until an edge applies, it's a cross product: left × right.
         #[inline(never)]
         pub fn start(&mut self, left_rows: f64, right_rows: f64) {
             (self.divided, self.stamp, self.pairs_len) = (0, self.stamp + 1, 0);
             self.rows = left_rows * right_rows;
         }
 
-        /// Applies `edge` to the join.
+        // Applies edge to the join.
         pub fn apply(&mut self, edge: JoinEdge) {
             let domain = at!(self.equivalences, edge.equivalence as usize).domain;
             #[expect(clippy::cast_precision_loss, reason = "an estimate")]
@@ -135,7 +135,7 @@ mod estimate {
             }
         }
 
-        /// Records that the join divided by `domain` for `edge`.
+        // Records that the join divided by domain for edge.
         fn add_to_pair(&mut self, edge: JoinEdge, domain: f64) {
             let (a, b) = (edge.left, edge.right);
             let relations = [a.min(b), a.max(b)];
@@ -150,11 +150,11 @@ mod estimate {
             }
         }
 
-        /// The join's rows by the edges applied, at most `ROWS_MAX`.
+        // The join's rows by the edges applied, at most ROWS_MAX.
         pub fn finish(&self) -> f64 {
             // Equalities between the same two relations are a composite key,
             // whose values aren't independent: they divide once, by the smaller
-            // relation's rows, as DuckDB's `ApplyJoinPairCap` has it, unless that's
+            // relation's rows, as DuckDB's ApplyJoinPairCap has it, unless that's
             // far more than any one of them could be.
             let mut rows = self.rows;
             for pair in at!(self.pairs, ..self.pairs_len).iter().filter(|pair| pair.count > 1) {
@@ -176,8 +176,8 @@ mod estimate {
         use crate::env::Env;
         use crate::join_planner::QueryGraph;
 
-        /// A graph with equivalence sets of domains 10 and 100, and an edge on
-        /// each.
+        // A graph with equivalence sets of domains 10 and 100, and an edge on
+        // each.
         fn graph<'p>(scoped: &'p ScopedAllocator<'_>) -> QueryGraph<'p> {
             let graph = QueryGraph::new(scoped).unwrap();
             for domain in [10, 100] {
@@ -191,7 +191,7 @@ mod estimate {
             graph
         }
 
-        /// The rows of joining 1000 rows to 4, by edges `edges` of `graph()`.
+        // The rows of joining 1000 rows to 4, by edges edges of graph().
         fn rows(edges: &[usize]) -> f64 {
             let scoped = ScopedAllocator::new(Env::current());
             let graph = graph(&scoped);
@@ -210,8 +210,8 @@ mod estimate {
             assert!((rows(&[0, 1]) - 4.0).abs() < 1e-9);
         }
 
-        /// The rows of joining relations of 6000 and 800 rows on two keys, of
-        /// domains `domains`.
+        // The rows of joining relations of 6000 and 800 rows on two keys, of
+        // domains domains.
         fn composite(domains: [u64; 2]) -> f64 {
             let scoped = ScopedAllocator::new(Env::current());
             let graph = QueryGraph::new(&scoped).unwrap();
@@ -251,11 +251,11 @@ mod estimate {
     }
 }
 
-/// Exact search, by `DPhyp` (Moerkotte and Neumann, "Dynamic Programming
-/// Strikes Back", 2008). It joins each connected set of relations to each
-/// connected set beside it, smallest first, and keeps the cheapest valid
-/// tree of each set, so the tree of all of them is the optimum. It first
-/// counts what it would visit, and plans only if that fits `VISITS_MAX`.
+// Exact search, by DPhyp (Moerkotte and Neumann, "Dynamic Programming
+// Strikes Back", 2008). It joins each connected set of relations to each
+// connected set beside it, smallest first, and keeps the cheapest valid
+// tree of each set, so the tree of all of them is the optimum. It first
+// counts what it would visit, and plans only if that fits VISITS_MAX.
 mod exact {
     use super::BUILD_COST;
     use super::estimate::Estimator;
@@ -265,29 +265,29 @@ mod exact {
     use crate::containers::SmallVec;
     use crate::error::Error;
 
-    /// The most units it plans: a set of them is the bits of a `u64`.
+    // The most units it plans: a set of them is the bits of a u64.
     const UNITS_MAX: usize = RELATIONS_MAX;
 
-    /// The most connected sets of relations, and pairs of them, it visits.
+    // The most connected sets of relations, and pairs of them, it visits.
     const VISITS_MAX: usize = 1 << 11;
 
-    /// The most relations of a graph that it plans without counting, as even a
-    /// clique's 2^n sets and 3^n / 2 pairs are few.
+    // The most relations of a graph that it plans without counting, as even a
+    // clique's 2^n sets and 3^n / 2 pairs are few.
     const SMALL_MAX: usize = 10;
 
-    /// An edge between two units: relations, or a window's subtrees.
+    // An edge between two units: relations, or a window's subtrees.
     #[derive(Clone, Copy)]
     pub(super) struct Link {
-        /// Its left unit, by index.
+        // Its left unit, by index.
         pub(super) left: u8,
-        /// Its right unit, by index.
+        // Its right unit, by index.
         pub(super) right: u8,
-        /// Its index in the graph.
+        // Its index in the graph.
         pub(super) edge: u32,
     }
 
-    /// The cheapest tree found for the units `set`, 0 for an empty slot, in a
-    /// hash table, with `split` the units on its left side.
+    // The cheapest tree found for the units set, 0 for an empty slot, in a
+    // hash table, with split the units on its left side.
     #[derive(Clone, Copy)]
     struct Plan {
         set: u64,
@@ -296,36 +296,36 @@ mod exact {
         split: u64,
     }
 
-    /// An empty slot.
+    // An empty slot.
     const EMPTY: Plan = Plan { set: 0, cost: f64::INFINITY, rows: 0.0, split: 0 };
 
-    /// The search's state.
+    // The search's state.
     #[repr(C)]
     struct Exact<'p, 'g, 'q, 'e, 'l> {
-        /// The graph being planned.
+        // The graph being planned.
         graph: &'g QueryGraph<'q>,
-        /// Estimates the rows of the joins it tries.
+        // Estimates the rows of the joins it tries.
         estimator: &'e mut Estimator<'g>,
-        /// The edges between the units.
+        // The edges between the units.
         links: &'l [Link],
-        /// The units that are one relation of at most one row, which may be
-        /// joined to anything.
+        // The units that are one relation of at most one row, which may be
+        // joined to anything.
         single: u64,
-        /// All the units.
+        // All the units.
         full: u64,
-        /// While counting, how many more visits there may be.
+        // While counting, how many more visits there may be.
         visits: usize,
-        /// Whether `plans` has a slot for every set, at the set's own index.
+        // Whether plans has a slot for every set, at the set's own index.
         dense: bool,
-        /// The cheapest tree of each connected set, by `find`.
+        // The cheapest tree of each connected set, by find.
         plans: &'p mut [Plan],
-        /// For each unit, those an edge of one unit a side joins it to.
+        // For each unit, those an edge of one unit a side joins it to.
         adjacent: [u64; UNITS_MAX],
     }
 
-    /// The optimum tree of `graph`, if it has at most `UNITS_MAX` relations
-    /// and exact search would visit fewer than `VISITS_MAX` sets and pairs, and
-    /// it has a valid tree.
+    // The optimum tree of graph, if it has at most UNITS_MAX relations
+    // and exact search would visit fewer than VISITS_MAX sets and pairs, and
+    // it has a valid tree.
     pub(super) fn plan<'p, 'g>(
         scoped: &'p ScopedAllocator<'_>,
         graph: &'g QueryGraph<'_>,
@@ -361,17 +361,17 @@ mod exact {
             return Ok(None);
         };
         exact.table(scoped, at!(rows, ..count), sets)?;
-        // It visits no more than were counted, or than `SMALL_MAX` relations have.
+        // It visits no more than were counted, or than SMALL_MAX relations have.
         exact.enumerate(count, true);
         exact.tree(scoped, count)
     }
 
-    /// The cheapest valid tree of a few units, of `rows` rows, joined by
-    /// `links`, whose leaves are the units by index. It tries every split of
-    /// every set: for a few units that's as cheap as `DPhyp`. Of trees of the
-    /// same estimated cost, it keeps the split it tries first, whose left side
-    /// is greatest as bits. The units in `single` are one relation of at most
-    /// one row. `can_run` says which joins of units can run.
+    // The cheapest valid tree of a few units, of rows rows, joined by
+    // links, whose leaves are the units by index. It tries every split of
+    // every set: for a few units that's as cheap as DPhyp. Of trees of the
+    // same estimated cost, it keeps the split it tries first, whose left side
+    // is greatest as bits. The units in single are one relation of at most
+    // one row. can_run says which joins of units can run.
     pub(super) fn solve<'p, 'g>(
         scoped: &'p ScopedAllocator<'_>,
         graph: &'g QueryGraph<'_>,
@@ -401,8 +401,8 @@ mod exact {
     }
 
     impl<'p, 'g, 'q, 'e, 'l> Exact<'p, 'g, 'q, 'e, 'l> {
-        /// A search of `units` units, joined by `links`, of which those in
-        /// `single` are one relation of at most one row.
+        // A search of units units, joined by links, of which those in
+        // single are one relation of at most one row.
         fn new(
             graph: &'g QueryGraph<'q>,
             estimator: &'e mut Estimator<'g>,
@@ -421,7 +421,7 @@ mod exact {
             Exact { graph, estimator, links, single, full, visits, dense, plans: &mut [], adjacent }
         }
 
-        /// Makes room for `sets` sets, and a tree of each unit of `rows` rows.
+        // Makes room for sets sets, and a tree of each unit of rows rows.
         fn table(
             &mut self,
             scoped: &'p ScopedAllocator<'_>,
@@ -439,7 +439,7 @@ mod exact {
             Ok(())
         }
 
-        /// The cheapest tree of all `units` units, if they have one.
+        // The cheapest tree of all units units, if they have one.
         fn tree<'t>(
             &self,
             scoped: &'t ScopedAllocator<'_>,
@@ -453,10 +453,10 @@ mod exact {
             Ok(Some(tree))
         }
 
-        /// How many connected sets of the first `relations` relations, and pairs
-        /// of them, the search visits, if fewer than `VISITS_MAX`. With
-        /// hyperedges, it counts some sets that aren't connected and pairs that
-        /// can't be joined.
+        // How many connected sets of the first relations relations, and pairs
+        // of them, the search visits, if fewer than VISITS_MAX. With
+        // hyperedges, it counts some sets that aren't connected and pairs that
+        // can't be joined.
         #[inline(never)]
         fn count(&mut self, relations: usize) -> Option<usize> {
             self.visits = VISITS_MAX;
@@ -464,8 +464,8 @@ mod exact {
             (self.visits > 0).then(|| VISITS_MAX - self.visits)
         }
 
-        /// Joins each pair of connected sets of the first `relations` relations
-        /// if `solve`, or counts them.
+        // Joins each pair of connected sets of the first relations relations
+        // if solve, or counts them.
         fn enumerate(&mut self, relations: usize, solve: bool) {
             for relation in (0..relations).rev() {
                 let set = 1 << relation;
@@ -475,7 +475,7 @@ mod exact {
             }
         }
 
-        /// The units an edge joins to `set`, outside `set` and `excluded`.
+        // The units an edge joins to set, outside set and excluded.
         #[inline(never)]
         fn neighbors(&self, set: u64, excluded: u64) -> u64 {
             let outside = self.full & !(set | excluded);
@@ -484,7 +484,7 @@ mod exact {
             (self.adjacent(set) | single) & outside
         }
 
-        /// The units an edge of one unit a side joins to some of `set`.
+        // The units an edge of one unit a side joins to some of set.
         fn adjacent(&self, set: u64) -> u64 {
             let (mut near, mut rest) = (0, set);
             while rest != 0 {
@@ -494,8 +494,8 @@ mod exact {
             near
         }
 
-        /// Joins each connected set that grows from `set` outside `excluded` to
-        /// the sets beside it, or counts those sets and pairs.
+        // Joins each connected set that grows from set outside excluded to
+        // the sets beside it, or counts those sets and pairs.
         fn subgraphs(&mut self, set: u64, excluded: u64, solve: bool) {
             let near = self.neighbors(set, excluded);
             for grow in [false, true] {
@@ -519,9 +519,9 @@ mod exact {
             }
         }
 
-        /// Joins the connected set `left`, of plan `plan`, to each connected set
-        /// beside it above its lowest unit, so that each pair is joined once, or
-        /// counts them.
+        // Joins the connected set left, of plan plan, to each connected set
+        // beside it above its lowest unit, so that each pair is joined once, or
+        // counts them.
         fn complements(&mut self, plan: Plan, left: u64, solve: bool) {
             let excluded = left | (left.isolate_lowest_one() - 1);
             let near = self.neighbors(left, excluded);
@@ -533,8 +533,8 @@ mod exact {
             }
         }
 
-        /// Joins the set of plan `left` to `right` and to each connected set
-        /// that grows from `right` outside `excluded`, or counts them.
+        // Joins the set of plan left to right and to each connected set
+        // that grows from right outside excluded, or counts them.
         fn grow(&mut self, left: Plan, right: u64, excluded: u64, solve: bool) {
             if !solve {
                 if self.visits == 0 {
@@ -555,7 +555,7 @@ mod exact {
             }
         }
 
-        /// The slot of `set` in `plans`, or the empty slot it would take.
+        // The slot of set in plans, or the empty slot it would take.
         fn find(&self, set: u64) -> usize {
             let mask = self.plans.len() - 1;
             let hash = (set.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32;
@@ -571,7 +571,7 @@ mod exact {
             failed!()
         }
 
-        /// The slot of `set` in `plans`: its own index in a dense table.
+        // The slot of set in plans: its own index in a dense table.
         #[inline(never)]
         fn slot(&self, set: u64) -> usize {
             #[expect(
@@ -581,19 +581,19 @@ mod exact {
             if self.dense { set as usize } else { self.find(set) }
         }
 
-        /// Whether `set` is one unit of at most one row, which may be joined to
-        /// anything.
+        // Whether set is one unit of at most one row, which may be joined to
+        // anything.
         fn lone(&self, set: u64) -> bool {
             set.is_power_of_two() && set & self.single != 0
         }
 
-        /// The cheapest tree of `set`, if it has one.
+        // The cheapest tree of set, if it has one.
         fn get(&self, set: u64) -> Option<Plan> {
             Some(*at!(self.plans, self.slot(set))).filter(|plan| plan.set == set)
         }
 
-        /// Makes the join of plans `l` and `r` the cheapest tree of both, if it
-        /// can be joined and is cheaper.
+        // Makes the join of plans l and r the cheapest tree of both, if it
+        // can be joined and is cheaper.
         #[inline(never)]
         fn pair(&mut self, l: Plan, r: Plan) {
             let (left, right) = (l.set, r.set);
@@ -624,7 +624,7 @@ mod exact {
             }
         }
 
-        /// Adds the cheapest tree of `set` to `tree`, and returns its root.
+        // Adds the cheapest tree of set to tree, and returns its root.
         #[inline(never)]
         fn build(&self, tree: &mut JoinTree, set: u64) -> u32 {
             let plan = *at!(self.plans, self.slot(set));
@@ -643,8 +643,8 @@ mod exact {
         use crate::env::Env;
         use crate::join_planner::{EquivalenceSet, JoinEdge, Relation};
 
-        /// A graph of relations of `rows`, each a pair of rows and the most rows,
-        /// and inner joins between pairs of relations on domains of `edges`.
+        // A graph of relations of rows, each a pair of rows and the most rows,
+        // and inner joins between pairs of relations on domains of edges.
         fn graph<'p>(
             scoped: &'p ScopedAllocator<'_>,
             rows: &[(u64, u64)],
@@ -679,63 +679,63 @@ mod exact {
     }
 }
 
-/// The query graph: a join region's relations, and the joins between them as
-/// edges.
+// The query graph: a join region's relations, and the joins between them as
+// edges.
 mod graph {
     use crate::allocator::AllocError;
     use crate::allocator::ScopedAllocator;
     use crate::containers::SmallVec;
 
-    /// The most relations a query graph holds, a bit each of a `u64`.
+    // The most relations a query graph holds, a bit each of a u64.
     pub(super) const RELATIONS_MAX: usize = 64;
 
-    /// The most edges or equivalence sets a graph holds.
+    // The most edges or equivalence sets a graph holds.
     pub(super) const LIST_MAX: usize = 1 << 24;
 
-    /// A relation to join: a table, or a subquery the join region can't look
-    /// into.
+    // A relation to join: a table, or a subquery the join region can't look
+    // into.
     #[derive(Clone, Copy, Debug)]
     pub struct Relation {
-        /// Its estimated rows after its filters.
+        // Its estimated rows after its filters.
         pub rows: u64,
-        /// The most rows it can have, guaranteed, unlike `rows`. A relation of
-        /// at most one row may be cross-joined to anything.
+        // The most rows it can have, guaranteed, unlike rows. A relation of
+        // at most one row may be cross-joined to anything.
         pub max_rows: u64,
     }
 
-    /// Columns that are joined by equality, so that they all hold the same
-    /// values.
+    // Columns that are joined by equality, so that they all hold the same
+    // values.
     #[derive(Clone, Copy, Debug)]
     pub struct EquivalenceSet {
-        /// How many distinct values they can take. For a unique key, it's that
-        /// relation's unfiltered rows. Without distinct counts, it's the fewest
-        /// rows of their relations.
+        // How many distinct values they can take. For a unique key, it's that
+        // relation's unfiltered rows. Without distinct counts, it's the fewest
+        // rows of their relations.
         pub domain: u64,
     }
 
-    /// A join between two relations.
+    // A join between two relations.
     #[derive(Clone, Copy, Debug)]
     pub struct JoinEdge {
-        /// One relation its condition reads, by index.
+        // One relation its condition reads, by index.
         pub left: u32,
-        /// The other relation its condition reads, by index.
+        // The other relation its condition reads, by index.
         pub right: u32,
-        /// The equivalence set it joins on, by index.
+        // The equivalence set it joins on, by index.
         pub equivalence: u32,
     }
 
-    /// The relations of a join region and the joins between them.
+    // The relations of a join region and the joins between them.
     pub struct QueryGraph<'p> {
-        /// The relations, by index.
+        // The relations, by index.
         pub relations: &'p mut SmallVec<Relation>,
-        /// The joins between them.
+        // The joins between them.
         pub edges: &'p mut SmallVec<JoinEdge>,
-        /// The equivalence sets the joins join on, by index.
+        // The equivalence sets the joins join on, by index.
         pub equivalences: &'p mut SmallVec<EquivalenceSet>,
     }
 
     impl<'p> QueryGraph<'p> {
-        /// An empty graph.
+        // An empty graph.
         pub fn new(scoped: &'p ScopedAllocator<'_>) -> Result<QueryGraph<'p>, AllocError> {
             Ok(QueryGraph {
                 relations: SmallVec::new_in(scoped, RELATIONS_MAX)?,
@@ -746,9 +746,9 @@ mod graph {
     }
 }
 
-/// Greedy operator ordering (Fegaras, "A New Heuristic for Optimizing Large
-/// Queries", 1998): starting with one tree per relation, it joins the valid
-/// pair of trees whose join makes the fewest rows, until one tree is left.
+// Greedy operator ordering (Fegaras, "A New Heuristic for Optimizing Large
+// Queries", 1998): starting with one tree per relation, it joins the valid
+// pair of trees whose join makes the fewest rows, until one tree is left.
 mod greedy {
     use super::estimate::Estimator;
     use super::graph::QueryGraph;
@@ -757,42 +757,42 @@ mod greedy {
     use crate::containers::SmallVec;
     use crate::error::Error;
 
-    /// No node or tree.
+    // No node or tree.
     const NONE: u32 = u32::MAX;
 
-    /// How many pairs of trees each join prices by all the edges between them.
-    /// They are the pairs whose single edges make the fewest rows. A pair's rows
-    /// can be far fewer than any one of its edges says, so this has to be more
-    /// than a few.
+    // How many pairs of trees each join prices by all the edges between them.
+    // They are the pairs whose single edges make the fewest rows. A pair's rows
+    // can be far fewer than any one of its edges says, so this has to be more
+    // than a few.
     const TOP: usize = 16;
 
-    /// A node of the forest. The graph's relations come first, then the joins.
+    // A node of the forest. The graph's relations come first, then the joins.
     #[derive(Clone, Copy)]
     struct Node {
-        /// The left child, or `NONE` for a relation.
+        // The left child, or NONE for a relation.
         left: u32,
-        /// The right child, or `NONE` for a relation.
+        // The right child, or NONE for a relation.
         right: u32,
-        /// The rows it makes.
+        // The rows it makes.
         rows: f64,
-        /// For a relation, the root of the tree it's in.
+        // For a relation, the root of the tree it's in.
         place: u32,
     }
 
-    /// The forest as it's joined, and what it reads of the graph.
+    // The forest as it's joined, and what it reads of the graph.
     struct Greedy<'p, 'g, 'q, 'e> {
-        /// The graph being planned.
+        // The graph being planned.
         graph: &'g QueryGraph<'q>,
-        /// Estimates the rows of the joins it tries.
+        // Estimates the rows of the joins it tries.
         estimator: &'e mut Estimator<'g>,
-        /// The forest's nodes.
+        // The forest's nodes.
         nodes: &'p mut SmallVec<Node>,
-        /// Each node's relations, as bits.
+        // Each node's relations, as bits.
         sets: &'p mut [u64],
     }
 
-    /// Plans `graph` greedily, drawing on `work`: once it's spent, the first
-    /// pair is joined.
+    // Plans graph greedily, drawing on work: once it's spent, the first
+    // pair is joined.
     pub(super) fn plan<'p, 'g>(
         scoped: &'p ScopedAllocator<'_>,
         graph: &'g QueryGraph<'_>,
@@ -828,7 +828,7 @@ mod greedy {
     }
 
     impl Greedy<'_, '_, '_, '_> {
-        /// Sets the place of each relation of node `node` to `value`.
+        // Sets the place of each relation of node node to value.
         #[inline(never)]
         fn mark(&mut self, node: u32, value: u32) {
             let mut word = *at!(self.sets, node as usize);
@@ -838,13 +838,13 @@ mod greedy {
             }
         }
 
-        /// The rows node `node` makes.
+        // The rows node node makes.
         fn rows(&self, node: u32) -> f64 {
             at!(self.nodes, node as usize).rows
         }
 
-        /// Makes node `slot` a join of nodes `left` and `right`, which makes
-        /// `rows` rows.
+        // Makes node slot a join of nodes left and right, which makes
+        // rows rows.
         #[inline(never)]
         fn join(&mut self, slot: u32, left: u32, right: u32, rows: f64) {
             *at_mut!(self.nodes, slot as usize) = Node { left, right, rows, place: NONE };
@@ -852,17 +852,17 @@ mod greedy {
                 *at!(self.sets, left as usize) | *at!(self.sets, right as usize);
         }
 
-        /// The trees that hold each side of edge `e`.
+        // The trees that hold each side of edge e.
         fn trees(&self, e: usize) -> [u32; 2] {
             let edge = at!(self.graph.edges, e);
             [at!(self.nodes, edge.left as usize).place, at!(self.nodes, edge.right as usize).place]
         }
 
-        /// Joins trees until one is left, drawing on `work`. Each join reads a
-        /// window of the edges, starting where the last one stopped, and reads
-        /// on if it finds no pair of trees in it. Of the pairs it finds, the
-        /// `TOP` whose single edges make the fewest rows are priced by all their
-        /// edges, and the cheapest is joined.
+        // Joins trees until one is left, drawing on work. Each join reads a
+        // window of the edges, starting where the last one stopped, and reads
+        // on if it finds no pair of trees in it. Of the pairs it finds, the
+        // TOP whose single edges make the fewest rows are priced by all their
+        // edges, and the cheapest is joined.
         #[inline(never)]
         fn join_all(&mut self, work: &mut usize) {
             let (graph, count) = (self.graph, self.graph.edges.len());
@@ -922,9 +922,9 @@ mod greedy {
             }
         }
 
-        /// The cheaper of `best`, a join's rows and its trees, and the join of a
-        /// lone relation of at most one row to the tree of fewest rows, whatever
-        /// edges there are, drawing on `work`.
+        // The cheaper of best, a join's rows and its trees, and the join of a
+        // lone relation of at most one row to the tree of fewest rows, whatever
+        // edges there are, drawing on work.
         #[inline(never)]
         fn single(&mut self, mut best: (f64, u32, u32), work: &mut usize) -> (f64, u32, u32) {
             for (single, relation) in (0..).zip(self.graph.relations.iter()) {
@@ -944,7 +944,7 @@ mod greedy {
             best
         }
 
-        /// The tree of fewest rows other than `except`, drawing on `work`.
+        // The tree of fewest rows other than except, drawing on work.
         fn smallest(&self, except: u32, work: &mut usize) -> u32 {
             let relations = self.graph.relations.len();
             *work = work.saturating_sub(relations);
@@ -958,8 +958,8 @@ mod greedy {
             found
         }
 
-        /// The rows that joining trees `a` and `b` makes, by the edges between
-        /// them among the `count` edges from edge `start` on, drawing on `work`.
+        // The rows that joining trees a and b makes, by the edges between
+        // them among the count edges from edge start on, drawing on work.
         #[inline(never)]
         fn rows_of(&mut self, a: u32, b: u32, [start, count]: [usize; 2], work: &mut usize) -> f64 {
             let graph = self.graph;
@@ -983,8 +983,8 @@ mod greedy {
         use crate::env::Env;
         use crate::join_planner::{EquivalenceSet, JoinEdge, JoinNode, Relation};
 
-        /// A graph of relations of `rows`, each a pair of rows and the most rows,
-        /// and inner joins between pairs of relations on domains of `edges`.
+        // A graph of relations of rows, each a pair of rows and the most rows,
+        // and inner joins between pairs of relations on domains of edges.
         fn graph<'p>(
             scoped: &'p ScopedAllocator<'_>,
             rows: &[(u64, u64)],
@@ -1001,7 +1001,7 @@ mod greedy {
             graph
         }
 
-        /// The first join greedy ordering makes in `graph`.
+        // The first join greedy ordering makes in graph.
         fn first_join(scoped: &ScopedAllocator<'_>, graph: &QueryGraph<'_>) -> JoinNode {
             let mut estimator = Estimator::new(graph, &mut []);
             let mut work = 1 << 20;
@@ -1027,9 +1027,9 @@ mod greedy {
 }
 
 #[cfg(test)]
-/// The reference the join planner is measured against: query graphs of many
-/// shapes, the cost and validity of a join tree, the written order, and the
-/// optimum by exhaustive search.
+// The reference the join planner is measured against: query graphs of many
+// shapes, the cost and validity of a join tree, the written order, and the
+// optimum by exhaustive search.
 mod harness {
     use std::collections::HashMap;
     use std::fmt::Debug;
@@ -1044,32 +1044,32 @@ mod harness {
         BUILD_COST, EquivalenceSet, Estimator, JoinEdge, JoinNode, JoinTree, QueryGraph, Relation,
     };
 
-    /// Picks a valid join tree for a graph, with memory from a `ScopedAllocator`.
+    // Picks a valid join tree for a graph, with memory from a ScopedAllocator.
     pub type Enumerator =
         for<'p> fn(&'p ScopedAllocator<'_>, &QueryGraph<'_>) -> Result<JoinTree<'p>, Error>;
 
-    /// The most relations the exhaustive search takes, as its time is 3^n.
+    // The most relations the exhaustive search takes, as its time is 3^n.
     pub const EXHAUSTIVE_MAX: usize = 20;
 
-    /// The shape of a generated graph.
+    // The shape of a generated graph.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum Shape {
-        /// Each relation joins the one before it.
+        // Each relation joins the one before it.
         Chain,
-        /// Each relation joins the first.
+        // Each relation joins the first.
         Star,
-        /// Dimensions join the first relation, and sub-dimensions join them.
+        // Dimensions join the first relation, and sub-dimensions join them.
         Snowflake,
-        /// A chain whose last relation also joins the first.
+        // A chain whose last relation also joins the first.
         Cycle,
-        /// Every relation joins every other.
+        // Every relation joins every other.
         Clique,
-        /// Each relation joins a random one before it, and half as many more
-        /// joins are added at random.
+        // Each relation joins a random one before it, and half as many more
+        // joins are added at random.
         Random,
     }
 
-    /// Every shape.
+    // Every shape.
     pub const SHAPES: [Shape; 6] =
         [Shape::Chain, Shape::Star, Shape::Snowflake, Shape::Cycle, Shape::Clique, Shape::Random];
 
@@ -1086,7 +1086,7 @@ mod harness {
         }
     }
 
-    /// `SplitMix64`: small, and the same everywhere, so graphs are too.
+    // SplitMix64: small, and the same everywhere, so graphs are too.
     struct Rng(u64);
 
     impl Rng {
@@ -1098,7 +1098,7 @@ mod harness {
             z ^ (z >> 31)
         }
 
-        /// Uniform in `[0, 1)`.
+        // Uniform in [0, 1).
         fn unit(&mut self) -> f64 {
             #[expect(clippy::cast_precision_loss, reason = "53 bits")]
             let unit = (self.next() >> 11) as f64 / (1_u64 << 53) as f64;
@@ -1109,27 +1109,27 @@ mod harness {
             self.unit() < p
         }
 
-        /// Uniform in `0..n`.
+        // Uniform in 0..n.
         fn below(&mut self, n: usize) -> usize {
             #[expect(clippy::cast_possible_truncation, reason = "below `n`")]
             let below = (self.next() % n as u64) as usize;
             below
         }
 
-        /// Log-uniform in `[low, high]`.
+        // Log-uniform in [low, high].
         fn log_uniform(&mut self, low: f64, high: f64) -> f64 {
             (low.ln() + self.unit() * (high.ln() - low.ln())).exp()
         }
     }
 
-    /// What a relation is, which sets its size.
+    // What a relation is, which sets its size.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Role {
-        /// 1e6 to 1e9 rows.
+        // 1e6 to 1e9 rows.
         Fact,
-        /// 1e3 to 1e5 rows, or 1e2 to 1e5 outside a snowflake.
+        // 1e3 to 1e5 rows, or 1e2 to 1e5 outside a snowflake.
         Dimension,
-        /// 1e2 to 1e4 rows.
+        // 1e2 to 1e4 rows.
         SubDimension,
     }
 
@@ -1146,14 +1146,14 @@ mod harness {
         rows.round().max(1.0) as u64
     }
 
-    /// A graph's name, such as `star-10`.
+    // A graph's name, such as star-10.
     pub fn name(shape: Shape, count: usize) -> String {
         format!("{}-{count}", shape.name())
     }
 
-    /// A graph of `shape` with `count` relations, written left-deep in their
-    /// order: each relation after the first joins one before it, its parent, and
-    /// maybe more.
+    // A graph of shape with count relations, written left-deep in their
+    // order: each relation after the first joins one before it, its parent, and
+    // maybe more.
     #[expect(clippy::too_many_lines, reason = "one generator for every shape")]
     pub fn generate<'p>(
         scoped: &'p ScopedAllocator<'_>,
@@ -1277,9 +1277,9 @@ mod harness {
         Ok(graph)
     }
 
-    /// The rows joining `left`, of `left_rows` rows, to `right`, of
-    /// `right_rows`, makes by every edge between them, and whether any edge
-    /// joins them.
+    // The rows joining left, of left_rows rows, to right, of
+    // right_rows, makes by every edge between them, and whether any edge
+    // joins them.
     pub fn estimate(
         estimator: &mut Estimator,
         graph: &QueryGraph<'_>,
@@ -1297,8 +1297,8 @@ mod harness {
         (estimator.finish(), any)
     }
 
-    /// Whether the edges join every relation to every other, possibly through
-    /// others. If not, a plan needs cross products.
+    // Whether the edges join every relation to every other, possibly through
+    // others. If not, a plan needs cross products.
     pub fn is_connected(graph: &QueryGraph<'_>) -> bool {
         if graph.relations.len() < 2 {
             return true;
@@ -1318,39 +1318,39 @@ mod harness {
         reached.count_ones() as usize == graph.relations.len()
     }
 
-    /// Whether `set` is one relation of at most one row, by its bound, which may
-    /// be cross-joined to anything.
+    // Whether set is one relation of at most one row, by its bound, which may
+    // be cross-joined to anything.
     fn one_row(graph: &QueryGraph<'_>, set: u64) -> bool {
         set.is_power_of_two()
             && graph.relations.get(set.trailing_zeros() as usize).is_some_and(|r| r.max_rows <= 1)
     }
 
-    /// Why a tree isn't a valid plan for its graph.
+    // Why a tree isn't a valid plan for its graph.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum Invalid {
-        /// It has no nodes, a node refers to one that doesn't exist, or a node
-        /// isn't reached from the root exactly once.
+        // It has no nodes, a node refers to one that doesn't exist, or a node
+        // isn't reached from the root exactly once.
         Shape,
-        /// A relation is missing, repeated, or not in the graph.
+        // A relation is missing, repeated, or not in the graph.
         Relations,
-        /// A join has no edge, though the graph is connected, and neither side
-        /// is one relation of at most one row.
+        // A join has no edge, though the graph is connected, and neither side
+        // is one relation of at most one row.
         CrossProduct,
     }
 
-    /// A tree's cost, and whether it's valid.
+    // A tree's cost, and whether it's valid.
     #[derive(Clone, Copy, PartialEq, Debug)]
     pub struct Costed {
-        /// The rows of every join, each at least 1, and `BUILD_COST` for each
-        /// row of every join's smaller side, added up, at most `ROWS_MAX`.
+        // The rows of every join, each at least 1, and BUILD_COST for each
+        // row of every join's smaller side, added up, at most ROWS_MAX.
         pub cost: f64,
-        /// Whether the tree is valid, or why not.
+        // Whether the tree is valid, or why not.
         pub valid: Result<(), Invalid>,
     }
 
-    /// The nodes of `tree` in an order that puts each join after its children,
-    /// found by walking down from the root. `None` if a node is reached more than
-    /// once, or not at all, or a join refers to a node that doesn't exist.
+    // The nodes of tree in an order that puts each join after its children,
+    // found by walking down from the root. None if a node is reached more than
+    // once, or not at all, or a join refers to a node that doesn't exist.
     fn post_order(tree: &JoinTree<'_>) -> Option<Vec<usize>> {
         let count = tree.nodes.len();
         let (mut order, mut reached) = (Vec::with_capacity(count), vec![false; count]);
@@ -1371,17 +1371,17 @@ mod harness {
         (order.len() == count).then_some(order)
     }
 
-    /// What a join of sides of `rows` that makes `joined` rows adds to a tree's
-    /// cost, as the planner counts it.
+    // What a join of sides of rows that makes joined rows adds to a tree's
+    // cost, as the planner counts it.
     fn join_cost(rows: [f64; 2], joined: f64) -> f64 {
         joined.max(1.0) + BUILD_COST * rows[0].min(rows[1])
     }
 
-    /// The cost of `tree` for `graph`, and whether it's valid. A valid tree has
-    /// every relation once, applies every edge where its relations meet, has no
-    /// cross product unless the graph isn't connected or a side is one relation
-    /// of at most one row, and has only joins the operator can run. A tree whose
-    /// shape isn't valid has no cost.
+    // The cost of tree for graph, and whether it's valid. A valid tree has
+    // every relation once, applies every edge where its relations meet, has no
+    // cross product unless the graph isn't connected or a side is one relation
+    // of at most one row, and has only joins the operator can run. A tree whose
+    // shape isn't valid has no cost.
     pub fn cost(graph: &QueryGraph<'_>, tree: &JoinTree<'_>) -> Result<Costed, String> {
         let invalid = |why| Ok(Costed { cost: ROWS_MAX, valid: Err(why) });
         let Some(order) = post_order(tree) else { return invalid(Invalid::Shape) };
@@ -1436,8 +1436,8 @@ mod harness {
         Ok(Costed { cost: total, valid })
     }
 
-    /// The relations joined left-deep in the order they're written: the
-    /// baseline plans are measured against.
+    // The relations joined left-deep in the order they're written: the
+    // baseline plans are measured against.
     pub fn as_written<'p>(
         scoped: &'p ScopedAllocator<'_>,
         graph: &QueryGraph<'_>,
@@ -1465,7 +1465,7 @@ mod harness {
         Ok(tree)
     }
 
-    /// The planner's tree for `graph`, or the written order where it keeps that.
+    // The planner's tree for graph, or the written order where it keeps that.
     pub fn plan<'p>(
         scoped: &'p ScopedAllocator<'_>,
         graph: &QueryGraph<'_>,
@@ -1473,9 +1473,9 @@ mod harness {
         crate::join_planner::plan(scoped, graph)?.map_or_else(|| as_written(scoped, graph), Ok)
     }
 
-    /// The cheapest valid tree of `graph`, of at most `EXHAUSTIVE_MAX`
-    /// relations, by dynamic programming over every subset of its relations,
-    /// and its cost. Each subset keeps the rows of its cheapest tree.
+    // The cheapest valid tree of graph, of at most EXHAUSTIVE_MAX
+    // relations, by dynamic programming over every subset of its relations,
+    // and its cost. Each subset keeps the rows of its cheapest tree.
     pub fn exhaustive<'p>(
         scoped: &'p ScopedAllocator<'_>,
         graph: &QueryGraph<'_>,
@@ -1549,8 +1549,8 @@ mod harness {
         Ok((tree, best[all]))
     }
 
-    /// Adds the tree for `set` that `split` chose to `tree`, and returns its
-    /// node.
+    // Adds the tree for set that split chose to tree, and returns its
+    // node.
     fn build(
         tree: &mut JoinTree<'_>,
         split: &[u32],
@@ -1570,8 +1570,8 @@ mod harness {
         use super::*;
         use crate::env::Env;
 
-        /// A fact of 1000 rows, joined to a dimension of 10 on its key, which
-        /// also joins another dimension of 100.
+        // A fact of 1000 rows, joined to a dimension of 10 on its key, which
+        // also joins another dimension of 100.
         fn star<'p>(scoped: &'p ScopedAllocator<'_>) -> QueryGraph<'p> {
             let graph = QueryGraph::new(scoped).unwrap();
             for rows in [1000, 10, 100] {
@@ -1586,7 +1586,7 @@ mod harness {
             graph
         }
 
-        /// A tree joining `first` and `second`, then that to `third`.
+        // A tree joining first and second, then that to third.
         fn left_deep<'p>(
             scoped: &'p ScopedAllocator<'_>,
             [first, second, third]: [u32; 3],
@@ -1608,7 +1608,7 @@ mod harness {
             let graph = star(&scoped);
             let written = as_written(&scoped, &graph).unwrap();
             // 1000 * 10 / 10, then 1000 * 100 / 100, each building its smaller
-            // side's 10, then 100, rows at `BUILD_COST` each.
+            // side's 10, then 100, rows at BUILD_COST each.
             let cost_of = 2000.0 + BUILD_COST * 110.0;
             assert_eq!(cost(&graph, &written).unwrap(), Costed { cost: cost_of, valid: Ok(()) });
             assert_eq!(
@@ -1661,8 +1661,8 @@ mod harness {
             }
         }
 
-        /// A fact of 1000 rows with dimensions of 10 and 20 on its keys, and a
-        /// relation of one row: joined to the fact if `connected`, or to nothing.
+        // A fact of 1000 rows with dimensions of 10 and 20 on its keys, and a
+        // relation of one row: joined to the fact if connected, or to nothing.
         fn one_row_star<'p>(scoped: &'p ScopedAllocator<'_>, connected: bool) -> QueryGraph<'p> {
             let graph = QueryGraph::new(scoped).unwrap();
             for (rows, max_rows) in [(1000, 1000), (10, 10), (20, 20), (1, 1)] {
@@ -1705,8 +1705,8 @@ mod harness {
     }
 }
 
-/// The planner's first and last stages: finding each region of joins in a
-/// plan, and rebuilding it in the order planned.
+// The planner's first and last stages: finding each region of joins in a
+// plan, and rebuilding it in the order planned.
 mod region {
     use crate::allocator::AllocError;
     use crate::allocator::ScopedAllocator;
@@ -1722,16 +1722,16 @@ mod region {
     use super::graph::RELATIONS_MAX;
     use super::{EquivalenceSet, JoinEdge, JoinNode, JoinTree, QueryGraph, Relation};
 
-    /// No relation, or no node.
+    // No relation, or no node.
     const NONE: u32 = u32::MAX;
 
-    /// The most nodes a region's join tree has: a leaf for each relation, and a
-    /// join for each but one.
+    // The most nodes a region's join tree has: a leaf for each relation, and a
+    // join for each but one.
     const TREE_MAX: usize = 2 * RELATIONS_MAX;
 
-    /// An equality between two columns, of different relations, that a join in
-    /// a region requires: the `conjunct` that requires it, and the relation each
-    /// of `columns` is of.
+    // An equality between two columns, of different relations, that a join in
+    // a region requires: the conjunct that requires it, and the relation each
+    // of columns is of.
     #[derive(Clone, Copy)]
     struct Equality {
         conjunct: Expr,
@@ -1739,9 +1739,9 @@ mod region {
         relations: [u32; 2],
     }
 
-    /// Plans each region of joins in `plan`, given each node's estimate, and
-    /// rebuilds those it finds a plan for in their new order. Returns whether
-    /// any changed, which leaves the plan to prune again.
+    // Plans each region of joins in plan, given each node's estimate, and
+    // rebuilds those it finds a plan for in their new order. Returns whether
+    // any changed, which leaves the plan to prune again.
     pub(crate) fn plan_regions(
         scoped: &ScopedAllocator<'_>,
         env: &Env,
@@ -1749,7 +1749,7 @@ mod region {
         estimates: &[Estimate],
     ) -> Result<bool, AllocError> {
         let count = plan.nodes.len();
-        // Each node's parent, `NONE` for the root. Every node is reachable, as
+        // Each node's parent, NONE for the root. Every node is reachable, as
         // the passes before remove those that aren't.
         let parents = scoped.slice_fill(count, NONE)?;
         for (id, node) in (0..).zip(plan.nodes.iter()) {
@@ -1774,7 +1774,7 @@ mod region {
         Ok(changed)
     }
 
-    /// Walks up through any `FilterOp` chain to the first non-filter ancestor.
+    // Walks up through any FilterOp chain to the first non-filter ancestor.
     fn above_filters(plan: &LogicalPlan<'_>, parents: &[u32], mut id: PlanNodeId) -> PlanNodeId {
         while id != NONE && at!(plan.nodes, id as usize).op.as_filter().is_some() {
             id = *at!(parents, id as usize);
@@ -1782,17 +1782,17 @@ mod region {
         id
     }
 
-    /// Whether `op` is a join the planner can reorder: an inner join on
-    /// equalities between columns, or on none, a cross join.
+    // Whether op is a join the planner can reorder: an inner join on
+    // equalities between columns, or on none, a cross join.
     fn plannable(exprs: &Exprs, op: &DynOp<'_>) -> bool {
         let Some(join) = op.as_join() else { return false };
         join.kind() == Kind::Inner
             && join.conjuncts().iter().all(|&conjunct| equality(exprs.nodes(conjunct)).is_some())
     }
 
-    /// Plans the region whose root is join `root`, absorbing equalities from
-    /// filters directly above it or between its inner joins, and rebuilds it if
-    /// planning finds a plan. Returns whether it did.
+    // Plans the region whose root is join root, absorbing equalities from
+    // filters directly above it or between its inner joins, and rebuilds it if
+    // planning finds a plan. Returns whether it did.
     #[expect(
         clippy::too_many_lines,
         reason = "gathers region, filter equalities, plans, and rewires"
@@ -1806,7 +1806,7 @@ mod region {
         root: PlanNodeId,
         parent: PlanNodeId,
     ) -> Result<bool, AllocError> {
-        // Its joins, leaves, and filters (above `root` or between its joins).
+        // Its joins, leaves, and filters (above root or between its joins).
         let joins = SmallVec::new_in(scoped, crate::plan::PLAN_NODES_MAX)?;
         let leaves = SmallVec::new_in(scoped, crate::plan::PLAN_NODES_MAX)?;
         let mut filters = [NONE; 16];
@@ -1864,7 +1864,7 @@ mod region {
             }
         }
         // The equalities the region's joins require, plus equalities absorbed from
-        // filters above `root` or between its joins.
+        // filters above root or between its joins.
         let equalities = SmallVec::<Equality>::new_in(scoped, crate::expression::EXPR_NODES_MAX)?;
         for &id in joins.iter() {
             let Some(join) = at!(plan.nodes, id as usize).op.as_join() else { failed!() };
@@ -1913,8 +1913,8 @@ mod region {
         Ok(true)
     }
 
-    /// Adds `conjunct` to `equalities` if it is a cross-relation column equality
-    /// within the region. Returns whether it was a cross-relation equality.
+    // Adds conjunct to equalities if it is a cross-relation column equality
+    // within the region. Returns whether it was a cross-relation equality.
     #[inline(never)]
     fn add_equality(
         exprs: &Exprs,
@@ -1934,8 +1934,8 @@ mod region {
         Ok(true)
     }
 
-    /// Gathers cross-relation equalities from `filters`, returning whether any
-    /// equality was absorbed along with a `FilterOp` for any remaining conjuncts.
+    // Gathers cross-relation equalities from filters, returning whether any
+    // equality was absorbed along with a FilterOp for any remaining conjuncts.
     fn gather_filter_equalities<'c>(
         env: &Env,
         plan: &LogicalPlan<'_>,
@@ -1965,8 +1965,8 @@ mod region {
         Ok((from_filter, op))
     }
 
-    /// The query graph of a region's relations, whose estimates are those of
-    /// `leaves`, joined by `equalities`.
+    // The query graph of a region's relations, whose estimates are those of
+    // leaves, joined by equalities.
     fn graph<'p>(
         scoped: &'p ScopedAllocator<'_>,
         columns: usize,
@@ -1996,7 +1996,7 @@ mod region {
                 }
                 (NONE, set) | (set, NONE) => set,
                 (a, b) => {
-                    // Merges `b` into `a`.
+                    // Merges b into a.
                     for set in set_of.iter_mut().filter(|set| **set == b) {
                         *set = a;
                     }
@@ -2034,10 +2034,10 @@ mod region {
         Ok(graph)
     }
 
-    /// Rebuilds a region as the join tree `tree`, in the slots of its joins,
-    /// `joins`, and returns its root. Each join of the tree requires the
-    /// equalities its two sides bring together, and outputs all their
-    /// relations' columns, for pruning to trim.
+    // Rebuilds a region as the join tree tree, in the slots of its joins,
+    // joins, and returns its root. Each join of the tree requires the
+    // equalities its two sides bring together, and outputs all their
+    // relations' columns, for pruning to trim.
     fn rebuild(
         env: &Env,
         plan: &mut LogicalPlan<'_>,
@@ -2050,7 +2050,7 @@ mod region {
         let nodes = &tree.nodes;
         check!(!nodes.is_empty() && nodes.len() < TREE_MAX);
         // Each tree node's plan node, and the relations under it, a bit each: a
-        // region has at most `RELATIONS_MAX` relations.
+        // region has at most RELATIONS_MAX relations.
         let mut built = [(NONE, 0_u64); TREE_MAX];
         let mut slots = joins.iter().copied();
         // The tree's nodes, each after its sides, from the root, which is last.
@@ -2105,7 +2105,7 @@ mod region {
         Ok(at!(built, nodes.len() - 1).0)
     }
 
-    /// The columns of the relations of `under`, a bit each.
+    // The columns of the relations of under, a bit each.
     fn columns_of(
         env: &Env,
         relation_of: &[u32],
@@ -2133,8 +2133,8 @@ mod region {
         use crate::row_batch::RowBatch;
         use crate::scannable::{DynScannable, Scannable, Summary};
 
-        /// A table of `rows` rows and two columns, which it says only through
-        /// `summary`: each column's values lie in its `bounds`, if known.
+        // A table of rows rows and two columns, which it says only through
+        // summary: each column's values lie in its bounds, if known.
         struct Summarized {
             rows: i64,
             bounds: [Option<Bounds>; 2],
@@ -2182,9 +2182,9 @@ mod region {
             }
         }
 
-        /// The order the planner joins `tables` in, joined along a chain, each
-        /// table's second column to the next's first, as nested tables by their
-        /// rows.
+        // The order the planner joins tables in, joined along a chain, each
+        // table's second column to the next's first, as nested tables by their
+        // rows.
         fn planned(tables: &[DynScannable<'_>]) -> String {
             let env = Env::current();
             let mut plan = LogicalPlan::new(env).unwrap();
@@ -2231,7 +2231,7 @@ mod region {
             shape(&plan, plan.root)
         }
 
-        /// The joins under `node` as nested tables, each by its rows.
+        // The joins under node as nested tables, each by its rows.
         fn shape(plan: &LogicalPlan<'_>, node: PlanNodeId) -> String {
             let node = at!(plan.nodes, node as usize);
             if node.children.is_empty() {
@@ -2332,23 +2332,23 @@ mod region {
 }
 
 #[cfg(test)]
-/// Compares join planners. It generates query graphs of many shapes and
-/// sizes, runs each planner on them, and reports the cost of its plans
-/// against the optimum, or for graphs too big to search, against the best
-/// plan any run has found.
-///
-/// Usage: `cargo test --release -p pipitdb-kernel join_planner::report -- --ignored --nocapture`,
-/// with options in the environment:
-///
-/// - `PIPIT_PLANNERS=plan,...`: runs these; all by default.
-/// - `PIPIT_SHAPES=chain,star,...`: of chain, star, snowflake, cycle, clique,
-///   random.
-/// - `PIPIT_SIZES=5,10,...`: relations per graph; 5, 10, 15, 20, 50, 100, 500
-///   by default.
-/// - `PIPIT_EXHAUSTIVE=N`: finds the optimum of graphs of up to N relations, 15
-///   by default.
-/// - `PIPIT_BEST=FILE`: the best known costs, read and updated.
-/// - `PIPIT_GRAPH=NAME`: prints a graph, such as `star-10`, and runs nothing.
+// Compares join planners. It generates query graphs of many shapes and
+// sizes, runs each planner on them, and reports the cost of its plans
+// against the optimum, or for graphs too big to search, against the best
+// plan any run has found.
+//
+// Usage: cargo test --release -p pipitdb-kernel join_planner::report -- --ignored --nocapture,
+// with options in the environment:
+//
+// - PIPIT_PLANNERS=plan,...: runs these; all by default.
+// - PIPIT_SHAPES=chain,star,...: of chain, star, snowflake, cycle, clique,
+//   random.
+// - PIPIT_SIZES=5,10,...: relations per graph; 5, 10, 15, 20, 50, 100, 500
+//   by default.
+// - PIPIT_EXHAUSTIVE=N: finds the optimum of graphs of up to N relations, 15
+//   by default.
+// - PIPIT_BEST=FILE: the best known costs, read and updated.
+// - PIPIT_GRAPH=NAME: prints a graph, such as star-10, and runs nothing.
 mod report {
     use std::collections::HashMap;
     use std::fmt::Debug;
@@ -2365,25 +2365,25 @@ mod report {
     use crate::env::{Env, Memory};
     use crate::join_planner::QueryGraph;
 
-    /// The planners competing, by name. Add one here.
+    // The planners competing, by name. Add one here.
     const PLANNERS: &[(&str, Enumerator)] = &[("as_written", as_written), ("plan", plan)];
 
     const SIZES: [usize; 5] = [5, 10, 15, 20, 50];
 
-    /// How long to spend timing one planner on one graph.
+    // How long to spend timing one planner on one graph.
     const TIMING: Duration = Duration::from_millis(200);
 
     fn fail(error: impl Debug) -> String {
         format!("{error:?}")
     }
 
-    /// What a planner did with one graph.
+    // What a planner did with one graph.
     struct Outcome {
         cost: f64,
         valid: Result<(), String>,
-        /// The median of repeated runs.
+        // The median of repeated runs.
         time: Duration,
-        /// The most bytes it held at once.
+        // The most bytes it held at once.
         peak: usize,
     }
 
@@ -2442,7 +2442,7 @@ mod report {
         }
     }
 
-    /// Options from the command line.
+    // Options from the command line.
     struct Options {
         planners: Vec<(&'static str, Enumerator)>,
         shapes: Vec<Shape>,
@@ -2494,8 +2494,8 @@ mod report {
         Ok(options)
     }
 
-    /// Each planner's ratios to the optimum and to the best known, invalid
-    /// plans, failures and slowest time.
+    // Each planner's ratios to the optimum and to the best known, invalid
+    // plans, failures and slowest time.
     #[derive(Default)]
     struct Summary {
         log_optimum: f64,
@@ -2647,37 +2647,37 @@ mod report {
     }
 }
 
-/// The join tree: the planner's answer, the order to join a graph's
-/// relations in.
+// The join tree: the planner's answer, the order to join a graph's
+// relations in.
 mod tree {
     use crate::allocator::AllocError;
     use crate::allocator::ScopedAllocator;
     use crate::containers::SmallVec;
 
-    /// A node of a join tree.
+    // A node of a join tree.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum JoinNode {
-        /// A relation, by index.
+        // A relation, by index.
         Relation(u32),
-        /// A join of two other nodes, by index.
+        // A join of two other nodes, by index.
         Join { left: u32, right: u32 },
     }
 
-    /// A node of a join tree, and its estimated rows, which choosing a join's
-    /// build side needs.
+    // A node of a join tree, and its estimated rows, which choosing a join's
+    // build side needs.
     #[derive(Clone, Copy, PartialEq, Debug)]
     pub struct Node {
         pub kind: JoinNode,
         pub rows: f64,
     }
 
-    /// A join tree. Its nodes can be in any order, but the root is last.
+    // A join tree. Its nodes can be in any order, but the root is last.
     pub struct JoinTree<'p> {
         pub nodes: &'p mut SmallVec<Node>,
     }
 
     impl<'p> JoinTree<'p> {
-        /// An empty tree with room for a join of `relations` relations.
+        // An empty tree with room for a join of relations relations.
         pub fn new(
             scoped: &'p ScopedAllocator<'_>,
             relations: usize,
@@ -2685,7 +2685,7 @@ mod tree {
             Ok(JoinTree { nodes: SmallVec::fixed_in(scoped, (2 * relations).saturating_sub(1))? })
         }
 
-        /// Adds a node to a tree that has room for it, and returns it.
+        // Adds a node to a tree that has room for it, and returns it.
         pub(super) fn add(&mut self, kind: JoinNode, rows: f64) -> u32 {
             match self.push(kind, rows) {
                 Ok(index) => index,
@@ -2719,9 +2719,9 @@ mod tree {
     }
 }
 
-/// Windows: bottom up, the subtrees of a plan under each join, up to
-/// `WINDOW` of them, are joined again in the cheapest valid way, which exact
-/// search's solver finds.
+// Windows: bottom up, the subtrees of a plan under each join, up to
+// WINDOW of them, are joined again in the cheapest valid way, which exact
+// search's solver finds.
 mod windows {
     use super::estimate::Estimator;
     use super::exact::{self, Link};
@@ -2731,29 +2731,29 @@ mod windows {
     use crate::containers::SmallVec;
     use crate::error::Error;
 
-    /// How many subtrees a window joins.
+    // How many subtrees a window joins.
     const WINDOW: usize = 8;
 
-    /// The plan as it's improved, and what it reads of the graph.
+    // The plan as it's improved, and what it reads of the graph.
     struct Windows<'p, 'g, 'q, 'e, 't> {
-        /// Where the windows' searches get their memory.
+        // Where the windows' searches get their memory.
         scoped: &'p ScopedAllocator<'p>,
-        /// The graph being planned.
+        // The graph being planned.
         graph: &'g QueryGraph<'q>,
-        /// Estimates the rows of the joins it tries.
+        // Estimates the rows of the joins it tries.
         estimator: &'e mut Estimator<'g>,
-        /// The plan.
+        // The plan.
         tree: &'t mut JoinTree<'p>,
-        /// Each node's relations, as bits.
+        // Each node's relations, as bits.
         sets: &'p mut [u64],
-        /// For each relation of the window, the subtree it's in.
+        // For each relation of the window, the subtree it's in.
         label: &'p mut [u8],
-        /// The edges between the window's subtrees.
+        // The edges between the window's subtrees.
         links: &'p mut SmallVec<Link>,
     }
 
-    /// Improves `tree`, a plan of `graph` whose joins come after their
-    /// children, with windows, drawing on `work`. Once it's spent, windows stop.
+    // Improves tree, a plan of graph whose joins come after their
+    // children, with windows, drawing on work. Once it's spent, windows stop.
     pub(super) fn improve<'p, 'g>(
         scoped: &'p ScopedAllocator<'_>,
         graph: &'g QueryGraph<'_>,
@@ -2793,7 +2793,7 @@ mod windows {
     }
 
     impl Windows<'_, '_, '_, '_, '_> {
-        /// The children of node `node`, if it's a join.
+        // The children of node node, if it's a join.
         fn children(&self, node: u32) -> Option<(u32, u32)> {
             match at!(self.tree.nodes, node as usize).kind {
                 JoinNode::Join { left, right } => Some((left, right)),
@@ -2801,10 +2801,10 @@ mod windows {
             }
         }
 
-        /// Replaces the joins under `root` by the cheapest tree of up to
-        /// `WINDOW` of its subtrees, its units, drawing on `work`. The units are
-        /// `root`'s children at first. Then the unit that makes the most rows and
-        /// is a join is replaced by its children, until there are `WINDOW`.
+        // Replaces the joins under root by the cheapest tree of up to
+        // WINDOW of its subtrees, its units, drawing on work. The units are
+        // root's children at first. Then the unit that makes the most rows and
+        // is a join is replaced by its children, until there are WINDOW.
         #[inline(never)]
         fn refine(&mut self, root: u32, work: &mut usize) -> Result<(), Error> {
             let Some((left, right)) = self.children(root) else { return Ok(()) };
@@ -2856,7 +2856,7 @@ mod windows {
             let solved = exact::solve(self.scoped, graph, self.estimator, links, rows, single)?;
             let Some(solved) = solved else { return Ok(()) };
             // Its nodes come after their children and its root last, so the new
-            // root goes in `root`, the first slot, which is taken last.
+            // root goes in root, the first slot, which is taken last.
             let mut slots = at!(slots, ..k - 1).iter().rev();
             let mut nodes = [0; 2 * WINDOW];
             for (i, node) in solved.nodes.iter().enumerate() {
@@ -2873,8 +2873,8 @@ mod windows {
             Ok(())
         }
 
-        /// Labels the relations of `units` and finds the edges between them, of
-        /// the edges whose relations are all under `root`, drawing on `work`.
+        // Labels the relations of units and finds the edges between them, of
+        // the edges whose relations are all under root, drawing on work.
         #[inline(never)]
         fn links(&mut self, root: u32, units: &[u32], work: &mut usize) -> Result<(), Error> {
             #[expect(clippy::cast_possible_truncation, reason = "at most `WINDOW`")]
@@ -2902,7 +2902,7 @@ mod windows {
             Ok(())
         }
 
-        /// Makes node `slot` a join of nodes `left` and `right`, of `rows` rows.
+        // Makes node slot a join of nodes left and right, of rows rows.
         fn join(&mut self, slot: u32, [left, right]: [u32; 2], rows: f64) {
             let kind = JoinNode::Join { left, right };
             *at_mut!(self.tree.nodes, slot as usize) = Node { kind, rows };
@@ -2916,8 +2916,8 @@ mod windows {
         use crate::env::Env;
         use crate::join_planner::{EquivalenceSet, JoinEdge, JoinNode, QueryGraph, Relation, plan};
 
-        /// A graph of relations of `rows`, each a pair of rows and the most rows,
-        /// and inner joins between pairs of relations on domains of `edges`.
+        // A graph of relations of rows, each a pair of rows and the most rows,
+        // and inner joins between pairs of relations on domains of edges.
         fn graph<'p>(
             scoped: &'p crate::allocator::ScopedAllocator<'_>,
             rows: &[(u64, u64)],

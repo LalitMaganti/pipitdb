@@ -1,6 +1,6 @@
-//! The built-in aggregate functions: `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`.
-//! Each is made for the type of the column it reads, and becomes a
-//! `DynAggregate` through `From`.
+// The built-in aggregate functions: COUNT, SUM, AVG, MIN and MAX.
+// Each is made for the type of the column it reads, and becomes a
+// DynAggregate through From.
 
 use core::cmp::Ordering;
 
@@ -22,7 +22,7 @@ use crate::string_pool::Id;
 /// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Count {
-    /// Whether it counts rows, as `COUNT(*)` does, rather than values.
+    // Whether it counts rows, as COUNT(*) does, rather than values.
     rows: bool,
 }
 
@@ -90,7 +90,7 @@ impl AggregateFunction for Count {
 /// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Sum {
-    /// Whether its values are doubles, rather than integers.
+    // Whether its values are doubles, rather than integers.
     double: bool,
 }
 
@@ -106,9 +106,9 @@ impl Sum {
 }
 
 impl AggregateFunction for Sum {
-    /// An integer `SUM`'s accumulator is the running total, then whether the
-    /// group has had a value, once tracking. A double `SUM` keeps the same
-    /// accumulator as a double `AVG`.
+    // An integer SUM's accumulator is the running total, then whether the
+    // group has had a value, once tracking. A double SUM keeps the same
+    // accumulator as a double AVG.
     fn info(&self) -> AggregateInfo {
         AggregateInfo {
             output: if self.double { DataType::Float64 } else { DataType::Int64 },
@@ -182,7 +182,7 @@ impl AggregateFunction for Sum {
 /// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Avg {
-    /// Whether its values are doubles, rather than integers.
+    // Whether its values are doubles, rather than integers.
     double: bool,
 }
 
@@ -196,32 +196,32 @@ impl Avg {
         }
     }
 
-    /// How many words an integer accumulator takes: the sum's low and high
-    /// halves, then the count. The sum takes two words so it can't overflow:
-    /// a mean can fit where its sum doesn't, as with `AVG(UserID)` over
-    /// ClickBench's 100M rows.
+    // How many words an integer accumulator takes: the sum's low and high
+    // halves, then the count. The sum takes two words so it can't overflow:
+    // a mean can fit where its sum doesn't, as with AVG(UserID) over
+    // ClickBench's 100M rows.
     const INT_WORDS: usize = 3;
 
-    /// Where an integer accumulator's count is.
+    // Where an integer accumulator's count is.
     const INT_COUNT: usize = 2;
 
-    /// How many words a double accumulator takes: the sum's bits, then the
-    /// count. A count of 0 means the result is null.
+    // How many words a double accumulator takes: the sum's bits, then the
+    // count. A count of 0 means the result is null.
     const DOUBLE_WORDS: usize = 2;
 
-    /// An integer accumulator's sum, from its two words.
+    // An integer accumulator's sum, from its two words.
     fn sum(state: &[i64]) -> i128 {
         i128::from(*at!(state, 1)) << 64 | i128::from(at!(state, 0).cast_unsigned())
     }
 
-    /// Writes `sum` into an integer accumulator's two words.
+    // Writes sum into an integer accumulator's two words.
     fn set_sum(state: &mut [i64], sum: i128) {
         #[expect(clippy::cast_possible_truncation, reason = "split in two")]
         at_mut!(state, ..2).copy_from_slice(&[sum as i64, (sum >> 64) as i64]);
     }
 
-    /// Adds `input`'s doubles to their groups' accumulators. Shared by `AVG`
-    /// and `SUM` of doubles, which keep the same accumulator.
+    // Adds input's doubles to their groups' accumulators. Shared by AVG
+    // and SUM of doubles, which keep the same accumulator.
     fn update_doubles(input: &GroupedValues, accumulators: Accumulators) {
         let Some(groups) = input.groups else {
             let mut words = accumulators.words;
@@ -238,7 +238,7 @@ impl Avg {
         });
     }
 
-    /// Each group's sum of doubles, or their mean if `mean`.
+    // Each group's sum of doubles, or their mean if mean.
     fn finalize_doubles(
         context: &mut Context,
         accumulators: &Accumulators,
@@ -369,15 +369,15 @@ impl AggregateFunction for Extreme {
 /// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Extreme {
-    /// The type of its values.
+    // The type of its values.
     input: DataType,
-    /// Whether it's `MAX`.
+    // Whether it's MAX.
     max: bool,
 }
 
 impl Extreme {
-    /// Set in a string accumulator that holds a row of the batch being read,
-    /// rather than an id.
+    // Set in a string accumulator that holds a row of the batch being read,
+    // rather than an id.
     const BATCH_ROW: i64 = 1 << 32;
 
     fn info(self) -> AggregateInfo {
@@ -393,9 +393,9 @@ impl Extreme {
         }
     }
 
-    /// What a number's bits are flipped by. `MIN` flips every bit but the
-    /// sign, so the least value is the greatest word. `MAX` flips only the
-    /// sign, so words order as the values do.
+    // What a number's bits are flipped by. MIN flips every bit but the
+    // sign, so the least value is the greatest word. MAX flips only the
+    // sign, so words order as the values do.
     fn mask(self) -> u64 {
         if self.max { 1 << 63 } else { !(1 << 63) }
     }
@@ -404,12 +404,12 @@ impl Extreme {
         self.input == DataType::Float64
     }
 
-    /// `value` as an accumulator, or 0 if not `valid`.
+    // value as an accumulator, or 0 if not valid.
     fn encode(self, value: i64, valid: bool) -> u64 {
         (key_if(value, self.double()).cast_unsigned() ^ self.mask()) & mask(valid).cast_unsigned()
     }
 
-    /// The value accumulator `state` holds.
+    // The value accumulator state holds.
     fn decode(self, state: i64) -> i64 {
         ordered_if((state.cast_unsigned() ^ self.mask()).cast_signed(), self.double())
     }
@@ -446,8 +446,8 @@ impl Extreme {
         Ok(())
     }
 
-    /// `update` for strings: compares each row's string with its group's best
-    /// so far.
+    // update for strings: compares each row's string with its group's best
+    // so far.
     #[inline(never)]
     fn update_strings(
         self,
@@ -522,7 +522,7 @@ impl Extreme {
             accumulators.gather(groups, 1, &mut ids);
             return write_strings(context, ids.written());
         }
-        // Pack `tracking`, `max`, and `is_float` into one context word.
+        // Pack tracking, max, and is_float into one context word.
         let arg = u64::from(accumulators.tracking)
             | u64::from(self.max) << 1
             | u64::from(self.input == DataType::Float64) << 2;
@@ -530,7 +530,7 @@ impl Extreme {
     }
 }
 
-/// The string at batch row `row`, or `None` if it's null.
+// The string at batch row row, or None if it's null.
 #[inline(never)]
 fn batch_string<'a>(
     values: crate::column::Values<'a>,

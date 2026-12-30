@@ -31,57 +31,57 @@ pub enum ParamValue<'a> {
     String(&'a [u8]),
 }
 
-/// A bound scalar stored on `Context` for the current run.
+// A bound scalar stored on Context for the current run.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BoundSlot {
-    /// Whether the value is non-null.
+    // Whether the value is non-null.
     pub(crate) valid: bool,
-    /// `Int64` value, `Float64::to_bits() as i64`, or `StringPool` `Id::raw_id()`.
+    // Int64 value, Float64::to_bits() as i64, or StringPool Id::raw_id().
     pub(crate) word: i64,
 }
 
 pub struct Context<'a> {
-    /// What states, other metadata and column buffers allocate from.
+    // What states, other metadata and column buffers allocate from.
     env: &'a Env,
-    /// Made when first reserved: most runs need none.
+    // Made when first reserved: most runs need none.
     selections: Option<SmallVec<Selection>>,
-    /// Bytes a step works in while it makes a batch's column, which it takes
-    /// and gives back: steps never run at once, so they share it.
+    // Bytes a step works in while it makes a batch's column, which it takes
+    // and gives back: steps never run at once, so they share it.
     scratch: Option<Buffer>,
-    /// Made when first used: most runs intern no strings.
+    // Made when first used: most runs intern no strings.
     string_pool: Option<StringPool>,
-    /// The strings the statement's conditions compare with, if it has any.
+    // The strings the statement's conditions compare with, if it has any.
     literals: Option<&'a StringPool>,
-    /// The functions the statement's expressions call, by id.
+    // The functions the statement's expressions call, by id.
     functions: &'a [DynFunction],
-    /// By slot, the run's scalar values: caller-bound parameters, computed
-    /// scalars, and dynamic range bounds (stored as `[lo, hi]` pairs). Made
-    /// when first initialized or reserved: most runs need none.
+    // By slot, the run's scalar values: caller-bound parameters, computed
+    // scalars, and dynamic range bounds (stored as [lo, hi] pairs). Made
+    // when first initialized or reserved: most runs need none.
     params: Option<SmallVec<BoundSlot>>,
-    /// Number of caller-bound external parameters (`0..declared_params`);
-    /// computed scalars start at `declared_params`.
+    // Number of caller-bound external parameters (0..declared_params);
+    // computed scalars start at declared_params.
     declared_params: u32,
-    /// The plan's pipelines that end in sinks, if it has any, and their
-    /// states once the run has built them.
+    // The plan's pipelines that end in sinks, if it has any, and their
+    // states once the run has built them.
     sinks: Option<RunSinks<'a>>,
-    /// An in-flight sans-I/O byte read, held here so the caller fills the
-    /// engine's `Env`-budgeted buffer directly without an extra copy.
+    // An in-flight sans-I/O byte read, held here so the caller fills the
+    // engine's Env-budgeted buffer directly without an extra copy.
     pending_io: Option<PendingIo>,
-    /// A sink index needed by a streaming side pipeline (`poll_stream`),
-    /// picked up by `Execution::step` on `Error::Pending`.
+    // A sink index needed by a streaming side pipeline (poll_stream),
+    // picked up by Execution::step on Error::Pending.
     need_sink: Option<u32>,
-    /// Optional exact key bitsets published alongside dynamic bounds,
-    /// keyed by `slot`.
+    // Optional exact key bitsets published alongside dynamic bounds,
+    // keyed by slot.
     bitsets: Option<SmallVec<(u32, KeyBitset)>>,
 }
 
 /// TODO(#1087)
 pub struct KeyBitset {
-    /// Smallest key in the set.
+    // Smallest key in the set.
     lo: i64,
-    /// Distance from `lo` to the largest key (`hi - lo`).
+    // Distance from lo to the largest key (hi - lo).
     span: u64,
-    /// One bit per offset in `0..=span`.
+    // One bit per offset in 0..=span.
     bits: Bitmap,
 }
 
@@ -128,7 +128,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// As `new`, of a plan whose pipelines that end in sinks are `sinks`.
+    // As new, of a plan whose pipelines that end in sinks are sinks.
     pub(crate) fn with_sinks(
         env: &'a Env,
         statement: Option<&'a Statement>,
@@ -137,7 +137,7 @@ impl<'a> Context<'a> {
         Context { sinks: Some(RunSinks::new(sinks)), ..Context::new(env, statement) }
     }
 
-    /// The plan's sinks, and the run's states of them.
+    // The plan's sinks, and the run's states of them.
     pub(crate) fn run_sinks(&mut self) -> Option<&mut RunSinks<'a>> {
         self.sinks.as_mut()
     }
@@ -326,7 +326,7 @@ impl<'a> Context<'a> {
         Ok(pool)
     }
 
-    /// Ensures at least `count` scalar slots exist for this run.
+    // Ensures at least count scalar slots exist for this run.
     pub(crate) fn init_params(&mut self, count: usize) -> Result<(), AllocError> {
         check!(count <= PARAMS_MAX);
         if count == 0 {
@@ -343,25 +343,25 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
-    /// The slot index in `self.params` for computed scalar `index`.
+    // The slot index in self.params for computed scalar index.
     pub(crate) fn scalar_slot(&self, index: u32) -> u32 {
         self.declared_params + index
     }
 
-    /// The bound scalar in `slot`, which must be within `init_params`.
+    // The bound scalar in slot, which must be within init_params.
     pub(crate) fn param(&self, slot: u32) -> BoundSlot {
         let params = self.params.as_deref().unwrap_or_default();
         *at!(params, slot as usize)
     }
 
-    /// Writes `value` to bound scalar `slot`, which must be within `init_params`.
+    // Writes value to bound scalar slot, which must be within init_params.
     pub(crate) fn set_param(&mut self, slot: u32, value: BoundSlot) {
         let params = self.params.as_deref_mut().unwrap_or_default();
         *at_mut!(params, slot as usize) = value;
     }
 
-    /// Binds external `values` to `declared` parameter slots `0..declared.len()`,
-    /// which must already be allocated by `init_params`.
+    // Binds external values to declared parameter slots 0..declared.len(),
+    // which must already be allocated by init_params.
     pub(crate) fn bind_params(
         &mut self,
         declared: &[DataType],
@@ -395,9 +395,9 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
-    /// Copies `id` from either the run's string pool (`from_pool`) or the
-    /// statement's literals (or empty bytes if `None`) into a length-prefixed
-    /// `bytes` buffer (`[len: u32][bytes]`).
+    // Copies id from either the run's string pool (from_pool) or the
+    // statement's literals (or empty bytes if None) into a length-prefixed
+    // bytes buffer ([len: u32][bytes]).
     pub(crate) fn string_bytes(
         &mut self,
         from_pool: bool,
@@ -420,9 +420,9 @@ impl<'a> Context<'a> {
     }
 }
 
-/// The allocator of `kind` for `size_bytes`, or the small one if they fit
-/// a small slot: a batch's would take as much memory for each column of a
-/// batch of few rows as a full one.
+// The allocator of kind for size_bytes, or the small one if they fit
+// a small slot: a batch's would take as much memory for each column of a
+// batch of few rows as a full one.
 fn kind(kind: MemoryKind, size_bytes: usize) -> MemoryKind {
     if HEADER_BYTES + size_bytes <= SMALL_BYTES { MemoryKind::Small } else { kind }
 }

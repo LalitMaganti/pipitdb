@@ -16,7 +16,7 @@ use crate::keywords::same_word;
 /// TODO(#1087)
 pub type BindAggregate = fn(Option<DataType>) -> Option<DynAggregate>;
 
-/// The aggregate functions, by name.
+// The aggregate functions, by name.
 const AGGREGATES: [(&str, BindAggregate); 5] = [
     ("count", |input| Some(Count::new(input).into())),
     ("sum", |input| Some(Sum::new(input?)?.into())),

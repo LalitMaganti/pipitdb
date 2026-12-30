@@ -1,14 +1,14 @@
-//! Parquet's plain encoding: values one after another, fixed-width ones as
-//! they are, strings each after its length.
+// Parquet's plain encoding: values one after another, fixed-width ones as
+// they are, strings each after its length.
 
 use pipit_kernel::buffer::Unwritten;
 
 use crate::Error;
 use crate::footer::{Column, Logical, Physical};
 
-/// Decodes `count` plain fixed-width values of `column` from `bytes` at
-/// `at` (a bit offset for `Boolean`, byte offset otherwise), writing them
-/// next to `out` as words, and returns where they end.
+// Decodes count plain fixed-width values of column from bytes at
+// at (a bit offset for Boolean, byte offset otherwise), writing them
+// next to out as words, and returns where they end.
 pub(crate) fn words(
     column: Column,
     bytes: &[u8],
@@ -42,8 +42,8 @@ pub(crate) fn words(
     Ok(end)
 }
 
-/// The plain fixed-width value of `column` at `at` (a bit offset for
-/// `Boolean`, byte offset otherwise) in `bytes`, as a word.
+// The plain fixed-width value of column at at (a bit offset for
+// Boolean, byte offset otherwise) in bytes, as a word.
 #[inline(never)]
 pub(crate) fn word(column: Column, bytes: &[u8], at: usize) -> Result<i64, Error> {
     if column.physical == Physical::Boolean {
@@ -64,8 +64,8 @@ pub(crate) fn word(column: Column, bytes: &[u8], at: usize) -> Result<i64, Error
     })
 }
 
-/// How many units a plain fixed-width value takes: bits for `Boolean`, bytes
-/// otherwise.
+// How many units a plain fixed-width value takes: bits for Boolean, bytes
+// otherwise.
 pub(crate) fn width(physical: Physical) -> usize {
     match physical {
         Physical::Boolean => 1,
@@ -74,7 +74,7 @@ pub(crate) fn width(physical: Physical) -> usize {
     }
 }
 
-/// The little-endian `u32` length at `at`.
+// The little-endian u32 length at at.
 pub(crate) fn length(bytes: &[u8], at: usize) -> Result<usize, Error> {
     let len = bytes.get(at..at + 4).ok_or(Error::Corrupt)?;
     Ok(u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize)

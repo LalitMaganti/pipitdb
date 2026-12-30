@@ -1,8 +1,8 @@
-//! `LogicalPlan`: what a query does, as Perfetto's: a tree of operations over
-//! columns named by id, independent of how batches lay them out. Frontends
-//! build one; `plan_nodes` plans it, asking each operation what it needs of
-//! its inputs and what it outputs, then `lower` turns it into a pipeline,
-//! asking each to lower itself, so extensions can add operations.
+// LogicalPlan: what a query does, as Perfetto's: a tree of operations over
+// columns named by id, independent of how batches lay them out. Frontends
+// build one; plan_nodes plans it, asking each operation what it needs of
+// its inputs and what it outputs, then lower turns it into a pipeline,
+// asking each to lower itself, so extensions can add operations.
 
 use core::marker::PhantomData;
 
@@ -250,10 +250,10 @@ pub type Conjuncts = SmallVec<Expr>;
 /// TODO(#1087)
 pub type DynOp<'c> = Erased<'c, OpTable<'c, Opaque>>;
 
-/// Whether a column can be bounded, as `Op::give_bound` asks.
+// Whether a column can be bounded, as Op::give_bound asks.
 pub(crate) type Bounded<'b> = &'b dyn Fn(ColumnId) -> bool;
 
-/// Holds `T`'s table.
+// Holds T's table.
 struct Functions<'c, T>(PhantomData<(&'c (), T)>);
 
 impl<'c, T: Op<'c> + 'c> Functions<'c, T> {
@@ -292,7 +292,7 @@ impl<'c> DynOp<'c> {
         Erased::with_table(env, op, &Functions::<'c, T>::TABLE)
     }
 
-    /// The op's estimate, or the default estimate if it gives none.
+    // The op's estimate, or the default estimate if it gives none.
     pub(crate) fn estimate(&self, exprs: &Exprs, inputs: &[Estimate]) -> Estimate {
         if let Some(estimate) = self.op_estimate(exprs, inputs) {
             return estimate;
@@ -322,11 +322,11 @@ pub type Children = InlineVec<PlanNodeId, CHILDREN_MAX>;
 
 /// TODO(#1087)
 pub struct Scope<'s> {
-    /// The plan's expressions, whose columns ops read.
+    // The plan's expressions, whose columns ops read.
     exprs: &'s Exprs,
-    /// Each input's columns, a bit for each of the plan's.
+    // Each input's columns, a bit for each of the plan's.
     pub(crate) inputs: &'s [&'s BitSlice],
-    /// The node's columns.
+    // The node's columns.
     out: &'s mut BitSlice,
 }
 
@@ -366,8 +366,8 @@ impl<'s> Scope<'s> {
     }
 }
 
-/// Whether `columns` has `column`, which may be past their bits: a column
-/// added after they were.
+// Whether columns has column, which may be past their bits: a column
+// added after they were.
 pub(crate) fn has(columns: &BitSlice, column: ColumnId) -> bool {
     let column = column as usize;
     columns.words().get(column / 64).is_some_and(|word| word >> (column % 64) & 1 != 0)
@@ -399,7 +399,7 @@ pub struct LogicalPlan<'c> {
     pub output: SmallVec<Named>,
     /// TODO(#1087)
     pub exprs: Exprs,
-    /// What its runs read through their context, such as its literals.
+    // What its runs read through their context, such as its literals.
     pub(crate) statement: Statement,
 }
 
@@ -417,7 +417,7 @@ impl<'c> LogicalPlan<'c> {
         })
     }
 
-    /// Replaces `old` with `new` wherever `old` is the plan root or a CTE root.
+    // Replaces old with new wherever old is the plan root or a CTE root.
     pub(crate) fn replace_root(&mut self, old: PlanNodeId, new: PlanNodeId) {
         if self.root == old {
             self.root = new;
@@ -453,27 +453,27 @@ impl<'c> LogicalPlan<'c> {
         self.statement.params()
     }
 
-    /// Allocates a computed scalar slot index, or `None` if `PARAMS_MAX` is reached.
+    // Allocates a computed scalar slot index, or None if PARAMS_MAX is reached.
     pub(crate) fn add_scalar(&mut self) -> Option<u32> {
         self.statement.add_scalar()
     }
 
-    /// Total scalar slots allocated on this plan's statement so far.
+    // Total scalar slots allocated on this plan's statement so far.
     pub(crate) fn param_slots(&self) -> usize {
         self.statement.param_slots()
     }
 
-    /// Records the total scalar slots needed by this plan's statement.
+    // Records the total scalar slots needed by this plan's statement.
     pub(crate) fn set_param_slots(&mut self, slots: u32) {
         self.statement.set_param_slots(slots);
     }
 
-    /// What its runs read, which lowering gives the physical plan.
+    // What its runs read, which lowering gives the physical plan.
     pub(crate) fn take_statement(&mut self) -> Statement {
         core::mem::take(&mut self.statement)
     }
 
-    /// A new column, and a copy of `name`, which it can be output as.
+    // A new column, and a copy of name, which it can be output as.
     #[cfg(test)]
     pub fn add_column(
         &mut self,
@@ -524,15 +524,15 @@ impl<'c> LogicalPlan<'c> {
 
 /// TODO(#1087)
 pub struct ScanOp<'c> {
-    /// What it reads.
+    // What it reads.
     scannable: &'c DynScannable<'c>,
-    /// The scannable's columns it reads, and what each is bound to.
+    // The scannable's columns it reads, and what each is bound to.
     columns: SmallVec<ScanColumn>,
-    /// Conditions the plan pushed down from filters above, if any, which the
-    /// scannable may use to skip: the filters still test every row.
+    // Conditions the plan pushed down from filters above, if any, which the
+    // scannable may use to skip: the filters still test every row.
     conditions: Option<SmallVec<Condition>>,
-    /// Whether `columns` are in the order of their bindings, as a builder's
-    /// are.
+    // Whether columns are in the order of their bindings, as a builder's
+    // are.
     sorted: bool,
 }
 
@@ -542,8 +542,8 @@ impl<'c> ScanOp<'c> {
         ScanOp { scannable, columns, conditions: None, sorted }
     }
 
-    /// Where the column bound to `column` is among those it reads: by
-    /// halving, if they're in order.
+    // Where the column bound to column is among those it reads: by
+    // halving, if they're in order.
     fn find(&self, column: ColumnId) -> Option<usize> {
         if self.sorted {
             self.columns.binary_search_by_key(&column, |c| c.binding).ok()
@@ -565,7 +565,7 @@ pub struct ScanColumn {
 }
 
 impl<'c> Op<'c> for ScanOp<'c> {
-    /// Makes the columns it binds.
+    // Makes the columns it binds.
     fn scope(&self, scope: &mut Scope<'_>) -> Result<(), Error> {
         for column in self.columns.iter() {
             scope.make(column.binding);
@@ -573,14 +573,14 @@ impl<'c> Op<'c> for ScanOp<'c> {
         Ok(())
     }
 
-    /// Keeps the needed columns, and at least one: a batch with no columns
-    /// has no rows.
+    // Keeps the needed columns, and at least one: a batch with no columns
+    // has no rows.
     fn prune(&mut self, needed: &mut Needed) -> Pruned {
         self.columns.retain(|column| needed.is_needed(column.binding));
         Pruned::Keep
     }
 
-    /// Reads none: it makes them.
+    // Reads none: it makes them.
     fn reads(&self, _: &mut Needed) {}
 
     fn allow(&mut self, column: ColumnId, allowed: Forms) -> Forms {
@@ -598,7 +598,7 @@ impl<'c> Op<'c> for ScanOp<'c> {
         self.columns.iter().any(lazy)
     }
 
-    /// Those on its columns.
+    // Those on its columns.
     fn takes_condition(&self, column: ColumnId) -> bool {
         self.find(column).is_some()
     }
@@ -640,7 +640,7 @@ impl<'c> Op<'c> for ScanOp<'c> {
         DynOp::new(env, MaterializeOp { scannable: self.scannable, columns })
     }
 
-    /// Its scannable's.
+    // Its scannable's.
     fn summary(&self, column: Option<ColumnId>) -> Option<Summary> {
         let scanned = match column {
             Some(column) => Some(at!(self.columns, self.find(column)?).column),
@@ -649,11 +649,11 @@ impl<'c> Op<'c> for ScanOp<'c> {
         self.scannable.summary(scanned)
     }
 
-    /// The table's row count, which of the columns read are keys, and the
-    /// bounds of those it knows the bounds of. If the scan took pushed-down
-    /// conditions, it may skip rows, so no key is known to be a sequence. It
-    /// doesn't reduce its row count for those conditions: the filters they
-    /// were copied from already do.
+    // The table's row count, which of the columns read are keys, and the
+    // bounds of those it knows the bounds of. If the scan took pushed-down
+    // conditions, it may skip rows, so no key is known to be a sequence. It
+    // doesn't reduce its row count for those conditions: the filters they
+    // were copied from already do.
     fn estimate(&self, _: &Exprs, _: &[Estimate]) -> Option<Estimate> {
         let summary = self.scannable.summary(None);
         let rows = summary.and_then(|summary| u64::try_from(summary.rows).ok());
@@ -671,9 +671,9 @@ impl<'c> Op<'c> for ScanOp<'c> {
         Some(out)
     }
 
-    /// Its columns, in order, and each order the scannable says its rows
-    /// are in, as far as the columns it sorts by are read: a sort by one
-    /// that isn't says nothing of the order by those after it.
+    // Its columns, in order, and each order the scannable says its rows
+    // are in, as far as the columns it sorts by are read: a sort by one
+    // that isn't says nothing of the order by those after it.
     fn derive<'p>(
         &self,
         c: &mut DeriveContext<'p, '_, 'c>,
@@ -721,16 +721,16 @@ pub struct MaterializeOp<'c> {
 }
 
 impl<'c> Op<'c> for MaterializeOp<'c> {
-    /// Keeps loading the needed columns, if any.
+    // Keeps loading the needed columns, if any.
     fn prune(&mut self, needed: &mut Needed) -> Pruned {
         self.columns.retain(|&(column, _)| needed.is_needed(column));
         if self.columns.is_empty() { Pruned::Child(0) } else { Pruned::Keep }
     }
 
-    /// Reads none: it loads them.
+    // Reads none: it loads them.
     fn reads(&self, _: &mut Needed) {}
 
-    /// Its input's: it loads columns where they are.
+    // Its input's: it loads columns where they are.
     fn derive<'p>(
         &self,
         c: &mut DeriveContext<'p, '_, 'c>,
@@ -760,8 +760,8 @@ pub struct FilterOp {
 }
 
 impl FilterOp {
-    /// Whether it tests only bounds, which drop nothing until a step
-    /// publishes them.
+    // Whether it tests only bounds, which drop nothing until a step
+    // publishes them.
     pub(crate) fn only_bounds(&self, exprs: &Exprs) -> bool {
         let bounded = |c: Expr| at!(exprs.nodes(c), c.root as usize).op == ExprOp::Bounded;
         self.conjuncts.iter().all(|&c| bounded(c))
@@ -784,9 +784,9 @@ pub fn conjuncts_of(env: &Env, exprs: &Exprs, condition: Expr) -> Result<Conjunc
     Ok(parts)
 }
 
-/// The conjuncts of `conjuncts` that `keep` is true for, or `None` if none.
-/// Out of line: each caller's `keep` differs, and inlining one copy each
-/// costs more than calling it.
+// The conjuncts of conjuncts that keep is true for, or None if none.
+// Out of line: each caller's keep differs, and inlining one copy each
+// costs more than calling it.
 #[inline(never)]
 fn kept(
     env: &Env,
@@ -808,7 +808,7 @@ impl<'c> Op<'c> for FilterOp {
         Some(self)
     }
 
-    /// Its conditions' columns.
+    // Its conditions' columns.
     fn reads(&self, reads: &mut Needed) {
         for &conjunct in self.conjuncts.iter() {
             mark_expr_columns(conjunct, reads);
@@ -823,24 +823,24 @@ impl<'c> Op<'c> for FilterOp {
         Ok(())
     }
 
-    /// Constants, which it tests once, and dictionaries and sequences where
-    /// its tests gain from them: see `tested_forms` and `Op::accepts`.
+    // Constants, which it tests once, and dictionaries and sequences where
+    // its tests gain from them: see tested_forms and Op::accepts.
     fn accepts(&self, exprs: &Exprs, column: ColumnId, _: DataType) -> Forms {
         tested_forms(exprs, &self.conjuncts, column)
     }
 
-    /// Splits off the conjuncts that `below` can apply to an input instead:
-    /// those whose columns are all in one of its inputs.
+    // Splits off the conjuncts that below can apply to an input instead:
+    // those whose columns are all in one of its inputs.
     fn split_below(
         &mut self,
         exprs: &Exprs,
         env: &Env,
         below: &DynOp<'c>,
     ) -> Result<Moved<'c>, AllocError> {
-        // Where `conjunct` goes: 0 to stay, or 1 more than the input all its
+        // Where conjunct goes: 0 to stay, or 1 more than the input all its
         // columns are in.
         let part = |conjunct: Expr| {
-            // `None` before any column, then the input all are in, if one.
+            // None before any column, then the input all are in, if one.
             let mut place = None;
             columns_of(exprs.nodes(conjunct), conjunct.root, &mut |column| {
                 let input = below.moves_condition(column).filter(|&input| input < 2);
@@ -878,7 +878,7 @@ impl<'c> Op<'c> for FilterOp {
         Ok(Moved { filters, emptied })
     }
 
-    /// Its conjuncts that read only `column`.
+    // Its conjuncts that read only column.
     fn give_condition(
         &mut self,
         exprs: &Exprs,
@@ -896,10 +896,10 @@ impl<'c> Op<'c> for FilterOp {
         Ok(Given::Passed(kept(env, &self.conjuncts, &reads_only)?))
     }
 
-    /// Its input's estimate, less the rows its conjuncts are expected to
-    /// drop: for a column of known bounds compared with an integer, the
-    /// share of its bounds the comparison keeps; for the rest, by the rules
-    /// Perfetto's dataframe planner uses for its filters.
+    // Its input's estimate, less the rows its conjuncts are expected to
+    // drop: for a column of known bounds compared with an integer, the
+    // share of its bounds the comparison keeps; for the rest, by the rules
+    // Perfetto's dataframe planner uses for its filters.
     fn estimate(&self, exprs: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         let mut out = *inputs.first()?;
         out.demote_ids();
@@ -917,7 +917,7 @@ impl<'c> Op<'c> for FilterOp {
         Some(out)
     }
 
-    /// Its input's, less some rows.
+    // Its input's, less some rows.
     fn derive<'p>(
         &self,
         c: &mut DeriveContext<'p, '_, 'c>,
@@ -927,7 +927,7 @@ impl<'c> Op<'c> for FilterOp {
         Ok(out)
     }
 
-    /// A filter of its conjuncts.
+    // A filter of its conjuncts.
     fn lower(
         &self,
         node: &PlanNode<'c>,

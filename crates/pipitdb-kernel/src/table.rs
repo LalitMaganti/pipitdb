@@ -21,11 +21,11 @@ pub struct Table {
     orders: SmallVec<&'static [(u32, bool)]>,
 }
 
-/// How many of a table's first columns can say its rows are sorted by them.
+// How many of a table's first columns can say its rows are sorted by them.
 const ORDERED_MAX: usize = 64;
 
-/// Each of the first `ORDERED_MAX` columns' ascending order, as `sorted_by`
-/// gives them.
+// Each of the first ORDERED_MAX columns' ascending order, as sorted_by
+// gives them.
 static ORDERS: [[(u32, bool); 1]; ORDERED_MAX] = orders();
 
 const fn orders() -> [[(u32, bool); 1]; ORDERED_MAX] {
@@ -107,10 +107,10 @@ impl RowGroup {
 
 /// TODO(#1087)
 pub struct ScanState {
-    /// Whether each column read is stored only in forms allowed, so all are
-    /// lent as they are; known when opened.
+    // Whether each column read is stored only in forms allowed, so all are
+    // lent as they are; known when opened.
     lend: bool,
-    /// The next row group.
+    // The next row group.
     row_group: usize,
 }
 
@@ -149,14 +149,14 @@ impl Scannable for Table {
         at!(self.columns, column as usize).2
     }
 
-    /// By each of its first columns that's an id.
+    // By each of its first columns that's an id.
     fn sorted_by(&self) -> &[&[(u32, bool)]] {
         &self.orders
     }
 
-    /// Its rows, which it knows, and an id's bounds, from its first and
-    /// last; not another column's, which it would have to read every value
-    /// for.
+    // Its rows, which it knows, and an id's bounds, from its first and
+    // last; not another column's, which it would have to read every value
+    // for.
     fn summary(&self, column: Option<u32>) -> Option<Summary> {
         let rows: i64 = self.row_groups.iter().map(|group| i64::from(group.row_count)).sum();
         let Some(column) = column else { return Some(Summary { rows, bounds: None }) };
@@ -169,8 +169,8 @@ impl Scannable for Table {
         Some(Summary { rows, bounds: Some(bounds) })
     }
 
-    /// An id, if every row group stores the column as a sequence, each
-    /// continuing where the previous one ended.
+    // An id, if every row group stores the column as a sequence, each
+    // continuing where the previous one ended.
     fn column_key(&self, column: u32) -> Key {
         let mut next = None;
         for group in self.row_groups.iter() {
@@ -248,7 +248,7 @@ mod tests {
             .unwrap()
     }
 
-    /// Each batch's row count, and its first row.
+    // Each batch's row count, and its first row.
     fn scan(table: &Table, columns: &[u32]) -> Vec<(u32, Vec<i64>)> {
         let mut context = Context::new(Env::current(), None);
         let columns: Vec<_> = columns.iter().map(|&column| (column, Forms::FLAT)).collect();

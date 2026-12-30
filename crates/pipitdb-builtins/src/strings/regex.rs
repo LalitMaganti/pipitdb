@@ -1,5 +1,5 @@
-//! Regular expressions in expressions: `regexp_replace`. The engine is a
-//! feature: `regex`, the small `regex-lite`, or `regex-full`, the fast `regex`.
+// Regular expressions in expressions: regexp_replace. The engine is a
+// feature: regex, the small regex-lite, or regex-full, the fast regex.
 
 use pipit_kernel::allocator::AllocError;
 use pipit_kernel::column::{ColumnView, DataType};
@@ -19,22 +19,22 @@ pub const REGEX_FUNCTIONS: &[FunctionRule] = &[FunctionRule {
     compile: |compiler, node, depth| call_bound(compiler, (node, depth), STRINGS, bind as Bind),
 }];
 
-/// Three strings, and a string result.
+// Three strings, and a string result.
 const STRINGS: (&[DataType], DataType) = (&[DataType::String; 3], DataType::String);
 
-/// Every match of `pattern` in a string, replaced with `replacement`: in
-/// which `\0` is the match, `\1` to `\9` its groups, and `\\` a backslash, as
-/// in `ClickHouse`'s and `DuckDB`'s.
+// Every match of pattern in a string, replaced with replacement: in
+// which \0 is the match, \1 to \9 its groups, and `\\` a backslash, as
+// in ClickHouse's and DuckDB's.
 struct Replace {
     pattern: engine::Pattern,
     replacement: SmallVec<u8>,
-    /// Whether the replacement has a backslash: if not, it's as it is, and
-    /// the matches' groups, which cost more to find, needn't be.
+    // Whether the replacement has a backslash: if not, it's as it is, and
+    // the matches' groups, which cost more to find, needn't be.
     groups: bool,
 }
 
-/// Binds the call `node`, whose pattern and replacement must be string
-/// literals, compiling the pattern once.
+// Binds the call node, whose pattern and replacement must be string
+// literals, compiling the pattern once.
 fn bind(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<DynFunction, CompileError> {
     let argument = |compiler: &Compiler<'_, '_>, i| compiler.node(node.first_child() + i);
     let invalid = |compiler: &Compiler<'_, '_>, i| {
@@ -90,7 +90,7 @@ impl Function for Replace {
 }
 
 impl Replace {
-    /// Appends `text`, with each match replaced, to `out`.
+    // Appends text, with each match replaced, to out.
     fn replace(&self, text: &[u8], out: &mut SmallVec<u8>) -> Result<(), AllocError> {
         let mut last = 0;
         each_match(&self.pattern, text, self.groups, |start, end, group| {
@@ -102,8 +102,8 @@ impl Replace {
         out.extend_from_slice(at(text, last, text.len()))
     }
 
-    /// Appends the replacement for a match of `text` whose groups are
-    /// `group`'s, by number, to `out`.
+    // Appends the replacement for a match of text whose groups are
+    // group's, by number, to out.
     fn expand(
         &self,
         group: &dyn Fn(usize) -> Option<(usize, usize)>,
@@ -134,13 +134,13 @@ impl Replace {
     }
 }
 
-/// `text[start..end]`, which the engine found.
+// text[start..end], which the engine found.
 fn at(text: &[u8], start: usize, end: usize) -> &[u8] {
     text.get(start..end).unwrap_or_default()
 }
 
-/// Calls `each` with each match of `pattern` in `text`'s start and end, in
-/// order, and its groups' if `groups`.
+// Calls each with each match of pattern in text's start and end, in
+// order, and its groups' if groups.
 fn each_match(
     pattern: &engine::Pattern,
     text: &[u8],
@@ -173,14 +173,14 @@ mod engine {
         Pattern::new(core::str::from_utf8(pattern).ok()?).ok()
     }
 
-    /// `text`, as the engine matches it.
+    // text, as the engine matches it.
     #[expect(clippy::unnecessary_wraps, reason = "as `lite`'s, which can fail")]
     pub fn text(text: &[u8]) -> Option<&[u8]> {
         Some(text)
     }
 }
 
-/// Matches strings that are UTF-8: one that isn't has no matches.
+// Matches strings that are UTF-8: one that isn't has no matches.
 #[cfg(all(feature = "regex", not(feature = "regex-full")))]
 mod engine {
     pub type Pattern = regex_lite::Regex;
@@ -189,7 +189,7 @@ mod engine {
         Pattern::new(core::str::from_utf8(pattern).ok()?).ok()
     }
 
-    /// `text`, as the engine matches it.
+    // text, as the engine matches it.
     pub fn text(text: &[u8]) -> Option<&str> {
         core::str::from_utf8(text).ok()
     }
@@ -217,7 +217,7 @@ mod tests {
 
     const ROWS: [&str; 3] = ["https://www.example.com/a/b", "plain", "a1b22"];
 
-    /// Table `t`, whose `s` is `ROWS`.
+    // Table t, whose s is ROWS.
     struct Tables(DynScannable<'static>);
 
     impl Catalog for Tables {
@@ -234,7 +234,7 @@ mod tests {
         Tables(DynScannable::new(pipit_testing::env(), table).unwrap())
     }
 
-    /// The strings of `query`'s one column, a null as `None`.
+    // The strings of query's one column, a null as None.
     fn strings(query: &str) -> Vec<Option<String>> {
         let catalog = catalog();
         let mut session = Session::new(pipit_testing::env());

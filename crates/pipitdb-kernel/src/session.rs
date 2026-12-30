@@ -15,17 +15,17 @@ use crate::pipeline::Execution;
 use crate::query::Query;
 use crate::row_batch::RowBatch;
 
-/// The next session's id.
+// The next session's id.
 static SESSIONS: AtomicU32 = AtomicU32::new(0);
 
 /// TODO(#1087)
 pub struct Session<'e> {
-    /// Where queries' and runs' memory comes from.
+    // Where queries' and runs' memory comes from.
     env: &'e Env,
-    /// Which session it is, so a query prepared in another isn't run in it.
+    // Which session it is, so a query prepared in another isn't run in it.
     id: u32,
-    /// The memory each run lays its state out in, kept from run to run and
-    /// grown when a run needs more.
+    // The memory each run lays its state out in, kept from run to run and
+    // grown when a run needs more.
     memory: Array<u8>,
 }
 
@@ -46,9 +46,9 @@ impl<'e> Session<'e> {
 
 /// TODO(#1087)
 pub struct Prepared<'e> {
-    /// The query, optimized and lowered.
+    // The query, optimized and lowered.
     plan: PhysicalPlan<'e>,
-    /// The session it was prepared in, which is the only one it runs in.
+    // The session it was prepared in, which is the only one it runs in.
     session: u32,
 }
 
@@ -104,11 +104,11 @@ pub enum Step<'r> {
 
 /// TODO(#1087)
 pub struct Rows<'r> {
-    /// The run's state, and the batch `next` lends.
+    // The run's state, and the batch next lends.
     execution: Execution<'r>,
-    /// Whether `next` last lent a batch.
+    // Whether next last lent a batch.
     lent: bool,
-    /// The session, borrowed mutably for as long as the run lasts.
+    // The session, borrowed mutably for as long as the run lasts.
     session: PhantomData<&'r mut ()>,
 }
 

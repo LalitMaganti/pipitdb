@@ -44,19 +44,19 @@ pub const DATE_FUNCTIONS: &[FunctionRule] = &[
     },
 ];
 
-/// A part's name, a time, and its encoding's, and an integer result.
+// A part's name, a time, and its encoding's, and an integer result.
 const PART: (&[DataType], DataType) =
     (&[DataType::String, DataType::Int64, DataType::String], DataType::Int64);
 
-/// A time and its encoding's name, and a string result.
+// A time and its encoding's name, and a string result.
 const FORMAT: (&[DataType], DataType) = (&[DataType::Int64, DataType::String], DataType::String);
 
-/// How a time is held as an integer: in units since 1970-01-01.
+// How a time is held as an integer: in units since 1970-01-01.
 #[derive(Clone, Copy)]
 struct Encoding {
-    /// Units in a day.
+    // Units in a day.
     per_day: i64,
-    /// Units in a second, or 1 for days, whose seconds are all 0.
+    // Units in a second, or 1 for days, whose seconds are all 0.
     per_second: i64,
 }
 
@@ -70,21 +70,21 @@ static ENCODINGS: [(&str, Encoding); 6] = [
 ];
 
 impl Encoding {
-    /// The day `t` is in, and the seconds into it.
+    // The day t is in, and the seconds into it.
     fn split(self, t: i64) -> (i64, i64) {
         (t.div_euclid(self.per_day), t.rem_euclid(self.per_day) / self.per_second)
     }
 
-    /// The time `seconds` into `day`, or the nearest it can hold.
+    // The time seconds into day, or the nearest it can hold.
     fn join(self, day: i64, seconds: i64) -> i64 {
         day.saturating_mul(self.per_day).saturating_add(seconds * self.per_second)
     }
 }
 
-/// What a function computes of a time, of its encoding.
+// What a function computes of a time, of its encoding.
 type Of = fn(Encoding, i64) -> i64;
 
-/// `date_part`'s parts.
+// date_part's parts.
 static PARTS: [(&str, Of); 8] = [
     ("year", |e, t| civil(e.split(t).0).year),
     ("month", |e, t| civil(e.split(t).0).month),
@@ -96,7 +96,7 @@ static PARTS: [(&str, Of); 8] = [
     ("doy", |e, t| civil(e.split(t).0).day_of_year + 1),
 ];
 
-/// `date_trunc`'s units: where each starts, in the time's encoding.
+// date_trunc's units: where each starts, in the time's encoding.
 static UNITS: [(&str, Of); 7] = [
     ("year", |e, t| days_back(e, t, |day| civil(day).day_of_year)),
     ("month", |e, t| days_back(e, t, |day| civil(day).day - 1)),
@@ -107,20 +107,20 @@ static UNITS: [(&str, Of); 7] = [
     ("second", |e, t| seconds_back(e, t, 1)),
 ];
 
-/// The start of the day `back(day)` days before `t`'s.
+// The start of the day back(day) days before t's.
 fn days_back(encoding: Encoding, t: i64, back: fn(i64) -> i64) -> i64 {
     let day = encoding.split(t).0;
     encoding.join(day - back(day), 0)
 }
 
-/// `t`, back to a whole number of `seconds` into its day.
+// t, back to a whole number of seconds into its day.
 fn seconds_back(encoding: Encoding, t: i64, seconds: i64) -> i64 {
     let (day, within) = encoding.split(t);
     encoding.join(day, within - within % seconds)
 }
 
-/// What argument `i` of the call `node`, a string literal, names in
-/// `table`, ignoring case.
+// What argument i of the call node, a string literal, names in
+// table, ignoring case.
 fn named<T: Copy>(
     compiler: &Compiler<'_, '_>,
     node: Node,
@@ -135,8 +135,8 @@ fn named<T: Copy>(
     found.ok_or_else(|| CompileError::new(ErrorCode::InvalidArgument, compiler.span(argument)))
 }
 
-/// A date: its year, month and day, from 1, and its day of the year, from
-/// 0.
+// A date: its year, month and day, from 1, and its day of the year, from
+// 0.
 struct Civil {
     year: i64,
     month: i64,
@@ -144,8 +144,8 @@ struct Civil {
     day_of_year: i64,
 }
 
-/// The date `days` after 1970-01-01, in the proleptic Gregorian calendar,
-/// as Howard Hinnant's `civil_from_days`, from years that start in March.
+// The date days after 1970-01-01, in the proleptic Gregorian calendar,
+// as Howard Hinnant's civil_from_days, from years that start in March.
 fn civil(days: i64) -> Civil {
     // Days from 0000-03-01, in 400-year eras, split so as not to overflow.
     let (era, day) = (days.div_euclid(146_097), days.rem_euclid(146_097) + 719_468);
@@ -165,13 +165,13 @@ fn civil(days: i64) -> Civil {
     Civil { year, month, day, day_of_year }
 }
 
-/// Monday to Sunday as 0 to 6: 1970-01-01 was a Thursday.
+// Monday to Sunday as 0 to 6: 1970-01-01 was a Thursday.
 fn weekday_from_monday(days: i64) -> i64 {
     (days.rem_euclid(7) + 3) % 7
 }
 
-/// Binds `date_part` or `date_trunc`, whose first argument names one of
-/// `table`, and last an encoding.
+// Binds date_part or date_trunc, whose first argument names one of
+// table, and last an encoding.
 fn bind_of(
     compiler: &mut Compiler<'_, '_>,
     node: Node,
@@ -191,8 +191,8 @@ fn bind_format(
     Ok(compiler.function(Format { encoding, time })?)
 }
 
-/// `add_days(t, n, encoding)`: `t + n * per_day`, which the kernel computes,
-/// failing if it overflows.
+// add_days(t, n, encoding): t + n * per_day, which the kernel computes,
+// failing if it overflows.
 fn add_days(
     compiler: &mut Compiler<'_, '_>,
     node: Node,
@@ -207,7 +207,7 @@ fn add_days(
     Ok(builder.binary(Binary::Add, t, days)?)
 }
 
-/// `date_part` or `date_trunc`: an integer of each time.
+// date_part or date_trunc: an integer of each time.
 struct Compute {
     encoding: Encoding,
     of: Of,
@@ -223,15 +223,15 @@ impl Function for Compute {
     }
 }
 
-/// `date` and `datetime`: a time as text.
+// date and datetime: a time as text.
 struct Format {
     encoding: Encoding,
-    /// Whether the time of day follows the date.
+    // Whether the time of day follows the date.
     time: bool,
 }
 
-/// The longest text: a 17-digit year, signed, as days since 1970 can
-/// reach, then `-MM-DD HH:MM:SS`.
+// The longest text: a 17-digit year, signed, as days since 1970 can
+// reach, then -MM-DD HH:MM:SS.
 const TEXT_MAX: usize = 18 + 15;
 
 impl Function for Format {
@@ -254,7 +254,7 @@ impl Function for Format {
 }
 
 impl Format {
-    /// Writes `t` as text to the start of `out`, and returns its length.
+    // Writes t as text to the start of out, and returns its length.
     fn write(&self, t: i64, out: &mut [u8]) -> usize {
         let (day, seconds) = self.encoding.split(t);
         let date = civil(day);
@@ -284,8 +284,8 @@ impl Format {
     }
 }
 
-/// Writes `year` to the start of `out`, in at least four digits, and with a
-/// sign if it's negative, as ISO 8601 extends years; returns its length.
+// Writes year to the start of out, in at least four digits, and with a
+// sign if it's negative, as ISO 8601 extends years; returns its length.
 fn year(year: i64, out: &mut [u8]) -> usize {
     const DIGITS: usize = 20;
     let mut digits = [0_u8; DIGITS];
@@ -323,7 +323,7 @@ mod tests {
     static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[RELATIONAL]);
     static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[DATE_FUNCTIONS]);
 
-    /// Table `t`: `d`, days, and `ms`, milliseconds, of the same times.
+    // Table t: d, days, and ms, milliseconds, of the same times.
     struct Tables(DynScannable<'static>);
 
     impl Catalog for Tables {
@@ -332,8 +332,8 @@ mod tests {
         }
     }
 
-    /// 2024-02-29 13:45:30.250, 1969-12-31 23:59:59.999, 1970-01-01, and
-    /// 1900-03-01 06:00, which is before a year that isn't leap.
+    // 2024-02-29 13:45:30.250, 1969-12-31 23:59:59.999, 1970-01-01, and
+    // 1900-03-01 06:00, which is before a year that isn't leap.
     const MS: [i64; 4] = [1_709_214_330_250, -1, 0, -2_203_891_200_000 + 6 * 3_600_000];
 
     fn catalog() -> Tables {
@@ -346,7 +346,7 @@ mod tests {
         Tables(DynScannable::new(pipit_testing::env(), table).unwrap())
     }
 
-    /// The values of `expression` at each row of `t`, as text.
+    // The values of expression at each row of t, as text.
     fn select(expression: &str) -> Vec<String> {
         let catalog = catalog();
         let query = std::format!("FROM t |> SELECT {expression} AS y");

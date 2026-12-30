@@ -1,5 +1,5 @@
-//! `ReadAhead`: what of a reader's plan to read ahead, for a source where
-//! each read waits a round trip, such as a file in object storage.
+// ReadAhead: what of a reader's plan to read ahead, for a source where
+// each read waits a round trip, such as a file in object storage.
 
 use core::cell::Cell;
 
@@ -11,12 +11,12 @@ use pipit_kernel::{at, at_mut};
 
 use super::{Plan, ReadError};
 
-/// `ReadAhead` reads at least this many bytes more than a reader waits on.
+// ReadAhead reads at least this many bytes more than a reader waits on.
 const AHEAD_MIN_BYTES: u64 = 64 << 10;
-/// It reads at most an eighth of the budget left, within these.
+// It reads at most an eighth of the budget left, within these.
 const WINDOW_MIN_BYTES: u64 = 256 << 10;
 const WINDOW_MAX_BYTES: u64 = 64 << 20;
-/// Ranges this close or closer it reads as one.
+// Ranges this close or closer it reads as one.
 const GAP_BYTES: u64 = 64 << 10;
 
 /// TODO(#1087)
@@ -28,16 +28,16 @@ pub trait Fetch: Fn(&[ByteRange], &mut [u8]) -> Result<(), ReadError> {}
 
 impl<F: Fn(&[ByteRange], &mut [u8]) -> Result<(), ReadError>> Fetch for F {}
 
-/// The last plan, and what was read ahead of it.
+// The last plan, and what was read ahead of it.
 struct Ahead {
-    /// The plan's ranges.
+    // The plan's ranges.
     ranges: SmallVec<ByteRange>,
-    /// What was read ahead, each from where a range or a read starts.
+    // What was read ahead, each from where a range or a read starts.
     windows: SmallVec<Window>,
 }
 
-/// `len` bytes read ahead from `at` in the source, which start at `from` in
-/// `bytes`.
+// len bytes read ahead from at in the source, which start at from in
+// bytes.
 #[derive(Clone)]
 struct Window {
     bytes: Buffer,
@@ -110,8 +110,8 @@ impl Ahead {
         Ok(true)
     }
 
-    /// Fills `into` with the bytes from `offset`, if windows that follow on
-    /// from each other hold them all.
+    // Fills into with the bytes from offset, if windows that follow on
+    // from each other hold them all.
     fn copy(&self, offset: u64, into: &mut [u8]) -> Result<bool, ReadError> {
         let mut done = 0;
         while done < into.len() {
@@ -136,12 +136,12 @@ impl Window {
     }
 }
 
-/// Where `range` ends.
+// Where range ends.
 fn range_end(range: &ByteRange) -> u64 {
     range.offset + range.len
 }
 
-/// Reads ahead what of `plan` suits into `windows`, skipping what they hold.
+// Reads ahead what of plan suits into windows, skipping what they hold.
 fn read_ahead(
     env: &Env,
     windows: &mut SmallVec<Window>,
@@ -153,7 +153,7 @@ fn read_ahead(
     let most = ((env.left() as u64 + held) / 8).clamp(WINDOW_MIN_BYTES, WINDOW_MAX_BYTES);
     let most = most.saturating_sub(held);
     let Ok(mut taken) = SmallVec::new(env, SMALL_VEC_MAX) else { return Ok(()) };
-    // Where what's held from the start of `range` ends, in windows that
+    // Where what's held from the start of range ends, in windows that
     // follow on from each other.
     let held = |range: &ByteRange| {
         let mut from = range.offset;
@@ -204,7 +204,7 @@ fn read_ahead(
     read_windows(env, windows, &taken, fetch)
 }
 
-/// The bytes of the buffers `windows` hold.
+// The bytes of the buffers windows hold.
 fn held_bytes(windows: &[Window]) -> u64 {
     let mut held = 0;
     for (i, w) in windows.iter().enumerate() {
@@ -216,7 +216,7 @@ fn held_bytes(windows: &[Window]) -> u64 {
     held
 }
 
-/// Reads `taken` into `windows`, with ranges close together read as one.
+// Reads taken into windows, with ranges close together read as one.
 fn read_windows(
     env: &Env,
     windows: &mut SmallVec<Window>,
@@ -247,7 +247,7 @@ fn read_windows(
     };
     fetch(&merged, bytes.as_mut_slice::<u8>())?;
     for range in taken {
-        // The merged range holding it, and where that starts in `bytes`: its
+        // The merged range holding it, and where that starts in bytes: its
         // window holds the rest of it too.
         let mut from = 0;
         for m in merged.iter() {

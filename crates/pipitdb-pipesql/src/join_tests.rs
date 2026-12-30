@@ -1,5 +1,5 @@
-//! Joins compiled from PipeSQL and run over in-memory tables, checked
-//! against each pair of rows tested by hand.
+// Joins compiled from PipeSQL and run over in-memory tables, checked
+// against each pair of rows tested by hand.
 
 extern crate std;
 
@@ -50,8 +50,8 @@ fn int64s(values: &[Option<i64>]) -> ColumnView {
     .unwrap()
 }
 
-/// A table of its key column, as given, then its row number column, named
-/// `key` and `row`, in batches.
+// A table of its key column, as given, then its row number column, named
+// key and row, in batches.
 fn table(names: [&str; 2], keys: &[Option<i64>]) -> DynScannable<'static> {
     let groups: Vec<[ColumnView; 2]> = keys
         .chunks(BATCH_ROWS_MAX as usize)
@@ -64,8 +64,8 @@ fn table(names: [&str; 2], keys: &[Option<i64>]) -> DynScannable<'static> {
     tabled(names, &groups)
 }
 
-/// A table of its key column, stored as a sequence from each group's first
-/// for its rows, then its row number column; and its keys.
+// A table of its key column, stored as a sequence from each group's first
+// for its rows, then its row number column; and its keys.
 fn sequences(names: [&str; 2], groups: &[(i64, u32)]) -> (DynScannable<'static>, Vec<Option<i64>>) {
     let mut keys = Vec::new();
     let mut row = 0;
@@ -92,7 +92,7 @@ fn tabled(names: [&str; 2], groups: &[[ColumnView; 2]]) -> DynScannable<'static>
     .unwrap()
 }
 
-/// Tables by name.
+// Tables by name.
 struct Tables<'t>(Vec<(String, &'t DynScannable<'static>)>);
 
 impl Catalog for Tables<'_> {
@@ -101,8 +101,8 @@ impl Catalog for Tables<'_> {
     }
 }
 
-/// Each row of `query` over `tables`, as its columns' values, a null as
-/// `None`, sorted.
+// Each row of query over tables, as its columns' values, a null as
+// None, sorted.
 fn run(tables: &Tables<'_>, query: &str) -> Vec<Vec<Option<i64>>> {
     let mut session = Session::new(pipit_testing::env());
     let query = compile(pipit_testing::env(), &REGISTRY, tables, query.as_bytes()).unwrap();
@@ -130,21 +130,21 @@ enum Kind {
     Left,
 }
 
-/// A join's condition, of the probe side's `pk` and `pv` and the build
-/// side's `bk` and `bv`.
+// A join's condition, of the probe side's pk and pv and the build
+// side's bk and bv.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum On {
-    /// `pk = bk`, which the join hashes by.
+    // pk = bk, which the join hashes by.
     Equal,
-    /// `pk < bk`, which it can't.
+    // pk < bk, which it can't.
     Less,
-    /// `pk = bk AND pv < bv`, which it hashes by `pk`, then tests.
+    // pk = bk AND pv < bv, which it hashes by pk, then tests.
     EqualAndLess,
-    /// None: a cross join.
+    // None: a cross join.
     Always,
 }
 
-/// A filter above a join, on the build side's `bv`.
+// A filter above a join, on the build side's bv.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Above {
     Nothing,
@@ -154,8 +154,8 @@ enum Above {
 
 const KINDS: [Kind; 2] = [Kind::Inner, Kind::Left];
 
-/// Each output row's `pv` and `bv` of `p <kind> JOIN b ON <on>`, under
-/// filter `above`, sorted.
+// Each output row's pv and bv of p <kind> JOIN b ON <on>, under
+// filter above, sorted.
 fn join(
     probe: &[Option<i64>],
     build: &DynScannable<'static>,
@@ -185,7 +185,7 @@ fn join(
     run(&tables, &query).into_iter().map(|row| (row[0].unwrap(), row[1])).collect()
 }
 
-/// What `join` should give, by testing every pair.
+// What join should give, by testing every pair.
 fn expected(
     probe: &[Option<i64>],
     build: &[Option<i64>],
@@ -193,7 +193,7 @@ fn expected(
     on: On,
     above: Above,
 ) -> Vec<(i64, Option<i64>)> {
-    // A probe row's `pv` is its number, as is a build row's `bv`.
+    // A probe row's pv is its number, as is a build row's bv.
     let holds = |(p, a): (i64, Option<i64>), (b, k): (i64, Option<i64>)| match (on, a, k) {
         (On::Always, _, _) => true,
         (_, None, _) | (_, _, None) => false,
@@ -302,7 +302,7 @@ fn stops_below_an_empty_join_and_finishes_above_it() {
 
 #[test]
 fn keeps_a_null_test_on_the_build_side_above_a_left_join() {
-    // `bv IS NULL` keeps only the probe rows nothing matched: moved to the
+    // bv IS NULL keeps only the probe rows nothing matched: moved to the
     // build side, it would drop every build row first.
     let probe = [Some(1), Some(2), Some(3)];
     let build_keys = [Some(1), Some(3)];
@@ -346,7 +346,7 @@ fn finds_build_rows_by_their_keys() {
 
 #[test]
 fn filters_above_a_left_join() {
-    // A filter on the build side's `bv` can't move below a left join: it
+    // A filter on the build side's bv can't move below a left join: it
     // would leave probe rows with no build rows, which get nulls.
     let probe = [Some(1), Some(2), Some(3)];
     let build_keys = [Some(1), Some(3), Some(3)];
@@ -405,7 +405,7 @@ fn builds_the_smaller_side_of_a_left_join() {
 
 #[test]
 fn joins_several_tables_in_any_order() {
-    // Four tables of very different sizes, each `vN` its row number, joined
+    // Four tables of very different sizes, each vN its row number, joined
     // along a chain: v0 = k1, v1 = k2, v2 = k3. Any order it's written in
     // gives the same rows.
     let sizes = [3000, 40, 900, 2000];
@@ -453,17 +453,17 @@ fn joins_several_tables_in_any_order() {
     }
 }
 
-/// What `joins_several_tables_in_any_order` should give: every combination
-/// of rows each edge holds for, by brute force.
+// What joins_several_tables_in_any_order should give: every combination
+// of rows each edge holds for, by brute force.
 fn joined_expected(keys: &[Vec<Option<i64>>], edges: &[(usize, usize)]) -> Vec<Vec<i64>> {
-    // A table's `v` is its row number, and its `k` is given.
+    // A table's v is its row number, and its k is given.
     let mut rows: Vec<Vec<i64>> = Vec::from([Vec::new()]);
     for (table, table_keys) in keys.iter().enumerate() {
         let mut next = Vec::new();
         for row in &rows {
             for (v, &k) in (0..).zip(table_keys) {
                 let holds = edges.iter().all(|&(a, b)| match (a == table, b == table) {
-                    // `a.v = b.k`, once both are in.
+                    // a.v = b.k, once both are in.
                     (false, true) if a < table => k == Some(row[a]),
                     (true, false) if b < table => {
                         Some(v) == keys[b][usize::try_from(row[b]).unwrap()]
@@ -483,7 +483,7 @@ fn joined_expected(keys: &[Vec<Option<i64>>], edges: &[(usize, usize)]) -> Vec<V
     rows
 }
 
-/// A string column of `values`, flat, an empty string null.
+// A string column of values, flat, an empty string null.
 fn strings(values: &[&str]) -> ColumnView {
     let context = &mut Context::new(pipit_testing::env(), None);
     let value = |row: usize| Some(values[row].as_bytes()).filter(|value| !value.is_empty());
@@ -493,8 +493,8 @@ fn strings(values: &[&str]) -> ColumnView {
 #[test]
 fn joins_on_strings_as_dictionaries_and_constants() {
     // The probe side's string key comes as a dictionary, then a constant;
-    // the build side's as flat strings, one null. A row's `pk` is its
-    // number mod 4, and its `pv` or `bv` its number.
+    // the build side's as flat strings, one null. A row's pk is its
+    // number mod 4, and its pv or bv its number.
     let context = &mut Context::new(pipit_testing::env(), None);
     let rows = BATCH_ROWS_MAX;
     let mut indices = Buffer::allocate(pipit_testing::env(), rows as usize * 4).unwrap();
@@ -567,8 +567,8 @@ fn joins_on_strings_as_dictionaries_and_constants() {
 #[test]
 #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "small numbers")]
 fn groups_by_small_dictionaries_of_more_build_rows_than_a_batch() {
-    // Over more build rows than a batch, `bt` is flat strings, one a row,
-    // and `bs` a dictionary of three entries, one null. Build keys are every
+    // Over more build rows than a batch, bt is flat strings, one a row,
+    // and bs a dictionary of three entries, one null. Build keys are every
     // other number, so some probe rows have no build row.
     let batch = BATCH_ROWS_MAX as usize;
     let rows = 2 * batch + 5;
@@ -600,8 +600,8 @@ fn groups_by_small_dictionaries_of_more_build_rows_than_a_batch() {
     let probe = 2 * rows + 10;
     let p = table(["pk", "pv"], &(0..probe as i64).map(Some).collect::<Vec<_>>());
     let tables = Tables(Vec::from([(String::from("p"), &p), (String::from("b"), &b)]));
-    // Grouped by `bs` alone, its dictionary is what the join holds; by both,
-    // `bt`, the first, of an entry a build row.
+    // Grouped by bs alone, its dictionary is what the join holds; by both,
+    // bt, the first, of an entry a build row.
     for (keys, both) in [("bs", false), ("bs, bt", true)] {
         for join in ["JOIN", "LEFT JOIN"] {
             let query = format!(
@@ -625,7 +625,7 @@ fn groups_by_small_dictionaries_of_more_build_rows_than_a_batch() {
     }
 }
 
-/// The error running `query` over `tables` fails with.
+// The error running query over tables fails with.
 fn run_error(tables: &Tables<'_>, query: &str) -> pipit_kernel::error::Error {
     let mut session = Session::new(pipit_testing::env());
     let query = compile(pipit_testing::env(), &REGISTRY, tables, query.as_bytes()).unwrap();
@@ -640,7 +640,7 @@ fn run_error(tables: &Tables<'_>, query: &str) -> pipit_kernel::error::Error {
 
 #[test]
 fn takes_the_value_of_a_subquery() {
-    // `pv` is each probe row's number, `bv` each build row's.
+    // pv is each probe row's number, bv each build row's.
     let probe: Vec<Option<i64>> = (0..2100).map(|i| (i % 7 != 3).then_some(i % 20)).collect();
     let build: Vec<Option<i64>> = (0..3000).map(|i| Some(i % 15)).collect();
     let p = table(["pk", "pv"], &probe);
@@ -665,7 +665,7 @@ fn takes_the_value_of_a_subquery() {
     assert_eq!(run_error(&tables, many), pipit_kernel::error::Error::TooManyRows);
     let empty_outer = "FROM p |> WHERE pv < 0 |> SELECT (FROM b |> SELECT bv) AS v";
     assert_eq!(run_error(&tables, empty_outer), pipit_kernel::error::Error::TooManyRows);
-    // In other stages, in `CASE`, and within another subquery.
+    // In other stages, in CASE, and within another subquery.
     let total: i64 = (0..2100).sum();
     let sum = "FROM p |> AGGREGATE sum(pv * (FROM b |> AGGREGATE count(*) AS n)) AS s";
     assert_eq!(rows(sum), some(&[total * 3000]));
@@ -717,7 +717,7 @@ fn tests_whether_a_subquery_has_a_row_or_a_value() {
         rows.sort_unstable();
         rows
     };
-    // `x IN (q)` by SQL: of `q`'s values, with nulls, without, and none.
+    // x IN (q) by SQL: of q's values, with nulls, without, and none.
     let truth = |b: bool| Some(i64::from(b));
     let found = |x: Option<i64>, values: &[Option<i64>]| match x {
         _ if values.is_empty() => truth(false),
@@ -742,14 +742,14 @@ fn tests_whether_a_subquery_has_a_row_or_a_value() {
         let want = rows(&|p, k| (p < 100 || found(k, values) == truth(true)).then_some(k));
         assert_eq!(run(&tables, &query), want, "{query}");
     }
-    // `EXISTS (q)`, of rows or none, anywhere.
+    // EXISTS (q), of rows or none, anywhere.
     for (q, any) in [("FROM b |> WHERE bk = 3", true), ("FROM b |> WHERE bv < 0", false)] {
         let query = format!("FROM p |> SELECT pv, EXISTS ({q}) AS e");
         assert_eq!(run(&tables, &query), rows(&|_, _| Some(truth(any))), "{query}");
         let query = format!("FROM p |> WHERE pv < 100 OR NOT EXISTS ({q}) |> SELECT pv, pk");
         assert_eq!(run(&tables, &query), rows(&|p, k| (p < 100 || !any).then_some(k)), "{query}");
     }
-    // Not `IN` of values of two types, whose nulls the join couldn't find.
+    // Not IN of values of two types, whose nulls the join couldn't find.
     let mixed = "FROM p |> WHERE pk * 1.5 IN (FROM b |> SELECT bk)";
     let compiled = compile(pipit_testing::env(), &REGISTRY, &tables, mixed.as_bytes());
     assert_eq!(compiled.err().unwrap().code, crate::error::ErrorCode::Unsupported);

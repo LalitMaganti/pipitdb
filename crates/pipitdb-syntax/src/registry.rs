@@ -32,12 +32,12 @@ pub struct FunctionRule {
 
 /// TODO(#1087)
 pub struct Registry {
-    /// The registered query language frontends, checked in order.
+    // The registered query language frontends, checked in order.
     frontends: &'static [&'static dyn Frontend],
-    /// The scalar functions, in sets.
+    // The scalar functions, in sets.
     functions: &'static [&'static [FunctionRule]],
-    /// Compiles a call of a function, which only a registry with functions
-    /// can: so one without doesn't pay for the code.
+    // Compiles a call of a function, which only a registry with functions
+    // can: so one without doesn't pay for the code.
     pub(crate) call: CallFunction,
 }
 

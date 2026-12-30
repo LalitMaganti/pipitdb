@@ -1,5 +1,5 @@
-//! `Ureq`: a `Transport` over HTTP/1.1 and HTTPS, with connections kept
-//! open for the next request.
+// Ureq: a Transport over HTTP/1.1 and HTTPS, with connections kept
+// open for the next request.
 
 use std::format;
 use std::io::{self, Read};
@@ -11,12 +11,12 @@ use ureq::http::StatusCode;
 
 use super::{Part, Transport, get_on_threads};
 
-/// Parts are fetched on this many connections at once, each kept open for
-/// the next request.
+// Parts are fetched on this many connections at once, each kept open for
+// the next request.
 const CONNECTIONS: usize = 32;
-/// How many times a request is tried before failing on a transient error.
+// How many times a request is tried before failing on a transient error.
 const ATTEMPTS: usize = 4;
-/// Wait before the first retry; each retry after doubles it.
+// Wait before the first retry; each retry after doubles it.
 const BACKOFF: Duration = Duration::from_millis(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -42,7 +42,7 @@ impl Default for Ureq {
     }
 }
 
-/// Whether `error` is a transient failure worth retrying.
+// Whether error is a transient failure worth retrying.
 fn retryable(error: &ureq::Error) -> bool {
     matches!(
         error,
@@ -53,7 +53,7 @@ fn retryable(error: &ureq::Error) -> bool {
     )
 }
 
-/// Calls `send`, retrying transient errors with exponential backoff.
+// Calls send, retrying transient errors with exponential backoff.
 fn retry<T>(mut send: impl FnMut() -> Result<T, ureq::Error>) -> io::Result<T> {
     let mut wait = BACKOFF;
     for attempt in 1..=ATTEMPTS {
@@ -69,7 +69,7 @@ fn retry<T>(mut send: impl FnMut() -> Result<T, ureq::Error>) -> io::Result<T> {
     Err(io::Error::other("request failed"))
 }
 
-/// The total length in a `Content-Range: bytes start-end/total` header.
+// The total length in a Content-Range: bytes start-end/total header.
 fn content_range_total(header: &str) -> Option<u64> {
     let (_, total) = header.rsplit_once('/')?;
     total.trim().parse().ok()

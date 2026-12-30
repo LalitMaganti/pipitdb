@@ -1,9 +1,9 @@
-//! Runs a PipeSQL query over CSV files, as the pipit CLI does over Parquet:
-//! `csvq [-b BYTES] [-q] [OVERRIDES] QUERY NAME=FILE...`, with overrides as
-//! `common/overrides.rs` takes them, for every file.
-//!
-//! Prints the result as tab-separated rows, and to stderr, how long it
-//! took and the most memory it used.
+// Runs a PipeSQL query over CSV files, as the pipit CLI does over Parquet:
+// csvq [-b BYTES] [-q] [OVERRIDES] QUERY NAME=FILE..., with overrides as
+// common/overrides.rs takes them, for every file.
+//
+// Prints the result as tab-separated rows, and to stderr, how long it
+// took and the most memory it used.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -178,7 +178,7 @@ fn run(
     Ok(())
 }
 
-/// Appends row `r` of `values` to `out`, as text.
+// Appends row r of values to out, as text.
 fn push_value(out: &mut String, values: &ColumnView, r: usize) {
     if values.is_null(u32::try_from(r).unwrap_or(0)) {
         out.push_str("NULL");
@@ -191,8 +191,8 @@ fn push_value(out: &mut String, values: &ColumnView, r: usize) {
     }
 }
 
-/// What `error` says, with where in which table's file it happened, if a
-/// row of one failed it.
+// What error says, with where in which table's file it happened, if a
+// row of one failed it.
 fn explain(error: pipit_kernel::error::Error, csvs: &[(String, CsvTable)]) -> String {
     for (name, table) in csvs {
         if let Some(row) = table.error() {

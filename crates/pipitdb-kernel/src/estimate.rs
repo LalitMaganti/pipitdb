@@ -1,7 +1,7 @@
-//! `Estimate`: what planning knows about the rows a plan node will make,
-//! before the query runs, so it can choose between plans. It follows the
-//! rules Perfetto's dataframe planner uses to estimate the rows a query
-//! leaves. Each op works out its estimate from its inputs' estimates.
+// Estimate: what planning knows about the rows a plan node will make,
+// before the query runs, so it can choose between plans. It follows the
+// rules Perfetto's dataframe planner uses to estimate the rows a query
+// leaves. Each op works out its estimate from its inputs' estimates.
 
 use crate::column::Bounds;
 use crate::plan::ColumnId;
@@ -29,28 +29,28 @@ impl RowEstimate {
 pub struct Estimate {
     /// TODO(#1087)
     pub rows: RowEstimate,
-    /// When several selective filters run one after another, the rows
-    /// expected before the first of them. Each estimates from this count
-    /// rather than from the previous filter's result: filters on one table
-    /// tend to be correlated, so multiplying their selectivities would
-    /// estimate far too few rows.
+    // When several selective filters run one after another, the rows
+    // expected before the first of them. Each estimates from this count
+    // rather than from the previous filter's result: filters on one table
+    // tend to be correlated, so multiplying their selectivities would
+    // estimate far too few rows.
     selective_base: Option<u64>,
-    /// The columns known to be keys, and what kind of key each is: the
-    /// first `key_count` entries. Any more are dropped, which only means
-    /// less is known.
+    // The columns known to be keys, and what kind of key each is: the
+    // first key_count entries. Any more are dropped, which only means
+    // less is known.
     keys: [(ColumnId, Key); KEYS_MAX],
-    /// How many of `keys` are known.
+    // How many of keys are known.
     key_count: u8,
-    /// The columns whose values are known to lie within bounds, and those
-    /// bounds: the first `bounded_count` entries. Any more are dropped.
+    // The columns whose values are known to lie within bounds, and those
+    // bounds: the first bounded_count entries. Any more are dropped.
     bounds: [(ColumnId, Bounds); BOUNDS_MAX],
     bounded_count: u8,
 }
 
-/// The most keys an `Estimate` knows of.
+// The most keys an Estimate knows of.
 const KEYS_MAX: usize = 4;
 
-/// The most columns an `Estimate` knows the bounds of.
+// The most columns an Estimate knows the bounds of.
 const BOUNDS_MAX: usize = 16;
 
 impl Estimate {

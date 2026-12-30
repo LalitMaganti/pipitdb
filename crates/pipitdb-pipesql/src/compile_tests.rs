@@ -28,7 +28,7 @@ use pipit_kernel::scannable::Catalog;
 static PIPESQL: crate::PipeSql = crate::PipeSql::new(&[RELATIONAL, AGGREGATION, JOINS]);
 static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[CHOICES, HALF, TOTAL]);
 
-/// `half(x)`, as a crate would add a function.
+// half(x), as a crate would add a function.
 const HALF: &[FunctionRule] = &[FunctionRule {
     name: "half",
     compile: |compiler, node, depth| {
@@ -54,7 +54,7 @@ impl Function for Half {
     }
 }
 
-/// `total(x1, ..., x20)`: more arguments than a call holds in place.
+// total(x1, ..., x20): more arguments than a call holds in place.
 const TOTAL: &[FunctionRule] = &[FunctionRule {
     name: "total",
     compile: |compiler, node, depth| {
@@ -85,8 +85,8 @@ impl Function for Total {
     }
 }
 
-/// Table `t`: `a` is 1 and 2, `b` is 10 and 20, `f` is 0.5 and 2.5, `s`
-/// is `it's` and the empty string. And `dup`, of `a` and `A`.
+// Table t: a is 1 and 2, b is 10 and 20, f is 0.5 and 2.5, s
+// is it's and the empty string. And dup, of a and A.
 struct Tables(
     DynScannable<'static>,
     DynScannable<'static>,
@@ -135,7 +135,7 @@ fn catalog() -> Tables {
     let same = [column(DataType::Int64, [1, 2]), column(DataType::Int64, [3, 4])];
     let same_names = [("a", DataType::Int64), ("A", DataType::Int64)];
     let same = Table::new(pipit_testing::env(), &same_names, &[&same]).unwrap();
-    // `x` is 1 and null.
+    // x is 1 and null.
     let mut values = Buffer::allocate(pipit_testing::env(), 16).unwrap();
     values.as_mut_slice::<i64>().copy_from_slice(&[1, 0]);
     let mut validity = Buffer::allocate(pipit_testing::env(), 8).unwrap();
@@ -149,7 +149,7 @@ fn catalog() -> Tables {
     let nulls =
         Table::new(pipit_testing::env(), &[("x", DataType::Int64)], &[&[x.unwrap()]]).unwrap();
     let scannable = |table| DynScannable::new(pipit_testing::env(), table).unwrap();
-    // `id` is 10, 11 and 12, stored as a sequence, and `v` 1, 2 and 3.
+    // id is 10, 11 and 12, stored as a sequence, and v 1, 2 and 3.
     let id = ColumnView::sequence(&mut Context::new(pipit_testing::env(), None), 10, 3).unwrap();
     let mut values = Buffer::allocate(pipit_testing::env(), 24).unwrap();
     values.as_mut_slice::<i64>().copy_from_slice(&[1, 2, 3]);
@@ -165,14 +165,14 @@ fn catalog() -> Tables {
     Tables(scannable(table), scannable(same), scannable(nulls), scannable(ids))
 }
 
-/// `query` over `catalog`, compiled and prepared in `session`.
+// query over catalog, compiled and prepared in session.
 fn prepare<'e>(session: &Session<'e>, catalog: &'e Tables, query: &[u8]) -> Prepared<'e> {
     let query = compile(pipit_testing::env(), &REGISTRY, catalog, query).unwrap();
     session.prepare(query).unwrap()
 }
 
-/// Runs `query`, returning each result column's name and the values of
-/// the rows kept, as floats.
+// Runs query, returning each result column's name and the values of
+// the rows kept, as floats.
 fn run(query: &str) -> StdVec<(StdVec<u8>, StdVec<f64>)> {
     let catalog = catalog();
     let mut session = Session::new(pipit_testing::env());
@@ -205,7 +205,7 @@ fn run(query: &str) -> StdVec<(StdVec<u8>, StdVec<f64>)> {
     columns
 }
 
-/// `query`'s values of its one result column.
+// query's values of its one result column.
 fn kept(query: &str) -> StdVec<f64> {
     run(query).remove(0).1
 }
@@ -261,7 +261,7 @@ fn explains_how_a_query_runs() {
     let mut explained = std::string::String::new();
     prepared.explain(&mut explained).unwrap();
     // A table in memory reads no column lazily, so dropping rows past the
-    // `TopK`'s bound early saves nothing: no filter is added.
+    // TopK's bound early saves nothing: no filter is added.
     assert_eq!(explained, "Scan | TopK / Served");
 }
 
@@ -313,11 +313,11 @@ fn joins_tables() {
     product.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.total_cmp(&y.1)));
     let pairs = [(1.0, 10.0), (1.0, 11.0), (1.0, 12.0), (2.0, 10.0), (2.0, 11.0), (2.0, 12.0)];
     assert_eq!(product, pairs);
-    // Of only the rows so far's columns, so no column of `ids` is held.
+    // Of only the rows so far's columns, so no column of ids is held.
     let mut a = kept("FROM t |> CROSS JOIN ids |> SELECT a");
     a.sort_by(f64::total_cmp);
     assert_eq!(a, [1.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
-    // Comma-separated sources in `FROM` cross-join, with optional aliases.
+    // Comma-separated sources in FROM cross-join, with optional aliases.
     let (a, id) = joined("FROM t, ids |> SELECT t.a, ids.id");
     let mut comma: StdVec<(f64, f64)> = a.into_iter().zip(id).collect();
     comma.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.total_cmp(&y.1)));
@@ -367,7 +367,7 @@ fn joins_using_columns() {
 
 #[test]
 fn reads_queries_as_sources() {
-    // A query in parentheses is read as a table is, by `FROM` or a join.
+    // A query in parentheses is read as a table is, by FROM or a join.
     assert_eq!(kept("FROM (FROM t |> WHERE a = 2) |> SELECT b"), [20.0]);
     let counted = "FROM (FROM t |> AGGREGATE count(*) AS n GROUP BY b) AS c";
     assert_eq!(kept(&format!("FROM ids |> JOIN {} ON id = c.b |> SELECT v", &counted[5..])), [1.0]);
@@ -401,7 +401,7 @@ fn reads_queries_with_names() {
 
 #[test]
 fn with_as_a_pipe_stage() {
-    // `|> WITH` passes rows through, allows a trailing comma, and exposes names
+    // |> WITH passes rows through, allows a trailing comma, and exposes names
     // to subsequent stages and subqueries.
     assert_eq!(
         kept(
@@ -415,7 +415,7 @@ fn with_as_a_pipe_stage() {
         ),
         [10.0]
     );
-    // Shared CTE read twice, and `|> WITH` as a final pass-through stage.
+    // Shared CTE read twice, and |> WITH as a final pass-through stage.
     assert_eq!(
         kept(
             "FROM t |> WITH s AS (FROM t |> WHERE a = 1) |> JOIN s ON t.a = s.a |> JOIN s AS s2 ON t.a = s2.a |> SELECT t.b"
@@ -427,12 +427,12 @@ fn with_as_a_pipe_stage() {
         error("FROM t |> WITH x AS (FROM x) |> JOIN x ON t.a = x.a").0,
         ErrorCode::UnknownTable
     );
-    // `|> WITH` inside a subquery stays local to that subquery.
+    // |> WITH inside a subquery stays local to that subquery.
     assert_eq!(
         error("FROM (FROM t |> WITH a AS (FROM t) |> SELECT a) AS s |> CROSS JOIN a").0,
         ErrorCode::UnknownTable
     );
-    // Duplicate names in the same `WITH` list are rejected.
+    // Duplicate names in the same WITH list are rejected.
     assert_eq!(error("WITH a AS (FROM t), a AS (FROM t) FROM a").0, ErrorCode::ListedTwice);
     assert_eq!(
         error("FROM t |> WITH a AS (FROM t), a AS (FROM t) |> SELECT a").0,
@@ -442,21 +442,21 @@ fn with_as_a_pipe_stage() {
 
 #[test]
 fn with_stage_shadowing() {
-    // Inner `|> WITH` shadows outer `WITH`, then outer is restored on exit.
+    // Inner |> WITH shadows outer WITH, then outer is restored on exit.
     assert_eq!(
         kept(
             "WITH a AS (FROM t |> WHERE a = 1) FROM (FROM t |> WITH a AS (FROM t |> WHERE a = 2) |> JOIN a ON t.a = a.a |> SELECT a.a) AS inner_a |> CROSS JOIN a |> SELECT inner_a.a + a.a AS s"
         ),
         [3.0]
     );
-    // Sequential `|> WITH` shadows an earlier binding while reading it in its body.
+    // Sequential |> WITH shadows an earlier binding while reading it in its body.
     assert_eq!(
         kept(
             "FROM t |> WITH a AS (FROM t |> WHERE a = 1) |> WITH a AS (FROM a |> SELECT a + 10 AS a) |> CROSS JOIN a |> SELECT a.a"
         ),
         [11.0, 11.0]
     );
-    // `|> WITH` shadowing a catalog table reads the catalog table in its own body.
+    // |> WITH shadowing a catalog table reads the catalog table in its own body.
     assert_eq!(
         kept(
             "FROM t |> WITH t AS (FROM t |> WHERE a = 2) |> JOIN t AS t2 ON t.a = t2.a |> SELECT t2.b"
@@ -470,7 +470,7 @@ fn with_stage_shadowing() {
         ),
         [4.0]
     );
-    // Lazily compiled outer CTE with its own `|> WITH` does not see inner CTEs.
+    // Lazily compiled outer CTE with its own |> WITH does not see inner CTEs.
     assert_eq!(
         kept(
             "WITH a AS (FROM t |> WITH c AS (FROM t |> WHERE a = 1) |> CROSS JOIN c |> SELECT t.a + c.a AS x) FROM t |> WITH b AS (FROM t |> WHERE a = 2) |> JOIN a ON t.a = 1 |> JOIN b ON t.a = 1 |> SELECT a.x + b.a AS y"
@@ -485,7 +485,7 @@ fn with_stage_shadowing() {
 
 #[test]
 fn with_in_parenthesized_queries() {
-    // `WITH` at the start of a parenthesized query in every subquery position.
+    // WITH at the start of a parenthesized query in every subquery position.
     assert_eq!(
         kept(
             "FROM t |> JOIN (WITH big AS (FROM t |> WHERE a = 2) FROM big) AS b ON t.a = b.a |> SELECT b.b"
@@ -521,7 +521,7 @@ fn with_in_parenthesized_queries() {
         error("FROM (WITH a AS (FROM t) FROM a) AS s |> CROSS JOIN a").0,
         ErrorCode::UnknownTable
     );
-    // Shadowing outer `WITH`, reading outer `WITH` of the same name, and restoring on exit.
+    // Shadowing outer WITH, reading outer WITH of the same name, and restoring on exit.
     assert_eq!(
         kept(
             "WITH a AS (FROM t |> WHERE a = 1) FROM (WITH a AS (FROM t |> WHERE a = 2) FROM a) AS inner_a |> CROSS JOIN a |> SELECT inner_a.a + a.a AS s"
@@ -545,11 +545,11 @@ fn names_columns_by_table_aliases() {
     // A table's name is its alias, and a column keeps its own name.
     assert_eq!(run("FROM t |> SELECT t.a"), [(b"a".to_vec(), [1.0, 2.0].to_vec())]);
     assert_eq!(kept("FROM t AS x |> WHERE x.a > 1 |> SELECT x.a"), [2.0]);
-    // `AS` names what a stage made.
+    // AS names what a stage made.
     assert_eq!(kept("FROM t |> SELECT a + 1 AS a |> AS s |> SELECT s.a"), [2.0, 3.0]);
     // An alias names the columns its table had, whatever their names now.
     assert_eq!(kept("FROM t |> RENAME a AS z |> SELECT t.a"), [1.0, 2.0]);
-    // `SELECT` makes a new table, which no alias names.
+    // SELECT makes a new table, which no alias names.
     assert_eq!(error("FROM t |> SELECT a |> SELECT t.a"), (ErrorCode::UnknownColumn, 29));
     assert_eq!(error("FROM t |> SELECT u.a"), (ErrorCode::UnknownColumn, 17));
     assert_eq!(error("FROM t AS x |> SELECT t.a"), (ErrorCode::UnknownColumn, 22));
@@ -597,13 +597,13 @@ fn rejects_joins_it_cant_run() {
     );
     let both = error("FROM t |> RENAME b AS id |> JOIN ids ON a = v USING (id)");
     assert_eq!(both, (ErrorCode::UnexpectedToken, 46));
-    // `s` is a string, and `id` an integer.
+    // s is a string, and id an integer.
     let types = error("FROM t |> RENAME s AS id |> JOIN ids USING (id)");
     assert_eq!(types, (ErrorCode::ExpectedOneKind, 44));
     assert_eq!(error("FROM t |> CROSS JOIN ids ON a = id"), (ErrorCode::UnexpectedToken, 25));
     assert_eq!(error("FROM t |> LEFT JOIN ids, n ON a = id"), (ErrorCode::ExpectedWord, 23));
     assert_eq!(error("FROM t |> LEFT ids"), (ErrorCode::ExpectedWord, 15));
-    // Both tables have `a`.
+    // Both tables have a.
     assert_eq!(error("FROM t |> JOIN t ON a = 1"), (ErrorCode::AmbiguousColumn, 20));
     assert_eq!(error("FROM t |> JOIN ids ON s"), (ErrorCode::NumberCondition, 22));
     assert_eq!(kept("FROM t |> JOIN ids ON a + 9 = id AND f |> SELECT a"), [1.0, 2.0]);
@@ -611,7 +611,7 @@ fn rejects_joins_it_cant_run() {
 
 #[test]
 fn computes_logic() {
-    // `AND`, `OR` and `NOT`, null only where unknown: `x` is 1, then null.
+    // AND, OR and NOT, null only where unknown: x is 1, then null.
     let null = f64::NEG_INFINITY;
     assert_eq!(kept("FROM n |> SELECT x = 1 AND x = 1 AS y"), [1.0, null]);
     assert_eq!(kept("FROM n |> SELECT x = 2 AND x = 1 AS y"), [0.0, null]);
@@ -700,7 +700,7 @@ fn filters_strings_with_where() {
     assert_eq!(kept("FROM n |> WHERE x IS NULL OR x = 1 |> SELECT x").len(), 2);
     assert_eq!(kept("FROM t |> WHERE NOT s like 'i_%' |> SELECT a"), [2.0]);
     assert_eq!(kept("FROM t |> WHERE s <> '' |> SELECT a"), [1.0]);
-    // Either way round, and byte by byte: `i` is after `I`.
+    // Either way round, and byte by byte: i is after I.
     assert_eq!(kept("FROM t |> WHERE 'I' < s |> SELECT a"), [1.0]);
     assert_eq!(kept("FROM t |> WHERE s >= '' AND NOT s > 'it' |> SELECT a"), [2.0]);
     assert_eq!(kept("FROM t |> WHERE s IN ('it''s', 'x') |> SELECT a"), [1.0]);
@@ -718,16 +718,16 @@ fn names_and_drops_columns() {
     assert_eq!(kept("FROM t |> SET a = b, b = a |> SELECT b"), [1.0, 2.0]);
 }
 
-/// A `CASE` without a subject is placed at its first condition, not at
-/// the query's start.
+// A CASE without a subject is placed at its first condition, not at
+// the query's start.
 #[test]
 fn places_errors_in_a_case() {
     let case = "FROM t |> SELECT CASE WHEN a > 1 THEN 's' ELSE 1 END AS x";
     assert_eq!(error(case), (ErrorCode::ChoicesOfOneType, 27));
 }
 
-/// A name in double quotes can hold spaces, be a keyword, or be one a
-/// stage made.
+// A name in double quotes can hold spaces, be a keyword, or be one a
+// stage made.
 #[test]
 fn names_columns_in_double_quotes() {
     assert_eq!(kept(r#"FROM t |> SELECT a AS "my col" |> SELECT "my col" + 1 AS x"#), [2.0, 3.0]);
@@ -737,8 +737,8 @@ fn names_columns_in_double_quotes() {
     assert_eq!(error(r#"FROM t |> SELECT "a"#), (ErrorCode::UnterminatedString, 17));
 }
 
-/// An aggregate named as written takes its name from the query's text,
-/// comments and all: the parser checks it's UTF-8, as `text` needs.
+// An aggregate named as written takes its name from the query's text,
+// comments and all: the parser checks it's UTF-8, as text needs.
 #[test]
 fn fails_on_a_name_that_is_not_utf8() {
     let catalog = catalog();
@@ -747,7 +747,7 @@ fn fails_on_a_name_that_is_not_utf8() {
     assert_eq!((error.code, error.span.start), (ErrorCode::ExpectedName, 20));
 }
 
-/// A column of an alias, named in DROP, RENAME and SET as in expressions.
+// A column of an alias, named in DROP, RENAME and SET as in expressions.
 #[test]
 fn takes_an_aliass_column_in_lists() {
     assert_eq!(kept("FROM t AS x |> DROP x.a |> SELECT b"), [10.0, 20.0]);
@@ -756,7 +756,7 @@ fn takes_an_aliass_column_in_lists() {
     assert_eq!(error("FROM t AS x |> DROP a |> SET x.a = 1"), (ErrorCode::UnknownColumn, 29));
 }
 
-/// `TRUE` and `FALSE` are 1 and 0, as comparisons make them.
+// TRUE and FALSE are 1 and 0, as comparisons make them.
 #[test]
 fn takes_true_and_false() {
     assert_eq!(kept("FROM t |> WHERE (a > 1) = TRUE |> SELECT a"), [2.0]);
@@ -793,7 +793,7 @@ fn computes_columns() {
     assert_eq!(kept("FROM t |> SELECT s = '' AS x"), [0.0, 1.0]);
     assert_eq!(kept("FROM n |> EXTEND x = 1 AS y |> WHERE y IS NULL |> SELECT x").len(), 1);
     assert_eq!(kept("FROM t |> EXTEND a > 1 AS big |> WHERE big = 1 |> SELECT a"), [2.0]);
-    // Null tests, never null, and `LIKE`, null where its string is.
+    // Null tests, never null, and LIKE, null where its string is.
     assert_eq!(kept("FROM n |> SELECT x IS NULL AS y"), [0.0, 1.0]);
     assert_eq!(kept("FROM n |> SELECT x IS NOT NULL AS y"), [1.0, 0.0]);
     assert_eq!(kept("FROM t |> SELECT s LIKE 'it%' AS x"), [1.0, 0.0]);
@@ -802,7 +802,7 @@ fn computes_columns() {
     assert_eq!(kept("FROM t |> EXTEND s LIKE '%s' AS m |> WHERE m = 1 |> SELECT a"), [1.0]);
     let null = "FROM t |> EXTEND NULL LIKE 'x' AS y |> WHERE y IS NULL |> SELECT a";
     assert_eq!(kept(null).len(), 2);
-    // `iif` and `coalesce`, of integers and strings, with conditions which
+    // iif and coalesce, of integers and strings, with conditions which
     // are doubles or null.
     assert_eq!(kept("FROM t |> SELECT iif(a > 1, b, a) AS x"), [1.0, 20.0]);
     assert_eq!(kept("FROM t |> SELECT iif(a = 1, s, '') AS x"), [4.0, 0.0]);
@@ -824,7 +824,7 @@ fn computes_columns() {
     assert_eq!(kept("FROM t |> WHERE a < f |> SELECT a"), [2.0]);
     let groups = "FROM t |> EXTEND iif(a > 1, 'big', 'small') AS k |> AGGREGATE count(*) AS c GROUP BY k |> SELECT c";
     assert_eq!(kept(groups), [1.0, 1.0]);
-    // `CASE`, as `iif`s.
+    // CASE, as iifs.
     assert_eq!(kept("FROM t |> SELECT CASE WHEN a > 1 THEN b ELSE a END AS x"), [1.0, 20.0]);
     let no_else = "FROM t |> EXTEND CASE WHEN a > 1 THEN b END AS x |> WHERE x IS NULL |> SELECT a";
     assert_eq!(kept(no_else), [1.0]);
@@ -863,8 +863,8 @@ fn computes_arithmetic_in_branches() {
     assert_eq!(fails("FROM t |> SELECT iif(a > 1, a * 9223372036854775807, 0) AS y"), overflow);
 }
 
-/// Found by fuzzing: three keys and no aggregate read leave records with
-/// no payload.
+// Found by fuzzing: three keys and no aggregate read leave records with
+// no payload.
 #[test]
 fn groups_with_no_aggregate_read() {
     let query = "FROM t |> AGGREGATE count(*) AS g GROUP BY 1 AS x, 2 AS y, 3 AS z |> SELECT x";
@@ -892,7 +892,7 @@ fn aggregates_with_and_without_keys() {
     let mut grouped = kept("FROM t |> AGGREGATE sum(f) AS x GROUP BY a |> SELECT x");
     grouped.sort_by(f64::total_cmp);
     assert_eq!(grouped, [0.5, 2.5]);
-    // Of expressions, and by one, as if computed by an `EXTEND` first.
+    // Of expressions, and by one, as if computed by an EXTEND first.
     let expressions = run("FROM t |> AGGREGATE sum(a + 1) AS x, max(f * 2) AS y");
     assert_eq!(expressions, [(b"x".to_vec(), [5.0].to_vec()), (b"y".to_vec(), [5.0].to_vec())]);
     let mut by = run("FROM t |> AGGREGATE sum(b) AS total GROUP BY a * 10 AS k");
@@ -902,7 +902,7 @@ fn aggregates_with_and_without_keys() {
     assert_eq!(totals, [10.0, 20.0]);
     let distinct = (b"count(DISTINCT a)".to_vec(), [2.0].to_vec());
     assert_eq!(run("FROM t |> AGGREGATE count(DISTINCT a)"), [distinct]);
-    // Each `a` is a group, of one row; the keys come first.
+    // Each a is a group, of one row; the keys come first.
     let mut groups = run("FROM t |> WHERE b > 10 |> AGGREGATE max(b) GROUP BY a");
     assert_eq!(groups.remove(0), (b"a".to_vec(), [2.0].to_vec()));
     assert_eq!(groups, [(b"max(b)".to_vec(), [20.0].to_vec())]);
@@ -966,7 +966,7 @@ fn reads_id_columns_stored_as_sequences() {
     // A filter takes the sequence; everything else, flat values.
     assert_eq!(kept("FROM ids |> WHERE id > 10 |> SELECT v"), [2.0, 3.0]);
     assert_eq!(kept("FROM ids |> WHERE id = 11 OR id IS NULL |> SELECT id"), [11.0]);
-    // An `OR` whose first side keeps most, as a range of the sequence.
+    // An OR whose first side keeps most, as a range of the sequence.
     assert_eq!(kept("FROM ids |> WHERE id < 12 OR v = 3 |> SELECT id"), [10.0, 11.0, 12.0]);
     assert_eq!(kept("FROM ids |> SELECT id + 1 AS x"), [11.0, 12.0, 13.0]);
     assert_eq!(kept("FROM ids |> AGGREGATE sum(id)"), [33.0]);
@@ -977,17 +977,17 @@ fn orders_rows() {
     assert_eq!(kept("FROM t |> ORDER BY a DESC |> SELECT b"), [20.0, 10.0]);
     assert_eq!(kept("FROM t |> ORDER BY f |> SELECT s"), [4.0, 0.0]);
     assert_eq!(kept("FROM t |> ORDER BY s |> SELECT a"), [2.0, 1.0]);
-    // `ids`' bounds of `id`, known without reading it.
+    // ids' bounds of id, known without reading it.
     let extremes = run("FROM ids |> AGGREGATE min(id), max(id)");
     assert_eq!((extremes[0].1[0], extremes[1].1[0]), (10.0, 12.0));
-    // `ids`' `id`s, a sequence, are tested by the rows of those listed,
+    // ids' ids, a sequence, are tested by the rows of those listed,
     // or with more listed than rows, each row's in the list's set.
     assert_eq!(kept("FROM ids |> WHERE id IN (11, 99, -5) |> SELECT id"), [11.0]);
     assert_eq!(kept("FROM ids |> WHERE NOT id IN (11, 12) |> SELECT id"), [10.0]);
     let many = (20..36).map(|i: i32| format!("{i}")).collect::<StdVec<_>>().join(", ");
     let many = format!("FROM ids |> WHERE id IN (12, {many}) |> SELECT id");
     assert_eq!(kept(&many), [12.0]);
-    // `ids` is in order of `id`, which needs no sort, but still can be.
+    // ids is in order of id, which needs no sort, but still can be.
     assert_eq!(kept("FROM ids |> ORDER BY id |> SELECT id"), [10.0, 11.0, 12.0]);
     assert_eq!(kept("FROM ids |> ORDER BY id DESC |> LIMIT 2 |> SELECT id"), [12.0, 11.0]);
     // A key computed, which isn't output.
@@ -998,7 +998,7 @@ fn orders_rows() {
     assert_eq!(kept("FROM t |> SELECT b, a |> ORDER BY 2 DESC |> SELECT a"), [2.0, 1.0]);
     let top = "FROM t |> AGGREGATE count(*) AS n GROUP BY b |> ORDER BY b DESC |> LIMIT 1";
     assert_eq!(run(top)[0].1, [20.0]);
-    // `NULLS FIRST` and `NULLS LAST`, for both full sort and top-k.
+    // NULLS FIRST and NULLS LAST, for both full sort and top-k.
     let nullable = "FROM ids |> EXTEND CASE WHEN id = 11 THEN NULL ELSE id END AS x";
     assert_eq!(
         kept(&format!("{nullable} |> ORDER BY x ASC NULLS FIRST |> SELECT id")),
@@ -1110,13 +1110,13 @@ fn reports_what_it_cant_compile() {
     assert_eq!(kept("FROM t |> WHERE a |> SELECT a"), [1.0, 2.0]);
     assert_eq!(error("FROM t |> WHERE f > 9007199254740993"), (ErrorCode::Unsupported, 16));
     assert_eq!(error("FROM t |> WHERE a > 9223372036854775808"), (ErrorCode::NumberTooLarge, 20));
-    // As wide as nesting and the tree allow: an `OR` of comparisons nests
+    // As wide as nesting and the tree allow: an OR of comparisons nests
     // as deep as it has terms, of four nodes each.
     let room = crate::ast::BLOCK_NODES * crate::ast::BLOCK_SLOTS / 8;
     let terms = (crate::parser::NESTING_MAX - 1).min(room);
     let wide = (0..terms).map(|i| format!("a = {i}")).collect::<StdVec<_>>().join(" OR ");
     assert_eq!(kept(&format!("FROM t |> WHERE {wide} |> SELECT a")), [1.0, 2.0]);
-    // As `a = 'a'` is.
+    // As a = 'a' is.
     assert_eq!(error("FROM t |> WHERE s IN ('a', 1)"), (ErrorCode::ExpectedOneKind, 27));
     assert_eq!(error("FROM t |> WHERE a IN ('a')"), (ErrorCode::ExpectedOneKind, 16));
     assert_eq!(error("FROM t |> AGGREGATE median(a)"), (ErrorCode::UnknownFunction, 20));
@@ -1127,8 +1127,8 @@ fn reports_what_it_cant_compile() {
     assert_eq!(error("FROM t |> WHERE DISTINCT a"), (ErrorCode::ExpectedExpression, 16));
 }
 
-/// How many columns `query`'s batches have once optimized, and its
-/// result column's values.
+// How many columns query's batches have once optimized, and its
+// result column's values.
 fn optimized(query: &str) -> (u32, StdVec<i64>) {
     let catalog = catalog();
     let mut session = Session::new(pipit_testing::env());
@@ -1142,7 +1142,7 @@ fn optimized(query: &str) -> (u32, StdVec<i64>) {
 #[test]
 fn reads_only_the_columns_selected() {
     assert_eq!(optimized("FROM t |> SELECT b"), (1, [10, 20].to_vec()));
-    // Only `b` is read, and only `d` computed.
+    // Only b is read, and only d computed.
     let computed = "FROM t |> EXTEND a + 1 AS c, b * 2 AS d |> SELECT d";
     assert_eq!(optimized(computed), (2, [20, 40].to_vec()));
 }

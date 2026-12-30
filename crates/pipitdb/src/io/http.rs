@@ -90,8 +90,8 @@ impl HttpSource {
         Ok(HttpSource { transport, url: url.to_string(), len, ahead: ReadAhead::default() })
     }
 
-    /// Fills `into` with each of `ranges`' bytes, one after another, in parts
-    /// the transport fetches.
+    // Fills into with each of ranges' bytes, one after another, in parts
+    // the transport fetches.
     fn read_ranges(&self, ranges: &[ByteRange], into: &mut [u8]) -> Result<(), ReadError> {
         let mut parts = Vec::new();
         let mut rest = into;
@@ -142,8 +142,8 @@ mod tests {
 
     use super::*;
 
-    /// A file in memory, counting the requests for it, fetched on as many
-    /// threads as it says.
+    // A file in memory, counting the requests for it, fetched on as many
+    // threads as it says.
     struct Memory(Vec<u8>, Mutex<usize>, usize);
 
     impl Transport for Memory {

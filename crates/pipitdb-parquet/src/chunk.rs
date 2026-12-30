@@ -14,103 +14,103 @@ use crate::thrift::Cursor;
 use crate::{Codec, Error};
 use crate::{bits, bounds, page, plain};
 
-/// Page headers are read in windows of this size, larger if need be.
+// Page headers are read in windows of this size, larger if need be.
 const HEADER_BYTES: usize = 256;
 
 pub struct ChunkReader<'s> {
-    /// Sans-I/O file identifier passed to `Context::read_bytes`.
+    // Sans-I/O file identifier passed to Context::read_bytes.
     file: u32,
-    /// What decompresses pages.
+    // What decompresses pages.
     codecs: &'s dyn Codec,
-    /// The chunk's codec, or 0 if it isn't compressed.
+    // The chunk's codec, or 0 if it isn't compressed.
     codec: u8,
-    /// The column the chunk is of, as the footer describes it.
+    // The column the chunk is of, as the footer describes it.
     column: Column,
-    /// What the column reads as.
+    // What the column reads as.
     data_type: DataType,
-    /// Where the chunk ends.
+    // Where the chunk ends.
     end: u64,
-    /// Where reading is.
+    // Where reading is.
     position: Position,
-    /// Where the body of the page last read starts in the file, and its
-    /// length.
+    // Where the body of the page last read starts in the file, and its
+    // length.
     page: Option<(u64, usize)>,
-    /// The buffer it's in, which can be longer: reused for the next page,
-    /// and the next chunk's, unless a column views it.
+    // The buffer it's in, which can be longer: reused for the next page,
+    // and the next chunk's, unless a column views it.
     body: Option<Buffer>,
-    /// Reusable buffer for compressed page bytes.
+    // Reusable buffer for compressed page bytes.
     stored: Option<Buffer>,
-    /// Reusable buffer for page header windows.
+    // Reusable buffer for page header windows.
     header_buf: Option<Buffer>,
-    /// Current read window size for `header`, preserved across `Pending` resumes.
+    // Current read window size for header, preserved across Pending resumes.
     header_window: u64,
-    /// The chunk's dictionary page's body and how many values it has, once
-    /// its header is read.
+    // The chunk's dictionary page's body and how many values it has, once
+    // its header is read.
     dictionary_page: Option<(Body, usize)>,
-    /// The dictionary's values, once a page needs them.
+    // The dictionary's values, once a page needs them.
     dictionary: Option<Dictionary>,
-    /// Bounds of the chunk's values, if known, from their type and
-    /// statistics.
+    // Bounds of the chunk's values, if known, from their type and
+    // statistics.
     bounds: Option<Bounds>,
 }
 
-/// A batch's worth of `u32`s, for levels or indices.
+// A batch's worth of u32s, for levels or indices.
 const SCRATCH_BYTES: usize = BATCH_ROWS_MAX as usize * 4;
 
 /// TODO(#1087)
 #[derive(Clone, Copy, Default)]
 pub struct Position {
-    /// Where the next page's header starts.
+    // Where the next page's header starts.
     next: u64,
-    /// Where the page being read's header starts.
+    // Where the page being read's header starts.
     header: u64,
-    /// How many rows the page being read has.
+    // How many rows the page being read has.
     rows: usize,
-    /// The body of the page being read.
+    // The body of the page being read.
     body: Body,
-    /// How many rows the page has left.
+    // How many rows the page has left.
     left: usize,
-    /// Whether the page's values are indices into the dictionary.
+    // Whether the page's values are indices into the dictionary.
     indexed: bool,
-    /// End offset of RLE-encoded boolean bytes in the body, or `0` otherwise.
+    // End offset of RLE-encoded boolean bytes in the body, or 0 otherwise.
     rle_end: usize,
-    /// Whether the body has been read from, which sets the fields below.
+    // Whether the body has been read from, which sets the fields below.
     started: bool,
-    /// How many rows were skipped before it was, to pass over once it is.
+    // How many rows were skipped before it was, to pass over once it is.
     deferred: usize,
-    /// Where an optional column's definition levels are in the body.
+    // Where an optional column's definition levels are in the body.
     levels: (usize, usize),
-    /// How far the levels have been read.
+    // How far the levels have been read.
     level: Hybrid,
-    /// Where the next plain value is, or where the indices start.
+    // Where the next plain value is, or where the indices start.
     value: usize,
-    /// How far the indices have been read.
+    // How far the indices have been read.
     index: Hybrid,
 }
 
-/// Where a page's body is.
+// Where a page's body is.
 #[derive(Clone, Copy, Default)]
 struct Body {
-    /// Where it starts.
+    // Where it starts.
     at: u64,
-    /// How many bytes it takes, as stored.
+    // How many bytes it takes, as stored.
     len: u64,
-    /// How many bytes it takes once decompressed.
+    // How many bytes it takes once decompressed.
     size: u64,
 }
 
-/// A chunk's dictionary: words for fixed-width types, or views into its page
-/// for strings.
+// A chunk's dictionary: words for fixed-width types, or views into its page
+// for strings.
 struct Dictionary {
-    /// The values, as a column, with their bounds if they're integers.
+    // The values, as a column, with their bounds if they're integers.
     values: ColumnView,
-    /// Bounds of the values, if they're integers: their least and greatest.
+    // Bounds of the values, if they're integers: their least and greatest.
     bounds: Option<Bounds>,
-    /// For a fixed-width type, the values as words.
+    // For a fixed-width type, the values as words.
     words: Option<Buffer>,
-    /// The values and then a null, for null rows to point at.
+    // The values and then a null, for null rows to point at.
     nullable: ColumnView,
-    /// How many values there are.
+    // How many values there are.
     count: usize,
 }
 
@@ -294,8 +294,8 @@ impl<'s> ChunkReader<'s> {
         out.fill(bounds.map_or(0, |bounds| bounds.min));
         let mut out = out.finish();
         let values = out.as_mut_slice::<i64>();
-        // Precompute each kept row's non-null value index (`u32::MAX` if null)
-        // into `decoded`, so both dictionary and plain loops stay small.
+        // Precompute each kept row's non-null value index (u32::MAX if null)
+        // into decoded, so both dictionary and plain loops stay small.
         let (mut row, mut before) = (0, 0_u32);
         for (slot, &kept) in decoded.iter_mut().zip(kept) {
             let kept = usize::from(kept);
@@ -380,7 +380,7 @@ impl<'s> ChunkReader<'s> {
             let mut column = position
                 .indexed(context, data_type, page, dictionary, rows, valid, validity, decoded)?;
             // Strings' dictionaries are kept, and a run of one entry is a
-            // constant, unless `forms` rules them out.
+            // constant, unless forms rules them out.
             column.make_in(context, forms)?;
             column
         } else {
@@ -426,7 +426,7 @@ impl<'s> ChunkReader<'s> {
         Ok(column)
     }
 
-    /// Moves to the next page, reading only its header.
+    // Moves to the next page, reading only its header.
     fn next_page(&mut self, context: &mut Context) -> Result<(), Error> {
         self.next_page_with_plan(context, &[])
     }
@@ -487,9 +487,9 @@ impl<'s> ChunkReader<'s> {
         Ok(())
     }
 
-    /// Reads the body of the page being read, if it isn't already, and finds
-    /// its levels and values, if they haven't been; and the dictionary, if
-    /// its values are indices into it.
+    // Reads the body of the page being read, if it isn't already, and finds
+    // its levels and values, if they haven't been; and the dictionary, if
+    // its values are indices into it.
     fn body(&mut self, context: &mut Context, slot: &mut Option<Buffer>) -> Result<(), Error> {
         if self.position.indexed && self.dictionary.is_none() {
             self.dictionary(context)?;
@@ -541,7 +541,7 @@ impl<'s> ChunkReader<'s> {
         Ok(())
     }
 
-    /// Decodes the chunk's dictionary (or `[0, 1]` for RLE boolean pages).
+    // Decodes the chunk's dictionary (or [0, 1] for RLE boolean pages).
     #[inline(never)]
     fn dictionary(&mut self, context: &mut Context) -> Result<(), Error> {
         let (owned, len, count) = if self.position.rle_end != 0 {
@@ -607,8 +607,8 @@ impl<'s> ChunkReader<'s> {
         Ok(())
     }
 
-    /// A page's body, decompressed if it's stored compressed, in `into` if
-    /// it can be reused, and its length.
+    // A page's body, decompressed if it's stored compressed, in into if
+    // it can be reused, and its length.
     fn read_body(
         &mut self,
         context: &mut Context,
@@ -619,7 +619,7 @@ impl<'s> ChunkReader<'s> {
         let size = if self.codec == 0 { body.len } else { body.size };
         let size = usize::try_from(size).map_err(|_| Error::Corrupt)?;
         if self.codec == 0 {
-            // Caller fills `0..len`; trailing 4 bytes are zeroed.
+            // Caller fills 0..len; trailing 4 bytes are zeroed.
             let buffer = context.read_bytes_into(self.file, body.at, len, 4, &[], into)?;
             Ok((buffer, size))
         } else {
@@ -634,7 +634,7 @@ impl<'s> ChunkReader<'s> {
         }
     }
 
-    /// The header of the page at `next`, and where its body starts.
+    // The header of the page at next, and where its body starts.
     fn header(
         &mut self,
         context: &mut Context,
@@ -668,8 +668,8 @@ impl<'s> ChunkReader<'s> {
     }
 }
 
-/// Room for `len` bytes: in `buffer` if nothing else holds it and it has
-/// that many, else new.
+// Room for len bytes: in buffer if nothing else holds it and it has
+// that many, else new.
 fn reusable(context: &Context, buffer: Option<Buffer>, len: usize) -> Result<Unwritten<u8>, Error> {
     match buffer {
         Some(buffer) if buffer.is_unique() && buffer.size_bytes() >= len => {
@@ -679,9 +679,9 @@ fn reusable(context: &Context, buffer: Option<Buffer>, len: usize) -> Result<Unw
     }
 }
 
-/// The scratch memory in `slot`, allocated the first time it's needed.
-/// Zero-fills remaining slots in `values`, spreads them by `validity` if any,
-/// and wraps the result with `bounds`.
+// The scratch memory in slot, allocated the first time it's needed.
+// Zero-fills remaining slots in values, spreads them by validity if any,
+// and wraps the result with bounds.
 #[inline(never)]
 fn finish_fixed(
     context: &mut Context,
@@ -708,12 +708,12 @@ fn scratch<'b>(context: &Context, slot: &'b mut Option<Buffer>) -> Result<&'b mu
 }
 
 impl Position {
-    /// The page's definition levels.
+    // The page's definition levels.
     fn levels<'p>(&self, page: &'p [u8]) -> Result<&'p [u8], Error> {
         page.get(self.levels.0..self.levels.1).ok_or(Error::Corrupt)
     }
 
-    /// The page's hybrid-encoded bytes: RLE booleans or dictionary indices.
+    // The page's hybrid-encoded bytes: RLE booleans or dictionary indices.
     fn hybrid_bytes<'p>(&self, page: &'p [u8]) -> Result<&'p [u8], Error> {
         if self.rle_end != 0 {
             page.get(self.value..self.rle_end).ok_or(Error::Corrupt)
@@ -722,9 +722,9 @@ impl Position {
         }
     }
 
-    /// Moves past the next `rows` rows of `page`, the body being read, of
-    /// `column`, without decoding their values. Levels are decoded into the
-    /// scratch memory in `slot`.
+    // Moves past the next rows rows of page, the body being read, of
+    // column, without decoding their values. Levels are decoded into the
+    // scratch memory in slot.
     fn advance(
         &mut self,
         context: &Context,
@@ -760,12 +760,12 @@ impl Position {
         Ok(())
     }
 
-    /// The next `rows` rows of a page of indices into `dictionary`, `valid`
-    /// of them not null as `validity` says: a constant, if every row has one
-    /// value; else, for strings, a dictionary column, which copies none; else
-    /// flat values, looked up once here so operators read them plainly, as
-    /// DuckDB's reader does. Indices are decoded into `decoded`, a run at a
-    /// time.
+    // The next rows rows of a page of indices into dictionary, valid
+    // of them not null as validity says: a constant, if every row has one
+    // value; else, for strings, a dictionary column, which copies none; else
+    // flat values, looked up once here so operators read them plainly, as
+    // DuckDB's reader does. Indices are decoded into decoded, a run at a
+    // time.
     #[expect(clippy::too_many_arguments, reason = "a step of `read`")]
     fn indexed(
         &mut self,
@@ -846,9 +846,9 @@ impl Position {
         Ok(ColumnView::dictionary(context, dict, indices)?)
     }
 
-    /// The next `rows` rows' validity, from their definition levels, or
-    /// `None` if they can't be null or none are; and how many aren't null.
-    /// Levels are decoded into `decoded`.
+    // The next rows rows' validity, from their definition levels, or
+    // None if they can't be null or none are; and how many aren't null.
+    // Levels are decoded into decoded.
     fn validity(
         &mut self,
         context: &mut Context,
@@ -921,22 +921,22 @@ mod tests {
     use super::*;
     use crate::Uncompressed;
 
-    /// Every form a reader can read in.
+    // Every form a reader can read in.
     const ANY: Forms = Forms::FLAT.union(Forms::CONSTANT).union(Forms::DICTIONARY);
     use crate::footer::ParquetFile;
 
-    /// 5000 rows: `id` is the row, `half` half of it, `name` "row" and it,
-    /// in row groups of 2048, as DuckDB writes them.
+    // 5000 rows: id is the row, half half of it, name "row" and it,
+    // in row groups of 2048, as DuckDB writes them.
     const SMALL: &[u8] = include_bytes!("../tests/data/small.parquet");
 
-    /// As `small`, but `id` is null every 7th row from the 3rd, `quarter` a
-    /// quarter of the row, null every 5th from the 1st, and `name` "name"
-    /// and the row, null every 11th from the 2nd.
+    // As small, but id is null every 7th row from the 3rd, quarter a
+    // quarter of the row, null every 5th from the 1st, and name "name"
+    // and the row, null every 11th from the 2nd.
     const NULLS: &[u8] = include_bytes!("../tests/data/nulls.parquet");
 
-    /// As `nulls`, but with few distinct values, so DuckDB stores them in a
-    /// dictionary: `id` is the row mod 10, `quarter` a quarter of the row mod
-    /// 6, and `name` "name" and the row mod 13.
+    // As nulls, but with few distinct values, so DuckDB stores them in a
+    // dictionary: id is the row mod 10, quarter a quarter of the row mod
+    // 6, and name "name" and the row mod 13.
     const DICT: &[u8] = include_bytes!("../tests/data/dict.parquet");
 
     #[derive(Clone, PartialEq, Debug)]
@@ -947,7 +947,7 @@ mod tests {
         Null,
     }
 
-    /// Row `i` of column `c` of `small`.
+    // Row i of column c of small.
     #[expect(clippy::cast_precision_loss, reason = "small test values")]
     fn small(c: usize, i: i64) -> Cell {
         match c {
@@ -957,7 +957,7 @@ mod tests {
         }
     }
 
-    /// Row `i` of column `c` of `nulls`.
+    // Row i of column c of nulls.
     #[expect(clippy::cast_precision_loss, reason = "small test values")]
     fn nulls(c: usize, i: i64) -> Cell {
         match c {
@@ -968,7 +968,7 @@ mod tests {
         }
     }
 
-    /// Row `i` of column `c` of `dict`.
+    // Row i of column c of dict.
     #[expect(clippy::cast_precision_loss, reason = "small test values")]
     fn dict(c: usize, i: i64) -> Cell {
         match c {
@@ -1017,7 +1017,7 @@ mod tests {
         }
     }
 
-    /// Every row of column `c` of `bytes`, read in batches of at most 1000.
+    // Every row of column c of bytes, read in batches of at most 1000.
     fn read_all(bytes: &[u8], c: usize) -> Vec<Cell> {
         let env = pipit_testing::env();
         let file = ParquetFile::from_slice(env, bytes).unwrap();
@@ -1098,8 +1098,8 @@ mod tests {
         skips_and_seeks_in(DICT, dict);
     }
 
-    /// Skips and reads by turns through each column's first chunk of
-    /// `bytes`, whose row `i` of column `c` is `expected(c, i)`.
+    // Skips and reads by turns through each column's first chunk of
+    // bytes, whose row i of column c is expected(c, i).
     fn skips_and_seeks_in(bytes: &[u8], expected: fn(usize, i64) -> Cell) {
         let env = pipit_testing::env();
         let file = ParquetFile::from_slice(env, bytes).unwrap();
@@ -1140,8 +1140,8 @@ mod tests {
         reads_kept_rows_in(DICT, dict);
     }
 
-    /// Reads batches of each column's first chunk of `bytes` keeping some
-    /// rows, then the next batch whole, which must start where they ended.
+    // Reads batches of each column's first chunk of bytes keeping some
+    // rows, then the next batch whole, which must start where they ended.
     fn reads_kept_rows_in(bytes: &[u8], expected: fn(usize, i64) -> Cell) {
         let env = pipit_testing::env();
         let file = ParquetFile::from_slice(env, bytes).unwrap();
@@ -1178,9 +1178,9 @@ mod tests {
         goes_to_places_passed_in(DICT, dict);
     }
 
-    /// Passes over each column's first chunk of `bytes` noting places, as a
-    /// scan of lazy columns does, then reads from them out of order, as
-    /// loads do: on, back within a page, and again.
+    // Passes over each column's first chunk of bytes noting places, as a
+    // scan of lazy columns does, then reads from them out of order, as
+    // loads do: on, back within a page, and again.
     fn goes_to_places_passed_in(bytes: &[u8], expected: fn(usize, i64) -> Cell) {
         let env = pipit_testing::env();
         let file = ParquetFile::from_slice(env, bytes).unwrap();

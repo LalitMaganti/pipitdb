@@ -1,9 +1,9 @@
-//! Matching strings with SQL's `LIKE` patterns, where `%` is any run of bytes
-//! and `_` is any one UTF-8 character. A pattern without `_` is matched as
-//! Perfetto's `GlobMatcher` matches globs: it's split at each `%` into
-//! segments, the first must start the string, the last must end it, and
-//! the others are found in order between. There's no escape character, as
-//! in DuckDB by default.
+// Matching strings with SQL's LIKE patterns, where `%` is any run of bytes
+// and `_` is any one UTF-8 character. A pattern without `_` is matched as
+// Perfetto's GlobMatcher matches globs: it's split at each `%` into
+// segments, the first must start the string, the last must end it, and
+// the others are found in order between. There's no escape character, as
+// in DuckDB by default.
 
 use core::cell::Cell;
 
@@ -12,7 +12,7 @@ pub fn matcher(pattern: &[u8]) -> fn(&[u8], &[u8]) -> bool {
     if pattern.contains(&b'_') { like_characters } else { like }
 }
 
-/// Whether `text` matches `pattern`, which has no `_`.
+// Whether text matches pattern, which has no `_`.
 #[inline(never)]
 fn like(text: &[u8], pattern: &[u8]) -> bool {
     let mut segments = pattern.split(|&byte| byte == b'%');
@@ -37,8 +37,8 @@ fn like(text: &[u8], pattern: &[u8]) -> bool {
     true
 }
 
-/// Whether `text` matches `pattern`, a character at a time: `%` takes one
-/// byte more each time what follows it fails to match.
+// Whether text matches pattern, a character at a time: `%` takes one
+// byte more each time what follows it fails to match.
 #[inline(never)]
 fn like_characters(text: &[u8], pattern: &[u8]) -> bool {
     let next = |mut at: usize| {
@@ -72,7 +72,7 @@ fn like_characters(text: &[u8], pattern: &[u8]) -> bool {
     at!(pattern, p..).iter().all(|&byte| byte == b'%')
 }
 
-/// Whether `byte` continues a UTF-8 character, rather than starting one.
+// Whether byte continues a UTF-8 character, rather than starting one.
 fn continues(byte: u8) -> bool {
     byte & 0xc0 == 0x80
 }
@@ -86,23 +86,23 @@ pub fn contained(pattern: &[u8]) -> Option<&[u8]> {
 
 /// TODO(#1087)
 pub struct Contains<'a> {
-    /// The strings' bytes.
+    // The strings' bytes.
     bytes: &'a [u8],
-    /// What it searches for.
+    // What it searches for.
     needle: &'a [u8],
-    /// Where the last search started.
+    // Where the last search started.
     from: Cell<usize>,
-    /// Where the last search ended: the needle's first place after `from`
-    /// is `next`, if it's before here.
+    // Where the last search ended: the needle's first place after from
+    // is next, if it's before here.
     until: Cell<usize>,
-    /// The needle's first place after `from`, or `usize::MAX` if it isn't
-    /// before `until`.
+    // The needle's first place after from, or usize::MAX if it isn't
+    // before until.
     next: Cell<usize>,
 }
 
 impl<'a> Contains<'a> {
-    /// How far a search goes past the string it's for, which bounds what a
-    /// batch's last search reads past its last string.
+    // How far a search goes past the string it's for, which bounds what a
+    // batch's last search reads past its last string.
     const AHEAD: usize = 4096;
 
     pub fn new(bytes: &'a [u8], needle: &'a [u8]) -> Self {
@@ -131,15 +131,15 @@ impl<'a> Contains<'a> {
     }
 }
 
-/// Whether `text` starts with `segment`, compared inline rather than with a
-/// call to `memcmp`, as segments are short.
+// Whether text starts with segment, compared inline rather than with a
+// call to memcmp, as segments are short.
 fn starts_with(text: &[u8], segment: &[u8]) -> bool {
     text.len() >= segment.len() && text.iter().zip(segment).all(|(&byte, &want)| byte == want)
 }
 
-/// Where `segment` first starts in `text`. It's looked for where its first
-/// and last bytes are, 32 places at a time, so a common first byte alone
-/// doesn't stop the search at each.
+// Where segment first starts in text. It's looked for where its first
+// and last bytes are, 32 places at a time, so a common first byte alone
+// doesn't stop the search at each.
 fn find(text: &[u8], segment: &[u8]) -> Option<usize> {
     let starts = text.len().checked_sub(segment.len())?;
     let (Some(&first), Some(&last)) = (segment.first(), segment.last()) else {
@@ -245,8 +245,8 @@ mod tests {
         }
     }
 
-    /// Whether `text` matches `pattern`, by dynamic programming: `%` any
-    /// bytes, `_` one character.
+    // Whether text matches pattern, by dynamic programming: `%` any
+    // bytes, `_` one character.
     fn naive(text: &[u8], pattern: &[u8]) -> bool {
         let mut row = alloc::vec![false; text.len() + 1];
         row[0] = true;

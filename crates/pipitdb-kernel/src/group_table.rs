@@ -1,6 +1,6 @@
-//! `GroupTable`: numbers rows by their keys, as Perfetto's does, for the
-//! operators that group rows. A string key is grouped by its id in the
-//! run's `StringPool`.
+// GroupTable: numbers rows by their keys, as Perfetto's does, for the
+// operators that group rows. A string key is grouped by its id in the
+// run's StringPool.
 
 use crate::algorithms::murmur_hash::{SEED, combine};
 use crate::algorithms::ordered::canonical;
@@ -16,65 +16,65 @@ use crate::error::Error;
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::string_pool::{CACHED_SLOTS, Id, NO_NUMBER};
 
-/// The most keys a grouping can have: one bit each says which are null.
+// The most keys a grouping can have: one bit each says which are null.
 pub(crate) const KEYS_MAX: usize = 64;
 
-/// The most groups a table can hold.
+// The most groups a table can hold.
 pub(crate) const GROUPS_MAX: usize = HASHED_MAX;
 
-/// Hash table that assigns a number to each distinct key, in the order keys
-/// are first seen. As in DuckDB's aggregate hash table, each slot stores the
-/// top bits of the group's hash, and keys are only compared when those match.
-/// Nulls are equal to each other and to nothing else.
+// Hash table that assigns a number to each distinct key, in the order keys
+// are first seen. As in DuckDB's aggregate hash table, each slot stores the
+// top bits of the group's hash, and keys are only compared when those match.
+// Nulls are equal to each other and to nothing else.
 pub(crate) struct GroupTable {
-    /// The groups, found by hash: each group's null bits, then its keys, then
-    /// its payload, `stride` words each. Keeping them together means
-    /// comparing a group reads one cache line.
+    // The groups, found by hash: each group's null bits, then its keys, then
+    // its payload, stride words each. Keeping them together means
+    // comparing a group reads one cache line.
     table: HashedRecords,
-    /// How many words each group takes.
+    // How many words each group takes.
     stride: usize,
-    /// Where a record's keys start: after its null word, if a key can be
-    /// null, else first.
+    // Where a record's keys start: after its null word, if a key can be
+    // null, else first.
     first: usize,
-    /// Bit `k` set if key `k` isn't a string and can be null. Others' null
-    /// bits are never kept, even if their batches carry them.
+    // Bit k set if key k isn't a string and can be null. Others' null
+    // bits are never kept, even if their batches carry them.
     nullable: u64,
-    /// How many keys there are.
+    // How many keys there are.
     keys: usize,
-    /// Bit `k` set if key `k` is a string, stored as its word in the run's
-    /// pool: as in Perfetto, a null string is a key, not a null one.
+    // Bit k set if key k is a string, stored as its word in the run's
+    // pool: as in Perfetto, a null string is a key, not a null one.
     string_keys: u64,
-    /// Bit `k` set if key `k` is a double, stored as its `canonical` bits,
-    /// so -0 and 0 are one group, and every NaN another.
+    // Bit k set if key k is a double, stored as its canonical bits,
+    // so -0 and 0 are one group, and every NaN another.
     float_keys: u64,
-    /// For each key, the last dictionary it came in, if it's a string key.
+    // For each key, the last dictionary it came in, if it's a string key.
     dictionaries: SmallVec<Option<Interned>>,
-    /// With a single key, a string, each string's group plus one, 0 until it
-    /// has one, at its number in the run's pool plus one, and the null
-    /// string's at 0: so a row's group is found without hashing again.
+    // With a single key, a string, each string's group plus one, 0 until it
+    // has one, at its number in the run's pool plus one, and the null
+    // string's at 0: so a row's group is found without hashing again.
     number_groups: SmallVec<u32>,
-    /// Whether a key not found gets no group, `NONE`, rather than a new
-    /// one: a join's build side, once built.
+    // Whether a key not found gets no group, NONE, rather than a new
+    // one: a join's build side, once built.
     frozen: bool,
 }
 
-/// No group.
+// No group.
 pub(crate) const NONE: u32 = u32::MAX;
 
-/// A string key's dictionary, and the words of its entries: kept while
-/// batches share it, as a chunk's do, so each entry is interned once.
+// A string key's dictionary, and the words of its entries: kept while
+// batches share it, as a chunk's do, so each entry is interned once.
 pub(crate) struct Interned {
-    /// A column of the dictionary, kept so its values aren't freed, and
-    /// their address reused, while the words are.
+    // A column of the dictionary, kept so its values aren't freed, and
+    // their address reused, while the words are.
     dictionary: ColumnView,
-    /// Each entry's word, or 0 until a row with it is found.
+    // Each entry's word, or 0 until a row with it is found.
     words: Array<u64>,
 }
 
 impl GroupTable {
-    /// A table of `keys` keys, those in `string_keys` strings and those in
-    /// `nullable_keys` possibly null, with `payload_words` zeroed words after
-    /// each group's keys for the caller to store per-group data.
+    // A table of keys keys, those in string_keys strings and those in
+    // nullable_keys possibly null, with payload_words zeroed words after
+    // each group's keys for the caller to store per-group data.
     pub(crate) fn new(
         env: &Env,
         keys: usize,
@@ -106,7 +106,7 @@ impl GroupTable {
         self.table.len()
     }
 
-    /// As [`GroupTable::find_or_create`], reading key columns `cols` from `batch`.
+    // As GroupTable::find_or_create, reading key columns cols from batch.
     #[inline(never)]
     pub(crate) fn find_or_create_batch(
         &mut self,
@@ -123,33 +123,33 @@ impl GroupTable {
         self.find_or_create(context, at!(views, ..cols.len()), batch.selection().indices(), groups)
     }
 
-    /// Group `group`'s first payload word.
+    // Group group's first payload word.
     pub(crate) fn payload(&self, group: u32) -> i64 {
         *at!(self.table.record(group as usize), self.first + self.keys)
     }
 
-    /// Sets group `group`'s first payload word to `value`.
+    // Sets group group's first payload word to value.
     pub(crate) fn set_payload(&mut self, group: u32, value: i64) {
         let at = self.first + self.keys;
         *at_mut!(self.table.record_mut(group as usize), at) = value;
     }
 
-    /// From now on, `find_or_create` finds groups only, and gives a key not
-    /// found `NONE`.
+    // From now on, find_or_create finds groups only, and gives a key not
+    // found NONE.
     pub(crate) fn freeze(&mut self) {
         self.frozen = true;
     }
 
-    /// Each group's payload, to read and change by number.
+    // Each group's payload, to read and change by number.
     pub(crate) fn payloads(&mut self) -> Records<'_, i64> {
         let start = self.first + self.keys;
         self.table.records().fields(start, self.stride - start)
     }
 
-    /// Writes the group of each row `select` keeps of `columns`, all if it's
-    /// empty, to `groups`, with `columns` as the key. New keys get new
-    /// groups. Each column is flat, or a dictionary or a constant for a string
-    /// key, of strings for a string key, else of `Int64`s or `Float64`s.
+    // Writes the group of each row select keeps of columns, all if it's
+    // empty, to groups, with columns as the key. New keys get new
+    // groups. Each column is flat, or a dictionary or a constant for a string
+    // key, of strings for a string key, else of Int64s or Float64s.
     pub(crate) fn find_or_create(
         &mut self,
         context: &mut Context,
@@ -205,8 +205,8 @@ impl GroupTable {
         self.find_compacted_runs(context, keys, nulls, starts, groups)
     }
 
-    /// Gathers each run's first row, finds its group, and fills each run's
-    /// slots in `groups`.
+    // Gathers each run's first row, finds its group, and fills each run's
+    // slots in groups.
     #[inline(never)]
     fn find_compacted_runs(
         &mut self,
@@ -245,8 +245,8 @@ impl GroupTable {
         Ok(())
     }
 
-    /// As `find_or_create`, given each key as a word a row, and each row's
-    /// null word unless none are null.
+    // As find_or_create, given each key as a word a row, and each row's
+    // null word unless none are null.
     fn find_rows(
         &mut self,
         context: &mut Context,
@@ -264,8 +264,8 @@ impl GroupTable {
         }
     }
 
-    /// As `find_or_create`, given each key as a word a row, and each row's
-    /// null word unless none are null, and each row's hash.
+    // As find_or_create, given each key as a word a row, and each row's
+    // null word unless none are null, and each row's hash.
     #[inline(never)]
     fn find_hashed(
         &mut self,
@@ -299,16 +299,16 @@ impl GroupTable {
         Ok(())
     }
 
-    /// As `find_or_create`, for a single key, a string, given each row's
-    /// word in the run's pool: a string's group is found by its number,
-    /// without hashing it again.
+    // As find_or_create, for a single key, a string, given each row's
+    // word in the run's pool: a string's group is found by its number,
+    // without hashing it again.
     #[inline(never)]
     fn find_numbered(&mut self, words: &[i64], groups: &mut [u32]) -> Result<(), Error> {
-        // `NO_NUMBER` plus one wraps to 0, the null string's.
+        // NO_NUMBER plus one wraps to 0, the null string's.
         let place = |word: i64| ((word.cast_unsigned() >> 32) as u32).wrapping_add(1) as usize;
         let most = words.iter().map(|&word| place(word)).max().unwrap_or(0);
         // Other tables share the pool, so numbers can be skipped. Saturating,
-        // as on 32-bit targets `most` can be `usize::MAX`: past the cap,
+        // as on 32-bit targets most can be usize::MAX: past the cap,
         // extending fails.
         let len = most.saturating_add(1);
         if len > self.number_groups.len() {
@@ -338,8 +338,8 @@ impl GroupTable {
         Ok(())
     }
 
-    /// As `find_or_create`, for a single key with no nulls, given each row's
-    /// hash: compares the key value directly in registers.
+    // As find_or_create, for a single key with no nulls, given each row's
+    // hash: compares the key value directly in registers.
     fn find_single_value(
         &mut self,
         hashes: &[u64],
@@ -352,7 +352,7 @@ impl GroupTable {
         let count = groups.len();
         let hashes = at!(hashes, ..count);
         let keys = at!(keys, ..count);
-        // `prefetch` does nothing on other targets, so they don't look ahead.
+        // prefetch does nothing on other targets, so they don't look ahead.
         let ahead = cfg!(target_arch = "x86_64") && self.table.slot_count() > CACHED_SLOTS;
         // A stored group is its null bits, zero here, if it has them, then its
         // key: only those are compared and written.
@@ -367,13 +367,13 @@ impl GroupTable {
         Ok(())
     }
 
-    /// Makes room for `groups` groups, with at most two thirds of the slots
-    /// used.
+    // Makes room for groups groups, with at most two thirds of the slots
+    // used.
     fn grow(&mut self, env: &Env, groups: usize) -> Result<(), Error> {
         Ok(self.table.grow(env, groups, 2 * BATCH_ROWS_MAX as usize)?)
     }
 
-    /// Key `k` of the groups in `range`, as a column of its type.
+    // Key k of the groups in range, as a column of its type.
     pub(crate) fn write_keys(
         &self,
         context: &mut Context,
@@ -412,11 +412,11 @@ impl GroupTable {
     }
 }
 
-/// Loads `count` rows that `select` keeps of string key column `column`, flat,
-/// a dictionary or a constant, all if `select` is empty, as their words in
-/// the run's string pool. A dictionary's entries are each interned once, when
-/// a row with it is first found, and their words kept in `interned` while
-/// batches share the dictionary. A constant is interned once a batch.
+// Loads count rows that select keeps of string key column column, flat,
+// a dictionary or a constant, all if select is empty, as their words in
+// the run's string pool. A dictionary's entries are each interned once, when
+// a row with it is first found, and their words kept in interned while
+// batches share the dictionary. A constant is interned once a batch.
 #[inline(never)]
 pub(crate) fn load_string_words(
     context: &mut Context,
@@ -478,15 +478,15 @@ pub(crate) fn load_string_words(
     Ok(words.finish())
 }
 
-/// A string's word: its number in the run's pool above its id, so the word
-/// is a key on its own, and its low half is its id. Never 0.
+// A string's word: its number in the run's pool above its id, so the word
+// is a key on its own, and its low half is its id. Never 0.
 fn word(id: Id, number: u32) -> u64 {
     u64::from(id.raw_id()) | u64::from(number) << 32
 }
 
-/// The strings of `ids`, ids in the run's pool in their low halves, 0 for
-/// null, as a string column: of more rows than a batch's, its buffers are
-/// bytes.
+// The strings of ids, ids in the run's pool in their low halves, 0 for
+// null, as a string column: of more rows than a batch's, its buffers are
+// bytes.
 #[inline(never)]
 pub(crate) fn write_strings(context: &mut Context, ids: &[i64]) -> Result<ColumnView, Error> {
     let rows = ids.len();
@@ -523,8 +523,8 @@ pub(crate) fn write_strings(context: &mut Context, ids: &[i64]) -> Result<Column
     Ok(strings.finish(context, validity)?)
 }
 
-/// Makes `copy` the `count` rows that `select` keeps of `column`, a double
-/// key's, as `load_key_words` loads them, each made `canonical`.
+// Makes copy the count rows that select keeps of column, a double
+// key's, as load_key_words loads them, each made canonical.
 fn canonical_words(
     context: &mut Context,
     column: &ColumnView,
@@ -548,11 +548,11 @@ fn canonical_words(
     Ok(())
 }
 
-/// Loads `count` rows that `select` keeps of key column `column`, all if
-/// it's empty, as words: copied to `copy` unless every row is kept and none
-/// is null, and 0 where null. Sets bit `k` of each null row's word in
-/// `nulls`, made when the first column with nulls is, unless it's `None`, for
-/// a key that can't be null: then its validity, if any, isn't read.
+// Loads count rows that select keeps of key column column, all if
+// it's empty, as words: copied to copy unless every row is kept and none
+// is null, and 0 where null. Sets bit k of each null row's word in
+// nulls, made when the first column with nulls is, unless it's None, for
+// a key that can't be null: then its validity, if any, isn't read.
 fn load_key_words(
     context: &mut Context,
     column: &ColumnView,
@@ -595,15 +595,15 @@ fn load_key_words(
     Ok(())
 }
 
-/// Writes the rows of `keys`, whose null words are `nulls` unless none are
-/// null, that start a run of one key to `starts`, and returns how many there
-/// are. Marks each row a key at a time, so each pass is a tight loop.
+// Writes the rows of keys, whose null words are nulls unless none are
+// null, that start a run of one key to starts, and returns how many there
+// are. Marks each row a key at a time, so each pass is a tight loop.
 fn run_starts(keys: &[&[i64]], nulls: Option<&[u64]>, starts: &mut Unwritten<u32>) -> usize {
     let count = starts.capacity();
     check!(count > 0);
     check!(keys.iter().all(|keys| keys.len() >= count));
     check!(nulls.is_none_or(|nulls| nulls.len() >= count));
-    // First whether each row differs from the one before, in `starts`: the
+    // First whether each row differs from the one before, in starts: the
     // first row starts a run, the first column's are written in order, and
     // the rest's or'd in.
     let mut columns = keys.iter().copied().chain(nulls.map(as_signed));
@@ -621,16 +621,16 @@ fn run_starts(keys: &[&[i64]], nulls: Option<&[u64]>, starts: &mut Unwritten<u32
     compact_nonzero(starts)
 }
 
-/// Whether each of the first `count` of `words` after the first differs
-/// from the one before, as 1 or 0.
+// Whether each of the first count of words after the first differs
+// from the one before, as 1 or 0.
 fn differs(words: &[i64], count: usize) -> impl Iterator<Item = u32> + '_ {
     let pairs = at!(words, ..count - 1).iter().zip(at!(words, 1..count));
     pairs.map(|(before, word)| u32::from(before != word))
 }
 
-/// The hash of each row of `keys`, whose null words are `nulls` unless none
-/// are null, to `hashes`, as Perfetto's `GroupTable::Hash`: a key at a time,
-/// so each pass is a tight loop.
+// The hash of each row of keys, whose null words are nulls unless none
+// are null, to hashes, as Perfetto's GroupTable::Hash: a key at a time,
+// so each pass is a tight loop.
 fn hash_rows(hashes: &mut Unwritten<u64>, keys: &[&[i64]], nulls: Option<&[u64]>) {
     fn words(keys: &[i64]) -> impl Iterator<Item = u64> + '_ {
         keys.iter().map(|&key| key.cast_unsigned())
@@ -663,8 +663,8 @@ fn hash_rows(hashes: &mut Unwritten<u64>, keys: &[&[i64]], nulls: Option<&[u64]>
 mod tests {
     use super::*;
 
-    /// Doubles group as filters compare them: -0 with 0, and every NaN as
-    /// one, and come back as doubles.
+    // Doubles group as filters compare them: -0 with 0, and every NaN as
+    // one, and come back as doubles.
     #[test]
     fn groups_doubles_by_their_canonical_value() {
         let env = Env::current();

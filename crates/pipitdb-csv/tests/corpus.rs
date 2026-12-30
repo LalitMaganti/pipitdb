@@ -1,8 +1,8 @@
-//! The corpus in `tests/corpus`, small files from DuckDB's tests and made
-//! by hand: each reads as `expected.txt` says, and the same at every size
-//! of read, and in every budget that can read it.
-//!
-//! `PIPIT_CSV_BLESS=1 cargo test` rewrites `expected.txt` from what's read.
+// The corpus in tests/corpus, small files from DuckDB's tests and made
+// by hand: each reads as expected.txt says, and the same at every size
+// of read, and in every budget that can read it.
+//
+// PIPIT_CSV_BLESS=1 cargo test rewrites expected.txt from what's read.
 
 mod common;
 
@@ -10,7 +10,7 @@ use std::path::Path;
 
 use pipit_csv::{Error, Options};
 
-/// The corpus's files, by name, in order.
+// The corpus's files, by name, in order.
 #[expect(clippy::expect_used, reason = "a test, which a missing corpus fails")]
 fn files() -> Vec<(String, Vec<u8>)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");

@@ -241,7 +241,7 @@ pub type DynTransform<'a> = Erased<'a, TransformTable<Opaque, Opaque>>;
 pub type DynOperator<'a> = Erased<'a, OperatorTable<Opaque, Opaque>>;
 pub type DynSink<'a> = Erased<'a, SinkTable<Opaque, Opaque, Opaque>>;
 
-/// Holds `T`'s table.
+// Holds T's table.
 struct Functions<'a, T>(PhantomData<(&'a (), T)>);
 
 impl<'a, T: Source + 'a> Functions<'a, T> {
@@ -327,7 +327,7 @@ pub struct Values {
 
 impl Source for Values {
     const NAME: &'static str = "Values";
-    /// Whether the row was output.
+    // Whether the row was output.
     type State = bool;
 
     fn new_state(&self, _: &mut Context) -> Result<bool, Error> {

@@ -1,9 +1,9 @@
-//! Sniffs CSV files and reads every row, for the scoreboard and for
-//! checking that answers don't depend on the budget or the size of reads:
-//! `csvsniff [--json] [--describe] [--budget BYTES] [OPTIONS] FILE_OR_GLOB`,
-//! with options as `common/overrides.rs` takes them.
-//!
-//! Prints what was sniffed and why, and with `--json`, every row's values.
+// Sniffs CSV files and reads every row, for the scoreboard and for
+// checking that answers don't depend on the budget or the size of reads:
+// csvsniff [--json] [--describe] [--budget BYTES] [OPTIONS] FILE_OR_GLOB,
+// with options as common/overrides.rs takes them.
+//
+// Prints what was sniffed and why, and with --json, every row's values.
 
 use std::fmt::Write as _;
 use std::process::ExitCode;
@@ -57,8 +57,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// The files `pattern` names: itself, or with one `*` in its file name,
-/// those in its directory that match, in order.
+// The files pattern names: itself, or with one `*` in its file name,
+// those in its directory that match, in order.
 fn files(pattern: &str) -> Result<Vec<String>, String> {
     if !pattern.contains('*') {
         return Ok(vec![pattern.into()]);
@@ -85,7 +85,7 @@ fn run(
     let env = Env::new(Memory::new(Heap, budget)).map_err(|_| "no memory")?;
     let env: &Env = &env;
     let paths = files(path)?;
-    // Read whole, as `FileSource` can't read files on Wasm.
+    // Read whole, as FileSource can't read files on Wasm.
     let files: Vec<Vec<u8>> =
         paths.iter().map(std::fs::read).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
     let slices: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
@@ -143,7 +143,7 @@ fn run(
     Ok(out)
 }
 
-/// Why the table's dialect, header and kinds were chosen.
+// Why the table's dialect, header and kinds were chosen.
 fn why(table: &CsvTable) -> String {
     let s = table.describe();
     let (consistent, rows) = s.consistent;
@@ -181,8 +181,8 @@ fn why(table: &CsvTable) -> String {
     out
 }
 
-/// Reads every row of `table`, as JSON arrays of strings if `keep`, and
-/// how many there are.
+// Reads every row of table, as JSON arrays of strings if keep, and
+// how many there are.
 fn scan(
     env: &Env,
     table: &CsvTable,

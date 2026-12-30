@@ -26,20 +26,20 @@ pub struct Query<'e> {
 
 /// TODO(#1087)
 pub struct Builder<'e> {
-    /// Where the query's memory comes from.
+    // Where the query's memory comes from.
     pub(crate) env: &'e Env,
-    /// The plan built so far.
+    // The plan built so far.
     pub(crate) plan: LogicalPlan<'e>,
-    /// The nodes of the expression being built.
+    // The nodes of the expression being built.
     pub(crate) nodes: ExprBuilder,
-    /// Each node's columns, a bit for each of the plan's columns when it was
-    /// added.
+    // Each node's columns, a bit for each of the plan's columns when it was
+    // added.
     scopes: SmallVec<Bitmap>,
 }
 
-/// Checks `op`, to be added reading the nodes passed, reads only columns
-/// they have, and keeps the columns its node will have; or with no op,
-/// that the query's output is the node's.
+// Checks op, to be added reading the nodes passed, reads only columns
+// they have, and keeps the columns its node will have; or with no op,
+// that the query's output is the node's.
 fn check_scope<'e>(
     builder: &mut Builder<'e>,
     op: Option<&DynOp<'e>>,
@@ -62,16 +62,16 @@ fn check_scope<'e>(
 
 /// TODO(#1087)
 pub struct Expr {
-    /// Where its nodes start among the plan's.
+    // Where its nodes start among the plan's.
     pub(crate) start: u32,
-    /// Which of its nodes is its root: at most `EXPR_NODES_MAX`.
+    // Which of its nodes is its root: at most EXPR_NODES_MAX.
     pub(crate) root: u16,
-    /// The type of value it computes.
+    // The type of value it computes.
     pub(crate) data_type: DataType,
 }
 
 impl Expr {
-    /// It, as the plan holds it.
+    // It, as the plan holds it.
     pub(crate) fn plan_expr(&self) -> PlanExpr {
         PlanExpr { start: self.start, root: u32::from(self.root) }
     }
@@ -107,7 +107,7 @@ pub enum Binary {
     Or,
 }
 
-/// The step computing each `Binary`, by its order.
+// The step computing each Binary, by its order.
 static BINARY: [ExprOp; 13] = [
     ExprOp::Add,
     ExprOp::Sub,
@@ -132,16 +132,16 @@ pub enum Unary {
     IsNotNull,
 }
 
-/// The step computing each `Unary`, by its order.
+// The step computing each Unary, by its order.
 static UNARY: [ExprOp; 3] = [ExprOp::Not, ExprOp::IsNull, ExprOp::IsNotNull];
 
 /// TODO(#1087)
 pub struct InList {
-    /// The value tested.
+    // The value tested.
     value: Value,
-    /// Where its values start among the plan's.
+    // Where its values start among the plan's.
     start: u32,
-    /// The type of its values, once it has one.
+    // The type of its values, once it has one.
     data_type: Option<DataType>,
 }
 
@@ -299,8 +299,8 @@ impl<'e> Builder<'e> {
         Ok((relation, Scalar { index, data_type }))
     }
 
-    /// Evaluates a column-free `expr` on a 1-row `ComputeOp` into a computed
-    /// scalar slot.
+    // Evaluates a column-free expr on a 1-row ComputeOp into a computed
+    // scalar slot.
     #[inline(never)]
     pub(crate) fn bind_expr(
         &mut self,
@@ -386,9 +386,9 @@ impl<'e> Builder<'e> {
         self.list(list, i64::from(id.raw_id()), DataType::String)
     }
 
-    /// Adds `value`, of type `data_type`, to `list`.
-    /// Lists `value`, of `data_type`. Integers listed with doubles are
-    /// widened, as a comparison widens them: an error if one isn't exact.
+    // Adds value, of type data_type, to list.
+    // Lists value, of data_type. Integers listed with doubles are
+    // widened, as a comparison widens them: an error if one isn't exact.
     fn list(&mut self, list: &mut InList, value: i64, data_type: DataType) -> Result<(), Error> {
         let key = |value: i64| {
             #[expect(clippy::cast_precision_loss, reason = "checked to be exact")]
@@ -474,14 +474,14 @@ impl<'e> Builder<'e> {
         self.push_op(ExprOp::Cast, value.0, target as u32, 0)
     }
 
-    /// Builds a plain `ExprStep` and pushes it, avoiding stack construction at
-    /// every call site.
+    // Builds a plain ExprStep and pushes it, avoiding stack construction at
+    // every call site.
     #[inline(never)]
     fn push_op(&mut self, op: ExprOp, a: u32, b: u32, int_value: i64) -> Result<Value, Error> {
         self.push(ExprStep::new(op, a, b, int_value))
     }
 
-    /// Adds `step` to the expression being built.
+    // Adds step to the expression being built.
     #[inline(never)]
     pub(crate) fn push(&mut self, step: ExprStep) -> Result<Value, Error> {
         if self.nodes.is_full() {
@@ -490,7 +490,7 @@ impl<'e> Builder<'e> {
         Ok(Value(self.nodes.push(step)?))
     }
 
-    /// Adds `op`, reading `inputs`, and returns the rows it makes.
+    // Adds op, reading inputs, and returns the rows it makes.
     pub(crate) fn add<const N: usize>(
         &mut self,
         op: DynOp<'e>,
@@ -499,13 +499,13 @@ impl<'e> Builder<'e> {
         self.add_node(op, &inputs.map(|input| input.0))
     }
 
-    /// As `add`, of the nodes `children`.
+    // As add, of the nodes children.
     fn add_node(&mut self, op: DynOp<'e>, children: &[PlanNodeId]) -> Result<Relation, Error> {
         check_scope(self, Some(&op), children)?;
         Ok(Relation(self.plan.add_node(op, children)?))
     }
 
-    /// A column an op makes, of `data_type`, nullable if `nullable`.
+    // A column an op makes, of data_type, nullable if nullable.
     pub(crate) fn add_column(
         &mut self,
         data_type: DataType,
@@ -570,8 +570,8 @@ mod tests {
         assert!(nullable(y) && nullable(total));
     }
 
-    /// Sorts the rows of table `a, b` grouped by `a` by `b`, which grouping
-    /// leaves out of scope, then outputs `a`, with `builder`.
+    // Sorts the rows of table a, b grouped by a by b, which grouping
+    // leaves out of scope, then outputs a, with builder.
     fn sorted_out_of_scope<'e>(
         builder: &mut Builder<'e>,
         table: &'e DynScannable<'e>,

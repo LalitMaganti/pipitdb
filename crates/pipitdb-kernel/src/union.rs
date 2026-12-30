@@ -1,6 +1,6 @@
-//! `UnionOp`: appends the rows of its two children (`UNION ALL`), projecting
-//! paired columns by position into new output columns without materializing
-//! either side.
+// UnionOp: appends the rows of its two children (UNION ALL), projecting
+// paired columns by position into new output columns without materializing
+// either side.
 
 use crate::column::DataType;
 use crate::containers::{SMALL_VEC_MAX, SmallVec};
@@ -15,27 +15,27 @@ use crate::plan::{ColumnId, Op, PlanNode, Scope};
 use crate::row_batch::RowBatch;
 use crate::step::{DynOperator, Operator, Progress, Step};
 
-/// Bit set on a position entry in `Union::cols` when an `Int64` input column
-/// must be widened to `Float64`.
+// Bit set on a position entry in Union::cols when an Int64 input column
+// must be widened to Float64.
 const PROMOTE: u32 = 1 << 31;
 
-/// Appends child 1's rows after child 0's rows. `columns` stores flat triples
-/// `[left, right, output, ...]` to reuse `SmallVec<u32>`.
+// Appends child 1's rows after child 0's rows. columns stores flat triples
+// [left, right, output, ...] to reuse SmallVec<u32>.
 pub(crate) struct UnionOp {
     pub(crate) columns: SmallVec<ColumnId>,
 }
 
-/// Streams child 0's rows through `execute`, then streams child 1's side
-/// pipeline through `finish`. `cols` holds left positions in `..n` and right
-/// positions in `n..` (`n = cols.len() / 2`), with `PROMOTE` set on `Int64`
-/// entries widened to `Float64`.
+// Streams child 0's rows through execute, then streams child 1's side
+// pipeline through finish. cols holds left positions in ..n and right
+// positions in n.. (n = cols.len() / 2), with PROMOTE set on Int64
+// entries widened to Float64.
 struct Union {
     right: BreakerId,
     cols: SmallVec<u32>,
 }
 
-/// Keeps only the columns listed in `entries` (widening `PROMOTE`d `Int64`
-/// columns to `Float64`).
+// Keeps only the columns listed in entries (widening PROMOTEd Int64
+// columns to Float64).
 #[inline(never)]
 fn project_union(
     context: &mut Context,

@@ -17,8 +17,8 @@ const _: () = assert!(NESTING_MAX >= 2, "PIPIT_NESTING_MAX must be at least 2");
 /// TODO(#1087)
 pub const LIST_MAX: usize = DATA_MAX as usize;
 
-/// How many items of a list are gathered in place, as most lists have no
-/// more. A longer list's are gathered in memory from the `Env`.
+// How many items of a list are gathered in place, as most lists have no
+// more. A longer list's are gathered in memory from the Env.
 const LIST_INLINE: usize = 64;
 
 /// TODO(#1087)
@@ -44,23 +44,23 @@ pub fn parse_expression(env: &Env, source: &[u8]) -> Result<Ast, Error> {
 }
 
 pub struct Parser<'a> {
-    /// What the tree's blocks, and lists too long for the stack, come from.
+    // What the tree's blocks, and lists too long for the stack, come from.
     env: &'a Env,
-    /// The query's text.
+    // The query's text.
     source: &'a [u8],
-    /// The tokens of `source`.
+    // The tokens of source.
     lexer: Lexer<'a>,
-    /// The token the parser is on.
+    // The token the parser is on.
     current: Token,
-    /// The tree's nodes so far.
+    // The tree's nodes so far.
     nodes: Nodes,
-    /// The first error found, once there is one.
+    // The first error found, once there is one.
     failed: Option<Error>,
-    /// The stages queries can have, if it parses queries.
+    // The stages queries can have, if it parses queries.
     registry: Option<&'a Registry>,
-    /// How many queries it's in, each within the last.
+    // How many queries it's in, each within the last.
     queries: usize,
-    /// Whether any `OVER (...)` window expression was parsed.
+    // Whether any OVER (...) window expression was parsed.
     has_window: bool,
 }
 
@@ -138,7 +138,7 @@ impl<'a> Parser<'a> {
         self.nodes.len()
     }
 
-    /// Returns `root` if the parser is at the end of the source.
+    // Returns root if the parser is at the end of the source.
     fn end(&self, root: Node) -> Result<Node, Error> {
         if self.current.kind != TokenKind::End {
             return Err(Error::new(ErrorCode::UnexpectedToken, self.current.span));
@@ -146,8 +146,8 @@ impl<'a> Parser<'a> {
         Ok(root)
     }
 
-    /// Writes `root` to the tree, last, and returns the tree. Running out of
-    /// memory comes first, as the parse went on past it.
+    // Writes root to the tree, last, and returns the tree. Running out of
+    // memory comes first, as the parse went on past it.
     pub(crate) fn finish(mut self, root: Result<Node, Error>) -> Result<Ast, Error> {
         if let Ok(root) = root {
             self.push(root);
@@ -159,8 +159,8 @@ impl<'a> Parser<'a> {
         Ok(Ast::new(self.nodes, self.has_window))
     }
 
-    /// If the next block can't be had, later nodes overwrite the last block,
-    /// which is safe as `finish` then fails, so the tree is never read.
+    // If the next block can't be had, later nodes overwrite the last block,
+    // which is safe as finish then fails, so the tree is never read.
     fn push(&mut self, node: Node) {
         self.nodes.push(node);
         if self.nodes.needs_block()
@@ -176,8 +176,8 @@ impl<'a> Parser<'a> {
 // operator's operands are written to the tree together, so they end up next
 // to each other, as the tree needs.
 
-// Binding powers: higher binds tighter. A binary operator with power `p`
-// parses its right operand at `p + 1`, so equal operators group to the left.
+// Binding powers: higher binds tighter. A binary operator with power p
+// parses its right operand at p + 1, so equal operators group to the left.
 const OR: u8 = 1;
 const AND: u8 = 3;
 const NOT: u8 = 5;
@@ -188,8 +188,8 @@ const NEGATE: u8 = 13;
 
 const TOKEN_KIND_COUNT: usize = TokenKind::End as usize + 1;
 
-/// The binary operator each token kind stands for, and its binding power.
-/// Keywords, such as `AND`, are identifiers, so they have their own table.
+// The binary operator each token kind stands for, and its binding power.
+// Keywords, such as AND, are identifiers, so they have their own table.
 static INFIX: [Option<(Operator, u8)>; TOKEN_KIND_COUNT] = infix();
 
 const fn infix() -> [Option<(Operator, u8)>; TOKEN_KIND_COUNT] {
@@ -211,8 +211,8 @@ const fn infix() -> [Option<(Operator, u8)>; TOKEN_KIND_COUNT] {
 
 const KEYWORD_COUNT: usize = Keyword::End as usize + 1;
 
-/// The operator each keyword after an operand stands for, and its binding
-/// power. `IS` stands for `IsNull`, as it starts `IS [NOT] NULL`.
+// The operator each keyword after an operand stands for, and its binding
+// power. IS stands for IsNull, as it starts IS [NOT] NULL.
 static KEYWORD_INFIX: [Option<(Operator, u8)>; KEYWORD_COUNT] = keyword_infix();
 
 const fn keyword_infix() -> [Option<(Operator, u8)>; KEYWORD_COUNT] {
@@ -223,7 +223,7 @@ const fn keyword_infix() -> [Option<(Operator, u8)>; KEYWORD_COUNT] {
     infix[Keyword::Is as usize] = Some((Operator::IsNull, COMPARISON));
     infix[Keyword::In as usize] = Some((Operator::In, COMPARISON));
     infix[Keyword::Between as usize] = Some((Operator::Between, COMPARISON));
-    // `x NOT IN (...)`, `x NOT LIKE p` and `x NOT BETWEEN a AND b`.
+    // x NOT IN (...), x NOT LIKE p and x NOT BETWEEN a AND b.
     infix[Keyword::Not as usize] = Some((Operator::Not, COMPARISON));
     infix
 }
@@ -252,55 +252,55 @@ enum Keyword {
 
 #[derive(Clone, Copy)]
 enum Pending {
-    /// A unary operator, waiting for its operand.
+    // A unary operator, waiting for its operand.
     Unary(Operator),
-    /// A binary operator and its left operand, waiting for its right.
+    // A binary operator and its left operand, waiting for its right.
     Binary(Operator, Node),
-    /// `a || b`, waiting for its right operand; keeps `||`'s span for the call.
+    // a || b, waiting for its right operand; keeps `||`'s span for the call.
     Concat(Node, Span),
-    /// A `(`, waiting for the expression in it and its `)`.
+    // A `(`, waiting for the expression in it and its `)`.
     Parenthesis,
-    /// A call's name, waiting for its first argument.
+    // A call's name, waiting for its first argument.
     Call(Node),
-    /// An argument of a call, waiting for the next, or the `)`.
+    // An argument of a call, waiting for the next, or the `)`.
     Argument(Node),
-    /// A `CASE`, its parts on the frames above it.
+    // A CASE, its parts on the frames above it.
     Case,
-    /// A part of a `CASE`, and the keyword that ended it.
+    // A part of a CASE, and the keyword that ended it.
     CasePart(Node, Keyword),
 }
 
-/// What a part of a call or `CASE` ending did.
+// What a part of a call or CASE ending did.
 enum Ended {
-    /// Another part follows.
+    // Another part follows.
     Next,
-    /// The call or `CASE` closed, and the binding power to go back to.
+    // The call or CASE closed, and the binding power to go back to.
     Closed(Node, u8),
-    /// It wasn't part of one.
+    // It wasn't part of one.
     No,
 }
 
-/// What a token in operand position does: gives an operand, or starts
-/// something that waits on the stack for one.
+// What a token in operand position does: gives an operand, or starts
+// something that waits on the stack for one.
 enum Step {
     Operand(Node),
     Push(Pending, u8),
 }
 
-/// An operator, `(` or call waiting for its operand, and the binding power to
-/// go back to once it has it.
+// An operator, `(` or call waiting for its operand, and the binding power to
+// go back to once it has it.
 #[derive(Clone, Copy)]
 struct Frame {
     pending: Pending,
     min_power: u8,
 }
 
-/// How many frames are held in place: as many as most expressions nest, so
-/// parsing them allocates nothing.
+// How many frames are held in place: as many as most expressions nest, so
+// parsing them allocates nothing.
 const FRAMES_INLINE: usize = 64;
 
-/// The frames waiting for operands, the innermost last. The parser doesn't
-/// recurse, so its depth costs memory, not stack.
+// The frames waiting for operands, the innermost last. The parser doesn't
+// recurse, so its depth costs memory, not stack.
 struct Stack<'e> {
     frames: SpillVec<'e, Frame, FRAMES_INLINE>,
 }
@@ -317,12 +317,12 @@ impl<'e> Stack<'e> {
         Ok(self.frames.push(Frame { pending, min_power })?)
     }
 
-    /// The frames, bottom first.
+    // The frames, bottom first.
     fn frames(&self) -> &[Frame] {
         &self.frames
     }
 
-    /// Keeps the bottom `depth` frames.
+    // Keeps the bottom depth frames.
     fn truncate(&mut self, depth: usize) {
         self.frames.truncate(depth);
     }
@@ -393,9 +393,9 @@ impl Parser<'_> {
         }
     }
 
-    /// The `AND` of `tested BETWEEN low AND high`, from the `AND`: waits for
-    /// `high` as the right of `tested >= low AND tested <= high`, at the
-    /// binding power it returns.
+    // The AND of tested BETWEEN low AND high, from the AND: waits for
+    // high as the right of tested >= low AND tested <= high, at the
+    // binding power it returns.
     fn reduce(&mut self, pending: Pending, operand: Node) -> Result<Node, Error> {
         Ok(match pending {
             Pending::Unary(operator) => self.operation(Tag::Unary, operator, &[operand]),
@@ -432,8 +432,8 @@ impl Parser<'_> {
         Ok(COMPARISON)
     }
 
-    /// The `NOT` of `x NOT IN (...)`, `x NOT LIKE p` or `x NOT BETWEEN a AND
-    /// b`, which negates the test after it: an error if there's none.
+    // The NOT of x NOT IN (...), x NOT LIKE p or `x NOT BETWEEN a AND
+    // b`, which negates the test after it: an error if there's none.
     fn negated_test(&mut self) -> Result<Token, Error> {
         let not = self.advance()?;
         let tested = self.infix(self.current()).map(|(tested, _)| tested);
@@ -443,8 +443,8 @@ impl Parser<'_> {
         Ok(not)
     }
 
-    /// `operand IN (1, -2, 'a')`, from the `IN`. The list holds literals
-    /// only.
+    // operand IN (1, -2, 'a'), from the IN. The list holds literals
+    // only.
     fn in_list(&mut self, operand: Node) -> Result<Node, Error> {
         self.advance()?;
         let rhs = self.parens(|parser| {
@@ -473,7 +473,7 @@ impl Parser<'_> {
         Ok(self.operation(Tag::Binary, Operator::In, &[operand, rhs]))
     }
 
-    /// `operand IS NULL` or `operand IS NOT NULL`, from the `IS`.
+    // operand IS NULL or operand IS NOT NULL, from the IS.
     fn is_null(&mut self, operand: Node) -> Result<Node, Error> {
         self.advance()?;
         let not = self.at_keyword(Keyword::Not);
@@ -488,9 +488,9 @@ impl Parser<'_> {
         Ok(self.operation(Tag::Unary, operator, &[operand]))
     }
 
-    /// Pops a call or `CASE` and its parts off `stack`, writes them to the
-    /// tree followed by `last` (and an empty `ELSE` when `empty_else`), and
-    /// returns the list node and the binding power to go back to.
+    // Pops a call or CASE and its parts off stack, writes them to the
+    // tree followed by last (and an empty ELSE when empty_else), and
+    // returns the list node and the binding power to go back to.
     #[inline(never)]
     fn close_list(
         &mut self,
@@ -521,8 +521,8 @@ impl Parser<'_> {
         (Node::list(tag, self.node_count() - first_child, first_child), power)
     }
 
-    /// Pushes `pending`, from `token`, going back to `min_power` once it has
-    /// its operand.
+    // Pushes pending, from token, going back to min_power once it has
+    // its operand.
     fn push_pending(
         &mut self,
         stack: &mut Stack<'_>,
@@ -530,7 +530,7 @@ impl Parser<'_> {
         min_power: u8,
         token: Token,
     ) -> Result<(), Error> {
-        // `DISTINCT` only starts a call's argument.
+        // DISTINCT only starts a call's argument.
         let top = stack.frames().last().map(|top| top.pending);
         if let Pending::Unary(Operator::Distinct) = pending
             && !matches!(top, Some(Pending::Call(_) | Pending::Argument(_)))
@@ -538,7 +538,7 @@ impl Parser<'_> {
             return Err(Error::new(ErrorCode::ExpectedExpression, token.span));
         }
         stack.push(pending, min_power, token)?;
-        // A `CASE` without a subject starts with `WHEN`. Its subject is empty,
+        // A CASE without a subject starts with WHEN. Its subject is empty,
         // where its first condition starts, so errors about it are there.
         if let Pending::Case = pending
             && self.at_keyword(Keyword::When)
@@ -550,9 +550,9 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// Ends `operand` as an argument of the call, or a part of the `CASE`,
-    /// that `frame`, the top of `stack`, is part of, at the token after it:
-    /// another follows, or the call or `CASE` closes.
+    // Ends operand as an argument of the call, or a part of the CASE,
+    // that frame, the top of stack, is part of, at the token after it:
+    // another follows, or the call or CASE closes.
     fn end_part(
         &mut self,
         stack: &mut Stack<'_>,
@@ -564,7 +564,7 @@ impl Parser<'_> {
                 let token = self.advance()?;
                 let keyword = self.keyword(token);
                 // What may end this part, by what ended the one before: the
-                // subject, a condition, a value, or what `ELSE` gives.
+                // subject, a condition, a value, or what ELSE gives.
                 let before = match frame.pending {
                     Pending::CasePart(_, keyword) => keyword,
                     _ => Keyword::Case,
@@ -625,12 +625,12 @@ impl Parser<'_> {
         }
     }
 
-    /// Whether the current token is the keyword `keyword`.
+    // Whether the current token is the keyword keyword.
     fn at_keyword(&self, keyword: Keyword) -> bool {
         self.keyword(self.current()) == keyword
     }
 
-    /// What `token`, in operand position, does.
+    // What token, in operand position, does.
     fn prefix(&mut self, token: Token) -> Result<Step, Error> {
         Ok(match token.kind {
             TokenKind::Integer | TokenKind::Float | TokenKind::String | TokenKind::Star => {
@@ -638,7 +638,7 @@ impl Parser<'_> {
             }
             TokenKind::Quoted => Step::Operand(self.qualified(token)?),
             TokenKind::Minus => Step::Push(Pending::Unary(Operator::Negate), NEGATE),
-            // `(FROM ...)` or `(SELECT ...)`: a query, whose one value is the operand's.
+            // (FROM ...) or (SELECT ...): a query, whose one value is the operand's.
             TokenKind::LeftParen if self.starts_subquery() => {
                 let query = self.query()?;
                 self.expect(TokenKind::RightParen)?;
@@ -646,7 +646,7 @@ impl Parser<'_> {
             }
             TokenKind::LeftParen => Step::Push(Pending::Parenthesis, 0),
             TokenKind::Identifier => match self.keyword(token) {
-                // `IS` and `IN` are only keywords after an operand.
+                // IS and IN are only keywords after an operand.
                 Keyword::None | Keyword::Is | Keyword::In
                     if self.current().kind == TokenKind::LeftParen =>
                 {
@@ -673,9 +673,9 @@ impl Parser<'_> {
                     Step::Operand(Node::leaf(Tag::Word, token.span))
                 }
                 Keyword::Not => Step::Push(Pending::Unary(Operator::Not), NOT),
-                // Of a query, `(FROM ...)`, which compiling checks.
+                // Of a query, (FROM ...), which compiling checks.
                 Keyword::Exists => Step::Push(Pending::Unary(Operator::Exists), NEGATE),
-                // Over all that follows, as in `count(DISTINCT a)`.
+                // Over all that follows, as in count(DISTINCT a).
                 Keyword::Distinct => Step::Push(Pending::Unary(Operator::Distinct), 0),
                 Keyword::Case => Step::Push(Pending::Case, 0),
                 Keyword::And
@@ -700,7 +700,7 @@ impl Parser<'_> {
         *at!(KEYWORD_INFIX, self.keyword(token) as usize)
     }
 
-    /// The keyword `token` is, if it's one.
+    // The keyword token is, if it's one.
     fn keyword(&self, token: Token) -> Keyword {
         static PACKED: [u64; 17] = [
             packed(b"or"),
@@ -754,7 +754,7 @@ impl Parser<'_> {
     }
 }
 
-/// A word of at most 8 bytes, as a number, its first byte lowest.
+// A word of at most 8 bytes, as a number, its first byte lowest.
 const fn packed(text: &[u8]) -> u64 {
     let mut word = 0;
     let mut i = text.len();
@@ -779,18 +779,18 @@ pub fn leaf(token: Token) -> Result<Node, Error> {
     Ok(Node::leaf(tag, token.span))
 }
 
-// Queries: dispatched to whichever registered `Frontend` claims the leading
-// token, and composed at query boundaries (`WITH` and subqueries).
+// Queries: dispatched to whichever registered Frontend claims the leading
+// token, and composed at query boundaries (WITH and subqueries).
 
 impl Parser<'_> {
-    /// Whether the current token starts a subquery inside parentheses: `WITH`
-    /// or an identifier claimed by any registered `Frontend`.
+    // Whether the current token starts a subquery inside parentheses: WITH
+    // or an identifier claimed by any registered Frontend.
     fn starts_subquery(&self) -> bool {
         self.current().kind == TokenKind::Identifier
             && self.registry.is_some_and(|r| self.at_word("with") || r.frontend_for(self).is_some())
     }
 
-    /// Parses a top-level query (with optional trailing `;`).
+    // Parses a top-level query (with optional trailing `;`).
     fn root_query(&mut self) -> Result<Node, Error> {
         let root = self.query()?;
         if self.current().kind == TokenKind::Semicolon {
@@ -837,8 +837,8 @@ impl Parser<'_> {
         })
     }
 
-    /// Parses `OVER ([PARTITION BY expr, ...] [ORDER BY ordered, ...])` after
-    /// `call`, returning `call` unchanged if the current word isn't `OVER`.
+    // Parses OVER ([PARTITION BY expr, ...] [ORDER BY ordered, ...]) after
+    // call, returning call unchanged if the current word isn't OVER.
     #[inline(never)]
     fn over(&mut self, call: Node) -> Result<Node, Error> {
         if !self.eat_word("over")? {
@@ -1034,7 +1034,7 @@ mod tests {
     use crate::error::ErrorCode;
     use pipit_kernel::allocator::Heap;
 
-    /// Renders the tree as an s-expression.
+    // Renders the tree as an s-expression.
     fn render(source: &str, ast: &Ast, index: u32) -> String {
         let node = ast.node(index);
         match node.tag() {
@@ -1093,8 +1093,8 @@ mod tests {
         );
     }
 
-    /// `NOT` after an operand negates its `IN` or `LIKE`, binding tighter
-    /// than `AND`.
+    // NOT after an operand negates its IN or LIKE, binding tighter
+    // than AND.
     #[test]
     fn parses_negated_tests() {
         assert_eq!(parse("a NOT IN (1, 2)"), "(Not (In a (List 1 2)))");
@@ -1117,7 +1117,7 @@ mod tests {
         assert_eq!(error("a IN (-'x')"), (ErrorCode::ExpectedExpression, 7));
         assert_eq!(error("a IN (1 2)"), (ErrorCode::ExpectedToken, 8));
         assert_eq!(error("a IN 1"), (ErrorCode::ExpectedToken, 5));
-        // `IN` and `IS` are only keywords after an operand.
+        // IN and IS are only keywords after an operand.
         assert_eq!(parse("in IN (1) OR is IS NULL"), "(Or (In in (List 1)) (IsNull is))");
     }
 

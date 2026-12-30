@@ -64,7 +64,7 @@ impl TokenKind {
     }
 }
 
-// `from_u8` gives each kind for its own value.
+// from_u8 gives each kind for its own value.
 const _: () = {
     let mut value = 0;
     while value <= u8::MAX as usize {
@@ -84,7 +84,7 @@ pub struct Token {
 
 // Classes of bytes that aren't a token on their own.
 const SPACE: u8 = 32;
-// Identifiers continue with `DIGIT..=IDENTIFIER`.
+// Identifiers continue with DIGIT..=IDENTIFIER.
 const DIGIT: u8 = 33;
 const IDENTIFIER: u8 = 34;
 const QUOTE: u8 = 35;
@@ -97,9 +97,9 @@ const INVALID: u8 = 41;
 
 const _: () = assert!((TokenKind::End as u8) < SPACE);
 
-/// The class of each byte, as in SQLite's `aiClass`. A byte that is a token
-/// on its own maps to its `TokenKind`. Rust always computes a `static` at
-/// compile time; a `classes()` that couldn't be would fail to build.
+// The class of each byte, as in SQLite's aiClass. A byte that is a token
+// on its own maps to its TokenKind. Rust always computes a static at
+// compile time; a classes() that couldn't be would fail to build.
 static CLASSES: [u8; 256] = classes();
 
 const fn classes() -> [u8; 256] {
@@ -144,9 +144,9 @@ fn is_digit(byte: u8) -> bool {
     class(byte) == DIGIT
 }
 
-/// The index of the first `needle` in `haystack`. Checks eight bytes at a
-/// time: a byte of `word ^ pattern` is zero where it matches, and
-/// `(x - 0x01..) & !x & 0x80..` sets the top bit of the first zero byte.
+// The index of the first needle in haystack. Checks eight bytes at a
+// time: a byte of word ^ pattern is zero where it matches, and
+// (x - 0x01..) & !x & 0x80.. sets the top bit of the first zero byte.
 fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     const ONES: u64 = 0x0101_0101_0101_0101;
     const HIGHS: u64 = 0x8080_8080_8080_8080;
@@ -187,7 +187,7 @@ impl<'a> Lexer<'a> {
         self.position += 1;
         let class = class(byte);
         if class < SPACE {
-            // Classes below `SPACE` are `TokenKind`s.
+            // Classes below SPACE are TokenKinds.
             let Some(kind) = TokenKind::from_u8(class) else { failed!() };
             return Ok(self.token(kind, start));
         }
@@ -244,7 +244,7 @@ impl<'a> Lexer<'a> {
         if float { TokenKind::Float } else { TokenKind::Integer }
     }
 
-    /// Strings are in single quotes; `''` inside one is a quote.
+    // Strings are in single quotes; `''` inside one is a quote.
     fn string(&mut self, start: u32) -> Result<TokenKind, Error> {
         loop {
             let Some(quote) = find_byte(self.rest(), b'\'') else {
@@ -258,8 +258,8 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// A name in double quotes, as `"my col"`, which can hold any UTF-8 but a
-    /// double quote: an identifier whose span is inside the quotes.
+    // A name in double quotes, as "my col", which can hold any UTF-8 but a
+    // double quote: an identifier whose span is inside the quotes.
     #[inline(never)]
     fn quoted(&mut self, start: u32) -> Result<Token, Error> {
         let Some(end) = find_byte(self.rest(), b'"') else {
@@ -310,7 +310,7 @@ impl<'a> Lexer<'a> {
         self.advance(find_byte(rest, b'\n').unwrap_or(rest.len()));
     }
 
-    /// Skips bytes whose class is in `first..=last`.
+    // Skips bytes whose class is in first..=last.
     fn skip_classes(&mut self, first: u8, last: u8) {
         while self.peek(0).is_some_and(|byte| (first..=last).contains(&class(byte))) {
             self.position += 1;

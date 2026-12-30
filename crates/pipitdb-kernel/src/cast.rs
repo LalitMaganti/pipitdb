@@ -1,6 +1,6 @@
-//! `CAST(x AS type)`: conversions between integer, double, string, and
-//! boolean types, behind the `cast` feature so minimal builds don't pay for
-//! float parsing and formatting.
+// CAST(x AS type): conversions between integer, double, string, and
+// boolean types, behind the cast feature so minimal builds don't pay for
+// float parsing and formatting.
 
 use core::fmt::{self, Write as _};
 
@@ -47,8 +47,8 @@ impl CastTarget {
     }
 }
 
-/// Evaluates `CAST(input AS target)`, skipping conversion errors on rows that
-/// are null or not kept by `selection`.
+// Evaluates CAST(input AS target), skipping conversion errors on rows that
+// are null or not kept by selection.
 pub(crate) fn eval(
     context: &mut Context,
     input: &ColumnView,
@@ -66,7 +66,7 @@ pub(crate) fn eval(
     }
 }
 
-/// Linear cursor over `selection` for scanning rows `0..rows` in O(N) time.
+// Linear cursor over selection for scanning rows 0..rows in O(N) time.
 enum KeptCursor<'a> {
     Prefix(u32),
     Select(&'a [u16], usize),
@@ -99,8 +99,8 @@ impl<'a> KeptCursor<'a> {
     }
 }
 
-/// Rounds `x` half away from zero into `i64`, returning `None` if non-finite
-/// or out of `i64` range.
+// Rounds x half away from zero into i64, returning None if non-finite
+// or out of i64 range.
 fn float_to_int64(x: f64) -> Option<i64> {
     if !x.is_finite() || !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&x) {
         return None;
@@ -248,7 +248,7 @@ fn cast_to_bool(
     Ok(ColumnView::new(context, DataType::Int64, out.finish(), validity)?)
 }
 
-/// `fmt::Write` adapter into a `SmallVec<u8>` backed by the query's `Env`.
+// fmt::Write adapter into a SmallVec<u8> backed by the query's Env.
 struct Writer<'a>(&'a mut SmallVec<u8>);
 
 impl fmt::Write for Writer<'_> {

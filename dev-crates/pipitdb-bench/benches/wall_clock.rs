@@ -1,4 +1,4 @@
-//! Wall-clock benchmarks. Run with `cargo bench -p pipitdb-bench --bench wall_clock`.
+// Wall-clock benchmarks. Run with cargo bench -p pipitdb-bench --bench wall_clock.
 
 use std::hint::black_box;
 use std::time::Duration;
@@ -33,7 +33,7 @@ fn query(c: &mut Criterion) {
     group.finish();
 }
 
-/// Finds one row of a small table by its id, without and with planning it.
+// Finds one row of a small table by its id, without and with planning it.
 fn small(c: &mut Criterion) {
     let query = "FROM t |> WHERE id = 42 |> SELECT a, b";
     let catalog = pipitdb_bench::small_table(100);
@@ -52,7 +52,7 @@ fn small(c: &mut Criterion) {
     group.finish();
 }
 
-/// Scanning a table's row groups.
+// Scanning a table's row groups.
 fn scan(c: &mut Criterion) {
     let mut plan = pipitdb_bench::scan_plan(1000);
     let mut group = c.benchmark_group("scan");
@@ -61,8 +61,8 @@ fn scan(c: &mut Criterion) {
     group.finish();
 }
 
-/// 1M slices joined to 64K threads by id: ids stored as a sequence, shuffled,
-/// or spread far apart, against scanning the slices alone.
+// 1M slices joined to 64K threads by id: ids stored as a sequence, shuffled,
+// or spread far apart, against scanning the slices alone.
 fn join(c: &mut Criterion) {
     let mut group = c.benchmark_group("join");
     group.throughput(Throughput::Elements(1 << 20));
@@ -79,8 +79,8 @@ fn join(c: &mut Criterion) {
     group.finish();
 }
 
-/// Queries over Perfetto's benchmark slices, compiled and lowered once, then
-/// run. Skipped without a Perfetto checkout.
+// Queries over Perfetto's benchmark slices, compiled and lowered once, then
+// run. Skipped without a Perfetto checkout.
 fn slices(c: &mut Criterion) {
     let Some(slices) = pipitdb_bench::real::slices() else {
         eprintln!("No Perfetto checkout at $PIPIT_PERFETTO or ~/perfetto: skipping `slices`.");
@@ -91,7 +91,7 @@ fn slices(c: &mut Criterion) {
         ("all", "FROM slice"),
         ("two", "FROM slice |> SELECT ts, dur"),
         ("four", "FROM slice |> SELECT ts, dur, name, depth"),
-        // 3% of rows, 43%, and 3% through an `OR`.
+        // 3% of rows, 43%, and 3% through an OR.
         ("where", "FROM slice |> WHERE dur > 1000000 |> SELECT ts, dur"),
         ("where_half", "FROM slice |> WHERE depth = 0 |> SELECT ts, dur"),
         (
@@ -106,8 +106,8 @@ fn slices(c: &mut Criterion) {
     group.finish();
 }
 
-/// Perfetto's `filter_benchmark.cc`, on the same 2^20 rows: a scan of `id`
-/// and the filtered column, filtered.
+// Perfetto's filter_benchmark.cc, on the same 2^20 rows: a scan of id
+// and the filtered column, filtered.
 fn perfetto_filter(c: &mut Criterion) {
     let mut group = c.benchmark_group("perfetto_filter");
     group.throughput(Throughput::Elements(1 << 20));

@@ -98,16 +98,16 @@ impl Bounds {
 /// TODO(#1087)
 #[derive(Clone)]
 pub struct ColumnView {
-    /// The column's shared buffers and metadata.
+    // The column's shared buffers and metadata.
     header: Shared<Header>,
-    /// Where the view's rows start among the header's.
+    // Where the view's rows start among the header's.
     start: u32,
-    /// How many rows the view has.
+    // How many rows the view has.
     row_count: u32,
 }
 
-/// A column's buffers and what they hold, shared by its views. Its values
-/// are `len` of `storage`, and of `validity` if any, from `value_start`.
+// A column's buffers and what they hold, shared by its views. Its values
+// are len of storage, and of validity if any, from value_start.
 struct Header {
     data_type: DataType,
     kind: Kind,
@@ -119,13 +119,13 @@ struct Header {
     bounds: Cell<Bounds>,
 }
 
-/// A flat view, with where its values are, flat enough to read in a loop
-/// as Perfetto's `GatherSource`: row `row` is the word at `row` and the bit
-/// at `row`.
+// A flat view, with where its values are, flat enough to read in a loop
+// as Perfetto's GatherSource: row row is the word at row and the bit
+// at row.
 pub(crate) struct GatherSource(GatherBuffers<ColumnView>);
 
 impl GatherSource {
-    /// `view`'s, which must `fit`.
+    // view's, which must fit.
     pub(crate) fn of(view: &ColumnView) -> GatherSource {
         GatherSource(GatherBuffers::new(view.clone(), |v| {
             let header = v.header();
@@ -134,8 +134,8 @@ impl GatherSource {
         }))
     }
 
-    /// Whether `view` has a batch's worth of words and of bits from its
-    /// first, its first bit the first of a byte.
+    // Whether view has a batch's worth of words and of bits from its
+    // first, its first bit the first of a byte.
     #[inline(never)]
     pub(crate) fn fits(view: &ColumnView) -> bool {
         let header = view.header();
@@ -151,32 +151,32 @@ impl GatherSource {
         self.0.owner()
     }
 
-    /// The word of row `row`, a row of a batch.
+    // The word of row row, a row of a batch.
     #[inline]
     pub(crate) fn word(&self, row: u32) -> i64 {
         self.0.word(row)
     }
 
-    /// Whether row `row`, a row of a batch, isn't null.
+    // Whether row row, a row of a batch, isn't null.
     #[inline]
     pub(crate) fn is_valid(&self, row: u32) -> bool {
         self.0.is_valid(row)
     }
 
-    /// The string at `word` of a string column's bytes.
+    // The string at word of a string column's bytes.
     #[inline]
     pub(crate) fn string(&self, word: u64) -> &[u8] {
         self.0.string(word)
     }
 
-    /// As `string`, as a `StringRef`.
+    // As string, as a StringRef.
     #[inline]
     pub(crate) fn string_ref(&self, word: u64) -> StringRef<'_> {
         self.0.string_ref(word)
     }
 }
 
-/// Each is its bit in `Forms`.
+// Each is its bit in Forms.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Kind {
@@ -187,7 +187,7 @@ enum Kind {
     Sequence = Forms::SEQUENCE.0,
 }
 
-/// Bounds no value is within, for when they aren't known.
+// Bounds no value is within, for when they aren't known.
 const UNKNOWN: Bounds = Bounds { min: 1, max: 0 };
 
 /// TODO(#1087)
@@ -292,7 +292,7 @@ impl ColumnView {
         )
     }
 
-    /// `rows` rows of `text`, each a word of one copy of it.
+    // rows rows of text, each a word of one copy of it.
     pub(crate) fn repeated_string_bytes(
         context: &mut Context,
         rows: usize,
@@ -410,8 +410,8 @@ impl ColumnView {
         (header.storage.values().as_slice::<u8>(), self.start)
     }
 
-    /// A header for a new view of this one's values: those of its rows, for
-    /// a flat one, or all of them.
+    // A header for a new view of this one's values: those of its rows, for
+    // a flat one, or all of them.
     fn shared(&self, indices: Option<Buffer>) -> Header {
         let header = self.header();
         let values = self.values();
@@ -427,8 +427,8 @@ impl ColumnView {
         }
     }
 
-    /// A view of all `row_count` rows of `header`, written into a column
-    /// buffer.
+    // A view of all row_count rows of header, written into a column
+    // buffer.
     fn with_header(
         context: &mut Context,
         header: Header,
@@ -538,8 +538,8 @@ impl ColumnView {
         Forms(self.header().kind as u8)
     }
 
-    /// A flat copy of this view. Out of line, so `make_in` stays small
-    /// where, as usually, the view is in a form allowed.
+    // A flat copy of this view. Out of line, so make_in stays small
+    // where, as usually, the view is in a form allowed.
     #[cold]
     #[inline(never)]
     fn flatten(&self, context: &mut Context) -> Result<ColumnView, AllocError> {
@@ -632,9 +632,9 @@ impl ColumnView {
         self.values().validity()
     }
 
-    /// Which of the first `rows` rows `select` keeps, all if it's empty,
-    /// hold a value, bit `i` for row `i`, of any form: `None` if every row
-    /// does.
+    // Which of the first rows rows select keeps, all if it's empty,
+    // hold a value, bit i for row i, of any form: None if every row
+    // does.
     pub(crate) fn valid_rows(
         &self,
         context: &mut Context,
@@ -701,8 +701,8 @@ impl<'a> Values<'a> {
         self.slice_of()
     }
 
-    /// The values of a column of integers or floats, as words: integers, or
-    /// floats' bits.
+    // The values of a column of integers or floats, as words: integers, or
+    // floats' bits.
     pub(crate) fn words(self) -> &'a [i64] {
         check!(!self.header.data_type.has_bytes());
         self.slice_of()
@@ -733,14 +733,14 @@ impl<'a> Values<'a> {
     }
 }
 
-/// A column packed a row at a time into a batch's worth of words: values,
-/// or a string column's strings, each written as its length then its
-/// bytes, after an empty string at 0 that empty strings point to: valid by
-/// how they're written, as only this writes them.
+// A column packed a row at a time into a batch's worth of words: values,
+// or a string column's strings, each written as its length then its
+// bytes, after an empty string at 0 that empty strings point to: valid by
+// how they're written, as only this writes them.
 pub(crate) enum Packed {
-    /// Fixed-width values packed into a batch's worth of words.
+    // Fixed-width values packed into a batch's worth of words.
     Values(Unwritten<i64>),
-    /// Strings packed into a growing byte buffer and word offsets.
+    // Strings packed into a growing byte buffer and word offsets.
     Strings(StringPacker),
 }
 
@@ -754,9 +754,9 @@ impl Packed {
         }
     }
 
-    /// Adds row `row` of `values`, whose words are `words` unless they're
-    /// strings, empty if not `valid`: out of memory if a string's offset or
-    /// length is past 32 bits.
+    // Adds row row of values, whose words are words unless they're
+    // strings, empty if not valid: out of memory if a string's offset or
+    // length is past 32 bits.
     pub(crate) fn push(
         &mut self,
         (values, words): (Values, &[i64]),
@@ -775,8 +775,8 @@ impl Packed {
         }
     }
 
-    /// The rows, as a column of `data_type` of a batch's rows, those after
-    /// the rows added zero or empty, with `validity`.
+    // The rows, as a column of data_type of a batch's rows, those after
+    // the rows added zero or empty, with validity.
     pub(crate) fn finish(
         self,
         context: &mut Context,
@@ -796,10 +796,10 @@ impl Packed {
     }
 }
 
-/// A string column of `rows` rows sharing `source`'s bytes: each of
-/// `kept`'s rows the string at its row of `source`, `rows_in` in `kept`'s
-/// order, and the others the first of those. `kept` mustn't be empty. Its
-/// words are `source`'s, so valid.
+// A string column of rows rows sharing source's bytes: each of
+// kept's rows the string at its row of source, rows_in in kept's
+// order, and the others the first of those. kept mustn't be empty. Its
+// words are source's, so valid.
 pub(crate) fn shared_strings<I: Iterator<Item = u32>>(
     context: &mut Context,
     source: &GatherSource,
@@ -813,10 +813,10 @@ pub(crate) fn shared_strings<I: Iterator<Item = u32>>(
     ColumnView::built_strings(context, built, validity)
 }
 
-/// A string column of `rows` rows: each of `kept`'s rows its string of
-/// `strings`, in `kept`'s order, copied, and the others empty. `total` is
-/// how many bytes they take, each after its 4-byte length, with 4 for the
-/// empty string, at most 32 bits'.
+// A string column of rows rows: each of kept's rows its string of
+// strings, in kept's order, copied, and the others empty. total is
+// how many bytes they take, each after its 4-byte length, with 4 for the
+// empty string, at most 32 bits'.
 pub(crate) fn copied_strings<'s, I: Iterator<Item = &'s [u8]>>(
     context: &mut Context,
     (rows, kept): (usize, &RowIndices),
@@ -829,8 +829,8 @@ pub(crate) fn copied_strings<'s, I: Iterator<Item = &'s [u8]>>(
     ColumnView::built_strings(context, built, validity)
 }
 
-/// The words of `column` at the rows `select` keeps: all of them if it's
-/// empty, or else a copy, in `copy`.
+// The words of column at the rows select keeps: all of them if it's
+// empty, or else a copy, in copy.
 pub(crate) fn gathered<'a>(
     context: &mut Context,
     select: &[u16],
@@ -845,7 +845,7 @@ pub(crate) fn gathered<'a>(
     Ok(copy.insert(words.finish()).as_slice())
 }
 
-/// `len` words, zeroed.
+// len words, zeroed.
 #[inline(never)]
 pub(crate) fn zeroed(context: &mut Context, len: usize) -> Result<Buffer, AllocError> {
     let mut values = context.values::<i64>(len)?;
@@ -905,8 +905,8 @@ impl StringsBuilder {
     }
 }
 
-/// The words and bytes of `count` strings, string `i` being `string(i)`, in
-/// buffers from `context`. Every empty string is one, first in the bytes.
+// The words and bytes of count strings, string i being string(i), in
+// buffers from context. Every empty string is one, first in the bytes.
 #[inline(never)]
 pub(crate) fn string_buffers<'s>(
     context: &mut Context,
@@ -958,8 +958,8 @@ impl<'a> Validity<'a> {
         BitSlice::of(self.bits).get(self.start as usize + row)
     }
 
-    /// The bitmap from the byte holding the first row's bit, and which bit
-    /// of it that is.
+    // The bitmap from the byte holding the first row's bit, and which bit
+    // of it that is.
     pub(crate) fn bits(self) -> (&'a [u8], u32) {
         (at!(self.bits, self.start as usize / 8..), self.start % 8)
     }
@@ -972,8 +972,8 @@ mod tests {
     use crate::context::Context;
     use crate::env::Env;
 
-    /// A dictionary with a null entry, as Parquet's are, has its rows'
-    /// validity.
+    // A dictionary with a null entry, as Parquet's are, has its rows'
+    // validity.
     #[test]
     fn finds_the_valid_rows_of_a_dictionary_with_nulls() {
         let env = Env::current();
@@ -1022,7 +1022,7 @@ mod tests {
             .int64s();
     }
 
-    /// `values`, one after another in a buffer, as strings.
+    // values, one after another in a buffer, as strings.
     fn strings(values: &[&str]) -> ColumnView {
         let value = |i: usize| Some(values[i].as_bytes());
         ColumnView::from_strings(&mut Context::new(Env::current(), None), values.len(), value)
@@ -1053,7 +1053,7 @@ mod tests {
         assert_eq!((slice.get(0), slice.get(1)), (&b"cde"[..], &b"f"[..]));
     }
 
-    /// `words` into `bytes`, as strings.
+    // words into bytes, as strings.
     fn words(bytes: &[u8], words: &[u64], validity: Option<u8>) -> ColumnView {
         let env = Env::current();
         let mut page = Buffer::allocate(env, bytes.len()).unwrap();

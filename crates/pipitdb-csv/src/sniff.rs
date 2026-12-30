@@ -13,9 +13,9 @@ pub const DIALECT_BYTES: usize = 64 << 10;
 const DIALECT_ROWS: usize = 1000;
 /// TODO(#1087)
 pub const SAMPLE_ROWS: u64 = 20 << 10;
-/// Rows before the table that a preamble can have.
+// Rows before the table that a preamble can have.
 const PREAMBLE_ROWS_MAX: usize = 20;
-/// How much of a value that decided a type is kept, to show.
+// How much of a value that decided a type is kept, to show.
 const EVIDENCE_BYTES: usize = 40;
 
 const DELIMITERS: [u8; 4] = *b",;\t|";
@@ -85,9 +85,9 @@ impl Sniffed {
     }
 }
 
-/// What a column's sampled values, but nulls, can all be: `types` bits;
-/// the row and value that last narrowed them, if any did; and whether any
-/// value, even a null, wasn't empty.
+// What a column's sampled values, but nulls, can all be: types bits;
+// the row and value that last narrowed them, if any did; and whether any
+// value, even a null, wasn't empty.
 #[derive(Clone, Copy)]
 struct Stats {
     can: u8,
@@ -118,14 +118,14 @@ pub fn sniff(env: &Env, samples: &[(&[u8], bool)], options: &Options) -> Result<
     sniffed.map_err(|e| if e == Error::OutOfMemory { Error::BudgetTooSmallToSniff } else { e })
 }
 
-/// A dialect, how many rows of preamble it reads, its commonest width, and
-/// how many rows had it of how many.
+// A dialect, how many rows of preamble it reads, its commonest width, and
+// how many rows had it of how many.
 type Choice = (Dialect, usize, (u32, u32, u32));
 
-/// The dialect that reads `head` most consistently, how many rows of
-/// preamble it has, and how many rows had its width of how many, or
-/// `None` if it has no rows. `whole` says whether `head` is all of the
-/// file, or else its last row may be cut off, and is left out.
+// The dialect that reads head most consistently, how many rows of
+// preamble it has, and how many rows had its width of how many, or
+// None if it has no rows. whole says whether head is all of the
+// file, or else its last row may be cut off, and is left out.
 fn choose_dialect(
     env: &Env,
     head: &[u8],
@@ -188,10 +188,10 @@ fn choose_dialect(
         .map(|(_, (dialect, s, consistent))| (dialect, skip(s), consistent)))
 }
 
-/// How many of the rows, of `widths` fields with as many filled, come
-/// before the table of `width` columns: a preamble of narrower rows, half
-/// as wide or two fields at most, or with one field filled at most, and
-/// some text.
+// How many of the rows, of widths fields with as many filled, come
+// before the table of width columns: a preamble of narrower rows, half
+// as wide or two fields at most, or with one field filled at most, and
+// some text.
 fn preamble(widths: &[(u32, u32)], width: u32) -> usize {
     let narrow = |&(n, filled): &(u32, u32)| {
         (n < width && n <= (width / 2).max(2)) || (width >= 3 && filled <= 1)
@@ -202,7 +202,7 @@ fn preamble(widths: &[(u32, u32)], width: u32) -> usize {
     if skip <= PREAMBLE_ROWS_MAX && starts && text { skip } else { 0 }
 }
 
-/// The field count most of `widths` have, the larger if tied, and how many.
+// The field count most of widths have, the larger if tied, and how many.
 fn mode(widths: &[(u32, u32)]) -> (u32, usize) {
     let mut best = (0, 0);
     for &(w, _) in widths {
@@ -214,8 +214,8 @@ fn mode(widths: &[(u32, u32)]) -> (u32, usize) {
     best
 }
 
-/// The fields of the last row `rows` found, with escapes removed, one
-/// after another in `bytes`, ending at `ends`.
+// The fields of the last row rows found, with escapes removed, one
+// after another in bytes, ending at ends.
 struct Values {
     bytes: SmallVec<u8>,
     ends: SmallVec<usize>,
@@ -226,7 +226,7 @@ impl Values {
         Ok(Values { bytes: SmallVec::new(env, 1 << 30)?, ends: SmallVec::new(env, 1 << 24)? })
     }
 
-    /// Replaces the values with those of `fields`, of the row in `bytes`.
+    // Replaces the values with those of fields, of the row in bytes.
     fn read(&mut self, machine: &Machine, bytes: &[u8], fields: &[Field]) -> Result<(), Error> {
         self.bytes.clear();
         self.ends.clear();
@@ -244,14 +244,14 @@ impl Values {
         self.ends.len()
     }
 
-    /// Field `i`, or nothing if there are fewer.
+    // Field i, or nothing if there are fewer.
     fn get(&self, i: usize) -> &[u8] {
         let start = if i == 0 { 0 } else { self.ends.get(i - 1).copied().unwrap_or(0) };
         self.ends.get(i).map_or(&[], |&end| at!(self.bytes, start..end))
     }
 }
 
-/// Cursor scanning rows from a single sample slice.
+// Cursor scanning rows from a single sample slice.
 struct SliceRows<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -297,8 +297,8 @@ impl<'a> SliceRows<'a> {
     }
 }
 
-/// Sniffs the header, names and types of `samples` in `dialect`, the first
-/// of which has `skip` rows of preamble.
+// Sniffs the header, names and types of samples in dialect, the first
+// of which has skip rows of preamble.
 fn sniff_columns(
     env: &Env,
     samples: &[(&[u8], bool)],
@@ -366,8 +366,8 @@ fn sniff_columns(
     Ok(Sniffed { dialect, consistent, skip_rows, skip_lines, header, header_why, columns, text })
 }
 
-/// The columns `stats` describe, named by the header `names`, if there is
-/// one, in `text`, or else numbered.
+// The columns stats describe, named by the header names, if there is
+// one, in text, or else numbered.
 fn columns(
     env: &Env,
     text: &mut SmallVec<u8>,
@@ -399,8 +399,8 @@ fn columns(
     Ok(columns)
 }
 
-/// Narrows `stats` by the values of row `row`, keeping in `text` each that
-/// narrowed its column's kinds.
+// Narrows stats by the values of row row, keeping in text each that
+// narrowed its column's kinds.
 fn note_row(
     options: &Options,
     stats: &mut SmallVec<Stats>,
@@ -429,10 +429,10 @@ fn note_row(
     Ok(())
 }
 
-/// Whether `row`, the first, names the columns, given `stats` of `rows`
-/// rows after it, as DuckDB decides: if a value in it isn't of its column's
-/// kind, or every column is strings. A row of years over columns of
-/// numbers, as in a wide time series, does too.
+// Whether row, the first, names the columns, given stats of rows
+// rows after it, as DuckDB decides: if a value in it isn't of its column's
+// kind, or every column is strings. A row of years over columns of
+// numbers, as in a wide time series, does too.
 fn is_header(
     row: &Values,
     stats: &[Stats],
@@ -476,8 +476,8 @@ fn append_number(text: &mut SmallVec<u8>, prefix: &[u8], n: usize) -> Result<(),
     Ok(())
 }
 
-/// Makes the name from `start` of `text` differ from every name in
-/// `columns`, by appending `_1`, `_2` and so on.
+// Makes the name from start of text differ from every name in
+// columns, by appending _1, _2 and so on.
 fn dedupe(text: &mut SmallVec<u8>, columns: &[Column], start: usize) -> Result<(), Error> {
     let base = text.len();
     for suffix in 1.. {

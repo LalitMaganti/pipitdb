@@ -7,7 +7,7 @@ use core::fmt::Write;
 use crate::error::{Error, ErrorCode, Span, Unsupported};
 use crate::lexer::TokenKind;
 
-/// An error as numbers, which is all its compact form holds.
+// An error as numbers, which is all its compact form holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Compact {
     code: u16,
@@ -17,8 +17,8 @@ struct Compact {
 }
 
 impl Compact {
-    /// The error `text`, as `format` writes it, describes; `None` if it isn't
-    /// one.
+    // The error text, as format writes it, describes; None if it isn't
+    // one.
     fn parse(text: &str) -> Option<Compact> {
         let rest = text.strip_prefix("pipit:E")?;
         let mut parts = rest.split(':');
@@ -37,7 +37,7 @@ impl Compact {
     }
 }
 
-/// What a message says: a title, and a label under the source.
+// What a message says: a title, and a label under the source.
 struct Message {
     title: String,
     label: String,
@@ -62,8 +62,8 @@ pub fn render(source: &str, name: &str, error: &Error) -> String {
     render_message(source, name, error.code as u16, start, len, &message)
 }
 
-/// Lays out `message`, about error `code` at bytes `start..start + len` of
-/// `source`, which is called `name`.
+// Lays out message, about error code at bytes start..start + len of
+// source, which is called name.
 fn render_message(
     source: &str,
     name: &str,
@@ -85,7 +85,7 @@ fn render_message(
     out
 }
 
-/// What bytes `start..start + len` of `source` hold, for "found ...".
+// What bytes start..start + len of source hold, for "found ...".
 fn found(source: &str, start: u32, len: u32) -> String {
     let start = start as usize;
     match source.get(start..start + len as usize) {
@@ -94,8 +94,8 @@ fn found(source: &str, start: u32, len: u32) -> String {
     }
 }
 
-/// The 1-based line number of byte `offset`, that line's text, and the
-/// 0-based column of `offset` in characters.
+// The 1-based line number of byte offset, that line's text, and the
+// 0-based column of offset in characters.
 fn locate(source: &str, offset: usize) -> (usize, &str, usize) {
     let offset = offset.min(source.len());
     let line_start = at!(source, ..offset).rfind('\n').map_or(0, |i| i + 1);
@@ -105,15 +105,15 @@ fn locate(source: &str, offset: usize) -> (usize, &str, usize) {
     (line_number, at!(source, line_start..line_end), column)
 }
 
-/// How many carets to draw: the span's characters on its first line, and at
-/// least one.
+// How many carets to draw: the span's characters on its first line, and at
+// least one.
 fn underline_width(line: &str, column: usize, len: usize) -> usize {
     let rest: String = line.chars().skip(column).collect();
     let covered = rest.char_indices().take_while(|&(i, _)| i < len).count();
     covered.max(1)
 }
 
-/// The title and the label under the source for `error`.
+// The title and the label under the source for error.
 fn describe(found: &str, error: &Error) -> Message {
     let (title, label): (String, String) = match error.code {
         ErrorCode::QueryTooLarge
@@ -179,7 +179,7 @@ fn describe(found: &str, error: &Error) -> Message {
     Message { title, label }
 }
 
-/// The title and label for an error in the query's tokens or nesting, `error`.
+// The title and label for an error in the query's tokens or nesting, error.
 fn syntax(found: &str, error: &Error) -> (String, String) {
     let kind = u8::try_from(error.detail).ok().and_then(TokenKind::from_u8);
     let expected = kind.map_or("?", token);
@@ -209,7 +209,7 @@ fn syntax(found: &str, error: &Error) -> (String, String) {
     }
 }
 
-/// The title and label for an error about a computed column, `code`.
+// The title and label for an error about a computed column, code.
 fn expression(code: ErrorCode) -> (String, String) {
     match code {
         ErrorCode::ExpressionTooLarge => (
@@ -255,7 +255,7 @@ fn expression(code: ErrorCode) -> (String, String) {
     }
 }
 
-/// The title and label for an error about what a name names, `code`.
+// The title and label for an error about what a name names, code.
 fn named(found: &str, code: ErrorCode) -> (String, String) {
     match code {
         ErrorCode::UnknownTable => (format!("no table {found}"), "not in the catalog".into()),
@@ -280,7 +280,7 @@ fn named(found: &str, code: ErrorCode) -> (String, String) {
     }
 }
 
-/// The title and label for an `UnreadableColumn` error of kind `detail`.
+// The title and label for an UnreadableColumn error of kind detail.
 fn unreadable(found: &str, detail: u16) -> (String, String) {
     use pipit_kernel::scannable::Unreadable;
     let kind = match Unreadable::from_u16(detail) {
@@ -298,7 +298,7 @@ fn unreadable(found: &str, detail: u16) -> (String, String) {
     )
 }
 
-/// The title and label for an `Unsupported` error about `detail`.
+// The title and label for an Unsupported error about detail.
 fn unsupported(found: &str, detail: u16) -> (String, String) {
     match detail {
         what if what == Unsupported::SelectExpression as u16 => {

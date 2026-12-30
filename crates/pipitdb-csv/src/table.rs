@@ -28,7 +28,7 @@ pub struct CsvFile {
 }
 
 const BATCH_ROWS: usize = BATCH_ROWS_MAX as usize;
-/// How much of a value that failed a row is kept, to show.
+// How much of a value that failed a row is kept, to show.
 const VALUE_BYTES: usize = 40;
 
 pub struct CsvTable<'a> {
@@ -39,9 +39,9 @@ pub struct CsvTable<'a> {
     null_padding: bool,
     ignore_errors: bool,
     buffer_size: usize,
-    /// The first row that couldn't be read, if one failed the scan.
+    // The first row that couldn't be read, if one failed the scan.
     error: Cell<Option<RowError>>,
-    /// How many rows were left out, if `ignore_errors` says to.
+    // How many rows were left out, if ignore_errors says to.
     skipped: Cell<u64>,
 }
 
@@ -56,7 +56,7 @@ pub struct RowError {
     /// TODO(#1087)
     pub column: Option<u32>,
     pub kind: RowErrorKind,
-    /// The value at fault, cut short, if it's one column's.
+    // The value at fault, cut short, if it's one column's.
     value: [u8; VALUE_BYTES],
     value_len: u8,
 }
@@ -135,7 +135,7 @@ impl<'a> CsvTable<'a> {
         self.skipped.get()
     }
 
-    /// Fails a scan for the row at `(file, line, row)`, saying where it is.
+    // Fails a scan for the row at (file, line, row), saying where it is.
     fn fail(
         &self,
         (file, line, row): (usize, u64, u64),
@@ -160,7 +160,7 @@ impl<'a> CsvTable<'a> {
     }
 }
 
-/// Maximum prefix bytes read per CSV file for sniffing.
+// Maximum prefix bytes read per CSV file for sniffing.
 const SNIFF_BYTES: u64 = 1 << 20;
 
 /// TODO(#1087)
@@ -216,7 +216,7 @@ impl<'o> CsvOpen<'_, 'o> {
     }
 }
 
-/// What a column is read as.
+// What a column is read as.
 fn data_type(kind: Kind) -> DataType {
     match kind {
         Kind::Bool | Kind::Int => DataType::Int64,
@@ -227,24 +227,24 @@ fn data_type(kind: Kind) -> DataType {
 
 /// TODO(#1087)
 pub struct ScanState {
-    /// How many columns are read.
+    // How many columns are read.
     slots: usize,
-    /// For each of the table's columns, one more than where it is in the
-    /// columns read, or 0 if it isn't read.
+    // For each of the table's columns, one more than where it is in the
+    // columns read, or 0 if it isn't read.
     slot_of: SmallVec<u32>,
     file: usize,
     rows: Option<Rows>,
-    /// Preamble and header rows still to skip for the current file.
+    // Preamble and header rows still to skip for the current file.
     skip_remaining: u32,
-    /// The fields of the columns read, a batch's rows of `slots`.
+    // The fields of the columns read, a batch's rows of slots.
     fields: SmallVec<Field>,
-    /// For each row of the batch, how many fields it has, where it starts
-    /// in the buffer, and which row of the file it is.
+    // For each row of the batch, how many fields it has, where it starts
+    // in the buffer, and which row of the file it is.
     starts: SmallVec<(u32, u32, u64)>,
 }
 
 impl ScanState {
-    /// Where row `r` of the batch is: its file, 1-based line and row number.
+    // Where row r of the batch is: its file, 1-based line and row number.
     fn place(&self, r: usize) -> (usize, u64, u64) {
         let (_, start, row) = *at!(self.starts, r);
         let line = self.rows.as_ref().map_or(row, |rows| rows.line_of(start as usize));
@@ -458,8 +458,8 @@ impl CsvTable<'_> {
         Ok(())
     }
 
-    /// Why a row of `fields` fields, `extra` of them past `width` and not
-    /// empty, doesn't fit the table, if it doesn't.
+    // Why a row of fields fields, extra of them past width and not
+    // empty, doesn't fit the table, if it doesn't.
     fn misfit(&self, width: usize, fields: u32, extra: bool) -> Option<RowErrorKind> {
         #[expect(clippy::cast_possible_truncation, reason = "below 2^24 columns")]
         let (expected, found) = (width as u32, fields);
@@ -472,8 +472,8 @@ impl CsvTable<'_> {
         }
     }
 
-    /// Fails a scan for row `r` of a batch, at `place`, or marks it in
-    /// `rejected` to be left out, as `ignore_errors` says.
+    // Fails a scan for row r of a batch, at place, or marks it in
+    // rejected to be left out, as ignore_errors says.
     fn reject(
         &self,
         place: (usize, u64, u64),
@@ -488,9 +488,9 @@ impl CsvTable<'_> {
         Err(self.fail(place, column, kind, value))
     }
 
-    /// The values of column `column`, the `slot`th read, for the `count`
-    /// rows of the batch. A row whose value can't be read fails the scan,
-    /// or is marked in `rejected`.
+    // The values of column column, the slotth read, for the count
+    // rows of the batch. A row whose value can't be read fails the scan,
+    // or is marked in rejected.
     fn read_column(
         &self,
         context: &mut Context,
@@ -527,9 +527,9 @@ impl CsvTable<'_> {
         Ok(ColumnView::new(context, data_type, values.finish(), validity)?)
     }
 
-    /// As `read_column`, for a column read as strings, with `validity` all
-    /// set. Each value is its length and bytes, after an empty string at 0
-    /// that nulls point to.
+    // As read_column, for a column read as strings, with validity all
+    // set. Each value is its length and bytes, after an empty string at 0
+    // that nulls point to.
     fn read_strings(
         &self,
         context: &mut Context,
@@ -593,8 +593,8 @@ impl CsvTable<'_> {
     }
 }
 
-/// The 64-bit word `v`, a number or boolean of `kind`, is read as, with
-/// `mark` as the decimal mark.
+// The 64-bit word v, a number or boolean of kind, is read as, with
+// mark as the decimal mark.
 fn parse(kind: Kind, v: &[u8], mark: u8) -> Option<u64> {
     let is = |a: &[u8], b: &[u8]| v.eq_ignore_ascii_case(a) || v.eq_ignore_ascii_case(b);
     match kind {
@@ -606,8 +606,8 @@ fn parse(kind: Kind, v: &[u8], mark: u8) -> Option<u64> {
     }
 }
 
-/// The field of row `r` of the batch read `slot`th, column `column`, if
-/// the row has it.
+// The field of row r of the batch read slotth, column column, if
+// the row has it.
 fn field(state: &ScanState, slot: usize, column: u32, r: usize) -> Option<Field> {
     let (fields, _, _) = *at!(state.starts, r);
     (column < fields).then(|| *at!(state.fields, r * state.slots + slot))
@@ -635,7 +635,7 @@ mod tests {
         CsvTable::from_sniffed(env, files, sniffed, options).unwrap()
     }
 
-    /// Every row of `table`'s columns, as text, or the error a scan fails with.
+    // Every row of table's columns, as text, or the error a scan fails with.
     fn scan(table: &CsvTable, files: &[&[u8]]) -> Result<Vec<Vec<Option<Vec<u8>>>>, KernelError> {
         let env = pipit_testing::env();
         let mut context = Context::new(env, None);

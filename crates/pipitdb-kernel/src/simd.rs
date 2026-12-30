@@ -1,47 +1,47 @@
-//! Target-specific vector instructions: eight-lane comparisons, short-list
-//! membership, and 32-byte pair matching for `LIKE`.
+// Target-specific vector instructions: eight-lane comparisons, short-list
+// membership, and 32-byte pair matching for LIKE.
 
 // Only to call intrinsics that need a target's features, from where the build
 // has them.
 #![allow(unsafe_code)]
 
-/// Whether this target compares eight values at once.
+// Whether this target compares eight values at once.
 pub(crate) const EIGHT_AT_A_TIME: bool = cfg!(any(
     all(target_arch = "x86_64", target_feature = "avx2"),
     all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128"),
 ));
 
-/// Which of eight values a comparison is true for: the first four's as the
-/// low four bits of one byte, bit `j` for the value at `at + j`, and the
-/// last four's of the other. Selections write each four's rows apart, so
-/// they're never packed into one byte only to be split again.
+// Which of eight values a comparison is true for: the first four's as the
+// low four bits of one byte, bit j for the value at at + j, and the
+// last four's of the other. Selections write each four's rows apart, so
+// they're never packed into one byte only to be split again.
 pub(crate) type Halves = (u8, u8);
 
-/// Which of `cells` are in `lo..=lo + span`, taken as
-/// `(cell - lo) as u64 <= span`.
+// Which of cells are in lo..=lo + span, taken as
+// (cell - lo) as u64 <= span.
 #[inline]
 pub(crate) fn in_range(cells: &[i64; 8], lo: i64, span: u64) -> Halves {
     eight::in_range(cells, lo, span)
 }
 
-/// Which of `indices` are `index`.
+// Which of indices are index.
 #[inline]
 pub(crate) fn equal(indices: &[u32; 8], index: u32) -> Halves {
     eight::equal(indices, index)
 }
 
-/// Whether `cell` is one of `list`, whose length is a multiple of 4.
+// Whether cell is one of list, whose length is a multiple of 4.
 #[inline]
 pub(crate) fn listed<const N: usize>(list: &[i64; N], cell: i64) -> bool {
     const { assert!(N.is_multiple_of(4)) };
     list_match::listed(list, cell)
 }
 
-/// Scans `text` in 32-byte blocks for places where `first` and `last` appear
-/// `gap` bytes apart, calling `matches(candidate)` on each hit. Returns
-/// `Ok(candidate)` on the first match, or `Err(next_at)` where scalar tail
-/// scanning should resume.
+// Scans text in 32-byte blocks for places where first and last appear
+// gap bytes apart, calling matches(candidate) on each hit. Returns
+// Ok(candidate) on the first match, or Err(next_at) where scalar tail
+// scanning should resume.
 #[inline]
 pub(crate) fn find_pair_blocks(
     text: &[u8],
@@ -51,10 +51,10 @@ pub(crate) fn find_pair_blocks(
     mut matches: impl FnMut(usize) -> bool,
 ) -> Result<usize, usize> {
     let mut at = 0;
-    // Where a block's last byte, `gap` on, is still in `text`.
+    // Where a block's last byte, gap on, is still in text.
     let blocks_end = text.len().saturating_sub(gap + 31);
     while at < blocks_end {
-        // SAFETY: `at + gap + 32` is at most `text.len()`, so both 32-byte
+        // SAFETY: at + gap + 32 is at most text.len(), so both 32-byte
         // blocks are in bounds.
         let (firsts, lasts) = unsafe {
             let block = |offset: usize| &*text.as_ptr().add(offset).cast::<[u8; 32]>();
@@ -73,8 +73,8 @@ pub(crate) fn find_pair_blocks(
     Err(at)
 }
 
-/// AVX2: four 64-bit lanes a register. Its comparisons are signed, so the
-/// unsigned one flips each top bit first.
+// AVX2: four 64-bit lanes a register. Its comparisons are signed, so the
+// unsigned one flips each top bit first.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod eight {
     use core::arch::x86_64::{
@@ -83,7 +83,7 @@ mod eight {
         _mm256_set1_epi64x, _mm256_sub_epi64, _mm256_xor_si256,
     };
 
-    /// The halves of `byte`, the bits of eight values.
+    // The halves of byte, the bits of eight values.
     #[inline]
     fn halves(byte: u8) -> super::Halves {
         (byte & 15, byte >> 4)
@@ -96,7 +96,7 @@ mod eight {
         let lo = _mm256_set1_epi64x(lo);
         let span = _mm256_xor_si256(_mm256_set1_epi64x(span.cast_signed()), top);
         let outside = |at: usize| {
-            // SAFETY: an unaligned load of four of the eight, `at` being 0 or
+            // SAFETY: an unaligned load of four of the eight, at being 0 or
             // 4.
             #[expect(clippy::cast_ptr_alignment, reason = "an unaligned load")]
             let keys = unsafe { _mm256_loadu_si256(cells.as_ptr().add(at).cast::<__m256i>()) };
@@ -133,9 +133,9 @@ mod eight {
     }
 }
 
-/// NEON: two 64-bit lanes a register, with unsigned comparisons. It has no
-/// instruction gathering a bit a lane, so each lane's mask is narrowed to a
-/// byte, kept to its own bit, and the bytes added across.
+// NEON: two 64-bit lanes a register, with unsigned comparisons. It has no
+// instruction gathering a bit a lane, so each lane's mask is narrowed to a
+// byte, kept to its own bit, and the bytes added across.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod eight {
     use core::arch::aarch64::{
@@ -145,14 +145,14 @@ mod eight {
         vsubq_s64,
     };
 
-    /// The halves of `byte`, the bits of eight values.
+    // The halves of byte, the bits of eight values.
     #[inline]
     fn halves(byte: u8) -> super::Halves {
         (byte & 15, byte >> 4)
     }
 
-    /// Each of eight bytes, all ones or all zeros, as one bit of a byte: byte
-    /// `j` kept to bit `j`, and the bytes added across.
+    // Each of eight bytes, all ones or all zeros, as one bit of a byte: byte
+    // j kept to bit j, and the bytes added across.
     #[inline]
     #[target_feature(enable = "neon")]
     fn bits(eight: uint8x8_t) -> u8 {
@@ -202,8 +202,8 @@ mod eight {
     }
 }
 
-/// wasm's 128-bit SIMD: two 64-bit lanes a register, compared signed, so the
-/// unsigned comparison flips each top bit first.
+// wasm's 128-bit SIMD: two 64-bit lanes a register, compared signed, so the
+// unsigned comparison flips each top bit first.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod eight {
     use core::arch::wasm32::{
@@ -235,8 +235,8 @@ mod eight {
     }
 }
 
-/// Anywhere else: not called, as `EIGHT_AT_A_TIME` is false, but defined so
-/// callers compile everywhere.
+// Anywhere else: not called, as EIGHT_AT_A_TIME is false, but defined so
+// callers compile everywhere.
 #[cfg(not(any(
     all(target_arch = "x86_64", target_feature = "avx2"),
     all(target_arch = "aarch64", target_feature = "neon"),
@@ -252,9 +252,9 @@ mod eight {
     }
 }
 
-/// Short-list membership with each target's vector instructions.
+// Short-list membership with each target's vector instructions.
 mod list_match {
-    /// AVX2: four values a register.
+    // AVX2: four values a register.
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     #[inline]
     pub(super) fn listed<const N: usize>(list: &[i64; N], cell: i64) -> bool {
@@ -262,7 +262,7 @@ mod list_match {
             __m256i, _mm256_cmpeq_epi64, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi64x,
             _mm256_setzero_si256, _mm256_testz_si256,
         };
-        // SAFETY: the build has AVX2, and each load reads 4 values of `list`.
+        // SAFETY: the build has AVX2, and each load reads 4 values of list.
         unsafe {
             let cell = _mm256_set1_epi64x(cell);
             let mut found = _mm256_setzero_si256();
@@ -275,7 +275,7 @@ mod list_match {
         }
     }
 
-    /// NEON: two values a register.
+    // NEON: two values a register.
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline]
     pub(super) fn listed<const N: usize>(list: &[i64; N], cell: i64) -> bool {
@@ -284,7 +284,7 @@ mod list_match {
             vreinterpretq_u32_u64,
         };
         // SAFETY: NEON is part of aarch64, and each load reads 2 values of
-        // `list`.
+        // list.
         unsafe {
             let cell = vdupq_n_s64(cell);
             let mut found = vdupq_n_u64(0);
@@ -295,7 +295,7 @@ mod list_match {
         }
     }
 
-    /// Anywhere else, wasm included: compared one by one, without a branch.
+    // Anywhere else, wasm included: compared one by one, without a branch.
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2"),
         all(target_arch = "aarch64", target_feature = "neon"),
@@ -307,8 +307,8 @@ mod list_match {
     }
 }
 
-/// Which places of a block of 32 bytes hold a pair of bytes, compared with
-/// every byte at once with each target's vector instructions.
+// Which places of a block of 32 bytes hold a pair of bytes, compared with
+// every byte at once with each target's vector instructions.
 mod pairs {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     #[inline]
@@ -329,7 +329,7 @@ mod pairs {
         }
     }
 
-    /// Anywhere else: a fold the compiler can vectorize.
+    // Anywhere else: a fold the compiler can vectorize.
     #[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2"), target_arch = "wasm32")))]
     #[inline]
     pub(super) fn pairs(firsts: &[u8; 32], lasts: &[u8; 32], first: u8, last: u8) -> u32 {
@@ -337,7 +337,7 @@ mod pairs {
         places.fold(0, |found, (i, (&a, &b))| found | u32::from(a == first && b == last) << i)
     }
 
-    /// Wasm with SIMD: 16 places at a time.
+    // Wasm with SIMD: 16 places at a time.
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     #[inline]
     pub(super) fn pairs(firsts: &[u8; 32], lasts: &[u8; 32], first: u8, last: u8) -> u32 {
@@ -358,8 +358,8 @@ mod pairs {
     #[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
     pub(super) use swar::pairs;
 
-    /// Eight bytes at a time in a `u64`, for wasm without SIMD, where the
-    /// fold runs a byte at a time.
+    // Eight bytes at a time in a u64, for wasm without SIMD, where the
+    // fold runs a byte at a time.
     #[cfg_attr(
         not(any(all(target_arch = "wasm32", not(target_feature = "simd128")), test)),
         expect(dead_code, reason = "wasm without SIMD only")
@@ -384,7 +384,7 @@ mod pairs {
             found
         }
 
-        /// The top bit of each byte of `v` that is zero.
+        // The top bit of each byte of v that is zero.
         #[inline]
         fn zeros(v: u64) -> u64 {
             !(((v & LOW7) + LOW7) | v | LOW7)

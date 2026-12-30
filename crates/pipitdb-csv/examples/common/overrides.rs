@@ -1,9 +1,9 @@
-//! The options `csvq` and `csvsniff` take, named as DuckDB's `read_csv`
-//! names them, and what they say when a row fails: `--delim C`,
-//! `--quote C`, `--escape C` (`''` for none), `--header true|false`,
-//! `--skip ROWS`, `--types COLUMN=KIND` for a column from 1,
-//! `--nullstr TEXT` (again for more), `--decimal_separator C`,
-//! `--null_padding`, `--ignore_errors` and `--buffer_size BYTES`.
+// The options csvq and csvsniff take, named as DuckDB's read_csv
+// names them, and what they say when a row fails: --delim C,
+// --quote C, --escape C (`''` for none), --header true|false,
+// --skip ROWS, --types COLUMN=KIND for a column from 1,
+// --nullstr TEXT (again for more), --decimal_separator C,
+// --null_padding, --ignore_errors and --buffer_size BYTES.
 
 use pipit_csv::table::{CsvTable, RowError, RowErrorKind};
 use pipit_csv::{Kind, Options};
@@ -24,7 +24,7 @@ pub struct Overrides {
     buffer_size: Option<usize>,
 }
 
-/// A byte, or `None` for `''`.
+// A byte, or None for `''`.
 #[expect(clippy::option_option, reason = "as `Options` has: sniffed, none, or a byte")]
 fn byte(text: Option<String>) -> Option<Option<u8>> {
     let text = text?;
@@ -32,7 +32,7 @@ fn byte(text: Option<String>) -> Option<Option<u8>> {
 }
 
 impl Overrides {
-    /// Takes `arg`, and the value after it from `rest`, if it's an option.
+    // Takes arg, and the value after it from rest, if it's an option.
     pub fn parse(&mut self, arg: &str, rest: &mut impl Iterator<Item = String>) -> bool {
         match arg {
             "--delim" => self.delim = byte(rest.next()).flatten(),
@@ -65,12 +65,12 @@ impl Overrides {
         true
     }
 
-    /// The values `--nullstr` gave, for `options`.
+    // The values --nullstr gave, for options.
     pub fn nullstr(&self) -> Vec<&[u8]> {
         self.nullstr.iter().map(Vec::as_slice).collect()
     }
 
-    /// The options set, with `nullstr` as `nullstr` returns.
+    // The options set, with nullstr as nullstr returns.
     pub fn options<'a>(&'a self, nullstr: &'a [&'a [u8]]) -> Options<'a> {
         let defaults = Options::default();
         Options {
@@ -89,7 +89,7 @@ impl Overrides {
     }
 }
 
-/// What `row` says, with what to set to read it.
+// What row says, with what to set to read it.
 pub fn explain(table: &CsvTable, row: &RowError) -> String {
     let s = table.describe();
     let column = row
@@ -127,7 +127,7 @@ pub fn explain(table: &CsvTable, row: &RowError) -> String {
     format!("line {} (row {}){column}: {what}", row.line, row.row)
 }
 
-/// What a failure to open files says, with what to set to read them.
+// What a failure to open files says, with what to set to read them.
 pub fn explain_open(error: pipit_csv::Error) -> String {
     match error {
         pipit_csv::Error::NotUtf8 { column } => {

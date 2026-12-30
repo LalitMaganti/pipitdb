@@ -1,5 +1,5 @@
-//! The easy path, end to end: a table of a local file, of files a pattern
-//! names, and of a file served over HTTP, fetched with ureq.
+// The easy path, end to end: a table of a local file, of files a pattern
+// names, and of a file served over HTTP, fetched with ureq.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -30,8 +30,8 @@ fn queries_local_and_remote_files() {
     assert!(db.add("unknown", "gs://bucket/key.parquet").is_err());
 }
 
-/// Serves `bytes` over HTTP/1.1, whole or by range, on connections kept
-/// open, and returns where.
+// Serves bytes over HTTP/1.1, whole or by range, on connections kept
+// open, and returns where.
 fn serve(bytes: Vec<u8>) -> io::Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}", listener.local_addr()?);
@@ -44,8 +44,8 @@ fn serve(bytes: Vec<u8>) -> io::Result<String> {
     Ok(url)
 }
 
-/// Answers each request on `stream` with `bytes`, or the range of them asked
-/// for, until it closes.
+// Answers each request on stream with bytes, or the range of them asked
+// for, until it closes.
 fn answer(bytes: &[u8], stream: TcpStream) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;

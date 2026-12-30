@@ -28,10 +28,10 @@ pub fn is_null(compiler: &Compiler<'_, '_>, node: Node) -> bool {
     node.tag() == Tag::Word && *at!(compiler.bytes(node.span()), 0) | 0x20 == b'n'
 }
 
-/// `a IN (1, 2)`, `a IN (0.5, 2)` or `a IN ('x', 'y')`: a list of
-/// integers, of doubles if any is a decimal, or of strings, all literals.
-/// With a `NULL` too, it's never false, as in SQL: null where it isn't
-/// true.
+// a IN (1, 2), a IN (0.5, 2) or a IN ('x', 'y'): a list of
+// integers, of doubles if any is a decimal, or of strings, all literals.
+// With a NULL too, it's never false, as in SQL: null where it isn't
+// true.
 fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
     let operand = compile(compiler, compiler.child(node, 0), depth + 1)?;
     let list = compiler.child(node, 1);
@@ -67,7 +67,7 @@ fn in_list(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<
     Ok(compiler.builder.case(&[(Some(tested), then)], null)?)
 }
 
-/// Builds `CAST(expr AS type)` via `Builder::cast`.
+// Builds CAST(expr AS type) via Builder::cast.
 #[cfg(feature = "cast")]
 fn compile_cast(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
     use crate::keywords::same_word;
@@ -105,14 +105,14 @@ fn compile_cast(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
     Ok(compiler.builder.cast(value, target)?)
 }
 
-/// Builds the expression `node`, `depth` deep, and returns its value. A
-/// kernel error is about it, unless about a part of it.
+// Builds the expression node, depth deep, and returns its value. A
+// kernel error is about it, unless about a part of it.
 fn compile(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
     compile_node(compiler, node, depth).map_err(|error| error.at(compiler.span(node)))
 }
 
-/// Compiles a literal number or string, out of line so `SmallVec` doesn't
-/// sit on `compile_node`'s stack frame at every recursion level.
+// Compiles a literal number or string, out of line so SmallVec doesn't
+// sit on compile_node's stack frame at every recursion level.
 #[inline(never)]
 fn compile_literal(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Option<Value>, Error> {
     let Some(literal) = literal(compiler, node)? else {
@@ -121,8 +121,8 @@ fn compile_literal(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Option
     Ok(Some(constant(compiler, literal)?))
 }
 
-/// Compiles `a LIKE pattern`, out of line so `unquoted`'s `SmallVec` doesn't
-/// sit on `compile_node`'s stack frame.
+// Compiles a LIKE pattern, out of line so unquoted's SmallVec doesn't
+// sit on compile_node's stack frame.
 #[inline(never)]
 fn compile_like(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
     let pattern = compiler.child(node, 1);
@@ -135,8 +135,8 @@ fn compile_like(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
     Ok(compiler.builder.like(a, pattern)?)
 }
 
-/// Compiles a function call (or `CAST` when the `cast` feature is enabled),
-/// out of line so its locals don't grow `compile_node`'s stack frame.
+// Compiles a function call (or CAST when the cast feature is enabled),
+// out of line so its locals don't grow compile_node's stack frame.
 #[inline(never)]
 fn compile_call(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
     #[cfg(feature = "cast")]
@@ -159,7 +159,7 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
         return Ok(value);
     }
     let value = match node.tag() {
-        // `TRUE` and `FALSE` are 1 and 0, as comparisons make them.
+        // TRUE and FALSE are 1 and 0, as comparisons make them.
         Tag::Word => match *at!(compiler.bytes(node.span()), 0) | 0x20 {
             b'n' => compiler.builder.null()?,
             letter => compiler.builder.int(i64::from(letter == b't'))?,
@@ -186,7 +186,7 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
             let x = compile(compiler, compiler.child(node, 0), depth + 1)?;
             compiler.builder.unary(op, x)?
         }
-        // The pattern must be a string literal, as Perfetto's `GLOB`'s must.
+        // The pattern must be a string literal, as Perfetto's GLOB's must.
         Tag::Binary if node.operator() == Operator::Like => {
             return compile_like(compiler, node, depth);
         }
@@ -203,7 +203,7 @@ fn compile_node(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Re
     Ok(value)
 }
 
-/// A literal number or string's value.
+// A literal number or string's value.
 #[derive(Clone, Copy)]
 enum Literal<'q> {
     Int(i64),
@@ -211,8 +211,8 @@ enum Literal<'q> {
     String(&'q [u8]),
 }
 
-/// The value of `node` if it's a literal number or string, or a number's
-/// negation, read as negative so the smallest integer can be written.
+// The value of node if it's a literal number or string, or a number's
+// negation, read as negative so the smallest integer can be written.
 fn literal<'q>(compiler: &Compiler<'q, '_>, mut node: Node) -> Result<Option<Literal<'q>>, Error> {
     let negative = node.tag() == Tag::Unary && node.operator() == Operator::Negate;
     if negative {
@@ -226,7 +226,7 @@ fn literal<'q>(compiler: &Compiler<'q, '_>, mut node: Node) -> Result<Option<Lit
     }))
 }
 
-/// The value of `literal`.
+// The value of literal.
 fn constant(compiler: &mut Compiler<'_, '_>, literal: Literal<'_>) -> Result<Value, Error> {
     Ok(match literal {
         Literal::Int(value) => compiler.builder.int(value)?,
@@ -235,7 +235,7 @@ fn constant(compiler: &mut Compiler<'_, '_>, literal: Literal<'_>) -> Result<Val
     })
 }
 
-/// The kernel's operation of the unary `operator`, if it has one.
+// The kernel's operation of the unary operator, if it has one.
 fn unary(operator: Operator) -> Option<Unary> {
     match operator {
         Operator::IsNull => Some(Unary::IsNull),
@@ -245,7 +245,7 @@ fn unary(operator: Operator) -> Option<Unary> {
     }
 }
 
-/// The kernel's operation of the binary `operator`, if it has one.
+// The kernel's operation of the binary operator, if it has one.
 fn binary(operator: Operator) -> Option<Binary> {
     Some(match operator {
         Operator::Add => Binary::Add,
@@ -265,11 +265,11 @@ fn binary(operator: Operator) -> Option<Binary> {
     })
 }
 
-/// How a registry compiles a call of a function it may have: as
-/// `call_function` does, or as `no_function` does when it has none.
+// How a registry compiles a call of a function it may have: as
+// call_function does, or as no_function does when it has none.
 pub(crate) type CallFunction = fn(&mut Compiler<'_, '_>, Node, usize) -> Result<Value, Error>;
 
-/// Fails the call `node`, as a registry without functions can't compile it.
+// Fails the call node, as a registry without functions can't compile it.
 pub(crate) fn no_function(
     compiler: &mut Compiler<'_, '_>,
     node: Node,
@@ -278,8 +278,8 @@ pub(crate) fn no_function(
     Err(Error::unsupported(Unsupported::SelectExpression, compiler.span(node)))
 }
 
-/// Builds the call `node`, `depth` deep, as the registry's rule for its
-/// function does.
+// Builds the call node, depth deep, as the registry's rule for its
+// function does.
 pub(crate) fn call_function(
     compiler: &mut Compiler<'_, '_>,
     node: Node,
@@ -336,14 +336,14 @@ pub fn call_bound(
     Ok(compiler.builder.call(function, typed, result)?)
 }
 
-/// Builds the `CASE` `node`, `depth` deep. No `ELSE` is `NULL`, and
-/// `CASE s WHEN v` tests `s = v`, with `s` computed once.
+// Builds the CASE node, depth deep. No ELSE is NULL, and
+// CASE s WHEN v tests s = v, with s computed once.
 fn case(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, Error> {
     let count = node.child_count();
     let subject = compiler.child(node, 0);
     let subject =
         if subject.is_empty() { None } else { Some(compile(compiler, subject, depth + 1)?) };
-    // Each `WHEN`'s condition and value.
+    // Each WHEN's condition and value.
     let branches = SmallVec::fixed_in(compiler.scoped(), (count as usize - 2) / 2)?;
     let mut i = 1;
     while i < count - 1 {
@@ -364,17 +364,17 @@ fn case(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Val
     Ok(compiler.builder.case(branches, otherwise)?)
 }
 
-/// The value of `node`, an `Integer`, negated if `negative`.
+// The value of node, an Integer, negated if negative.
 fn integer(compiler: &Compiler<'_, '_>, node: Node, negative: bool) -> Result<i64, Error> {
     let magnitude = i128::from(compiler.integer(node)?);
     let value = if negative { -magnitude } else { magnitude };
     i64::try_from(value).map_err(|_| Error::new(ErrorCode::NumberTooLarge, node.span()))
 }
 
-/// The double `node`, a float literal, is, negated if `negative`. It's
-/// read exactly, as one division of two doubles that hold their values
-/// exactly, so only with digits that fit 53 bits and at most 22 after the
-/// point.
+// The double node, a float literal, is, negated if negative. It's
+// read exactly, as one division of two doubles that hold their values
+// exactly, so only with digits that fit 53 bits and at most 22 after the
+// point.
 fn double(compiler: &Compiler<'_, '_>, node: Node, negative: bool) -> Result<f64, Error> {
     let mut digits = 0_u64;
     let mut scale = None;

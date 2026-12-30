@@ -1,19 +1,19 @@
-//! Runs the queries of a suite, such as ClickBench or TPC-H, that pipitdb can
-//! run over Parquet files, printing each row of each result and, to stderr,
-//! how long each took, from opening its tables to its results. `check_queries.py` compares the rows with DuckDB's.
-//!
-//! Usage: `cargo run --profile speed -p pipitdb-bench --example suite -- [QUERIES] FILE...`
-//!
-//! `QUERIES` is a file of them, as `clickbench/queries.tsv` is, which is the
-//! default. Each file is a table named after it, less a trailing `_N`, so
-//! `hits_0.parquet` and `hits_1.parquet` are both `hits`.
-//!
-//! A file can be an `http://` or `https://` URL, read with `Range` requests
-//! by `pipitdb::io`.
-//!
-//! `QUERY` runs only that query, `REPEAT` runs each that many times and times
-//! the last, `QUIET` doesn't print rows, and `BUDGET` limits each timed
-//! query's memory, in bytes.
+// Runs the queries of a suite, such as ClickBench or TPC-H, that pipitdb can
+// run over Parquet files, printing each row of each result and, to stderr,
+// how long each took, from opening its tables to its results. check_queries.py compares the rows with DuckDB's.
+//
+// Usage: cargo run --profile speed -p pipitdb-bench --example suite -- [QUERIES] FILE...
+//
+// QUERIES is a file of them, as clickbench/queries.tsv is, which is the
+// default. Each file is a table named after it, less a trailing _N, so
+// hits_0.parquet and hits_1.parquet are both hits.
+//
+// A file can be an http:// or https:// URL, read with Range requests
+// by pipitdb::io.
+//
+// QUERY runs only that query, REPEAT runs each that many times and times
+// the last, QUIET doesn't print rows, and BUDGET limits each timed
+// query's memory, in bytes.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -47,12 +47,12 @@ static REGISTRY: Registry = Registry::new(&[&PIPESQL, &pipit_sql::SQL]).with_fun
     pipit_builtins::MATH_FUNCTIONS,
 ]);
 
-/// ClickBench's queries: each one's name, PipeSQL, if pipitdb can run it yet,
-/// and SQL, a line each.
+// ClickBench's queries: each one's name, PipeSQL, if pipitdb can run it yet,
+// and SQL, a line each.
 const CLICKBENCH: &str = include_str!("../clickbench/queries.tsv");
 
-/// Decompresses as `Codecs` does, counting the pages and the bytes they
-/// decompress to, which tells how much a query read.
+// Decompresses as Codecs does, counting the pages and the bytes they
+// decompress to, which tells how much a query read.
 #[derive(Default)]
 struct Counting {
     pages: Cell<u64>,
@@ -76,7 +76,7 @@ impl Codec for Counting {
     }
 }
 
-/// The tables, by name.
+// The tables, by name.
 struct Tables<'a>(Vec<(String, DynScannable<'a>)>);
 
 impl Catalog for Tables<'_> {
@@ -85,8 +85,8 @@ impl Catalog for Tables<'_> {
     }
 }
 
-/// The table `path` is part of: its file's name, less its extension and any
-/// trailing `_N`.
+// The table path is part of: its file's name, less its extension and any
+// trailing _N.
 fn table_name(path: &str) -> String {
     let stem = std::path::Path::new(path).file_stem().map_or(path.into(), |s| s.to_string_lossy());
     let trimmed = stem.trim_end_matches(|c: char| c.is_ascii_digit());
@@ -96,8 +96,8 @@ fn table_name(path: &str) -> String {
     }
 }
 
-/// The queries in `args`'s first, if it's a queries file, which it removes,
-/// or else ClickBench's.
+// The queries in args's first, if it's a queries file, which it removes,
+// or else ClickBench's.
 fn take_queries(args: &mut Vec<String>) -> Result<String, String> {
     let is_queries = args.first().is_some_and(|path| {
         std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("tsv"))
@@ -109,10 +109,10 @@ fn take_queries(args: &mut Vec<String>) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))
 }
 
-/// A table's files, opened.
+// A table's files, opened.
 type Files = Vec<Box<dyn Source>>;
 
-/// The files at `paths`, opened, by the table each is part of.
+// The files at paths, opened, by the table each is part of.
 fn open_files(paths: &[String]) -> Result<Vec<(String, Files)>, String> {
     let mut files: Vec<(String, Files)> = Vec::new();
     let transport: Arc<dyn Transport> = Arc::new(Ureq::new());
@@ -212,8 +212,8 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
-/// Each table of `table_ids`, opened. A table pipitdb can't read is left out,
-/// so only queries reading it fail, and said why if `report`.
+// Each table of table_ids, opened. A table pipitdb can't read is left out,
+// so only queries reading it fail, and said why if report.
 fn open_tables<'a>(
     codecs: &'a Counting,
     table_ids: &[(&str, Vec<u32>)],
@@ -237,18 +237,18 @@ fn open_tables<'a>(
     Ok(Tables(tables))
 }
 
-/// A column of a result: its kept rows' values, as other engines' results
-/// are, so it takes memory for them alone.
+// A column of a result: its kept rows' values, as other engines' results
+// are, so it takes memory for them alone.
 struct Output {
-    /// What its rows hold: that of the columns they're from.
+    // What its rows hold: that of the columns they're from.
     data_type: DataType,
-    /// Whether each row is null.
+    // Whether each row is null.
     nulls: Vec<bool>,
-    /// Each row's integer, or float's bits.
+    // Each row's integer, or float's bits.
     words: Vec<i64>,
-    /// Each row's string, one after another.
+    // Each row's string, one after another.
     bytes: Vec<u8>,
-    /// Where each row's string ends in `bytes`.
+    // Where each row's string ends in bytes.
     ends: Vec<usize>,
 }
 
@@ -268,7 +268,7 @@ impl Output {
         self.nulls.len()
     }
 
-    /// Adds row `row` of `column`, reading its value through its form.
+    // Adds row row of column, reading its value through its form.
     fn push(&mut self, column: &ColumnView, row: u32) {
         self.data_type = column.data_type();
         let null = column.is_null(row);
@@ -312,7 +312,7 @@ impl Output {
     }
 }
 
-/// Escapes backslashes, tabs, and newlines so each row stays one TSV line.
+// Escapes backslashes, tabs, and newlines so each row stays one TSV line.
 fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -327,8 +327,8 @@ fn escape(s: &str) -> String {
     out
 }
 
-/// The result of `query`: a column of its kept rows for each it outputs,
-/// built as each batch comes, as other engines build theirs.
+// The result of query: a column of its kept rows for each it outputs,
+// built as each batch comes, as other engines build theirs.
 fn run(
     tables: &Tables,
     sources: &[&dyn Source],

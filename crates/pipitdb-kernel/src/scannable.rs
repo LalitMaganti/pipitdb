@@ -177,8 +177,8 @@ pub trait Catalog {
 /// TODO(#1087)
 pub struct DynScannable<'a>(Erased<'a, ScannableTable<'static, Opaque>>);
 
-/// Holds `T`'s tables: its own, and those of the steps that scan it and
-/// load its lazy columns.
+// Holds T's tables: its own, and those of the steps that scan it and
+// load its lazy columns.
 struct Functions<'a, T>(PhantomData<(&'a (), T)>);
 
 impl<'a, T: Scannable + 'a> Functions<'a, T> {
@@ -199,7 +199,7 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
         materialize: TransformTable::of_reads(&Self::MATERIALIZE),
     };
 
-    /// A `Scan`'s: a source of the columns it reads.
+    // A Scan's: a source of the columns it reads.
     const SCAN: SourceTable<'a, Reads<'a, T, Columns>, T::State<'a>> = SourceTable {
         name: Name::new("Scan"),
         state: StateInfo::new(),
@@ -213,7 +213,7 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
         },
     };
 
-    /// A `Materialize`'s: a transform that loads the lazy columns it wrote.
+    // A Materialize's: a transform that loads the lazy columns it wrote.
     const MATERIALIZE: TransformTable<Reads<'a, T, LazyColumns>, T::Loader<'a>> = TransformTable {
         name: Name::new("Materialize"),
         state: StateInfo::new(),
@@ -316,12 +316,12 @@ impl<'a> DynScannable<'a> {
     }
 }
 
-/// Loads a lazy column: the scannable's `load`, with its loader.
+// Loads a lazy column: the scannable's load, with its loader.
 type Load<'l> =
     dyn FnMut(&mut Context, &ColumnView, &Selection, Forms) -> Result<ColumnView, Error> + 'l;
 
-/// Loads `batch`'s lazy columns at `positions` with `load`, each in one of
-/// its `forms`.
+// Loads batch's lazy columns at positions with load, each in one of
+// its forms.
 fn load_lazy(
     (positions, forms): &LazyColumns,
     context: &mut Context,
@@ -357,7 +357,7 @@ mod tests {
     use crate::selection::Kept;
     use crate::step::{Step, Transform};
 
-    /// One batch, with column `i` holding `i` and `i + 10`.
+    // One batch, with column i holding i and i + 10.
     struct Columns;
 
     impl Scannable for Columns {
@@ -449,9 +449,9 @@ mod tests {
         assert!(!execution.next(&mut batch).unwrap());
     }
 
-    /// Two batches of four rows, of one column, `10 * batch + row`, which can
-    /// be lazy, with the batch as its handle. Notes each load: its batch
-    /// and the rows it keeps.
+    // Two batches of four rows, of one column, 10 * batch + row, which can
+    // be lazy, with the batch as its handle. Notes each load: its batch
+    // and the rows it keeps.
     struct Counted<'a> {
         loads: &'a RefCell<StdVec<(u8, StdVec<u16>)>>,
     }
@@ -528,7 +528,7 @@ mod tests {
         }
     }
 
-    /// Keeps a batch's odd rows.
+    // Keeps a batch's odd rows.
     struct KeepOdd;
 
     impl Transform for KeepOdd {

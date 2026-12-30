@@ -185,8 +185,8 @@ fn parse_distinct_sources(parser: &mut Parser<'_>) -> Result<Node, Error> {
     parser.comma_list(parse_source)
 }
 
-/// `FROM t [AS a], u [AS b], ...`: reads each source, cross-joining any after
-/// the first.
+// FROM t [AS a], u [AS b], ...: reads each source, cross-joining any after
+// the first.
 fn compile_from(compiler: &mut Compiler<'_, '_>, list: Node) -> Result<(), Error> {
     compiler.apply_from(compiler.child(list, 0))?;
     for i in 1..list.child_count() {
@@ -201,7 +201,7 @@ fn compile_from(compiler: &mut Compiler<'_, '_>, list: Node) -> Result<(), Error
     Ok(())
 }
 
-/// `UNION ALL`/`DISTINCT`, `INTERSECT DISTINCT`, and `EXCEPT DISTINCT`.
+// UNION ALL/DISTINCT, INTERSECT DISTINCT, and EXCEPT DISTINCT.
 fn compile_set_op(
     compiler: &mut Compiler<'_, '_>,
     list: Node,
@@ -226,13 +226,13 @@ fn compile_set_op(
     Ok(())
 }
 
-/// `UNION ALL (q1), ...` or `UNION DISTINCT (q1), ...`.
+// UNION ALL (q1), ... or UNION DISTINCT (q1), ....
 fn compile_union(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
     let is_distinct = !compiler.child(node, 0).is_empty();
     compile_set_op(compiler, compiler.child(node, 1), SetOp::UnionAll, is_distinct)
 }
 
-/// `AS a`: the columns in scope, named by alias `a`, the only one.
+// AS a: the columns in scope, named by alias a, the only one.
 fn compile_as(compiler: &mut Compiler<'_, '_>, name: Node) -> Result<(), Error> {
     compiler.clear_aliases();
     let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
@@ -240,7 +240,7 @@ fn compile_as(compiler: &mut Compiler<'_, '_>, name: Node) -> Result<(), Error> 
     compiler.add_alias(name, scope, None)
 }
 
-/// `[INNER | LEFT [OUTER]] JOIN t ON c | USING (k)`.
+// [INNER | LEFT [OUTER]] JOIN t ON c | USING (k).
 fn compile_join(compiler: &mut Compiler<'_, '_>, kind: JoinKind, node: Node) -> Result<(), Error> {
     compiler.apply_join(
         kind,
@@ -251,7 +251,7 @@ fn compile_join(compiler: &mut Compiler<'_, '_>, kind: JoinKind, node: Node) -> 
     )
 }
 
-/// `SELECT` (`extend == false`) or `EXTEND` (`extend == true`).
+// SELECT (extend == false) or EXTEND (extend == true).
 fn project(compiler: &mut Compiler<'_, '_>, list: Node, extend: bool) -> Result<(), Error> {
     compile_windows(compiler, &[list])?;
     let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
@@ -269,7 +269,7 @@ fn project(compiler: &mut Compiler<'_, '_>, list: Node, extend: bool) -> Result<
     }
     compiler.substitutions.retain(|_| false);
     compiler.apply_extension(extension)?;
-    // A new table, as GoogleSQL's `SELECT` makes, which no alias names.
+    // A new table, as GoogleSQL's SELECT makes, which no alias names.
     compiler.scope = scope;
     if !extend {
         compiler.clear_aliases();
@@ -277,7 +277,7 @@ fn project(compiler: &mut Compiler<'_, '_>, list: Node, extend: bool) -> Result<
     Ok(())
 }
 
-/// `DROP a, b`: removes every column named `a` or `b`. One must be left.
+// DROP a, b: removes every column named a or b. One must be left.
 fn compile_drop(compiler: &mut Compiler<'_, '_>, list: Node) -> Result<(), Error> {
     let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     scope.extend_from_slice(compiler.scope)?;
@@ -306,10 +306,10 @@ fn compile_drop(compiler: &mut Compiler<'_, '_>, list: Node) -> Result<(), Error
     Ok(())
 }
 
-/// Renames, or sets the value of, the column each item of `list` names, in a
-/// copy of the scope that replaces it once every item is done, so each item
-/// sees the scope before the stage. `RENAME a AS b` names the column first,
-/// and `SET a = b` second.
+// Renames, or sets the value of, the column each item of list names, in a
+// copy of the scope that replaces it once every item is done, so each item
+// sees the scope before the stage. RENAME a AS b names the column first,
+// and SET a = b second.
 fn change_in_place(
     compiler: &mut Compiler<'_, '_>,
     list: Node,
@@ -322,7 +322,7 @@ fn change_in_place(
     for i in 0..list.child_count() {
         let listed = listed_once(compiler, list, i, target)?;
         let found = compiler.find_column(listed)?;
-        // An alias's column can have left scope since, as by a `DROP`.
+        // An alias's column can have left scope since, as by a DROP.
         let same = |column: &Named| (column.name, column.column) == (found.name, found.column);
         let Some(at) = compiler.scope.iter().position(same) else {
             return Err(Error::new(ErrorCode::UnknownColumn, compiler.name_span(listed)));
@@ -341,9 +341,9 @@ fn change_in_place(
     Ok(())
 }
 
-/// The name item `i` of `list` lists: the item itself, as in `DROP`, or its
-/// child `target`, as in `RENAME` and `SET`. Fails if an item before it lists
-/// it too, ignoring case.
+// The name item i of list lists: the item itself, as in DROP, or its
+// child target, as in RENAME and SET. Fails if an item before it lists
+// it too, ignoring case.
 #[inline(never)]
 fn listed_once(
     compiler: &Compiler<'_, '_>,
@@ -363,16 +363,16 @@ fn listed_once(
     Ok(listed)
 }
 
-/// `LIMIT expr OFFSET expr`: keeps the first `count` rows after skipping
-/// `offset`.
+// LIMIT expr OFFSET expr: keeps the first count rows after skipping
+// offset.
 fn compile_limit(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
     let offset = compiler.child(node, 1);
     compiler.apply_limit(compiler.child(node, 0), (!offset.is_empty()).then_some(offset))
 }
 
-/// `AGGREGATE COUNT(*), SUM(a) GROUP BY k`: a row for each group of rows
-/// with the same keys, or one for all rows with none, is the new scope: the
-/// keys, then the aggregates, named as `count(*)` and `sum(a)`.
+// AGGREGATE COUNT(*), SUM(a) GROUP BY k: a row for each group of rows
+// with the same keys, or one for all rows with none, is the new scope: the
+// keys, then the aggregates, named as count(*) and sum(a).
 fn compile_aggregate(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
     let list = compiler.child(node, 0);
     let by = compiler.child(node, 1);
@@ -446,13 +446,13 @@ mod tests {
     static PIPESQL: crate::PipeSql = crate::PipeSql::new(&[RELATIONAL, AGGREGATION]);
     static REGISTRY: Registry = Registry::new(&[&PIPESQL]);
 
-    /// Renders the tree as an s-expression.
+    // Renders the tree as an s-expression.
     fn render(source: &str, ast: &Ast, index: u32) -> String {
         let node = ast.node(index);
         let (head, count) = match node.tag() {
             Tag::Query => {
-                // Unwrap `Query(List(stages...), with)` so the rendered tree
-                // keeps `(Query (FROM ...) ...)` (or `(With ... (Query ...))`).
+                // Unwrap Query(List(stages...), with) so the rendered tree
+                // keeps (Query (FROM ...) ...) (or (With ... (Query ...))).
                 let list = ast.node(node.first_child());
                 let with = ast.node(node.first_child() + 1);
                 let children = (0..list.child_count())

@@ -1,5 +1,5 @@
-//! `RowStore`: the rows a breaker holds on to, to hand back later in any
-//! order, as Perfetto's `core/exec/row_store` holds them.
+// RowStore: the rows a breaker holds on to, to hand back later in any
+// order, as Perfetto's core/exec/row_store holds them.
 
 use crate::algorithms::ordered::float_key;
 use crate::allocator::AllocError;
@@ -17,82 +17,82 @@ use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::selection::{Kept, Selection};
 use core::ops::Range;
 
-/// The bits of a row's place that say which row of its batch it is. A
-/// dense row's place is its index, so a full batch must be `1 << ROW_BITS`
-/// rows.
+// The bits of a row's place that say which row of its batch it is. A
+// dense row's place is its index, so a full batch must be 1 << ROW_BITS
+// rows.
 const ROW_BITS: u32 = BATCH_ROWS_MAX.trailing_zeros();
 const _: () = assert!(BATCH_ROWS_MAX.is_power_of_two());
 
-/// Keeps the bits of a row's place that say which row of its batch it is.
+// Keeps the bits of a row's place that say which row of its batch it is.
 const ROW_MASK: u32 = (1 << ROW_BITS) - 1;
 
-/// The most batches a store holds, as a place is 32 bits: with full
-/// batches, about 4 billion rows.
+// The most batches a store holds, as a place is 32 bits: with full
+// batches, about 4 billion rows.
 const BATCHES_MAX: usize = 1 << (32 - ROW_BITS);
 
-/// `scatter` puts this many output rows in order at a time, so a column's
-/// values for them stay in cache.
+// scatter puts this many output rows in order at a time, so a column's
+// values for them stay in cache.
 const REGION_BITS: u32 = 16;
 
-/// `scatter` copies only between these many rows, the most whose numbers
-/// fit the bits of a word below `POSITION_SHIFT`, and only once it can copy
-/// this many columns.
+// scatter copies only between these many rows, the most whose numbers
+// fit the bits of a word below POSITION_SHIFT, and only once it can copy
+// this many columns.
 const SCATTER_ROWS: Range<usize> = 1 << 16..1 << POSITION_SHIFT;
 const SCATTER_COLUMNS_MIN: usize = 3;
 
-/// Where `scatter` keeps, in each row's word, where that row goes, and in
-/// each slot's word, where in its region the value that arrived in the slot
-/// goes.
+// Where scatter keeps, in each row's word, where that row goes, and in
+// each slot's word, where in its region the value that arrived in the slot
+// goes.
 const POSITION_SHIFT: u32 = 24;
 const OFFSET_SHIFT: u32 = 48;
 const POSITION_MASK: u64 = (1 << POSITION_SHIFT) - 1;
 
-/// Rows are numbered from 0, in the order they were appended. Every column
-/// appended must be flat, as planning makes the columns a breaker holds.
-///
-/// Holding rows never costs much more than the rows themselves. A batch
-/// which keeps at least half a batch's worth of rows, or whose columns all
-/// borrow what they view, is held by sharing its buffers: nothing is
-/// copied. The rows any other batch keeps are packed, a full batch at a
-/// time, into buffers from the run's `Context`, so a few rows never keep
-/// whole buffers alive.
+// Rows are numbered from 0, in the order they were appended. Every column
+// appended must be flat, as planning makes the columns a breaker holds.
+//
+// Holding rows never costs much more than the rows themselves. A batch
+// which keeps at least half a batch's worth of rows, or whose columns all
+// borrow what they view, is held by sharing its buffers: nothing is
+// copied. The rows any other batch keeps are packed, a full batch at a
+// time, into buffers from the run's Context, so a few rows never keep
+// whole buffers alive.
 pub(crate) struct RowStore {
-    /// Each batch held, by its columns.
+    // Each batch held, by its columns.
     held: Held,
-    /// How many batches are held.
+    // How many batches are held.
     batches: u32,
-    /// How many columns each batch held has.
+    // How many columns each batch held has.
     width: u32,
-    /// How many rows, from the first, are in batches held whole: each full
-    /// but maybe the last, and keeping every row. A row's place is its number.
+    // How many rows, from the first, are in batches held whole: each full
+    // but maybe the last, and keeping every row. A row's place is its number.
     dense: u32,
-    /// Where each row held after the `dense` ones is: its batch, shifted up
-    /// `ROW_BITS`, and its row in it.
+    // Where each row held after the dense ones is: its batch, shifted up
+    // ROW_BITS, and its row in it.
     places: SmallVec<u32>,
-    /// By column, the rows being packed, until there are a batch's worth or a
-    /// batch is shared after them.
+    // By column, the rows being packed, until there are a batch's worth or a
+    // batch is shared after them.
     packing: SmallVec<Packing>,
-    /// How many rows are being packed.
+    // How many rows are being packed.
     packed: u32,
-    /// By column, a bit for whether any batch held has nulls in it; the
-    /// last bit is for every column from there on.
+    // By column, a bit for whether any batch held has nulls in it; the
+    // last bit is for every column from there on.
     nullable: u64,
-    /// By column, a bit for whether it isn't held, as whoever gathers it
-    /// gives its values.
+    // By column, a bit for whether it isn't held, as whoever gathers it
+    // gives its values.
     dropped: u64,
-    /// By column dropped, a batch's worth of words never read, held in its
-    /// place.
+    // By column dropped, a batch's worth of words never read, held in its
+    // place.
     placeholders: SmallVec<ColumnView>,
-    /// By column, a bit for whether `scatter` copied it.
+    // By column, a bit for whether scatter copied it.
     scattered: u64,
-    /// The columns `scatter` copied, in output order: by column copied, a
-    /// view of each batch's worth.
+    // The columns scatter copied, in output order: by column copied, a
+    // view of each batch's worth.
     copies: SmallVec<ColumnView>,
-    /// By column, its words from the last gather, reused once nothing else
-    /// holds them, so they needn't be written again.
+    // By column, its words from the last gather, reused once nothing else
+    // holds them, so they needn't be written again.
     spares: SmallVec<Option<Buffer>>,
-    /// By row of a batch gathered, its place: made zeroed on the first
-    /// gather, and only read where a gather wrote it, so not zeroed again.
+    // By row of a batch gathered, its place: made zeroed on the first
+    // gather, and only read where a gather wrote it, so not zeroed again.
     found: Option<Array<u32>>,
 }
 
@@ -127,7 +127,7 @@ impl RowStore {
         })
     }
 
-    /// Drops all held rows without freeing the backing buffers.
+    // Drops all held rows without freeing the backing buffers.
     pub(crate) fn clear(&mut self) {
         self.held.sources.clear();
         self.held.stride = 0;
@@ -147,8 +147,8 @@ impl RowStore {
         (at!(sources, (place >> ROW_BITS) as usize), place & ROW_MASK)
     }
 
-    /// Gathers one column of `count` rows (at most `BATCH_ROWS_MAX`), reading
-    /// each row from `column`, `fallback`, or null as `pick(i)` says.
+    // Gathers one column of count rows (at most BATCH_ROWS_MAX), reading
+    // each row from column, fallback, or null as pick(i) says.
     #[inline(never)]
     pub(crate) fn gather_column(
         &mut self,
@@ -216,7 +216,7 @@ impl RowStore {
         Ok(ColumnView::new(context, data_type, values.finish(), validity)?)
     }
 
-    /// How many rows are held.
+    // How many rows are held.
     #[inline(never)]
     pub(crate) fn len(&self) -> u32 {
         #[expect(clippy::cast_possible_truncation, reason = "at most 2^31")]
@@ -224,7 +224,7 @@ impl RowStore {
         len
     }
 
-    /// Holds the rows `batch` keeps. Every batch must have the same columns.
+    // Holds the rows batch keeps. Every batch must have the same columns.
     pub(crate) fn append(&mut self, context: &mut Context, batch: &RowBatch) -> Result<(), Error> {
         let count = batch.selection().len();
         if count == 0 {
@@ -260,8 +260,8 @@ impl RowStore {
         Ok(())
     }
 
-    /// Stops holding column `column` of the rows appended from now on, which
-    /// must be all of them: gathering it needs its values given.
+    // Stops holding column column of the rows appended from now on, which
+    // must be all of them: gathering it needs its values given.
     pub(crate) fn drop_column(
         &mut self,
         context: &mut Context,
@@ -269,33 +269,33 @@ impl RowStore {
         data_type: DataType,
     ) -> Result<(), Error> {
         check!(column < 63 && self.len() == 0 && self.dropped >> column & 1 == 0);
-        // Never read, but of the column's type, which `scatter` decodes it as;
+        // Never read, but of the column's type, which scatter decodes it as;
         // one with bytes is never decoded.
         let data_type = if data_type.has_bytes() { DataType::Int64 } else { data_type };
         self.placeholders.push(nothing(context, data_type)?)?;
         self.dropped |= 1 << column;
-        // In order of the columns, as `dropped` finds them, not as dropped.
+        // In order of the columns, as dropped finds them, not as dropped.
         let Some(k) = self.dropped(column as usize) else { failed!() };
         at_mut!(self.placeholders, k..).rotate_right(1);
         Ok(())
     }
 
-    /// Whether any row held in column `column` is null.
+    // Whether any row held in column column is null.
     pub(crate) fn has_nulls(&self, column: u32) -> bool {
         self.nullable >> column.min(63) & 1 != 0
     }
 
-    /// Whether column `column` is in output order.
+    // Whether column column is in output order.
     pub(crate) fn is_scattered(&self, column: u32) -> bool {
         column < 63 && self.scattered >> column & 1 != 0
     }
 
-    /// Which column dropped column `column` is, if it is.
+    // Which column dropped column column is, if it is.
     fn dropped(&self, column: usize) -> Option<usize> {
         bit_rank(self.dropped, column)
     }
 
-    /// Holds `batch` as it is, sharing its buffers.
+    // Holds batch as it is, sharing its buffers.
     fn hold(&mut self, batch: &RowBatch) -> Result<(), Error> {
         let held = self.batches;
         if held as usize == BATCHES_MAX {
@@ -323,8 +323,8 @@ impl RowStore {
         Ok(())
     }
 
-    /// Holds the rows packed so far as one batch, so every row held is in a
-    /// batch.
+    // Holds the rows packed so far as one batch, so every row held is in a
+    // batch.
     pub(crate) fn flush(&mut self, context: &mut Context) -> Result<(), Error> {
         if self.packed == 0 {
             return Ok(());
@@ -339,13 +339,13 @@ impl RowStore {
         self.hold(&batch)
     }
 
-    /// The string of the held row `row` in column `column`, a string column,
-    /// if not null. Rows packed must be flushed first.
+    // The string of the held row row in column column, a string column,
+    // if not null. Rows packed must be flushed first.
     pub(crate) fn string(&self, column: u32, row: u32) -> Option<&[u8]> {
         self.string_ref(column, row).map(StringRef::get)
     }
 
-    /// As `string`, as a `StringRef`, a word, for holding many.
+    // As string, as a StringRef, a word, for holding many.
     pub(crate) fn string_ref(&self, column: u32, row: u32) -> Option<StringRef<'_>> {
         check!(self.packed == 0);
         let place = self.place(row);
@@ -354,7 +354,7 @@ impl RowStore {
         source.is_valid(row).then(|| source.string_ref(source.word(row).cast_unsigned()))
     }
 
-    /// Comparable cell value of held row `row` in `column`.
+    // Comparable cell value of held row row in column.
     #[inline(never)]
     pub(crate) fn cell(&self, column: u32, row: u32) -> CellValue<'_> {
         check!(self.packed == 0);
@@ -373,8 +373,8 @@ impl RowStore {
     }
 }
 
-/// Comparable cell value for equality checks (`NaN == NaN`, `-0.0 == 0.0`,
-/// `NULL == NULL`).
+// Comparable cell value for equality checks (NaN == NaN, -0.0 == 0.0,
+// NULL == NULL).
 #[derive(PartialEq, Eq)]
 pub(crate) enum CellValue<'a> {
     Null,
@@ -383,7 +383,7 @@ pub(crate) enum CellValue<'a> {
 }
 
 impl CellValue<'_> {
-    /// Reads cell `(column, row)` from a flat `RowBatch`.
+    // Reads cell (column, row) from a flat RowBatch.
     #[inline(never)]
     pub(crate) fn from_batch<'a>(batch: &'a RowBatch<'_>, column: u32, row: u32) -> CellValue<'a> {
         let col = batch.column(column);
@@ -399,8 +399,8 @@ impl CellValue<'_> {
 }
 
 impl RowStore {
-    /// Gathers the contiguous range `first..first + count` into `out` without
-    /// requiring the caller to materialize an index buffer.
+    // Gathers the contiguous range first..first + count into out without
+    // requiring the caller to materialize an index buffer.
     pub(crate) fn gather_range(
         &mut self,
         context: &mut Context,
@@ -417,14 +417,14 @@ impl RowStore {
         self.gather(context, out, (rows.written(), &all), first, None)
     }
 
-    /// Fills `out` with up to a batch's worth of `rows`, in that order and
-    /// repeats included, returning how many. Only the rows `kept` keeps are
-    /// read and written, but a string not kept is empty. Rows held one
-    /// after another in one batch are viewed where they are held; any
-    /// others are copied into buffers from `context`. `at` is where `rows`
-    /// start in the order `scatter` was given, if it was.
-    /// `given(context, column)` makes a dropped column's values when any
-    /// column was dropped.
+    // Fills out with up to a batch's worth of rows, in that order and
+    // repeats included, returning how many. Only the rows kept keeps are
+    // read and written, but a string not kept is empty. Rows held one
+    // after another in one batch are viewed where they are held; any
+    // others are copied into buffers from context. at is where rows
+    // start in the order scatter was given, if it was.
+    // given(context, column) makes a dropped column's values when any
+    // column was dropped.
     pub(crate) fn gather(
         &mut self,
         context: &mut Context,
@@ -442,7 +442,7 @@ impl RowStore {
         while self.spares.len() < width {
             self.spares.push(None)?;
         }
-        // The rows kept, by their place in `rows`, each below `count`.
+        // The rows kept, by their place in rows, each below count.
         let mut every = RowIndices::new(count);
         let kept = selection.kept_rows(&mut every);
         // Found once for every column, by row: a row held whole is its own
@@ -457,7 +457,7 @@ impl RowStore {
         // A run's first, or any held, as rows not kept may be of none.
         let first_place = kept.cells(places).next().map_or(0, |(_, place)| place);
         let (batch, start) = (first_place >> ROW_BITS, first_place & ROW_MASK);
-        // Every row, from `start` on in one batch, not running past its last.
+        // Every row, from start on in one batch, not running past its last.
         let run = kept.as_slice().len() == count as usize
             && start + count <= 1 << ROW_BITS
             && (0..count)
@@ -486,8 +486,8 @@ impl RowStore {
         Ok(count)
     }
 
-    /// Column `column`'s `count` values from `at` in the order `scatter` was
-    /// given, if it copied the column.
+    // Column column's count values from at in the order scatter was
+    // given, if it copied the column.
     #[inline(never)]
     fn copied(&self, column: usize, at: u32, count: u32) -> Option<ColumnView> {
         let k = bit_rank(self.scattered, column)?;
@@ -496,11 +496,11 @@ impl RowStore {
         Some(at!(self.copies, batch).slice(0, count))
     }
 
-    /// Copies each column of words with no nulls into the order of `words`,
-    /// letting go of the held values. Each word's row is `row_of` it, in bits
-    /// below `POSITION_SHIFT`; it uses the bits above. If `decode` is given,
-    /// dropped columns are copied too, as `decode(c, word)`, and if any has
-    /// nulls nothing is copied.
+    // Copies each column of words with no nulls into the order of words,
+    // letting go of the held values. Each word's row is row_of it, in bits
+    // below POSITION_SHIFT; it uses the bits above. If decode is given,
+    // dropped columns are copied too, as decode(c, word), and if any has
+    // nulls nothing is copied.
     pub(crate) fn scatter(
         &mut self,
         context: &mut Context,
@@ -591,8 +591,8 @@ impl RowStore {
         Ok(())
     }
 
-    /// Writes to `found` where each of `rows` that `kept` keeps is, by its
-    /// place in `rows`.
+    // Writes to found where each of rows that kept keeps is, by its
+    // place in rows.
     fn find_places(
         &mut self,
         context: &Context,
@@ -612,21 +612,21 @@ impl RowStore {
         Ok(())
     }
 
-    /// Where row `row` is: its batch, shifted up `ROW_BITS`, and its row in it.
+    // Where row row is: its batch, shifted up ROW_BITS, and its row in it.
     fn place(&self, row: u32) -> u32 {
         if row < self.dense { row } else { *at!(self.places, (row - self.dense) as usize) }
     }
 }
 
-/// The sources of the batches held, by column: a column's in batch order,
-/// then copies of its first up to a power of two, so a batch's is found by
-/// masking its number, which can't fall outside them.
+// The sources of the batches held, by column: a column's in batch order,
+// then copies of its first up to a power of two, so a batch's is found by
+// masking its number, which can't fall outside them.
 struct Held {
-    /// Each column's sources, `stride` apart.
+    // Each column's sources, stride apart.
     sources: SmallVec<GatherSource>,
-    /// How many sources each column has room for: a power of two.
+    // How many sources each column has room for: a power of two.
     stride: usize,
-    /// How many batches are held.
+    // How many batches are held.
     batches: usize,
 }
 
@@ -635,8 +635,8 @@ impl Held {
         Ok(Held { sources: SmallVec::new(env, 1 << 31)?, stride: 0, batches: 0 })
     }
 
-    /// Holds `source` as column `column`'s of the next batch, of `width`
-    /// columns, which is held once each column's is.
+    // Holds source as column column's of the next batch, of width
+    // columns, which is held once each column's is.
     fn push(&mut self, width: usize, column: usize, source: GatherSource) -> Result<(), Error> {
         if self.batches == 0 {
             self.stride = 1;
@@ -649,8 +649,8 @@ impl Held {
         Ok(())
     }
 
-    /// Twice the room for each of `width` columns, the new room copies of
-    /// its first.
+    // Twice the room for each of width columns, the new room copies of
+    // its first.
     #[cold]
     fn grow(&mut self, width: usize) -> Result<(), Error> {
         let stride = self.stride * 2;
@@ -665,15 +665,15 @@ impl Held {
         Ok(())
     }
 
-    /// Column `column`'s source of batch `batch`, a batch held.
+    // Column column's source of batch batch, a batch held.
     fn source(&self, batch: usize, column: usize) -> &GatherSource {
         check!(batch < self.batches);
         at!(self.sources, column * self.stride + batch)
     }
 
-    /// Makes column `column`'s source of batch `batch`, a batch held,
-    /// `source`: and the copies', if it's the first, so they hold no more
-    /// of the batch it replaces.
+    // Makes column column's source of batch batch, a batch held,
+    // source: and the copies', if it's the first, so they hold no more
+    // of the batch it replaces.
     fn set(&mut self, batch: usize, column: usize, source: GatherSource) {
         check!(batch < self.batches);
         let first = column * self.stride;
@@ -685,15 +685,15 @@ impl Held {
         *at_mut!(self.sources, first + batch) = source;
     }
 
-    /// Column `column`'s sources, a power of two of them, of which batch
-    /// `b`'s is at `b & (len - 1)`.
+    // Column column's sources, a power of two of them, of which batch
+    // b's is at b & (len - 1).
     fn column(&self, column: usize) -> &[GatherSource] {
         at!(self.sources, column * self.stride..(column + 1) * self.stride)
     }
 }
 
-/// Writes where in `words`' order each row is into its own word, above
-/// its row's number.
+// Writes where in words' order each row is into its own word, above
+// its row's number.
 fn mark_positions(words: &mut [u64], row_of: impl Fn(u64) -> u32) {
     for at in 0..words.len() {
         let word = at_mut!(words, row_of(*at!(words, at)) as usize);
@@ -701,8 +701,8 @@ fn mark_positions(words: &mut [u64], row_of: impl Fn(u64) -> u32) {
     }
 }
 
-/// What `scatter` copies columns into: by column copied, then batch of
-/// output rows, a buffer once its first row is taken.
+// What scatter copies columns into: by column copied, then batch of
+// output rows, a buffer once its first row is taken.
 struct Copies {
     buffers: SmallVec<Option<Buffer>>,
     rows: usize,
@@ -716,8 +716,8 @@ impl Copies {
         Ok(Copies { buffers, rows, batches })
     }
 
-    /// Takes every column's buffer for the batch output row `first`, a
-    /// batch's first, is in, if not taken.
+    // Takes every column's buffer for the batch output row first, a
+    // batch's first, is in, if not taken.
     #[inline(never)]
     fn take(&mut self, context: &mut Context, first: usize) -> Result<(), Error> {
         let batch = first / BATCH_ROWS_MAX as usize;
@@ -732,8 +732,8 @@ impl Copies {
         Ok(())
     }
 
-    /// The buffer column `k` holds output row `at` in, taken, and the row's
-    /// place in it.
+    // The buffer column k holds output row at in, taken, and the row's
+    // place in it.
     fn buffer(&mut self, k: usize, at: usize) -> (&mut Buffer, usize) {
         let batch = k * self.batches + at / BATCH_ROWS_MAX as usize;
         let Some(buffer) = at_mut!(self.buffers, batch) else { failed!() };
@@ -745,8 +745,8 @@ impl Copies {
         *at_mut!(buffer.as_mut_slice::<i64>(), at) = value;
     }
 
-    /// Takes column `k`'s buffers, and writes each output row `at` of it as
-    /// `value(at)`.
+    // Takes column k's buffers, and writes each output row at of it as
+    // value(at).
     fn decode(
         &mut self,
         context: &mut Context,
@@ -763,10 +763,10 @@ impl Copies {
         Ok(())
     }
 
-    /// Puts each region of output rows in order, through a copy that stays
-    /// in cache: each slot's word in `words` says where in its region the
-    /// value that arrived in it goes.
-    /// Columns with a bit in `in_order` are left as they are.
+    // Puts each region of output rows in order, through a copy that stays
+    // in cache: each slot's word in words says where in its region the
+    // value that arrived in it goes.
+    // Columns with a bit in in_order are left as they are.
     fn put_in_order(&mut self, env: &Env, words: &[u64], in_order: u64) -> Result<(), Error> {
         let mut values = Array::<i64>::zeroed(env, 1 << REGION_BITS)?;
         for first in (0..self.rows).step_by(1 << REGION_BITS) {
@@ -790,7 +790,7 @@ impl Copies {
         Ok(())
     }
 
-    /// Each column, of the `types` given, as views of each output batch.
+    // Each column, of the types given, as views of each output batch.
     fn views(
         &mut self,
         context: &mut Context,
@@ -807,27 +807,27 @@ impl Copies {
     }
 }
 
-/// Whether `batch` is held by sharing its buffers rather than packed: if it
-/// keeps at least half a batch's worth of rows, or its columns all borrow
-/// what they view, and each column's buffer has a batch's worth of words
-/// from its first, as gathering reads.
+// Whether batch is held by sharing its buffers rather than packed: if it
+// keeps at least half a batch's worth of rows, or its columns all borrow
+// what they view, and each column's buffer has a batch's worth of words
+// from its first, as gathering reads.
 fn shares(batch: &RowBatch) -> bool {
     let columns = 0..batch.column_count();
     (batch.selection().len() * 2 >= BATCH_ROWS_MAX || columns.clone().all(|c| batch.is_borrowed(c)))
         && columns.into_iter().all(|c| GatherSource::fits(batch.column(c)))
 }
 
-/// A column being packed: its values, up to a batch's, and nulls.
+// A column being packed: its values, up to a batch's, and nulls.
 struct Packing {
-    /// What type the column is.
+    // What type the column is.
     data_type: DataType,
-    /// The rows packed, until taken.
+    // The rows packed, until taken.
     packed: Option<Packed>,
-    /// A bit for each row, set if it isn't null.
+    // A bit for each row, set if it isn't null.
     validity: Buffer,
-    /// Whether any row is null.
+    // Whether any row is null.
     nulls: bool,
-    /// How many rows are packed.
+    // How many rows are packed.
     rows: u32,
 }
 
@@ -841,7 +841,7 @@ impl Packing {
         Ok(Packing { data_type, packed, validity, nulls: false, rows: 0 })
     }
 
-    /// Packs `column`'s rows `rows`, after those packed.
+    // Packs column's rows rows, after those packed.
     fn append(&mut self, column: &ColumnView, kept: Kept, rows: Range<u32>) -> Result<(), Error> {
         let values = column.values();
         let words = if self.data_type.has_bytes() { &[][..] } else { values.words() };
@@ -859,30 +859,30 @@ impl Packing {
         Ok(())
     }
 
-    /// The rows packed, as a flat column.
+    // The rows packed, as a flat column.
     fn take(&mut self, context: &mut Context) -> Result<ColumnView, Error> {
         let validity = self.nulls.then(|| self.validity.clone());
         let Some(packed) = self.packed.take() else { failed!() };
-        // A batch's worth of words, as `GatherSource::fits` needs.
+        // A batch's worth of words, as GatherSource::fits needs.
         Ok(packed.finish(context, self.data_type, validity)?.slice(0, self.rows))
     }
 }
 
-/// A batch's worth of zeroed words of `data_type`, never read.
+// A batch's worth of zeroed words of data_type, never read.
 #[inline(never)]
 fn nothing(context: &mut Context, data_type: DataType) -> Result<ColumnView, AllocError> {
     let words = zeroed(context, BATCH_ROWS_MAX as usize)?;
     ColumnView::new(context, data_type, words, None)
 }
 
-/// A flat column of `data_type` holding, for each row `kept`, the row at
-/// its place in `places` of its batch's column in `held`: the store's
-/// columns, how many each batch has, and which column. `kept` increase,
-/// the last below `places`' length. Other rows are unspecified, but a
-/// string's is one of the column's. `nullable` is whether any has nulls,
-/// and `one` whether there's one batch held, whose strings' bytes are then
-/// shared rather than copied. `spare` is the column's words from the last
-/// gather, kept to be reused.
+// A flat column of data_type holding, for each row kept, the row at
+// its place in places of its batch's column in held: the store's
+// columns, how many each batch has, and which column. kept increase,
+// the last below places' length. Other rows are unspecified, but a
+// string's is one of the column's. nullable is whether any has nulls,
+// and one whether there's one batch held, whose strings' bytes are then
+// shared rather than copied. spare is the column's words from the last
+// gather, kept to be reused.
 fn gather(
     context: &mut Context,
     data_type: DataType,
@@ -933,10 +933,10 @@ fn gather(
     Ok(ColumnView::new(context, data_type, values, validity)?)
 }
 
-/// The words of `rows` rows, of which `words` are the kept rows', in
-/// `kept`'s order, and 0 the others': the last gather's, in `spare`, if
-/// nothing else holds them, as a row not kept can hold any word, so only
-/// the kept rows are written.
+// The words of rows rows, of which words are the kept rows', in
+// kept's order, and 0 the others': the last gather's, in spare, if
+// nothing else holds them, as a row not kept can hold any word, so only
+// the kept rows are written.
 fn gather_words<W: Iterator<Item = i64>>(
     context: &mut Context,
     (rows, kept): (usize, &RowIndices),
@@ -954,10 +954,10 @@ fn gather_words<W: Iterator<Item = i64>>(
     Ok(values)
 }
 
-/// Callback supplying values for a dropped column during [`RowStore::gather`].
+// Callback supplying values for a dropped column during RowStore::gather.
 pub(crate) type Given<'a> = &'a mut dyn FnMut(&mut Context, u32) -> Result<ColumnView, Error>;
 
-/// Rank (0-based popcount below `column`) if bit `column` is set in `mask`.
+// Rank (0-based popcount below column) if bit column is set in mask.
 fn bit_rank(mask: u64, column: usize) -> Option<usize> {
     (column < 63 && mask >> column & 1 != 0)
         .then(|| (mask & ((1 << column) - 1)).count_ones() as usize)
@@ -970,18 +970,18 @@ mod tests {
 
     use super::*;
 
-    /// How many rows `rows` are, as a `Selection` of them all takes.
+    // How many rows rows are, as a Selection of them all takes.
     fn rows_of(rows: &[u32]) -> u32 {
         u32::try_from(rows.len()).unwrap()
     }
 
-    /// The value row `row` of the batch from `base` holds, `None` if null.
+    // The value row row of the batch from base holds, None if null.
     fn value(base: i64, row: u32) -> Option<i64> {
         (row % 7 != 3).then_some(base + i64::from(row))
     }
 
-    /// A batch of a full batch's rows, an integer and a string column, of
-    /// `value`s, keeping the rows `keep` says.
+    // A batch of a full batch's rows, an integer and a string column, of
+    // values, keeping the rows keep says.
     fn batch(context: &mut Context, base: i64, keep: impl FnMut(u16) -> bool) -> RowBatch<'static> {
         let rows = BATCH_ROWS_MAX;
         let ints = ColumnView::from_int64s(context, (0..rows).map(|row| value(base, row))).unwrap();
@@ -997,7 +997,7 @@ mod tests {
         batch
     }
 
-    /// The rows of `out`, as `value`s and their strings.
+    // The rows of out, as values and their strings.
     fn read(out: &RowBatch) -> Vec<(Option<i64>, Vec<u8>)> {
         let (ints, strings) = (out.column(0), out.column(1));
         (0..out.row_count())
@@ -1008,7 +1008,7 @@ mod tests {
             .collect()
     }
 
-    /// A full batch of the two columns `batch` makes, with no nulls.
+    // A full batch of the two columns batch makes, with no nulls.
     fn batch_without_nulls(context: &mut Context, base: i64) -> RowBatch<'static> {
         let rows = BATCH_ROWS_MAX as usize;
         let values = (0..rows).map(|row| base + i64::try_from(row).unwrap());
@@ -1023,7 +1023,7 @@ mod tests {
         batch
     }
 
-    /// Which of a batch's rows to keep.
+    // Which of a batch's rows to keep.
     type Keep = fn(u16) -> bool;
 
     #[test]
@@ -1115,7 +1115,7 @@ mod tests {
         let env = Env::current();
         let mut context = Context::new(env, None);
         let mut store = RowStore::new(env).unwrap();
-        // Half the rows, shared: row `i` held is the batch's `2 * i`.
+        // Half the rows, shared: row i held is the batch's 2 * i.
         let one = batch(&mut context, 0, |row| row % 2 == 0);
         store.append(&mut context, &one).unwrap();
         // Rows 0 and 2 aren't kept, and their rows held aren't any.
@@ -1139,8 +1139,8 @@ mod tests {
         assert_eq!([row(1), row(3)], [int(8), int(4)]);
     }
 
-    /// Columns dropped out of their order keep their types when scattered, as
-    /// a sort's keys can be.
+    // Columns dropped out of their order keep their types when scattered, as
+    // a sort's keys can be.
     #[test]
     fn scatters_dropped_columns_of_their_types() {
         let env = Env::current();

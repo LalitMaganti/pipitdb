@@ -157,7 +157,7 @@ impl<T: WindowFunction + Copy + 'static> From<T> for DynWindowFunction {
 }
 
 // =============================================================================
-// Logical plan operation (`WindowOp`) and physical operator (`Window`)
+// Logical plan operation (WindowOp) and physical operator (Window)
 // =============================================================================
 
 pub(crate) struct WindowOp {
@@ -391,7 +391,7 @@ impl Operator for Window {
     }
 }
 
-/// Physical row index of the `i`-th selected row in `selection`.
+// Physical row index of the i-th selected row in selection.
 fn selected_row(selection: &Selection, i: u32) -> u32 {
     match selection.kept() {
         Kept::Prefix => i,

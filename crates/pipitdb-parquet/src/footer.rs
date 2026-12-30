@@ -96,21 +96,21 @@ pub struct Chunk {
 }
 
 pub struct ParquetFile {
-    /// The columns' names.
+    // The columns' names.
     names: Names,
-    /// The columns, in order.
+    // The columns, in order.
     columns: SmallVec<Column>,
-    /// Columns left out because this reader can't read them yet.
+    // Columns left out because this reader can't read them yet.
     skipped: SmallVec<Column>,
-    /// How many rows each row group has.
+    // How many rows each row group has.
     group_rows: SmallVec<u64>,
-    /// Row group by row group, a chunk for each column.
+    // Row group by row group, a chunk for each column.
     chunks: SmallVec<Chunk>,
-    /// Whether its doubles' statistics are ordered as their keys are.
+    // Whether its doubles' statistics are ordered as their keys are.
     ordered: bool,
 }
 
-/// Parquet's codecs' names, by number.
+// Parquet's codecs' names, by number.
 const CODECS: [&str; 8] =
     ["UNCOMPRESSED", "SNAPPY", "GZIP", "LZO", "BROTLI", "LZ4", "ZSTD", "LZ4_RAW"];
 
@@ -119,7 +119,7 @@ pub fn codec_name(codec: u8) -> &'static str {
     CODECS.get(usize::from(codec)).copied().unwrap_or("unknown")
 }
 
-/// The magic bytes at the start and end of every Parquet file.
+// The magic bytes at the start and end of every Parquet file.
 const MAGIC: &[u8; 4] = b"PAR1";
 
 impl ParquetFile {
@@ -178,8 +178,8 @@ impl ParquetFile {
     }
 }
 
-/// The footer's `FileMetaData`: `None` if it's damaged, and an error if it
-/// can't be read.
+// The footer's FileMetaData: None if it's damaged, and an error if it
+// can't be read.
 fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
     let (Ok(mut names), Ok(mut columns), Ok(mut skipped), Ok(mut group_rows), Ok(mut chunks)) = (
         Names::new(env, SMALL_VEC_MAX),
@@ -194,7 +194,7 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
         return Some(Err(Error::OutOfMemory));
     };
     let mut c = Cursor::new(footer);
-    // `FileMetaData`: its schema, then its row groups, each read where it
+    // FileMetaData: its schema, then its row groups, each read where it
     // is, so no byte is passed over more than once. What comes after them
     // is read only for its column orders.
     let mut last = 0;
@@ -218,7 +218,7 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
         return Some(Err(Error::Unsupported));
     }
     let (_, len) = c.list()?;
-    // `RowGroup`s: their column chunks, and rows.
+    // RowGroups: their column chunks, and rows.
     for _ in 0..len {
         let (mut last, mut rows) = (0, None);
         while let Some((id, kind)) = c.field(&mut last)? {
@@ -255,11 +255,11 @@ fn parse(env: &Env, footer: &[u8]) -> Option<Result<ParquetFile, Error>> {
     Some(Ok(ParquetFile { names, columns, skipped, group_rows, chunks, ordered }))
 }
 
-/// Whether the rest of the `FileMetaData` at `c`, after field `last`, says
-/// in field 7, a `ColumnOrder` for each of its `leaves`, that every column's
-/// statistics are in its type's order or IEEE 754's total order: Parquet
-/// leaves what a double's mean in another, or none, undefined. Those two
-/// differ only on -0, whose key is 0's, and NaN, which bounds leave out.
+// Whether the rest of the FileMetaData at c, after field last, says
+// in field 7, a ColumnOrder for each of its leaves, that every column's
+// statistics are in its type's order or IEEE 754's total order: Parquet
+// leaves what a double's mean in another, or none, undefined. Those two
+// differ only on -0, whose key is 0's, and NaN, which bounds leave out.
 fn ordered(mut c: Cursor<'_>, mut last: i16, leaves: usize) -> Option<bool> {
     while let Some((id, kind)) = c.field(&mut last)? {
         if (id, kind) != (7, LIST) {
@@ -269,7 +269,7 @@ fn ordered(mut c: Cursor<'_>, mut last: i16, leaves: usize) -> Option<bool> {
         if c.list()?.1 != leaves {
             return Some(false);
         }
-        // A union, of `TypeDefinedOrder` and `IEEE754TotalOrder` so far.
+        // A union, of TypeDefinedOrder and IEEE754TotalOrder so far.
         let mut order = [Value::Missing; 2];
         for _ in 0..leaves {
             c.fields(&[1, 2], &mut order)?;
@@ -282,10 +282,10 @@ fn ordered(mut c: Cursor<'_>, mut last: i16, leaves: usize) -> Option<bool> {
     Some(false)
 }
 
-/// Reads the schema at `c` into `names` and `columns`, and whether each of
-/// its leaves, in order, is one of `columns` into `kept`: `None` if it's
-/// damaged. Leaves this reader can't read are left out, so a file of some
-/// it can still be read.
+// Reads the schema at c into names and columns, and whether each of
+// its leaves, in order, is one of columns into kept: None if it's
+// damaged. Leaves this reader can't read are left out, so a file of some
+// it can still be read.
 fn schema(
     c: &mut Cursor<'_>,
     names: &mut Names,
@@ -294,7 +294,7 @@ fn schema(
     kept: &mut SmallVec<bool>,
 ) -> Option<Result<(), Error>> {
     let (_, len) = c.list()?;
-    // `SchemaElement`s: its type, repetition, name, children's count, and
+    // SchemaElements: its type, repetition, name, children's count, and
     // converted and logical types. The first is the root.
     let mut element = [Value::Missing; 6];
     // How many elements below a nested one are still to be passed over.
@@ -356,17 +356,17 @@ fn schema(
     Some(Ok(()))
 }
 
-/// A column's `Logical` kind, from its converted type, and its logical type
-/// at `logical`, if any.
+// A column's Logical kind, from its converted type, and its logical type
+// at logical, if any.
 fn logical(c: &Cursor<'_>, converted: Value<'_>, logical: Value<'_>) -> Option<Logical> {
-    // `ConvertedType`: 5 is a decimal, 11 to 14 unsigned integers.
+    // ConvertedType: 5 is a decimal, 11 to 14 unsigned integers.
     match converted.int() {
         Some(5) => return Some(Logical::Other),
         Some(11..=14) => return Some(Logical::Unsigned),
         _ => {}
     }
     let Some(at) = logical.at() else { return Some(Logical::Plain) };
-    // `LogicalType`, a union: 5 is a decimal, 10 an integer, with whether
+    // LogicalType, a union: 5 is a decimal, 10 an integer, with whether
     // it's signed as its field 2.
     let mut kind = [Value::Missing; 2];
     c.at(at).fields(&[5, 10], &mut kind)?;
@@ -383,9 +383,9 @@ fn logical(c: &Cursor<'_>, converted: Value<'_>, logical: Value<'_>) -> Option<L
     Some(Logical::Plain)
 }
 
-/// A `ColumnChunk`, at `c`, of `column`.
+// A ColumnChunk, at c, of column.
 fn column_chunk(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
-    // Its `ColumnMetaData`, read where it is.
+    // Its ColumnMetaData, read where it is.
     let (mut last, mut chunk) = (0, None);
     while let Some((id, kind)) = c.field(&mut last)? {
         if id == 3 {
@@ -397,7 +397,7 @@ fn column_chunk(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
     chunk
 }
 
-/// A `ColumnMetaData`, at `c`, of `column`.
+// A ColumnMetaData, at c, of column.
 fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
     // Its codec, values, size, the offsets of its data and dictionary pages,
     // and its statistics, read where they are.
@@ -412,7 +412,7 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
             (9, 3..=6) => 3,
             (11, 3..=6) => 4,
             (12, STRUCT) => {
-                // `Statistics`: the current max and min are fields 5 and 6,
+                // Statistics: the current max and min are fields 5 and 6,
                 // ordered as the column's values are. 1 and 2 are older and
                 // always ordered as signed, so are only right for signed
                 // integers. 3 counts nulls, and 9 NaNs. 7 and 8 say whether
@@ -453,7 +453,7 @@ fn column_meta(c: &mut Cursor<'_>, column: Column) -> Option<Chunk> {
     })
 }
 
-/// Converts a Parquet `min_value` or `max_value` statistic to its `i64` key.
+// Converts a Parquet min_value or max_value statistic to its i64 key.
 #[inline(never)]
 fn stat_key(bytes: &[u8], column: Column, nan_max: bool) -> Option<i64> {
     match column.data_type()? {
@@ -470,7 +470,7 @@ fn stat_key(bytes: &[u8], column: Column, nan_max: bool) -> Option<i64> {
     }
 }
 
-/// A statistic of `column`, an integer column it can read, as its value.
+// A statistic of column, an integer column it can read, as its value.
 #[inline(never)]
 fn integer(bytes: &[u8], column: Column) -> Option<i64> {
     column.data_type().filter(|&data_type| data_type == DataType::Int64)?;
@@ -494,8 +494,8 @@ mod tests {
 
     use super::*;
 
-    /// 5000 rows of an `id`, `half` of it, and a `name`, in row groups of
-    /// 2048, uncompressed, as DuckDB writes them.
+    // 5000 rows of an id, half of it, and a name, in row groups of
+    // 2048, uncompressed, as DuckDB writes them.
     const SMALL: &[u8] = include_bytes!("../tests/data/small.parquet");
 
     fn small() -> ParquetFile {
@@ -560,8 +560,8 @@ mod tests {
         assert!(failed);
     }
 
-    /// Found by fuzzing: a row group whose list of chunks is another field,
-    /// so it has none, is corrupt, not one whose chunks are another's.
+    // Found by fuzzing: a row group whose list of chunks is another field,
+    // so it has none, is corrupt, not one whose chunks are another's.
     #[test]
     fn rejects_a_row_group_without_its_chunks() {
         let env = pipit_testing::env();

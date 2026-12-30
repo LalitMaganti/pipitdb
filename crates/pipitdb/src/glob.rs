@@ -1,4 +1,4 @@
-//! A table's local files, named by a pattern of their names.
+// A table's local files, named by a pattern of their names.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,12 +33,12 @@ pub fn paths(pattern: &str) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// Whether `name` matches `pattern`, where `*` matches any run of
-/// characters and `?` any one.
+// Whether name matches pattern, where `*` matches any run of
+// characters and `?` any one.
 fn matches(pattern: &str, name: &str) -> bool {
     let (pattern, name) = (pattern.as_bytes(), name.as_bytes());
     let (mut p, mut n) = (0, 0);
-    // Where the last `*` was, and where in `name` it matches up to.
+    // Where the last `*` was, and where in name it matches up to.
     let mut star = None;
     while n < name.len() {
         match pattern.get(p) {

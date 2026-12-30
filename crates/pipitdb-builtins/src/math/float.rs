@@ -1,5 +1,5 @@
-//! The float functions the SQL ones are built on: libm's, plus rounding to
-//! a number of decimal places.
+// The float functions the SQL ones are built on: libm's, plus rounding to
+// a number of decimal places.
 
 pub use libm::{ceil, exp, floor, log as ln, log2, log10, pow, round, sqrt, trunc};
 
@@ -13,8 +13,8 @@ pub fn trunc_to(x: f64, digits: f64) -> f64 {
     to_digits(x, digits, trunc)
 }
 
-/// `x` to `digits` decimal places, as `whole` takes a double to a whole
-/// number.
+// x to digits decimal places, as whole takes a double to a whole
+// number.
 fn to_digits(x: f64, digits: f64, whole: fn(f64) -> f64) -> f64 {
     let digits = trunc(digits);
     if digits.is_nan() || digits == 0.0 {

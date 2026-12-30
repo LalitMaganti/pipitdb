@@ -1,5 +1,5 @@
-//! Any bytes, read as CSV with a buffer size and options the first byte
-//! picks, either read or fail with an error: never a panic.
+// Any bytes, read as CSV with a buffer size and options the first byte
+// picks, either read or fail with an error: never a panic.
 
 #![no_main]
 

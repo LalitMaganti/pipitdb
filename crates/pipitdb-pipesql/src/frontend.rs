@@ -56,9 +56,9 @@ impl Rule {
 
 /// TODO(#1087)
 pub struct PipeSql {
-    /// The rules, in sets.
+    // The rules, in sets.
     sets: &'static [&'static [Rule]],
-    /// Each rule's id, by its keyword.
+    // Each rule's id, by its keyword.
     keywords: KeywordTable<STAGE_SLOTS>,
 }
 

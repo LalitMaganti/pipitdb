@@ -1,8 +1,8 @@
-//! Pure algorithms: hashing, order-preserving key encoding, byte-comparable row layout, and radix sort.
+// Pure algorithms: hashing, order-preserving key encoding, byte-comparable row layout, and radix sort.
 
-/// Hashes, as Perfetto's `MurmurHash` makes them.
+// Hashes, as Perfetto's MurmurHash makes them.
 pub(crate) mod murmur_hash {
-    /// `fmix64` from Murmur hash 3: Perfetto's hash of an integer.
+    // fmix64 from Murmur hash 3: Perfetto's hash of an integer.
     #[inline]
     pub(crate) fn mix(word: u64) -> u64 {
         let mut h = word ^ word >> 33;
@@ -12,16 +12,16 @@ pub(crate) mod murmur_hash {
         h ^ h >> 33
     }
 
-    /// What a hash starts from, before any bytes or words are put in.
+    // What a hash starts from, before any bytes or words are put in.
     pub(crate) const SEED: u64 = 0xe17a_1465;
 
-    /// `hash` with `word` combined in, as Perfetto's `MurmurHashCombiner` does.
+    // hash with word combined in, as Perfetto's MurmurHashCombiner does.
     #[inline]
     pub(crate) fn combine(hash: u64, word: u64) -> u64 {
         hash ^ mix(word).wrapping_add(0x9e37_79b9).wrapping_add(hash << 6).wrapping_add(hash >> 2)
     }
 
-    /// Murmur hash 2's 64-bit hash of `bytes`: Perfetto's hash of a string.
+    // Murmur hash 2's 64-bit hash of bytes: Perfetto's hash of a string.
     pub(crate) fn bytes(bytes: &[u8]) -> u64 {
         const MULTIPLY: u64 = 0xc6a4_a793_5bd1_e995;
         const SHIFT: u32 = 47;
@@ -50,7 +50,7 @@ pub(crate) mod murmur_hash {
 
         #[test]
         fn hashes_as_perfetto_does() {
-            // From a build of Perfetto's `MurmurHashMix` and `MurmurHashBytes`.
+            // From a build of Perfetto's MurmurHashMix and MurmurHashBytes.
             assert_eq!(mix(1), 0xb456_bcfc_34c2_cb2c);
             assert_eq!(mix((-1_i64).cast_unsigned()), 0x64b5_720b_4b82_5f21);
             assert_eq!(bytes(b""), 0x9bfa_e0a4_e613_fc3c);
@@ -61,19 +61,19 @@ pub(crate) mod murmur_hash {
     }
 }
 
-/// Words that order as integers do as their values do: a double's bits, so
-/// sorts, filters and aggregates compare doubles as integers, and a sort
-/// key's, which orders unsigned.
+// Words that order as integers do as their values do: a double's bits, so
+// sorts, filters and aggregates compare doubles as integers, and a sort
+// key's, which orders unsigned.
 pub(crate) mod ordered {
-    /// A double's `bits`, with a negative's flipped but its sign, so they order
-    /// as integers as the doubles do. Undoes itself.
+    // A double's bits, with a negative's flipped but its sign, so they order
+    // as integers as the doubles do. Undoes itself.
     #[inline]
     pub(crate) const fn ordered(bits: i64) -> i64 {
         bits ^ ((bits >> 63).cast_unsigned() >> 1).cast_signed()
     }
 
-    /// A double's `bits` as SQL engines like DuckDB compare doubles: -0 is 0,
-    /// and every NaN is one NaN.
+    // A double's bits as SQL engines like DuckDB compare doubles: -0 is 0,
+    // and every NaN is one NaN.
     #[inline]
     pub(crate) fn canonical(bits: i64) -> i64 {
         let value = f64::from_bits(bits.cast_unsigned());
@@ -82,16 +82,16 @@ pub(crate) mod ordered {
         value.to_bits().cast_signed()
     }
 
-    /// A double's place in the order `canonical` compares doubles in, where NaN
-    /// is above every other number: what filters, comparisons, `IN`, sorts and
-    /// extremes order doubles by. `ordered` undoes it, to the canonical double.
+    // A double's place in the order canonical compares doubles in, where NaN
+    // is above every other number: what filters, comparisons, IN, sorts and
+    // extremes order doubles by. ordered undoes it, to the canonical double.
     #[inline]
     pub fn float_key(value: f64) -> i64 {
         ordered(canonical(value.to_bits().cast_signed()))
     }
 
-    /// Monotonic 8-byte prefix key of `bytes` in unsigned lexicographic order,
-    /// padded with `pad`: `a <= b` implies `string_key(a) <= string_key(b)`.
+    // Monotonic 8-byte prefix key of bytes in unsigned lexicographic order,
+    // padded with pad: a <= b implies string_key(a) <= string_key(b).
     #[inline(never)]
     pub(crate) fn string_key_padded(bytes: &[u8], pad: u8) -> i64 {
         let mut buf = [pad; 8];
@@ -101,40 +101,40 @@ pub(crate) mod ordered {
         (u64::from_be_bytes(buf) ^ (1_u64 << 63)).cast_signed()
     }
 
-    /// Monotonic 8-byte prefix key of `bytes` in unsigned lexicographic order.
+    // Monotonic 8-byte prefix key of bytes in unsigned lexicographic order.
     #[inline]
     pub fn string_key(bytes: &[u8]) -> i64 {
         string_key_padded(bytes, 0)
     }
 
-    /// As `ordered` if `float`, and `bits` as they are if not. Takes whether
-    /// they're a double's as a flag, so a loop over one type compiles to one
-    /// without the other's work.
+    // As ordered if float, and bits as they are if not. Takes whether
+    // they're a double's as a flag, so a loop over one type compiles to one
+    // without the other's work.
     #[inline]
     pub(crate) const fn ordered_if(bits: i64, float: bool) -> i64 {
         if float { ordered(bits) } else { bits }
     }
 
-    /// `float_key` of the double of `bits` if `float`, and `bits` if not.
+    // float_key of the double of bits if float, and bits if not.
     #[inline]
     pub(crate) fn key_if(bits: i64, float: bool) -> i64 {
         if float { ordered(canonical(bits)) } else { bits }
     }
 
-    /// The value of sort key `key`, an integer, which orders unsigned once
-    /// `invert`, all ones for a descending key, is undone.
+    // The value of sort key key, an integer, which orders unsigned once
+    // invert, all ones for a descending key, is undone.
     #[inline]
     pub(crate) const fn key_value(key: u64, invert: u64) -> i64 {
         (key ^ invert).cast_signed() ^ i64::MIN
     }
 
-    /// A word that's 0 if not `valid`, and all ones if so, to mask a value by.
+    // A word that's 0 if not valid, and all ones if so, to mask a value by.
     #[inline]
     pub(crate) fn mask(valid: bool) -> i64 {
         -i64::from(valid)
     }
 
-    /// The double whose bits are `bits`, or 0.0 if not `valid`.
+    // The double whose bits are bits, or 0.0 if not valid.
     #[inline]
     pub(crate) fn double(bits: i64, valid: bool) -> f64 {
         f64::from_bits((bits & mask(valid)).cast_unsigned())
@@ -162,38 +162,38 @@ pub(crate) mod ordered {
     }
 }
 
-/// Sorting rows' words in place, most significant digit first, partitioning
-/// whole blocks at a time, and sorting strings by their bytes.
+// Sorting rows' words in place, most significant digit first, partitioning
+// whole blocks at a time, and sorting strings by their bytes.
 pub(crate) mod radix_sort {
     use crate::allocator::AllocError;
     use crate::allocator::ScopedAllocator;
     use crate::containers::SmallVec;
 
-    /// How many bits one partition splits on.
+    // How many bits one partition splits on.
     const DIGIT_BITS: u32 = 8;
 
-    /// How many buckets one partition splits into.
+    // How many buckets one partition splits into.
     const BUCKETS: usize = 1 << DIGIT_BITS;
 
-    /// How many words a block holds, the unit partitioning moves.
+    // How many words a block holds, the unit partitioning moves.
     const BLOCK: usize = 128;
 
-    /// Up to this many words are sorted by insertion.
+    // Up to this many words are sorted by insertion.
     const INSERTION_MAX: usize = 24;
 
-    /// Up to this many words are sorted by copying them to their buckets, which
-    /// costs far less per call than partitioning in place.
+    // Up to this many words are sorted by copying them to their buckets, which
+    // costs far less per call than partitioning in place.
     const SMALL: usize = 4096;
 
-    /// What sorting words works in, one after another: by bucket, a block
-    /// being filled then any block that had nowhere to go, which `sort_small`
-    /// also copies through; the block being carried to its bucket; and by block
-    /// of the input, whether it's been moved. Partitioning is done before
-    /// the buckets are sorted, so one is enough for every level.
+    // What sorting words works in, one after another: by bucket, a block
+    // being filled then any block that had nowhere to go, which sort_small
+    // also copies through; the block being carried to its bucket; and by block
+    // of the input, whether it's been moved. Partitioning is done before
+    // the buckets are sorted, so one is enough for every level.
     pub(crate) struct Scratch<'p>(&'p mut [u64]);
 
     impl<'p> Scratch<'p> {
-        /// For sorting up to `count` words.
+        // For sorting up to count words.
         pub(crate) fn new(
             scoped: &'p ScopedAllocator<'_>,
             count: usize,
@@ -207,14 +207,14 @@ pub(crate) mod radix_sort {
         }
     }
 
-    /// The bits to split `words`, which all differ, on: the highest that differ.
+    // The bits to split words, which all differ, on: the highest that differ.
     fn top_digit(words: &[u64]) -> u32 {
         let first = *at!(words, 0);
         let differ = words.iter().fold(0, |differ, &word| differ | (word ^ first));
         differ.ilog2().saturating_sub(DIGIT_BITS - 1)
     }
 
-    /// Sorts up to `SMALL` `words`, which all differ, through `spare`.
+    // Sorts up to SMALL words, which all differ, through spare.
     fn sort_small(words: &mut [u64], spare: &mut [u64]) {
         if words.len() <= INSERTION_MAX {
             insertion_sort(words);
@@ -258,9 +258,9 @@ pub(crate) mod radix_sort {
         }
     }
 
-    /// Puts `words` into blocks of one bucket each, written back over the words
-    /// already read, and returns how many words are left in each bucket's
-    /// buffer, how many each bucket has, and how many blocks were written.
+    // Puts words into blocks of one bucket each, written back over the words
+    // already read, and returns how many words are left in each bucket's
+    // buffer, how many each bucket has, and how many blocks were written.
     fn fill_blocks(
         words: &mut [u64],
         digit: impl Fn(u64) -> usize,
@@ -283,9 +283,9 @@ pub(crate) mod radix_sort {
         (filled, total, written / BLOCK)
     }
 
-    /// Splits `words` in place by the digit at `shift`, and returns where each
-    /// bucket starts, then their end. Whole blocks are moved to the blocks
-    /// inside their bucket, and what's left fills each bucket's ends.
+    // Splits words in place by the digit at shift, and returns where each
+    // bucket starts, then their end. Whole blocks are moved to the blocks
+    // inside their bucket, and what's left fills each bucket's ends.
     fn partition(words: &mut [u64], shift: u32, scratch: &mut [u64]) -> [usize; BUCKETS + 1] {
         #[expect(clippy::cast_possible_truncation, reason = "masked to a digit")]
         let digit = |word: u64| (word >> shift) as usize & (BUCKETS - 1);
@@ -295,8 +295,8 @@ pub(crate) mod radix_sort {
         };
         let Some((carried, moved)) = rest.split_at_mut_checked(BLOCK) else { failed!() };
         let (filled, total, full) = fill_blocks(words, digit, buffers);
-        // A bucket's slots are the blocks inside it: from `next`, the next to
-        // fill, to `end`.
+        // A bucket's slots are the blocks inside it: from next, the next to
+        // fill, to end.
         let mut start = [0_usize; BUCKETS + 1];
         let (mut next, mut end) = ([0_usize; BUCKETS], [0_usize; BUCKETS]);
         for b in 0..BUCKETS {
@@ -344,10 +344,10 @@ pub(crate) mod radix_sort {
         start
     }
 
-    /// Sorts `words`, which must all differ, in `scratch`, made for at least as
-    /// many: each level partitions on the highest bits that differ among them,
-    /// so a level always makes progress and few words are ever left to
-    /// insertion sort.
+    // Sorts words, which must all differ, in scratch, made for at least as
+    // many: each level partitions on the highest bits that differ among them,
+    // so a level always makes progress and few words are ever left to
+    // insertion sort.
     pub(crate) fn sort_words(words: &mut [u64], scratch: &mut Scratch<'_>) {
         if words.len() <= SMALL {
             sort_small(words, scratch.0);
@@ -368,11 +368,11 @@ pub(crate) mod radix_sort {
         }
     }
 
-    /// Below this many, a bucket of strings is sorted by insertion.
+    // Below this many, a bucket of strings is sorted by insertion.
     const MSD_INSERTION_SORT: usize = 24;
 
-    /// A bucket of `msd_radix_sort`'s still to sort: `elements[start..end]`, by
-    /// their keys' bytes from `depth` on.
+    // A bucket of msd_radix_sort's still to sort: elements[start..end], by
+    // their keys' bytes from depth on.
     #[derive(Clone, Copy)]
     struct Bucket {
         start: usize,
@@ -380,11 +380,11 @@ pub(crate) mod radix_sort {
         depth: usize,
     }
 
-    /// Sorts `elements` by `key`, a string of bytes, with a most significant
-    /// digit first radix sort, as Perfetto's `MsdRadixSort` does: the elements
-    /// are split into buckets by their key's byte at a depth, each then by the
-    /// next, from a stack rather than by recursion. Equal keys end up in any
-    /// order. `scratch` must be at least as long.
+    // Sorts elements by key, a string of bytes, with a most significant
+    // digit first radix sort, as Perfetto's MsdRadixSort does: the elements
+    // are split into buckets by their key's byte at a depth, each then by the
+    // next, from a stack rather than by recursion. Equal keys end up in any
+    // order. scratch must be at least as long.
     pub(crate) fn msd_radix_sort<'k, T: Copy>(
         scoped: &ScopedAllocator<'_>,
         elements: &mut [T],
@@ -395,7 +395,7 @@ pub(crate) mod radix_sort {
             return Ok(());
         }
         let suffix = |element: &T, depth: usize| key(element).get(depth..).unwrap_or_default();
-        // The byte of `key` at `depth`, plus one, or 0 for keys that short.
+        // The byte of key at depth, plus one, or 0 for keys that short.
         let digit = |e: &T, depth| suffix(e, depth).first().map_or(0, |&b| usize::from(b) + 1);
         let stack = SmallVec::new_in(scoped, 1 << 24)?;
         stack.push(Bucket { start: 0, end: elements.len(), depth: 0 })?;
@@ -502,28 +502,28 @@ pub(crate) mod radix_sort {
     }
 }
 
-/// `RowLayout`: rows laid out in fixed-width slots whose bytes compare as
-/// their values do, as Perfetto's `core/common/row_layout.h` lays them out.
-/// After Arrow's row format:
-/// <https://arrow.apache.org/blog/2022/11/07/multi-column-sorts-in-arrow-rust-part-2/>
+// RowLayout: rows laid out in fixed-width slots whose bytes compare as
+// their values do, as Perfetto's core/common/row_layout.h lays them out.
+// After Arrow's row format:
+// <https://arrow.apache.org/blog/2022/11/07/multi-column-sorts-in-arrow-rust-part-2/>
 pub(crate) mod row_layout {
     use super::ordered::{float_key, key_if, key_value};
     use crate::allocator::AllocError;
     use crate::containers::SmallVec;
     use crate::env::Env;
 
-    /// What a slot holds.
+    // What a slot holds.
     #[derive(Clone, Copy)]
     pub(crate) enum Type {
-        /// A string's rank among the strings sorted.
+        // A string's rank among the strings sorted.
         Uint32,
-        /// An integer.
+        // An integer.
         Int64,
-        /// A float.
+        // A float.
         Float64,
     }
 
-    /// A column to lay out.
+    // A column to lay out.
     #[derive(Clone, Copy)]
     pub(crate) struct Column {
         pub(crate) data_type: Type,
@@ -531,9 +531,9 @@ pub(crate) mod row_layout {
         pub(crate) nulls_first: bool,
     }
 
-    /// Where a column is in each row. Small enough to pass in a register:
-    /// `write` takes it by value, so its fields stay in registers while row
-    /// bytes are written.
+    // Where a column is in each row. Small enough to pass in a register:
+    // write takes it by value, so its fields stay in registers while row
+    // bytes are written.
     #[derive(Clone, Copy)]
     pub(crate) struct Slot {
         pub(crate) offset: u16,
@@ -542,9 +542,9 @@ pub(crate) mod row_layout {
         pub(crate) nulls_first: bool,
     }
 
-    /// A slot for each column, one after another in each row. Each slot starts
-    /// with 0xFF if the row has a value and 0 if not, inverted when nulls sort
-    /// last; a descending slot's value bits are inverted.
+    // A slot for each column, one after another in each row. Each slot starts
+    // with 0xFF if the row has a value and 0 if not, inverted when nulls sort
+    // last; a descending slot's value bits are inverted.
     pub(crate) struct RowLayout {
         slots: SmallVec<Slot>,
         stride: u32,
@@ -578,8 +578,8 @@ pub(crate) mod row_layout {
             *at!(self.slots, column)
         }
 
-        /// Writes `slot` of the first `count` rows of `rows`, each row `i`'s
-        /// value `get(i)`, `None` if it has none.
+        // Writes slot of the first count rows of rows, each row i's
+        // value get(i), None if it has none.
         #[inline]
         pub(crate) fn write<T: Encode>(
             slot: Slot,
@@ -599,8 +599,8 @@ pub(crate) mod row_layout {
         }
     }
 
-    /// The flag and value bits `write` lays out in `slot` for `value`: as a
-    /// pair, they order as the bytes do.
+    // The flag and value bits write lays out in slot for value: as a
+    // pair, they order as the bytes do.
     pub(crate) fn encode_nullable<T: Encode>(slot: Slot, value: Option<T>) -> (u8, u64) {
         let invert = if slot.descending { u64::MAX } else { 0 };
         let flag_invert = if slot.nulls_first { 0 } else { u8::MAX };
@@ -608,8 +608,8 @@ pub(crate) mod row_layout {
         (flag, value.map_or(0, |value| value.encode() ^ invert))
     }
 
-    /// The integer `write` laid out in `slot` of `row`; `None` if it has none.
-    /// A double's isn't decoded: its key is of its canonical value.
+    // The integer write laid out in slot of row; None if it has none.
+    // A double's isn't decoded: its key is of its canonical value.
     pub(crate) fn decode(slot: Slot, row: &[u8]) -> Option<i64> {
         let at = usize::from(slot.offset);
         let flag_invert = if slot.nulls_first { 0 } else { u8::MAX };
@@ -619,8 +619,8 @@ pub(crate) mod row_layout {
         Some(decode_value(slot, at!(row, at + 1..at + 9)))
     }
 
-    /// The word `write` laid out in `slot` of a row from its value's `bytes`,
-    /// after any flag.
+    // The word write laid out in slot of a row from its value's bytes,
+    // after any flag.
     #[inline]
     pub(crate) fn decode_value(slot: Slot, bytes: &[u8]) -> i64 {
         let invert = if slot.descending { u64::MAX } else { 0 };
@@ -636,8 +636,8 @@ pub(crate) mod row_layout {
         }
     }
 
-    /// A value as bits whose unsigned order is the value's, in the low `SIZE`
-    /// bytes.
+    // A value as bits whose unsigned order is the value's, in the low SIZE
+    // bytes.
     pub(crate) trait Encode: Copy {
         const SIZE: usize;
         fn encode(self) -> u64;
@@ -657,7 +657,7 @@ pub(crate) mod row_layout {
         }
     }
 
-    /// An integer, or a float's bits, as a column of either holds it.
+    // An integer, or a float's bits, as a column of either holds it.
     #[derive(Clone, Copy)]
     pub(crate) struct Word {
         pub(crate) bits: i64,
@@ -666,7 +666,7 @@ pub(crate) mod row_layout {
 
     impl Encode for Word {
         const SIZE: usize = 8;
-        /// As `f64`'s if a float, and `i64`'s if not.
+        // As f64's if a float, and i64's if not.
         fn encode(self) -> u64 {
             key_if(self.bits, self.float).encode()
         }
@@ -674,7 +674,7 @@ pub(crate) mod row_layout {
 
     impl Encode for f64 {
         const SIZE: usize = 8;
-        /// As `float_key`'s.
+        // As float_key's.
         fn encode(self) -> u64 {
             float_key(self).encode()
         }

@@ -1,18 +1,18 @@
-//! `Pipeline`: a source and the steps its batches go through. `Execution`: one
-//! run of it.
-//!
-//! A pipeline is also a source, of the batches it outputs, as Perfetto's
-//! is: `as_source` makes one, whose runs are on their caller's `Context`.
-//!
-//! A pipeline can also end in a sink, which consumes what it outputs and
-//! builds what a step of another pipeline reads whole, such as a join's hash
-//! table of its build side. A plan's sinks are built when first read, by
-//! `built`, once in a run, so a join whose probe side is empty builds none.
-//!
-//! The steps are cut into segments at each operator. The first segment is the
-//! source and the transforms after it; each other is an operator and the
-//! transforms after it. A segment's transforms run in place on the batches its
-//! head makes, and each segment's batches are the next operator's input.
+// Pipeline: a source and the steps its batches go through. Execution: one
+// run of it.
+//
+// A pipeline is also a source, of the batches it outputs, as Perfetto's
+// is: as_source makes one, whose runs are on their caller's Context.
+//
+// A pipeline can also end in a sink, which consumes what it outputs and
+// builds what a step of another pipeline reads whole, such as a join's hash
+// table of its build side. A plan's sinks are built when first read, by
+// built, once in a run, so a join whose probe side is empty builds none.
+//
+// The steps are cut into segments at each operator. The first segment is the
+// source and the transforms after it; each other is an operator and the
+// transforms after it. A segment's transforms run in place on the batches its
+// head makes, and each segment's batches are the next operator's input.
 
 use core::cell::Cell;
 
@@ -36,18 +36,29 @@ use crate::session::Step as RunStep;
 use crate::statement::Statement;
 use crate::step::{DynSink, DynSource, Progress, Source, Step};
 
-/// A static sink dependency of a pipeline, recorded during lowering.
+// A static sink dependency of a pipeline, recorded during lowering.
 #[derive(Clone, Copy)]
 pub(crate) enum Dependency {
-    /// Needed before `segment`'s operator `start` runs.
-    BeforeStart { segment: u32, sink: u32 },
-    /// Needed before segment `0`'s source runs.
-    BeforeSource { sink: u32 },
-    /// Needed before `segment` executes on a batch.
+    // Needed before segment's operator start runs.
+    BeforeStart {
+        segment: u32,
+        sink: u32,
+    },
+    // Needed before segment 0's source runs.
+    BeforeSource {
+        sink: u32,
+    },
+    // Needed before segment executes on a batch.
     #[cfg(test)]
-    BeforeSegment { segment: u32, sink: u32 },
-    /// Needed before `segment` executes: the sink publishing bound `slot`.
-    BoundPublisher { segment: u32, slot: u32 },
+    BeforeSegment {
+        segment: u32,
+        sink: u32,
+    },
+    // Needed before segment executes: the sink publishing bound slot.
+    BoundPublisher {
+        segment: u32,
+        slot: u32,
+    },
 }
 
 /// TODO(#1087)
@@ -82,8 +93,8 @@ impl<'a> Pipeline<'a> {
         &self.steps
     }
 
-    /// How many segments its steps are cut into: one at each operator,
-    /// after the source's.
+    // How many segments its steps are cut into: one at each operator,
+    // after the source's.
     pub(crate) fn segment_count(&self) -> usize {
         self.segment_count
     }
@@ -138,13 +149,13 @@ impl<'a> Pipeline<'a> {
     }
 }
 
-/// The source of a pipeline after a breaker, which serves what the breaker
-/// built of the pipeline before. One type for every breaker's.
+// The source of a pipeline after a breaker, which serves what the breaker
+// built of the pipeline before. One type for every breaker's.
 pub(crate) struct Served(pub(crate) BreakerId);
 
 impl Source for Served {
     const NAME: &'static str = "Served";
-    /// Whether the breaker has served all it holds.
+    // Whether the breaker has served all it holds.
     type State = bool;
 
     fn new_state(&self, _: &mut Context) -> Result<bool, Error> {
@@ -166,8 +177,8 @@ impl Source for Served {
     }
 }
 
-/// `sink`'s state, built by running `pipeline` to its end in one run,
-/// consuming into one local state, which it combines, then finalized.
+// sink's state, built by running pipeline to its end in one run,
+// consuming into one local state, which it combines, then finalized.
 #[cfg(test)]
 pub(crate) fn build<'s>(
     context: &mut Context,
@@ -190,8 +201,8 @@ pub(crate) fn build<'s>(
 
 #[cfg(any(test, feature = "explain"))]
 impl Sinks<'_> {
-    /// Writes each pipeline, then the sink it ends in, and `then` after,
-    /// such as `Scan | Sort / Served`.
+    // Writes each pipeline, then the sink it ends in, and then after,
+    // such as Scan | Sort / Served.
     pub(crate) fn explain(
         &self,
         out: &mut impl core::fmt::Write,
@@ -211,8 +222,8 @@ impl Sinks<'_> {
 
 #[cfg(any(test, feature = "explain"))]
 impl Pipeline<'_> {
-    /// Writes its source's and steps' names, in order, such as
-    /// `Scan | Filter`.
+    // Writes its source's and steps' names, in order, such as
+    // Scan | Filter.
     pub(crate) fn explain(&self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         out.write_str(self.source.name().0)?;
         for step in self.steps.iter() {
@@ -226,33 +237,33 @@ impl Pipeline<'_> {
     }
 }
 
-/// Where a run is with a segment. Kept together, apart from the slots, so
-/// moving between segments touches little memory.
+// Where a run is with a segment. Kept together, apart from the slots, so
+// moving between segments touches little memory.
 #[derive(Clone, Copy)]
 struct Segment {
-    /// The operator heading it; unused for the source's.
+    // The operator heading it; unused for the source's.
     head: usize,
-    /// Where its transforms end: the next operator, or the number of steps.
+    // Where its transforms end: the next operator, or the number of steps.
     end: usize,
-    /// For an operator's segment: where the operator is with its input.
+    // For an operator's segment: where the operator is with its input.
     status: Status,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Status {
-    /// Needs another input batch.
+    // Needs another input batch.
     Waiting,
-    /// Its input holds a batch to execute.
+    // Its input holds a batch to execute.
     Ready,
-    /// There's no more input; the operator is finishing.
+    // There's no more input; the operator is finishing.
     Ended,
-    /// The operator has nothing left to output.
+    // The operator has nothing left to output.
     Done,
 }
 
-/// The status an operator leaves its segment in, by what it said it did and
-/// the status it ran in: a lookup, as every operator call makes one.
+// The status an operator leaves its segment in, by what it said it did and
+// the status it ran in: a lookup, as every operator call makes one.
 static NEXT: [[Status; 4]; 3] = next();
 
 const fn next() -> [[Status; 4]; 3] {
@@ -263,22 +274,22 @@ const fn next() -> [[Status; 4]; 3] {
     next
 }
 
-/// What a run keeps for a step.
+// What a run keeps for a step.
 struct Slot<'p> {
-    /// For operators: their input.
+    // For operators: their input.
     input: RowBatch<'p>,
 }
 
-/// What a segment did when run.
+// What a segment did when run.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Made {
-    /// A batch with rows.
+    // A batch with rows.
     Batch,
-    /// A batch with no rows, which is dropped.
+    // A batch with no rows, which is dropped.
     Nothing,
-    /// No more batches.
+    // No more batches.
     End,
-    /// A step needs bytes filled before continuing.
+    // A step needs bytes filled before continuing.
     Pending,
 }
 
@@ -305,23 +316,23 @@ pub struct Execution<'p> {
     output: RowBatch<'p>,
 }
 
-/// A run's records and states, and how it went.
+// A run's records and states, and how it went.
 pub(crate) struct Run<'p> {
-    /// What's run, with its segments, its steps' slots, and its source's
-    /// and steps' states.
+    // What's run, with its segments, its steps' slots, and its source's
+    // and steps' states.
     states: RunStates<'p, Segment, Slot<'p>>,
-    /// The next operator segment whose `start` hasn't run yet.
+    // The next operator segment whose start hasn't run yet.
     started: usize,
-    /// If a transform suspended on `Error::Pending`, its `(segment, step)` to
-    /// resume on the same batch without re-running earlier steps.
+    // If a transform suspended on Error::Pending, its (segment, step) to
+    // resume on the same batch without re-running earlier steps.
     paused_transform: Option<(usize, usize)>,
-    /// Why a step failed, if one has. Its segment then reports that it
-    /// ended, so the loop pays for failures only where segments end.
+    // Why a step failed, if one has. Its segment then reports that it
+    // ended, so the loop pays for failures only where segments end.
     failed: Cell<Option<Error>>,
 }
 
 #[cfg(test)]
-/// A pipeline as a source, whose state is a run of it.
+// A pipeline as a source, whose state is a run of it.
 struct AsSource<'a>(&'a Pipeline<'a>);
 
 #[cfg(test)]
@@ -353,8 +364,8 @@ impl<'p> Execution<'p> {
         self.run.next(&mut self.context, output)
     }
 
-    /// The next batch, in the execution's own output batch, lent until the
-    /// next call, or `None` once there are no more.
+    // The next batch, in the execution's own output batch, lent until the
+    // next call, or None once there are no more.
     #[inline]
     pub(crate) fn next_batch(&mut self) -> Result<Option<&RowBatch<'p>>, Error> {
         match self.step()? {
@@ -419,15 +430,15 @@ impl<'p> Execution<'p> {
         Ok(())
     }
 
-    /// The batch `next_batch` last filled.
+    // The batch next_batch last filled.
     pub(crate) fn batch(&self) -> &RowBatch<'p> {
         &self.output
     }
 }
 
 impl<'p> Run<'p> {
-    /// A run of `pipeline` on `context`, whose `Env` its memory is from,
-    /// with every state made, or, if one fails, those made dropped.
+    // A run of pipeline on context, whose Env its memory is from,
+    // with every state made, or, if one fails, those made dropped.
     #[cfg(test)]
     fn new(
         pipeline: &'p Pipeline<'p>,
@@ -449,8 +460,8 @@ impl<'p> Run<'p> {
         Ok(run)
     }
 
-    /// As `new`, deferring `Operator::start` until `poll_next` so sinks an
-    /// operator needs can be built in the top-level loop.
+    // As new, deferring Operator::start until poll_next so sinks an
+    // operator needs can be built in the top-level loop.
     pub(crate) fn new_deferred(
         pipeline: &'p Pipeline<'p>,
         context: &mut Context,
@@ -578,13 +589,13 @@ impl<'p> Run<'p> {
         })
     }
 
-    /// Fills `output` with the next batch, or returns false when there are
-    /// none left. Fails if a step does, such as if it can't allocate what it
-    /// needs; the run can't go on after that, so later calls fail too.
-    ///
-    /// Starting from the last segment, it moves to the one before when a
-    /// segment's operator needs input, and to the one after when a segment
-    /// makes a batch or ends.
+    // Fills output with the next batch, or returns false when there are
+    // none left. Fails if a step does, such as if it can't allocate what it
+    // needs; the run can't go on after that, so later calls fail too.
+    //
+    // Starting from the last segment, it moves to the one before when a
+    // segment's operator needs input, and to the one after when a segment
+    // makes a batch or ends.
     #[cfg(test)]
     fn next(&mut self, context: &mut Context, output: &mut RowBatch<'p>) -> Result<bool, Error> {
         if let Some(error) = self.failed.get() {
@@ -607,14 +618,14 @@ impl<'p> Run<'p> {
         }
     }
 
-    /// The nearest segment from `k` back whose head can run: the first whose
-    /// operator isn't waiting for input, or the source's.
+    // The nearest segment from k back whose head can run: the first whose
+    // operator isn't waiting for input, or the source's.
     #[inline]
     fn ready(&mut self, k: usize) -> usize {
         if k > 0 && self.waiting(k) { self.ready_before(k) } else { k }
     }
 
-    /// As `ready`, for segment `k`, which is waiting.
+    // As ready, for segment k, which is waiting.
     #[inline(never)]
     fn ready_before(&mut self, mut k: usize) -> usize {
         k -= 1;
@@ -632,8 +643,8 @@ impl<'p> Run<'p> {
         at_mut!(self.states.split().0, k)
     }
 
-    /// Runs segment `k` once. Its batch goes to the next operator's input, or
-    /// to `output` if it is the last segment.
+    // Runs segment k once. Its batch goes to the next operator's input, or
+    // to output if it is the last segment.
     fn make(&mut self, context: &mut Context, k: usize, output: &mut RowBatch<'p>) -> Made {
         let (segments, slots, mut calls) = self.states.split();
         let segment = at_mut!(segments, k);
@@ -685,7 +696,7 @@ impl<'p> Run<'p> {
         )
     }
 
-    /// Runs transforms `first` to `end` over `batch`.
+    // Runs transforms first to end over batch.
     fn transform(
         failed: &Cell<Option<Error>>,
         paused: &mut Option<(usize, usize)>,
@@ -730,22 +741,22 @@ impl<'p> Run<'p> {
         }
     }
 
-    /// Ends a segment, freeing its last batch's buffers before what follows
-    /// finishes.
+    // Ends a segment, freeing its last batch's buffers before what follows
+    // finishes.
     #[cold]
     fn end(batch: &mut RowBatch) -> Made {
         batch.reset(0);
         Made::End
     }
 
-    /// Records that a step failed, and ends its segment.
+    // Records that a step failed, and ends its segment.
     #[cold]
     fn fail(failed: &Cell<Option<Error>>, error: Error) -> Made {
         failed.set(Some(error));
         Made::End
     }
 
-    /// Runs the operator heading `segment` once, on `input`.
+    // Runs the operator heading segment once, on input.
     fn execute(
         failed: &Cell<Option<Error>>,
         calls: &mut RunCalls<'_, 'p>,
@@ -787,7 +798,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::allocator::Heap;
 
-    /// How `plan` runs, as it explains it.
+    // How plan runs, as it explains it.
     fn explained(plan: &Pipeline<'_>) -> alloc::string::String {
         let mut out = alloc::string::String::new();
         plan.explain(&mut out).unwrap();
@@ -800,9 +811,9 @@ pub(crate) mod tests {
     use crate::selection::Kept;
     use crate::step::{Breaker, DynOperator, DynTransform, Operator, Sink, Source, Transform};
 
-    /// `after`, run after `breaker` of `input`'s rows, as a plan runs them:
-    /// `input` ends in it, and `after` starts with the source that serves it.
-    /// Returns the sinks the second reads, and it.
+    // after, run after breaker of input's rows, as a plan runs them:
+    // input ends in it, and after starts with the source that serves it.
+    // Returns the sinks the second reads, and it.
     pub(crate) fn after_breaker<'a, B: Breaker + 'a>(
         input: Pipeline<'a>,
         breaker: B,
@@ -824,8 +835,8 @@ pub(crate) mod tests {
         ColumnView::new(&mut Context::new(env, None), DataType::Int64, buffer, None).unwrap()
     }
 
-    /// `batches` batches of two rows, with two columns, `[2i, 2i + 1]` and
-    /// their negations.
+    // batches batches of two rows, with two columns, [2i, 2i + 1] and
+    // their negations.
     struct Numbers {
         batches: i64,
     }
@@ -872,8 +883,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Adds the batch's position in the run as a column. The state holds
-    /// `live`, to check states are dropped.
+    // Adds the batch's position in the run as a column. The state holds
+    // live, to check states are dropped.
     struct Position {
         live: Rc<()>,
     }
@@ -899,7 +910,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Empties every other batch.
+    // Empties every other batch.
     struct SkipOdd;
 
     impl Transform for SkipOdd {
@@ -924,7 +935,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Keeps the rows whose first column is even.
+    // Keeps the rows whose first column is even.
     struct KeepEven;
 
     impl Transform for KeepEven {
@@ -942,7 +953,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Keeps no rows.
+    // Keeps no rows.
     struct KeepNone;
 
     impl Transform for KeepNone {
@@ -959,7 +970,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// One batch of one row, its column's values allocated from `live`.
+    // One batch of one row, its column's values allocated from live.
     struct Counted<'a> {
         live: &'a Env,
     }
@@ -993,8 +1004,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Outputs nothing, and checks when it finishes that nothing allocated
-    /// from `live` is held: it uses only `empty` bytes.
+    // Outputs nothing, and checks when it finishes that nothing allocated
+    // from live is held: it uses only empty bytes.
     struct Released<'a> {
         live: &'a Env,
         empty: usize,
@@ -1029,7 +1040,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Outputs each input a row at a time.
+    // Outputs each input a row at a time.
     struct Split;
 
     impl Operator for Split {
@@ -1071,8 +1082,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Outputs one row, the sum of its input's first column, once the input
-    /// ends.
+    // Outputs one row, the sum of its input's first column, once the input
+    // ends.
     struct Sum;
 
     impl Operator for Sum {
@@ -1106,8 +1117,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Allocates its state, a number, from the run's `Env`, or fails to
-    /// if `fail`.
+    // Allocates its state, a number, from the run's Env, or fails to
+    // if fail.
     struct Boxed {
         fail: bool,
     }
@@ -1135,7 +1146,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Outputs its input's first column backwards, two rows at a time.
+    // Outputs its input's first column backwards, two rows at a time.
     struct Backwards;
 
     impl Breaker for Backwards {
@@ -1184,7 +1195,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Fails on its second batch, as a step reading damaged data would.
+    // Fails on its second batch, as a step reading damaged data would.
     struct FailSecond;
 
     impl Transform for FailSecond {
@@ -1204,8 +1215,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The sum of the first column of what it consumes. It counts in
-    /// `builds` how many times it's finalized.
+    // The sum of the first column of what it consumes. It counts in
+    // builds how many times it's finalized.
     struct Total<'a> {
         builds: &'a Cell<u32>,
     }
@@ -1239,7 +1250,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Adds a column of sink `total`'s sum to each batch.
+    // Adds a column of sink total's sum to each batch.
     struct WithTotal<'a> {
         total: SinkId<Total<'a>>,
     }
@@ -1276,7 +1287,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Each batch's rows, as lists of values.
+    // Each batch's rows, as lists of values.
     fn batches(execution: &mut Execution) -> Vec<Vec<Vec<i64>>> {
         let mut batch = RowBatch::new();
         let mut batches = Vec::new();
@@ -1307,7 +1318,7 @@ pub(crate) mod tests {
         with_source(DynSource::new(env, source).unwrap(), steps)
     }
 
-    /// `steps` after `inner`, run as a source.
+    // steps after inner, run as a source.
     fn nested<'a>(
         inner: &'a Pipeline<'a>,
         steps: impl IntoIterator<Item = Step<'a>>,
@@ -1462,8 +1473,8 @@ pub(crate) mod tests {
         assert_eq!(execution.next(&mut batch), Err(Error::Corrupt));
     }
 
-    /// Interns `string` in the run's string pool, checking it's numbered
-    /// `number`.
+    // Interns string in the run's string pool, checking it's numbered
+    // number.
     struct Interns {
         string: &'static [u8],
         number: u32,

@@ -10,23 +10,23 @@ use crate::expression::compile_arguments;
 use crate::registry::FunctionRule;
 
 pub const CHOICES: &[FunctionRule] = &[
-    // `iif(c, a, b)`: `a` where `c` is true, else `b`.
+    // iif(c, a, b): a where c is true, else b.
     FunctionRule { name: "iif", compile: |c, node, depth| choose(c, (node, depth), (3, 3), true) },
-    // `ifnull(a, b)`: `a`, or `b` where `a` is null.
+    // ifnull(a, b): a, or b where a is null.
     FunctionRule {
         name: "ifnull",
         compile: |c, node, depth| choose(c, (node, depth), (2, 2), false),
     },
-    // `coalesce(a, b, …)`: the first argument that isn't null.
+    // coalesce(a, b, …): the first argument that isn't null.
     FunctionRule {
         name: "coalesce",
         compile: |c, node, depth| choose(c, (node, depth), (2, u32::MAX), false),
     },
 ];
 
-/// Chooses from the arguments of the call `node`, `depth` deep, of which it
-/// has from `fewest` to `most`: if `conditions`, the value after the first
-/// that's true, else the first that isn't null; or else the last.
+// Chooses from the arguments of the call node, depth deep, of which it
+// has from fewest to most: if conditions, the value after the first
+// that's true, else the first that isn't null; or else the last.
 fn choose(
     compiler: &mut Compiler<'_, '_>,
     (node, depth): (Node, usize),
@@ -34,7 +34,7 @@ fn choose(
     conditions: bool,
 ) -> Result<Value, Error> {
     let values = compile_arguments(compiler, (node, depth), fewest, most)?;
-    // At least two, as `compile_arguments` checked.
+    // At least two, as compile_arguments checked.
     let Some((otherwise, tested)) = values.split_last() else { pipit_kernel::failed!() };
     let step = 1 + usize::from(conditions);
     let branches = SmallVec::fixed_in(compiler.scoped(), tested.len() / step)?;

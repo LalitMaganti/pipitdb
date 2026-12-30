@@ -58,13 +58,13 @@ const COMMENT: u8 = 4;
 
 /// TODO(#1087)
 pub struct Machine {
-    /// What each byte is, outside quotes.
+    // What each byte is, outside quotes.
     class: [u8; 256],
-    /// The quote, if any.
+    // The quote, if any.
     quote: Option<u8>,
-    /// The escape, if it isn't the quote doubled.
+    // The escape, if it isn't the quote doubled.
     escape: Option<u8>,
-    /// Whether a doubled quote is a quote.
+    // Whether a doubled quote is a quote.
     doubled: bool,
 }
 
@@ -165,7 +165,7 @@ impl Machine {
         }
     }
 
-    /// Where an unquoted field from `at` ends.
+    // Where an unquoted field from at ends.
     #[inline]
     fn unquoted(&self, bytes: &[u8], mut at: usize) -> usize {
         while let Some(&b) = bytes.get(at) {
@@ -177,7 +177,7 @@ impl Machine {
         at
     }
 
-    /// Where a quoted field whose bytes start at `at` closes.
+    // Where a quoted field whose bytes start at at closes.
     fn quoted(&self, bytes: &[u8], mut at: usize, last: bool) -> Quoted {
         let Some(quote) = self.quote else { return Quoted::Unterminated };
         let mut escaped = false;
@@ -210,7 +210,7 @@ impl Machine {
         }
     }
 
-    /// Where the line ending at `at` ends, or `None` if that's past `bytes`.
+    // Where the line ending at at ends, or None if that's past bytes.
     fn newline(bytes: &[u8], at: usize, last: bool) -> Option<usize> {
         if bytes.get(at) == Some(&b'\r') {
             match bytes.get(at + 1) {
@@ -223,7 +223,7 @@ impl Machine {
         }
     }
 
-    /// Where the comment from `at` ends, with its line.
+    // Where the comment from at ends, with its line.
     fn comment(bytes: &[u8], mut at: usize, last: bool) -> Option<usize> {
         while let Some(&b) = bytes.get(at) {
             if b == b'\n' || b == b'\r' {

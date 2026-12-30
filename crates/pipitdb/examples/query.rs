@@ -1,9 +1,9 @@
-//! Runs a PipeSQL query over a table `t` of the files at a location, and
-//! prints its rows.
-//!
-//! Usage: `cargo run -p pipitdb --example query -- LOCATION QUERY`, such as
-//! `data/hits_*.parquet 'FROM t |> AGGREGATE count(*)'`.
-//! A remote location needs `--features https`.
+// Runs a PipeSQL query over a table t of the files at a location, and
+// prints its rows.
+//
+// Usage: cargo run -p pipitdb --example query -- LOCATION QUERY, such as
+// data/hits_*.parquet 'FROM t |> AGGREGATE count(*)'.
+// A remote location needs --features https.
 
 use std::process::ExitCode;
 

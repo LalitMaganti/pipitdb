@@ -1,5 +1,5 @@
-//! Shared CTEs (`WITH` queries): materialized once into a [`SpoolSink`] and
-//! read by any number of [`SpoolSource`]s.
+// Shared CTEs (WITH queries): materialized once into a SpoolSink and
+// read by any number of SpoolSources.
 
 use crate::column::Forms;
 use crate::containers::{SMALL_VEC_MAX, SmallVec};
@@ -66,9 +66,9 @@ impl Cte for Builder<'_> {
 
 /// TODO(#1087)
 pub struct ReadCteOp {
-    /// Index into `LogicalPlan::ctes`.
+    // Index into LogicalPlan::ctes.
     pub(crate) cte: u32,
-    /// `(cte_column_index, output_column_id)` for each column this reader outputs.
+    // (cte_column_index, output_column_id) for each column this reader outputs.
     pub(crate) columns: SmallVec<(u32, ColumnId)>,
 }
 
@@ -94,7 +94,7 @@ impl<'c> Op<'c> for ReadCteOp {
     }
 
     fn estimate(&self, _: &Exprs, _: &[Estimate]) -> Option<Estimate> {
-        // Filled in from the CTE root's estimate in `choose_by_estimates`.
+        // Filled in from the CTE root's estimate in choose_by_estimates.
         None
     }
 
@@ -129,13 +129,13 @@ impl<'c> Op<'c> for ReadCteOp {
     }
 }
 
-/// Materialized batches of a shared CTE, built once and read by every
-/// [`SpoolSource`] for that CTE.
+// Materialized batches of a shared CTE, built once and read by every
+// SpoolSource for that CTE.
 pub(crate) struct SpoolState {
     batches: SmallVec<RowBatch<'static>>,
 }
 
-/// Sink that buffers a CTE's output columns into a [`SpoolState`].
+// Sink that buffers a CTE's output columns into a SpoolState.
 pub(crate) struct SpoolSink {
     positions: SmallVec<u32>,
 }
@@ -198,8 +198,8 @@ impl Sink for SpoolSink {
     }
 }
 
-/// Source that streams batches from a shared [`SpoolSink`], each reader keeping
-/// its own batch cursor.
+// Source that streams batches from a shared SpoolSink, each reader keeping
+// its own batch cursor.
 struct SpoolSource {
     sink: SinkId<SpoolSink>,
     positions: SmallVec<u32>,
@@ -238,7 +238,7 @@ impl Source for SpoolSource {
 }
 
 impl ReadCteOp {
-    /// Marks this reader's CTE and its read column indices as used.
+    // Marks this reader's CTE and its read column indices as used.
     pub(crate) fn mark_used(
         &self,
         cte_used: &mut [bool],
@@ -265,7 +265,7 @@ mod tests {
     use crate::scannable::{DynScannable, Scannable};
     use crate::session::{Session, Step};
 
-    /// Counts how many times it is opened and yields `[1, 2, 3]` once per open.
+    // Counts how many times it is opened and yields [1, 2, 3] once per open.
     struct CountingTable<'a>(&'a Cell<usize>);
 
     impl Scannable for CountingTable<'_> {

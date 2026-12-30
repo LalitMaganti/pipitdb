@@ -17,17 +17,17 @@ use crate::chunk::ChunkReader;
 use crate::footer::ParquetFile;
 use crate::{Codec, Error, bounds};
 
-/// The most files a table can have.
+// The most files a table can have.
 const FILES_MAX: usize = 1 << 16;
 
-/// A batch keeps few rows if fewer than one in this many: then `load`
-/// decodes only those.
+// A batch keeps few rows if fewer than one in this many: then load
+// decodes only those.
 const KEPT_FEW: usize = 8;
 
-/// The most row groups a pruned scan reads, in all files.
+// The most row groups a pruned scan reads, in all files.
 const ROW_GROUPS_MAX: usize = 1 << 24;
 
-/// The most chunks a scan's plan lists: more than a source reads ahead.
+// The most chunks a scan's plan lists: more than a source reads ahead.
 const PLAN_RANGES_MAX: usize = 1 << 12;
 
 /// TODO(#1087)
@@ -42,8 +42,8 @@ struct File {
 }
 
 impl File {
-    /// Adds `columns`' chunks of row group `group` to `ranges`, or fails
-    /// when there's no room.
+    // Adds columns' chunks of row group group to ranges, or fails
+    // when there's no room.
     fn chunks(
         &self,
         columns: &[(u32, Forms)],
@@ -65,21 +65,21 @@ pub struct ScanState<'a> {
     rows: Rows<'a>,
 }
 
-/// Reads a row group a batch at a time, once started: a reader for each
-/// column read, which for a lazy column only counts its rows, how many rows
-/// are left, and which file and row group it is, for lazy columns' handles.
+// Reads a row group a batch at a time, once started: a reader for each
+// column read, which for a lazy column only counts its rows, how many rows
+// are left, and which file and row group it is, for lazy columns' handles.
 struct Rows<'a> {
     readers: SmallVec<ChunkReader<'a>>,
     started: bool,
     left: u64,
     file: u32,
     group: u32,
-    /// When a batch suspends mid-read on `Error::Pending`, how many columns
-    /// are already pushed into `batch` and how many rows the batch has.
+    // When a batch suspends mid-read on Error::Pending, how many columns
+    // are already pushed into batch and how many rows the batch has.
     col: usize,
     batch_len: u32,
-    /// Upcoming column chunks of this row group, attached as a prefetch hint
-    /// to the first sans-I/O read of the row group.
+    // Upcoming column chunks of this row group, attached as a prefetch hint
+    // to the first sans-I/O read of the row group.
     plan: SmallVec<ByteRange>,
 }
 
@@ -98,8 +98,8 @@ impl<'a> Rows<'a> {
         })
     }
 
-    /// Starts reading `columns` of row group `group` of file `file` of
-    /// `table`, recording `upcoming` chunks as a prefetch plan.
+    // Starts reading columns of row group group of file file of
+    // table, recording upcoming chunks as a prefetch plan.
     fn start(
         &mut self,
         env: &Env,
@@ -137,8 +137,8 @@ impl<'a> Rows<'a> {
         Ok(())
     }
 
-    /// Resets `batch` and fills it with the next rows of the row group
-    /// started, or stops and returns false when none are left.
+    // Resets batch and fills it with the next rows of the row group
+    // started, or stops and returns false when none are left.
     fn next(
         &mut self,
         context: &mut Context,
@@ -191,23 +191,23 @@ impl<'a> Rows<'a> {
     }
 }
 
-/// A scan of a `ParquetTable` that reads only `groups`, by file and row
-/// group in it: those whose statistics don't rule out the values kept.
+// A scan of a ParquetTable that reads only groups, by file and row
+// group in it: those whose statistics don't rule out the values kept.
 struct Pruned<'p, 'a> {
-    /// The table it scans.
+    // The table it scans.
     table: &'p ParquetTable<'a>,
-    /// The columns it reads, and the forms each may take.
+    // The columns it reads, and the forms each may take.
     columns: SmallVec<(u32, Forms)>,
-    /// The row groups it reads, as a file and a row group in it.
+    // The row groups it reads, as a file and a row group in it.
     groups: SmallVec<(usize, usize)>,
-    /// The `Bound`s steps above publish as the run goes on: a row group
-    /// whose statistics rule one out is skipped as it's reached.
+    // The Bounds steps above publish as the run goes on: a row group
+    // whose statistics rule one out is skipped as it's reached.
     dynamic: SmallVec<Dynamic>,
 }
 
 impl<'p> Source for Pruned<'p, '_> {
     const NAME: &'static str = "Pruned";
-    /// How many of `groups` are started, and the rows of the last.
+    // How many of groups are started, and the rows of the last.
     type State = (usize, Rows<'p>);
 
     fn new_state(&self, context: &mut Context) -> Result<(usize, Rows<'p>), Error> {
@@ -248,8 +248,8 @@ impl<'p> Source for Pruned<'p, '_> {
 }
 
 impl<'a> ParquetTable<'a> {
-    /// What `make` makes of the scan `scan_within` makes, or `None` if it
-    /// would skip nothing.
+    // What make makes of the scan scan_within makes, or None if it
+    // would skip nothing.
     fn pruned<'s, T>(
         &'s self,
         env: &Env,
@@ -427,9 +427,9 @@ impl<'a> ParquetOpen<'_, 'a> {
     }
 }
 
-/// Fails unless `file` has the columns `first` has, by name and the type
-/// they're read as: whether they're required, or how wide their integers
-/// are, can differ, as each file's chunks are read by its own columns.
+// Fails unless file has the columns first has, by name and the type
+// they're read as: whether they're required, or how wide their integers
+// are, can differ, as each file's chunks are read by its own columns.
 fn check_same_columns(first: &ParquetFile, file: &ParquetFile) -> Result<(), Error> {
     let (a, b) = (first.columns(), file.columns());
     let same = a.len() == b.len()
@@ -439,8 +439,8 @@ fn check_same_columns(first: &ParquetFile, file: &ParquetFile) -> Result<(), Err
     if same { Ok(()) } else { Err(Error::Unsupported) }
 }
 
-/// Where a lazy column's rows are: column `column` of row group `group` of
-/// file `file`, from row `row` of the page whose header starts at `header`.
+// Where a lazy column's rows are: column column of row group group of
+// file file, from row row of the page whose header starts at header.
 struct Handle {
     file: u32,
     group: u32,
@@ -513,8 +513,8 @@ impl Scannable for ParquetTable<'_> {
         self.first().unreadable_column(index)
     }
 
-    /// A required column holds no nulls, and nor does an optional one whose
-    /// every row group counts none. One that doesn't count them may.
+    // A required column holds no nulls, and nor does an optional one whose
+    // every row group counts none. One that doesn't count them may.
     fn column_nullable(&self, column: u32) -> bool {
         let c = column as usize;
         let counts_nulls = |footer: &ParquetFile, group| footer.chunk(group, c).nulls != Some(0);
@@ -524,8 +524,8 @@ impl Scannable for ParquetTable<'_> {
         })
     }
 
-    /// Constant where a page's run of one entry covers a batch, dictionary
-    /// for strings' dictionary pages, and lazy, loaded a batch at a time.
+    // Constant where a page's run of one entry covers a batch, dictionary
+    // for strings' dictionary pages, and lazy, loaded a batch at a time.
     fn forms(&self, _: u32) -> Forms {
         Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY | Forms::LAZY
     }
@@ -538,9 +538,9 @@ impl Scannable for ParquetTable<'_> {
         })
     }
 
-    /// Reads the rows of `lazy` `selection` keeps, keeping a reader for each
-    /// column from batch to batch. Only those rows' values are decoded when
-    /// few are kept; all are otherwise, which is faster per row.
+    // Reads the rows of lazy selection keeps, keeping a reader for each
+    // column from batch to batch. Only those rows' values are decoded when
+    // few are kept; all are otherwise, which is faster per row.
     fn load<'s>(
         &'s self,
         context: &mut Context,
@@ -636,8 +636,8 @@ impl Scannable for ParquetTable<'_> {
         }
     }
 
-    /// From the footers: the rows' count, and a column's least and greatest
-    /// values, if every row group's statistics hold them exactly.
+    // From the footers: the rows' count, and a column's least and greatest
+    // values, if every row group's statistics hold them exactly.
     fn summary(&self, column: Option<u32>) -> Option<Summary> {
         let (mut rows, mut bounds) = (0_i64, None::<Bounds>);
         for file in self.files.iter() {
@@ -659,8 +659,8 @@ impl Scannable for ParquetTable<'_> {
         Some(Summary { rows, bounds })
     }
 
-    /// Skips the row groups whose footer statistics rule out a condition:
-    /// a static one's from the start, and a `Bound`'s as it reaches them.
+    // Skips the row groups whose footer statistics rule out a condition:
+    // a static one's from the start, and a Bound's as it reaches them.
     fn scan_within<'s>(
         &'s self,
         env: &Env,
@@ -715,7 +715,7 @@ mod tests {
         }
     }
 
-    /// Every batch's rows of `columns`: each row's `id`s, or -1 for nulls.
+    // Every batch's rows of columns: each row's ids, or -1 for nulls.
     fn scan(table: &impl Scannable, files: &[&[u8]], columns: &[u32]) -> (usize, Vec<i64>) {
         let env = pipit_testing::env();
         let mut context = Context::new(env, None);
@@ -738,7 +738,7 @@ mod tests {
         (rows, ids)
     }
 
-    /// Each row of `column`, as text, `-` for nulls.
+    // Each row of column, as text, `-` for nulls.
     fn cells(context: &mut Context, column: &ColumnView) -> Vec<String> {
         let mut flat = column.clone();
         flat.make_in(context, Forms::FLAT).unwrap();
@@ -795,7 +795,7 @@ mod tests {
     #[test]
     fn knows_columns_without_nulls_from_their_statistics() {
         let env = pipit_testing::env();
-        // Both files' columns are optional; only `NULLS` counts any nulls.
+        // Both files' columns are optional; only NULLS counts any nulls.
         let none = open_slices(env, &[SMALL, SMALL]).unwrap();
         assert!((0..3).all(|column| !none.column_nullable(column)));
         let some = open_slices(env, &[NULLS]).unwrap();
@@ -863,8 +863,8 @@ mod tests {
         assert_eq!(opened.err(), Some(Error::Unsupported));
     }
 
-    /// A required 32-bit `a` in one file and an optional 64-bit one, with a
-    /// null, in another are one column.
+    // A required 32-bit a in one file and an optional 64-bit one, with a
+    // null, in another are one column.
     #[test]
     fn files_can_differ_in_nullness_and_width() {
         const REQUIRED: &[u8] = include_bytes!("../tests/data/required_int32.parquet");
@@ -876,17 +876,17 @@ mod tests {
         assert_eq!(scan(&table, &files, &[0, 1]), (4, Vec::from([1, 2, 3, -1])));
     }
 
-    /// 5000 rows: `a` is the row less 2500, a 32-bit integer; `u` 4e9 and
-    /// the row, an unsigned one; `b` three times the row, 64 bits.
+    // 5000 rows: a is the row less 2500, a 32-bit integer; u 4e9 and
+    // the row, an unsigned one; b three times the row, 64 bits.
     const TYPES: &[u8] = include_bytes!("../tests/data/types.parquet");
 
-    /// Ten decimals, stored as 32-bit integers.
+    // Ten decimals, stored as 32-bit integers.
     const DECIMAL: &[u8] = include_bytes!("../tests/data/decimal.parquet");
 
-    /// Found by fuzzing: a footer damaged anywhere, here with the varint of
-    /// `i64::MAX` written over it at each byte in turn, either fails to open
-    /// or opens with a summary, as the planner asks for, that doesn't
-    /// overflow.
+    // Found by fuzzing: a footer damaged anywhere, here with the varint of
+    // i64::MAX written over it at each byte in turn, either fails to open
+    // or opens with a summary, as the planner asks for, that doesn't
+    // overflow.
     #[test]
     fn summarizes_damaged_footers_without_overflowing() {
         let env = pipit_testing::env();
@@ -945,8 +945,8 @@ mod tests {
         assert!(values.iter().copied().eq((0..5000).map(|i| 4_000_000_000 + i)));
     }
 
-    /// 100 rows: `id` the row, `flag` a boolean, `tags` a list, `pair` a
-    /// struct of two, `name` `name` and the row, and `n` three times the row.
+    // 100 rows: id the row, flag a boolean, tags a list, pair a
+    // struct of two, name name and the row, and n three times the row.
     const MIXED: &[u8] = include_bytes!("../tests/data/mixed.parquet");
 
     #[test]
@@ -978,8 +978,8 @@ mod tests {
         assert_eq!(opened.err(), Some(Error::Unsupported));
     }
 
-    /// The `id`s `pruned` keeps, as the first column it reads. After each
-    /// batch, `after` is given the context and how many rows were read.
+    // The ids pruned keeps, as the first column it reads. After each
+    // batch, after is given the context and how many rows were read.
     fn kept(
         pruned: &Pruned<'_, '_>,
         files: &[&[u8]],
@@ -1003,7 +1003,7 @@ mod tests {
         let env = pipit_testing::env();
         let files = [SMALL, SMALL];
         let table = open_slices(env, &files).unwrap();
-        // Each file's row groups have `id`s 0 to 2047, 2048 to 4095 and 4096
+        // Each file's row groups have ids 0 to 2047, 2048 to 4095 and 4096
         // to 4999.
         let ids = |min, max| {
             // Not exact: it only skips.
@@ -1017,9 +1017,9 @@ mod tests {
         assert_eq!(ids(0, 4999), None);
     }
 
-    /// A double `x` in row groups of -1 and -0, 0 and 1, 2 and NaN, and 3:
-    /// 2048 rows each written by DuckDB, which counts NaNs, and 2 by Arrow,
-    /// which doesn't.
+    // A double x in row groups of -1 and -0, 0 and 1, 2 and NaN, and 3:
+    // 2048 rows each written by DuckDB, which counts NaNs, and 2 by Arrow,
+    // which doesn't.
     const DOUBLES: &[u8] = include_bytes!("../tests/data/doubles.parquet");
     const DOUBLES_ARROW: &[u8] = include_bytes!("../tests/data/doubles_arrow.parquet");
 
@@ -1060,9 +1060,9 @@ mod tests {
         let env = pipit_testing::env();
         let files = [SMALL, SMALL];
         let table = open_slices(env, &files).unwrap();
-        // Each file's row groups have `id`s 0 to 2047, 2048 to 4095 and 4096
-        // to 4999. Once the first two are read, a `TopK` of the first 3 by
-        // `id` publishes at most 2: the third is skipped, and of the second
+        // Each file's row groups have ids 0 to 2047, 2048 to 4095 and 4096
+        // to 4999. Once the first two are read, a TopK of the first 3 by
+        // id publishes at most 2: the third is skipped, and of the second
         // file only the first, whose rows a filter above then tests.
         let conditions = [Condition::bounded(0, 0)];
         let pruned = table.pruned(env, &[(0, Forms::FLAT)], &conditions, Ok).unwrap().unwrap();
@@ -1083,9 +1083,9 @@ mod tests {
         let summary =
             |column| table.summary(column).map(|s| (s.rows, s.bounds.map(|b| (b.min, b.max))));
         assert_eq!(summary(None), Some((10000, None)));
-        // `id` is 0 to 4999 in each file.
+        // id is 0 to 4999 in each file.
         assert_eq!(summary(Some(0)), Some((10000, Some((0, 4999)))));
-        // `name` is a string, with no bounds.
+        // name is a string, with no bounds.
         assert_eq!(summary(Some(2)), None);
     }
 
@@ -1095,7 +1095,7 @@ mod tests {
         let env = pipit_testing::env();
         let files = [DICT];
         let table = open_slices(env, &files).unwrap();
-        // `name`, a string column of dictionary pages.
+        // name, a string column of dictionary pages.
         assert!(table.forms(2).contains(Forms::DICTIONARY));
         let first = |forms: Forms| {
             let mut context = Context::new(env, None);
@@ -1136,7 +1136,7 @@ mod tests {
         let table = ParquetTable::from_footers(env, &Uncompressed, [(7, footer)]).unwrap();
         let dyn_table = DynScannable::new(env, table).unwrap();
 
-        // Filter `id >= 4998` and project `(id, name)` so `name` is materialized lazily.
+        // Filter id >= 4998 and project (id, name) so name is materialized lazily.
         let mut b = Builder::new(env).unwrap();
         let (rel, cols) = b.scan(&dyn_table).unwrap();
         let cols: Vec<_> = cols.iter().collect();
@@ -1227,7 +1227,7 @@ mod tests {
             (reads, count)
         };
 
-        // `name = 'zzz'` is above every row group's max -> 0 reads, 0 rows.
+        // name = 'zzz' is above every row group's max -> 0 reads, 0 rows.
         assert_eq!(
             run(&|b, col| {
                 let lhs = b.column_value(col).unwrap();
@@ -1236,7 +1236,7 @@ mod tests {
             }),
             (0, 0)
         );
-        // `name LIKE 'zzz%'` -> 0 reads, 0 rows.
+        // name LIKE 'zzz%' -> 0 reads, 0 rows.
         assert_eq!(
             run(&|b, col| {
                 let lhs = b.column_value(col).unwrap();
@@ -1244,7 +1244,7 @@ mod tests {
             }),
             (0, 0)
         );
-        // `name IN ('aaa', 'bbb')` is below every row group's min (`row...`) -> 0 reads, 0 rows.
+        // name IN ('aaa', 'bbb') is below every row group's min (row...) -> 0 reads, 0 rows.
         assert_eq!(
             run(&|b, col| {
                 let lhs = b.column_value(col).unwrap();
@@ -1255,7 +1255,7 @@ mod tests {
             }),
             (0, 0)
         );
-        // `name = 'row4999'` matches in the last row group -> finds 1 row.
+        // name = 'row4999' matches in the last row group -> finds 1 row.
         let (reads, count) = run(&|b, col| {
             let lhs = b.column_value(col).unwrap();
             let rhs = b.string(b"row4999").unwrap();

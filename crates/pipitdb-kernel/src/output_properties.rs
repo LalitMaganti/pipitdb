@@ -1,7 +1,7 @@
-//! `OutputProperties`: what is known of the batches a plan node outputs, as
-//! Perfetto's, and planning: before a plan is lowered, each node says what it
-//! needs of its inputs' rows, the steps that meet those needs are chosen, and
-//! the node derives what it outputs from that.
+// OutputProperties: what is known of the batches a plan node outputs, as
+// Perfetto's, and planning: before a plan is lowered, each node says what it
+// needs of its inputs' rows, the steps that meet those needs are chosen, and
+// the node derives what it outputs from that.
 
 use crate::allocator::AllocError;
 use crate::allocator::ScopedAllocator;
@@ -11,10 +11,10 @@ use crate::expression::Exprs;
 use crate::lower::LowerError;
 use crate::plan::{ColumnId, LogicalPlan, PlanNodeId, SortKey};
 
-/// A layout known to hold for rows: grouped by the columns of its first
-/// `grouped` keys, none meaning one group, and each group sorted by the
-/// `sorted` keys after them. Rows sorted by (a, b) are also grouped by a, and
-/// sorted by b within each group.
+// A layout known to hold for rows: grouped by the columns of its first
+// grouped keys, none meaning one group, and each group sorted by the
+// sorted keys after them. Rows sorted by (a, b) are also grouped by a, and
+// sorted by b within each group.
 #[derive(Clone, Copy)]
 struct Arrangement {
     grouped: u8,
@@ -39,11 +39,11 @@ impl Arrangement {
     }
 }
 
-/// The most keys an arrangement has: one with more isn't kept, as knowing
-/// less of the order is always safe.
+// The most keys an arrangement has: one with more isn't kept, as knowing
+// less of the order is always safe.
 pub(crate) const ARRANGEMENT_KEYS_MAX: usize = 8;
 
-/// The most arrangements rows are known to have at once.
+// The most arrangements rows are known to have at once.
 const ARRANGEMENTS_MAX: usize = 1 << 4;
 
 /// TODO(#1087)
@@ -103,14 +103,14 @@ pub struct OpenSort {
     pub input: u32,
 }
 
-/// Whether `cols` contains `column`. Out of line so `slice::contains` isn't
-/// repeated at every call site in `is_arranged`.
+// Whether cols contains column. Out of line so slice::contains isn't
+// repeated at every call site in is_arranged.
 #[inline(never)]
 fn has_col(cols: &[ColumnId], column: ColumnId) -> bool {
     cols.contains(&column)
 }
 
-/// Whether `a` holds the same columns as `b`, as often each.
+// Whether a holds the same columns as b, as often each.
 fn is_permutation(a: &[ColumnId], b: &[ColumnId]) -> bool {
     let count = |list: &[ColumnId], column| list.iter().filter(|&&c| c == column).count();
     a.len() == b.len() && b.iter().all(|&column| count(a, column) == count(b, column))
@@ -118,10 +118,10 @@ fn is_permutation(a: &[ColumnId], b: &[ColumnId]) -> bool {
 
 /// TODO(#1087)
 pub struct OutputProperties<'p> {
-    /// The columns of a batch, in order.
+    // The columns of a batch, in order.
     columns: &'p mut SmallVec<Column>,
-    /// Whether `columns` are in order of their ids, as a scan's are, so a
-    /// column is found by halving.
+    // Whether columns are in order of their ids, as a scan's are, so a
+    // column is found by halving.
     sorted: bool,
     /// TODO(#1087)
     pub arrangements: Arrangements,
@@ -165,14 +165,14 @@ impl<'p> OutputProperties<'p> {
         self.columns
     }
 
-    /// Makes every column one that can hold a null.
+    // Makes every column one that can hold a null.
     pub(crate) fn make_nullable(&mut self) {
         for column in self.columns.iter_mut() {
             column.nullable = true;
         }
     }
 
-    /// The types of a batch's columns, in order.
+    // The types of a batch's columns, in order.
     pub(crate) fn types(&self) -> impl Iterator<Item = DataType> + '_ {
         self.columns().iter().map(|column| column.data_type)
     }
@@ -364,7 +364,7 @@ impl<'p> DeriveContext<'p, '_, '_> {
         self.self_
     }
 
-    /// How many inputs the node being derived has.
+    // How many inputs the node being derived has.
     pub(crate) fn input_count(&self) -> usize {
         at!(self.planned, self.self_ as usize).inputs.len()
     }
@@ -392,14 +392,14 @@ impl<'p> DeriveContext<'p, '_, '_> {
         *keep = Some(rows);
     }
 
-    /// The open sort `sort`.
+    // The open sort sort.
     fn open_sort(&mut self, sort: OpenSort) -> &mut Option<InputSort<'p>> {
         let node = at_mut!(self.planned, sort.node as usize);
         &mut at_mut!(node.inputs, sort.input as usize).sort
     }
 }
 
-/// Works out how one input of a node meets the node's needs.
+// Works out how one input of a node meets the node's needs.
 struct InputPlanner<'p, 'a> {
     scoped: &'p ScopedAllocator<'p>,
     node: PlanNodeId,
@@ -479,8 +479,8 @@ pub fn plan_nodes<'p>(
     Ok(planned)
 }
 
-/// Plans how each input of node `id` meets its needs, and derives its
-/// output. Everything below `id` must already be planned.
+// Plans how each input of node id meets its needs, and derives its
+// output. Everything below id must already be planned.
 fn plan_node_inputs<'p>(
     scoped: &'p ScopedAllocator<'p>,
     plan: &LogicalPlan<'_>,

@@ -1,4 +1,4 @@
-//! Inputs and helpers shared by the benchmarks in `benches/`.
+// Inputs and helpers shared by the benchmarks in benches/.
 
 use pipit_kernel::buffer::Buffer;
 use pipit_kernel::column::{ColumnView, DataType};
@@ -14,7 +14,7 @@ use pipit_pipesql::lexer::{Lexer, TokenKind};
 use pipit_pipesql::parser::{parse_expression, parse_query};
 use pipit_pipesql::registry::Registry;
 
-/// This thread's `Env`.
+// This thread's Env.
 pub fn env() -> &'static Env {
     pipit_testing::env()
 }
@@ -29,21 +29,21 @@ static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
 
 static REGISTRY: Registry = Registry::new(&[&PIPESQL]);
 
-/// Queries shaped like real ones, repeated `count` times.
+// Queries shaped like real ones, repeated count times.
 pub fn typical_queries(count: usize) -> String {
     "FROM slice |> WHERE dur > 1000 AND name != 'binder transaction' \
      |> EXTEND ts + dur AS end_ts |> AGGREGATE count(*) AS n GROUP BY track_id\n"
         .repeat(count)
 }
 
-/// Queries with long comments and string literals, repeated `count` times.
+// Queries with long comments and string literals, repeated count times.
 pub fn long_text(count: usize) -> String {
     "-- a long comment explaining what the query below does, in some detail\n\
      FROM t |> WHERE description = 'a long string literal, as found in real data'\n"
         .repeat(count)
 }
 
-/// A long `WHERE`-style expression mixing every operator.
+// A long WHERE-style expression mixing every operator.
 pub fn expression(terms: usize) -> String {
     let term = "(dur * 2 + ts - 1000) / 3 >= 10.5 AND NOT name = 'binder transaction'";
     vec![term; terms].join(" OR ")
@@ -53,14 +53,14 @@ pub fn count_nodes(source: &[u8]) -> u32 {
     parse_expression(crate::env(), source).map_or(0, |ast| ast.node_count())
 }
 
-/// Three-stage queries, one per line.
+// Three-stage queries, one per line.
 pub fn queries(count: usize) -> String {
     "FROM slice |> WHERE dur > 1000 AND name != 'binder transaction' \
      |> SELECT ts, dur / 1000, name, count(*)\n"
         .repeat(count)
 }
 
-/// Parses each line as a query, as an embedder would.
+// Parses each line as a query, as an embedder would.
 pub fn count_query_nodes(source: &str) -> u32 {
     source
         .lines()
@@ -82,8 +82,8 @@ pub fn count_tokens(source: &[u8]) -> u32 {
     count
 }
 
-/// A query prepared in a session of its own, ready to run, as a
-/// benchmark's setup makes it.
+// A query prepared in a session of its own, ready to run, as a
+// benchmark's setup makes it.
 pub struct Ready {
     session: Session<'static>,
     prepared: Prepared<'static>,
@@ -91,7 +91,7 @@ pub struct Ready {
 }
 
 impl Ready {
-    /// Runs it, returning the rows out.
+    // Runs it, returning the rows out.
     pub fn run(&mut self) -> u64 {
         let Ok(mut out) = self.prepared.run(&mut self.session) else { return 0 };
         let mut rows = 0;
@@ -114,13 +114,13 @@ impl Ready {
     }
 }
 
-/// `query` over the tables in `catalog`, prepared in a session of its own.
+// query over the tables in catalog, prepared in a session of its own.
 pub fn plan(catalog: &'static dyn Catalog, query: &str) -> Option<Ready> {
     plan_with_files(catalog, Vec::new(), query)
 }
 
-/// As [`plan`], providing blocking `files` to satisfy sans-I/O `NeedBytes`
-/// requests by file id.
+// As plan, providing blocking files to satisfy sans-I/O NeedBytes
+// requests by file id.
 pub fn plan_with_files(
     catalog: &'static dyn Catalog,
     files: Vec<&'static dyn pipitdb::io::Source>,
@@ -132,13 +132,13 @@ pub fn plan_with_files(
     Some(Ready { session, prepared, files })
 }
 
-/// Plans and runs `query` over `catalog` in a session of its own, as an
-/// embedder would each query, returning the rows out.
+// Plans and runs query over catalog in a session of its own, as an
+// embedder would each query, returning the rows out.
 pub fn plan_and_run(catalog: &'static dyn Catalog, query: &str) -> u64 {
     plan_and_run_with_files(catalog, &[], query)
 }
 
-/// As [`plan_and_run`], providing blocking `files` for sans-I/O reads.
+// As plan_and_run, providing blocking files for sans-I/O reads.
 pub fn plan_and_run_with_files(
     catalog: &'static dyn Catalog,
     files: &[&dyn pipitdb::io::Source],
@@ -167,8 +167,8 @@ pub fn plan_and_run_with_files(
     rows
 }
 
-/// Opens a [`ParquetTable`] synchronously from `(id, source)` pairs via
-/// [`ParquetTable::open`].
+// Opens a ParquetTable synchronously from (id, source) pairs via
+// ParquetTable::open.
 pub fn open_parquet<'a>(
     env: &Env,
     codecs: &'a dyn pipit_parquet::Codec,
@@ -195,7 +195,7 @@ pub fn open_parquet<'a>(
     Ok(table)
 }
 
-/// The table `t`.
+// The table t.
 struct Small(DynScannable<'static>);
 
 impl Catalog for Small {
@@ -204,8 +204,8 @@ impl Catalog for Small {
     }
 }
 
-/// A table `t` of `rows` rows, at most a batch's, in one row group: `id`,
-/// which counts from 0, and `a`, `b` and `c`. Kept for the rest of the run.
+// A table t of rows rows, at most a batch's, in one row group: id,
+// which counts from 0, and a, b and c. Kept for the rest of the run.
 #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
 pub fn small_table(rows: u32) -> &'static dyn Catalog {
     assert!(rows <= BATCH_ROWS_MAX, "one row group");
@@ -229,14 +229,14 @@ pub fn small_table(rows: u32) -> &'static dyn Catalog {
     Box::leak(Box::new(small))
 }
 
-/// `query` over `small_table(rows)`, planned once.
+// query over small_table(rows), planned once.
 #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
 pub fn small_plan(rows: u32, query: &str) -> Ready {
     plan(small_table(rows), query).expect("compiles")
 }
 
-/// `row_groups` full row groups, with four columns. Kept for the rest of the
-/// run, so pipelines can borrow it.
+// row_groups full row groups, with four columns. Kept for the rest of the
+// run, so pipelines can borrow it.
 #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
 pub fn table(row_groups: usize) -> &'static DynScannable<'static> {
     let values = Buffer::allocate(crate::env(), BATCH_ROWS_MAX as usize * 8).expect("allocates");
@@ -254,7 +254,7 @@ pub fn table(row_groups: usize) -> &'static DynScannable<'static> {
     Box::leak(Box::new(DynScannable::new(crate::env(), table).expect("allocates")))
 }
 
-/// The table `slices`.
+// The table slices.
 struct PerfettoSlices(DynScannable<'static>);
 
 impl Catalog for PerfettoSlices {
@@ -263,9 +263,9 @@ impl Catalog for PerfettoSlices {
     }
 }
 
-/// The table Perfetto's `filter_benchmark.cc` filters, row for row: 2^20 rows
-/// of `id`, `dur`, `cpu`, `depth`, a fifth null, and `name`, a dictionary of
-/// 64 strings shared by every row group, as Perfetto's string pool is.
+// The table Perfetto's filter_benchmark.cc filters, row for row: 2^20 rows
+// of id, dur, cpu, depth, a fifth null, and name, a dictionary of
+// 64 strings shared by every row group, as Perfetto's string pool is.
 #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
 pub fn perfetto_slices() -> &'static dyn Catalog {
     let rows = BATCH_ROWS_MAX as usize;
@@ -317,8 +317,8 @@ pub fn perfetto_slices() -> &'static dyn Catalog {
     Box::leak(Box::new(PerfettoSlices(DynScannable::new(crate::env(), table).expect("allocates"))))
 }
 
-/// The filters Perfetto's `filter_benchmark.cc` times, by its names, over
-/// `perfetto_slices`. pipitdb has no `Uint32`, so `cpu` is an `Int64`.
+// The filters Perfetto's filter_benchmark.cc times, by its names, over
+// perfetto_slices. pipitdb has no Uint32, so cpu is an Int64.
 pub const PERFETTO_FILTERS: [(&str, &str); 4] = [
     ("eq_uint32", "FROM slices |> WHERE cpu = 3 |> SELECT id"),
     ("lt_int64", "FROM slices |> WHERE dur < 500 |> SELECT id"),
@@ -326,13 +326,13 @@ pub const PERFETTO_FILTERS: [(&str, &str); 4] = [
     ("eq_string", "FROM slices |> WHERE name = 'name7' |> SELECT id"),
 ];
 
-/// `PERFETTO_FILTERS`' `i`th query over `perfetto_slices`, planned once.
+// PERFETTO_FILTERS' ith query over perfetto_slices, planned once.
 #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
 pub fn perfetto_filter_plan(i: usize) -> Ready {
     plan(perfetto_slices(), PERFETTO_FILTERS[i].1).expect("compiles")
 }
 
-/// A flat column of `rows` of `values`.
+// A flat column of rows of values.
 #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
 fn int64_column(values: &mut dyn Iterator<Item = i64>, rows: u32) -> ColumnView {
     let mut buffer = Buffer::allocate(crate::env(), rows as usize * 8).expect("allocates");
@@ -343,21 +343,21 @@ fn int64_column(values: &mut dyn Iterator<Item = i64>, rows: u32) -> ColumnView 
         .expect("allocates")
 }
 
-/// Whether `join_plan` joins the slices to their threads, and how the
-/// threads' ids are, which decides how `JoinOp` finds a slice's thread.
+// Whether join_plan joins the slices to their threads, and how the
+// threads' ids are, which decides how JoinOp finds a slice's thread.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Joined {
     No,
-    /// Stored as a sequence from 0: a thread is found by its id's number.
+    // Stored as a sequence from 0: a thread is found by its id's number.
     Ids,
-    /// 0 up, in another order: found in an array, by its id's number.
+    // 0 up, in another order: found in an array, by its id's number.
     Shuffled,
-    /// Spread over 2^40: found by hashing.
+    // Spread over 2^40: found by hashing.
     Spread,
 }
 
 impl Joined {
-    /// The ids of the `rows` threads from `first`, of `threads`.
+    // The ids of the rows threads from first, of threads.
     #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
     fn ids(self, context: &mut Context, first: u32, rows: u32, threads: u32) -> ColumnView {
         if matches!(self, Joined::No | Joined::Ids) {
@@ -366,7 +366,7 @@ impl Joined {
         int64_column(&mut (i64::from(first)..).map(|i| self.id(i, i64::from(threads))), rows)
     }
 
-    /// Thread `i`'s id, where its ids are `threads`, a power of two.
+    // Thread i's id, where its ids are threads, a power of two.
     fn id(self, i: i64, threads: i64) -> i64 {
         match self {
             Joined::No | Joined::Ids => i,
@@ -377,11 +377,11 @@ impl Joined {
     }
 }
 
-/// `slices` slices joined to their threads, of which there are `threads`,
-/// as Perfetto's `slice JOIN thread USING (utid)`: each slice's `dur` and its
-/// thread's `tid`. A thread's `id` is stored as a sequence, and 9 in 10
-/// slices' `utid`s, at random, are a thread's. Without a join, the slices'
-/// `dur` alone, to tell what the join costs. Kept for the rest of the run.
+// slices slices joined to their threads, of which there are threads,
+// as Perfetto's slice JOIN thread USING (utid): each slice's dur and its
+// thread's tid. A thread's id is stored as a sequence, and 9 in 10
+// slices' utids, at random, are a thread's. Without a join, the slices'
+// dur alone, to tell what the join costs. Kept for the rest of the run.
 #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
 pub fn join_plan(slices: u32, threads: u32, joined: Joined) -> Ready {
     let mut context = Context::new(env(), None);
@@ -437,7 +437,7 @@ pub fn join_plan(slices: u32, threads: u32, joined: Joined) -> Ready {
     plan(tables, query).expect("compiles")
 }
 
-/// The tables `join_plan` joins.
+// The tables join_plan joins.
 struct SliceThread {
     slice: &'static DynScannable<'static>,
     thread: &'static DynScannable<'static>,
@@ -453,14 +453,14 @@ impl Catalog for SliceThread {
     }
 }
 
-/// Two columns of `table(row_groups)`, scanned: `FROM t |> SELECT d, b`.
+// Two columns of table(row_groups), scanned: FROM t |> SELECT d, b.
 #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
 pub fn scan_plan(row_groups: usize) -> Ready {
     let catalog: &'static One = Box::leak(Box::new(One(table(row_groups))));
     plan(catalog, "FROM t |> SELECT d, b").expect("compiles")
 }
 
-/// One table, `t`.
+// One table, t.
 struct One(&'static DynScannable<'static>);
 
 impl Catalog for One {
@@ -477,11 +477,11 @@ mod tests {
 
     use super::*;
 
-    /// A Parquet file of 5,000 rows of `id`, `quarter` and `name`.
+    // A Parquet file of 5,000 rows of id, quarter and name.
     static NULLS: &[u8] =
         include_bytes!("../../../crates/pipitdb-parquet/tests/data/nulls.parquet");
 
-    /// Table `t`, a Parquet file, whose columns can be read lazily.
+    // Table t, a Parquet file, whose columns can be read lazily.
     struct Lazy(DynScannable<'static>);
 
     impl Catalog for Lazy {
@@ -501,15 +501,15 @@ mod tests {
         assert_eq!(plan_and_run_with_files(catalog, &[&NULLS], query), 3);
     }
 
-    /// A double `x` holding NaN, -0 and 0, written by DuckDB and by Arrow.
+    // A double x holding NaN, -0 and 0, written by DuckDB and by Arrow.
     static DOUBLES: &[u8] =
         include_bytes!("../../../crates/pipitdb-parquet/tests/data/doubles.parquet");
     static DOUBLES_ARROW: &[u8] =
         include_bytes!("../../../crates/pipitdb-parquet/tests/data/doubles_arrow.parquet");
 
-    /// Row groups skipped by their statistics lose no rows: NaN is above
-    /// every number, and -0 is 0. DuckDB gets 3074 for `x > 2.5`: it skips
-    /// Arrow's group of 2 and NaN, whose max is 2.
+    // Row groups skipped by their statistics lose no rows: NaN is above
+    // every number, and -0 is 0. DuckDB gets 3074 for x > 2.5: it skips
+    // Arrow's group of 2 and NaN, whose max is 2.
     #[test]
     fn finds_doubles_in_row_groups_their_statistics_keep() {
         let f0 = ParquetFile::from_slice(env(), DOUBLES).unwrap();

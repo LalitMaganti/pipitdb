@@ -1,5 +1,5 @@
-//! Parses plain SQL (`SELECT ...`, set operations, `ORDER BY`, `LIMIT`) into
-//! `Tag::Select` nodes in the shared `pipit_syntax` AST.
+// Parses plain SQL (SELECT ..., set operations, ORDER BY, LIMIT) into
+// Tag::Select nodes in the shared pipit_syntax AST.
 
 use pipit_syntax::ast::{Node, Tag};
 use pipit_syntax::error::{Error, ErrorCode, Span};
@@ -7,7 +7,7 @@ use pipit_syntax::keywords::same_word;
 use pipit_syntax::lexer::TokenKind;
 use pipit_syntax::parser::Parser;
 
-/// Join kind encoded in a join node's first child (`Tag::Integer`, `len == 0`).
+// Join kind encoded in a join node's first child (Tag::Integer, len == 0).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum SqlJoinKind {
@@ -16,7 +16,7 @@ pub(crate) enum SqlJoinKind {
     Right = 2,
 }
 
-/// Set operation kind encoded in a set-op node's first child.
+// Set operation kind encoded in a set-op node's first child.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum SqlSetOp {
@@ -26,8 +26,8 @@ pub(crate) enum SqlSetOp {
     Except = 3,
 }
 
-/// Words that cannot be used as an implicit alias (without `AS`) after a
-/// `SELECT` expression.
+// Words that cannot be used as an implicit alias (without AS) after a
+// SELECT expression.
 const SELECT_CLAUSE_WORDS: &[&[u8]] = &[
     b"from",
     b"where",
@@ -44,8 +44,8 @@ const SELECT_CLAUSE_WORDS: &[&[u8]] = &[
     b"window",
 ];
 
-/// Words that cannot be used as an implicit alias (without `AS`) after a
-/// table reference in `FROM` or `JOIN`.
+// Words that cannot be used as an implicit alias (without AS) after a
+// table reference in FROM or JOIN.
 const FROM_CLAUSE_WORDS: &[&[u8]] = &[
     b"where",
     b"group",
@@ -71,13 +71,13 @@ const FROM_CLAUSE_WORDS: &[&[u8]] = &[
     b"window",
 ];
 
-/// Parses a SQL query (`SELECT ...`, set operations, trailing `ORDER BY` and
-/// `LIMIT`) into a `Tag::List` node.
-///
-/// Node shapes (distinguished by `child_count()`):
-/// - `6`: `[distinct, select_list, from_list, where_expr, group_by_list, having_expr]`
-/// - `3`: `[set_op, left, right]`
-/// - `2`: `[body, trailing]` where `trailing` is `[order_by_list, limit_expr, offset_expr]`
+// Parses a SQL query (SELECT ..., set operations, trailing ORDER BY and
+// LIMIT) into a Tag::List node.
+//
+// Node shapes (distinguished by child_count()):
+// - 6: [distinct, select_list, from_list, where_expr, group_by_list, having_expr]
+// - 3: [set_op, left, right]
+// - 2: [body, trailing] where trailing is [order_by_list, limit_expr, offset_expr]
 pub(crate) fn parse_sql(parser: &mut Parser<'_>) -> Result<Node, Error> {
     let body = parse_set_op(parser)?;
     let trailing = parse_trailing(parser)?;
@@ -87,7 +87,7 @@ pub(crate) fn parse_sql(parser: &mut Parser<'_>) -> Result<Node, Error> {
     Ok(parser.list(Tag::List, &[body, trailing]))
 }
 
-/// Parses `term ((UNION [ALL | DISTINCT] | EXCEPT [DISTINCT]) term)*`.
+// Parses term ((UNION [ALL | DISTINCT] | EXCEPT [DISTINCT]) term)*.
 fn parse_set_op(parser: &mut Parser<'_>) -> Result<Node, Error> {
     let mut left = parse_intersect(parser)?;
     loop {
@@ -110,7 +110,7 @@ fn parse_set_op(parser: &mut Parser<'_>) -> Result<Node, Error> {
     }
 }
 
-/// Parses `primary (INTERSECT [DISTINCT] primary)*`.
+// Parses primary (INTERSECT [DISTINCT] primary)*.
 fn parse_intersect(parser: &mut Parser<'_>) -> Result<Node, Error> {
     let mut left = parse_primary(parser)?;
     while parser.eat_word("intersect")? {
@@ -122,7 +122,7 @@ fn parse_intersect(parser: &mut Parser<'_>) -> Result<Node, Error> {
     Ok(left)
 }
 
-/// Parses either a single `SELECT ...` block or a parenthesized `( query )`.
+// Parses either a single SELECT ... block or a parenthesized ( query ).
 fn parse_primary(parser: &mut Parser<'_>) -> Result<Node, Error> {
     if parser.current().kind == TokenKind::LeftParen {
         return parser.subquery();
@@ -130,7 +130,7 @@ fn parse_primary(parser: &mut Parser<'_>) -> Result<Node, Error> {
     parse_select_block(parser)
 }
 
-/// Parses `SELECT [DISTINCT|ALL] items [FROM ...] [WHERE ...] [GROUP BY ...] [HAVING ...]`.
+// Parses SELECT [DISTINCT|ALL] items [FROM ...] [WHERE ...] [GROUP BY ...] [HAVING ...].
 fn parse_select_block(parser: &mut Parser<'_>) -> Result<Node, Error> {
     parser.expect_word("select")?;
     let distinct = if parser.at_word("distinct") {
@@ -154,7 +154,7 @@ fn parse_select_block(parser: &mut Parser<'_>) -> Result<Node, Error> {
     Ok(parser.list(Tag::List, &[distinct, select_list, from, where_expr, group_by, having]))
 }
 
-/// Parses one `SELECT` item: `*`, `t.*`, `expr [[AS] alias]`.
+// Parses one SELECT item: `*`, t.*, expr [[AS] alias].
 fn parse_select_item(parser: &mut Parser<'_>) -> Result<Node, Error> {
     if parser.current().kind == TokenKind::Star {
         let token = parser.advance()?;
@@ -168,7 +168,7 @@ fn parse_select_item(parser: &mut Parser<'_>) -> Result<Node, Error> {
     parser.written_name(expr, start)
 }
 
-/// Parses `FROM` table references: comma joins and `[INNER|LEFT|RIGHT|CROSS] JOIN`.
+// Parses FROM table references: comma joins and [INNER|LEFT|RIGHT|CROSS] JOIN.
 fn parse_from(parser: &mut Parser<'_>) -> Result<Node, Error> {
     let mut entries = [Node::empty(); 64];
     let mut count = 0usize;
@@ -213,8 +213,8 @@ fn parse_from(parser: &mut Parser<'_>) -> Result<Node, Error> {
     Ok(parser.list(Tag::List, at!(entries, ..count)))
 }
 
-/// Parses `[INNER | LEFT [OUTER] | RIGHT [OUTER] | CROSS] JOIN`, returning
-/// `(kind, is_cross)`.
+// Parses [INNER | LEFT [OUTER] | RIGHT [OUTER] | CROSS] JOIN, returning
+// (kind, is_cross).
 fn parse_join_keyword(parser: &mut Parser<'_>) -> Result<Option<(SqlJoinKind, bool)>, Error> {
     if parser.eat_word("join")? {
         return Ok(Some((SqlJoinKind::Inner, false)));
@@ -241,7 +241,7 @@ fn parse_join_keyword(parser: &mut Parser<'_>) -> Result<Option<(SqlJoinKind, bo
     Ok(None)
 }
 
-/// Parses a table name or parenthesized subquery, with optional `[AS] alias`.
+// Parses a table name or parenthesized subquery, with optional [AS] alias.
 fn parse_table_source(parser: &mut Parser<'_>) -> Result<Node, Error> {
     let source = if parser.current().kind == TokenKind::LeftParen {
         parser.subquery()?
@@ -254,8 +254,8 @@ fn parse_table_source(parser: &mut Parser<'_>) -> Result<Node, Error> {
     Ok(source)
 }
 
-/// Parses an optional `[AS] alias`, rejecting `forbidden` clause keywords when
-/// `AS` is omitted.
+// Parses an optional [AS] alias, rejecting forbidden clause keywords when
+// AS is omitted.
 fn parse_optional_alias(
     parser: &mut Parser<'_>,
     forbidden: &[&[u8]],
@@ -278,7 +278,7 @@ fn parse_optional_alias(
     Ok(Some(parser.name_node()?))
 }
 
-/// Parses optional trailing `ORDER BY ...` and `LIMIT expr [OFFSET expr]`.
+// Parses optional trailing ORDER BY ... and LIMIT expr [OFFSET expr].
 fn parse_trailing(parser: &mut Parser<'_>) -> Result<Node, Error> {
     let order_by = if parser.eat_word("order")? {
         parser.expect_word("by")?;
@@ -299,7 +299,7 @@ fn parse_trailing(parser: &mut Parser<'_>) -> Result<Node, Error> {
     Ok(parser.list(Tag::List, &[order_by, limit, offset]))
 }
 
-/// Encodes a small enum discriminant as a non-empty `Tag::Integer` leaf.
+// Encodes a small enum discriminant as a non-empty Tag::Integer leaf.
 fn marker(value: u32) -> Node {
     Node::leaf(Tag::Integer, Span { start: value, len: 0 })
 }

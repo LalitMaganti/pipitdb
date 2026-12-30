@@ -1,11 +1,11 @@
-//! Bounds of a chunk's integers, or doubles' keys, from their type and the
-//! chunk's statistics.
+// Bounds of a chunk's integers, or doubles' keys, from their type and the
+// chunk's statistics.
 
 use pipit_kernel::column::{Bounds, ColumnView, DataType};
 
 use crate::footer::{Chunk, Column, Logical, Physical};
 
-/// `column`, with `bounds` if known.
+// column, with bounds if known.
 pub(crate) fn bounded(column: ColumnView, bounds: Option<Bounds>) -> ColumnView {
     match bounds {
         Some(bounds) => column.with_bounds(bounds),
@@ -13,8 +13,8 @@ pub(crate) fn bounded(column: ColumnView, bounds: Option<Bounds>) -> ColumnView 
     }
 }
 
-/// Bounds of `column`'s values in `chunk`, if it's of integers: from their
-/// type, for 32-bit ones, narrowed by the chunk's statistics.
+// Bounds of column's values in chunk, if it's of integers: from their
+// type, for 32-bit ones, narrowed by the chunk's statistics.
 pub(crate) fn of_chunk(column: Column, chunk: &Chunk) -> Option<Bounds> {
     if column.data_type() != Some(DataType::Int64) {
         return None;
@@ -34,9 +34,9 @@ pub(crate) fn of_chunk(column: Column, chunk: &Chunk) -> Option<Bounds> {
     (min <= max).then_some(Bounds { min, max })
 }
 
-/// Bounds of the keys filters compare `column`'s values in `chunk` by:
-/// `of_chunk`'s for integers, and doubles' `float_key`s or strings'
-/// `string_key`s if their statistics are `ordered` as those are.
+// Bounds of the keys filters compare column's values in chunk by:
+// of_chunk's for integers, and doubles' float_keys or strings'
+// string_keys if their statistics are ordered as those are.
 pub(crate) fn of_keys(ordered: bool, column: Column, chunk: &Chunk) -> Option<Bounds> {
     if column.data_type() == Some(DataType::Int64) {
         return of_chunk(column, chunk);

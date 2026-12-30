@@ -1,7 +1,7 @@
-//! What an embedder ships: SQL over Parquet files, compiled, planned and run
-//! within a memory budget, and every value of its result read. CI measures
-//! its size, built as a library as `dev-crates/pipitdb-bench/check_size.sh` does, so a
-//! feature counts once SQL can reach it.
+// What an embedder ships: SQL over Parquet files, compiled, planned and run
+// within a memory budget, and every value of its result read. CI measures
+// its size, built as a library as dev-crates/pipitdb-bench/check_size.sh does, so a
+// feature counts once SQL can reach it.
 
 #![allow(unsafe_code)]
 #![no_std]
@@ -23,8 +23,8 @@ use pipit_pipesql::compile::compile;
 use pipit_pipesql::registry::Registry;
 use pipit_pipesql::stages::{AGGREGATION, JOINS, RELATIONAL};
 
-/// Every stage and function PipeSQL comes with, and plain SQL and the string,
-/// math and date functions if their features are on.
+// Every stage and function PipeSQL comes with, and plain SQL and the string,
+// math and date functions if their features are on.
 static PIPESQL: pipit_pipesql::PipeSql =
     pipit_pipesql::PipeSql::new(&[RELATIONAL, AGGREGATION, JOINS]);
 static REGISTRY: Registry = Registry::new(&[
@@ -42,7 +42,7 @@ static REGISTRY: Registry = Registry::new(&[
     pipit_builtins::DATE_FUNCTIONS,
 ]);
 
-/// A table a query can read: its name, and its Parquet file.
+// A table a query can read: its name, and its Parquet file.
 #[repr(C)]
 pub struct TableFile {
     pub name: *const u8,
@@ -51,7 +51,7 @@ pub struct TableFile {
     pub len: usize,
 }
 
-/// The tables, by name.
+// The tables, by name.
 struct Tables<'a> {
     names: SmallVec<&'a str>,
     tables: SmallVec<DynScannable<'a>>,
@@ -64,14 +64,14 @@ impl Catalog for Tables<'_> {
     }
 }
 
-/// Runs `query`, of `query_len` bytes, over the `count` tables of `tables`,
-/// in `budget` bytes, and returns a hash of every value of its result, or
-/// `u64::MAX` if it fails.
-///
-/// # Safety
-///
-/// `tables` must be valid for `count` tables, each of whose names and files
-/// valid for their lengths, and `query` for `query_len` bytes.
+// Runs query, of query_len bytes, over the count tables of tables,
+// in budget bytes, and returns a hash of every value of its result, or
+// u64::MAX if it fails.
+//
+// # Safety
+//
+// tables must be valid for count tables, each of whose names and files
+// valid for their lengths, and query for query_len bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn run_query(
     tables: *const TableFile,
@@ -88,7 +88,7 @@ pub unsafe extern "C" fn run_query(
     run(&env, files, query).unwrap_or(u64::MAX)
 }
 
-/// Opens one in-memory table (CSV or Parquet) as a sans-I/O `DynScannable`.
+// Opens one in-memory table (CSV or Parquet) as a sans-I/O DynScannable.
 fn open_table<'e>(env: &'e Env, id: u32, source: &[u8]) -> Option<DynScannable<'e>> {
     #[cfg(feature = "csv")]
     if !source.starts_with(b"PAR1") {
@@ -103,7 +103,7 @@ fn open_table<'e>(env: &'e Env, id: u32, source: &[u8]) -> Option<DynScannable<'
     DynScannable::new(env, table).ok()
 }
 
-/// As `run_query`, with every allocation from `env`.
+// As run_query, with every allocation from env.
 fn run(env: &Env, files: &[TableFile], query: &[u8]) -> Option<u64> {
     // The files, which their tables borrow for the query.
     let mut sources: SmallVec<&[u8]> = SmallVec::fixed(env, files.len()).ok()?;
@@ -112,7 +112,7 @@ fn run(env: &Env, files: &[TableFile], query: &[u8]) -> Option<u64> {
         tables: SmallVec::fixed(env, files.len()).ok()?,
     };
     for file in files {
-        // SAFETY: guaranteed by `run_query`'s caller.
+        // SAFETY: guaranteed by run_query's caller.
         let (name, bytes) = unsafe {
             (
                 core::slice::from_raw_parts(file.name, file.name_len),
@@ -178,17 +178,17 @@ unsafe extern "C" {
 
 struct LibcAllocator;
 
-// SAFETY: `aligned_alloc` returns memory valid for the layout.
+// SAFETY: aligned_alloc returns memory valid for the layout.
 unsafe impl GlobalAlloc for LibcAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // `aligned_alloc` needs the size to be a multiple of the alignment.
+        // aligned_alloc needs the size to be a multiple of the alignment.
         let layout = layout.pad_to_align();
         // SAFETY: the alignment is a power of two and divides the size.
         unsafe { aligned_alloc(layout.align(), layout.size()) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, _: Layout) {
-        // SAFETY: `ptr` came from `aligned_alloc`.
+        // SAFETY: ptr came from aligned_alloc.
         unsafe { free(ptr) }
     }
 }

@@ -32,7 +32,7 @@ impl Source for FileSource {
     }
 }
 
-/// Fills `into` with `file`'s bytes from `offset`.
+// Fills into with file's bytes from offset.
 #[cfg(unix)]
 fn read_at(file: &File, into: &mut [u8], offset: u64) -> std::io::Result<()> {
     std::os::unix::fs::FileExt::read_exact_at(file, into, offset)
@@ -51,7 +51,7 @@ fn read_at(file: &File, mut into: &mut [u8], mut offset: u64) -> std::io::Result
     Ok(())
 }
 
-/// Elsewhere, such as Wasm, there are no files to read.
+// Elsewhere, such as Wasm, there are no files to read.
 #[cfg(not(any(unix, windows)))]
 fn read_at(_: &File, _: &mut [u8], _: u64) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())

@@ -1,6 +1,6 @@
-//! `LimitOp`: the first `count` rows of its child after skipping `offset`,
-//! as `LIMIT count OFFSET offset` does; and `Limit`, the operator that runs
-//! it, which stops its pipeline once it has them.
+// LimitOp: the first count rows of its child after skipping offset,
+// as LIMIT count OFFSET offset does; and Limit, the operator that runs
+// it, which stops its pipeline once it has them.
 
 use crate::context::Context;
 use crate::error::Error;
@@ -28,14 +28,14 @@ impl LimitOp {
 }
 
 impl<'c> Op<'c> for LimitOp {
-    /// Makes no columns and reads none.
+    // Makes no columns and reads none.
     fn prune(&mut self, _: &mut Needed) -> Pruned {
         Pruned::Keep
     }
 
     fn reads(&self, _: &mut Needed) {}
 
-    /// At most `count` rows, after skipping `offset`, when both are literals.
+    // At most count rows, after skipping offset, when both are literals.
     fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         let mut out = inputs.first()?.after_filters();
         out.demote_ids();
@@ -45,8 +45,8 @@ impl<'c> Op<'c> for LimitOp {
         Some(out)
     }
 
-    /// Its input's, less some rows. The sort just before, if any, only needs
-    /// to output the rows read here, if a `TopK` can count them.
+    // Its input's, less some rows. The sort just before, if any, only needs
+    // to output the rows read here, if a TopK can count them.
     fn derive<'p>(
         &self,
         c: &mut DeriveContext<'p, '_, 'c>,
@@ -83,15 +83,15 @@ impl<'c> Op<'c> for LimitOp {
     }
 }
 
-/// Drops the first `offset` rows, then keeps up to `count` rows, in order, by
-/// narrowing each batch's selection: nothing is copied, and no values read.
+// Drops the first offset rows, then keeps up to count rows, in order, by
+// narrowing each batch's selection: nothing is copied, and no values read.
 struct Limit {
     count: BoundCount,
     offset: BoundCount,
 }
 
-/// Resolved count/offset, how many rows of the offset are dropped, and how
-/// many are kept.
+// Resolved count/offset, how many rows of the offset are dropped, and how
+// many are kept.
 #[derive(Default)]
 struct Counted {
     count: u64,
@@ -170,8 +170,8 @@ mod tests {
     use crate::selection::Kept;
     use crate::step::{DynSource, Source};
 
-    /// `batches` batches of two rows, counting up from 0, counting in
-    /// `pulled` how many were asked for.
+    // batches batches of two rows, counting up from 0, counting in
+    // pulled how many were asked for.
     struct Counting<'a> {
         batches: i64,
         pulled: &'a Cell<i64>,
@@ -203,7 +203,7 @@ mod tests {
         }
     }
 
-    /// The rows kept, and how many batches the source made, of 5.
+    // The rows kept, and how many batches the source made, of 5.
     fn limited(count: u64, offset: u64) -> (Vec<i64>, i64) {
         let env = Env::current();
         let pulled = Cell::new(0);

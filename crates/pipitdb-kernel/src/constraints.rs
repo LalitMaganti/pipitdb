@@ -1,16 +1,16 @@
-//! `constraints`: pure abstract-domain lattice over boolean `Expr` trees.
-//!
-//! Summarizes a boolean expression into a bounded per-column domain (`Values`
-//! over the engine's uniform `i64` key space plus `keeps_null` for SQL
-//! three-valued logic) and column equalities (`a = b`), using `and` and `or`
-//! with `NOT` pushed to leaves via De Morgan's laws.
-//! The lattice computation is pure and allocation-free.
-//!
-//! Three consumers share this single interpreter:
-//! - `Condition::new` (row-group pruning on scans)
-//! - `FilterOp::estimate` (cardinality estimation)
-//! - `simplify_filters` (`OR` -> `IN` / merged ranges, dead-branch removal,
-//!   multi-column `OR` factoring, and `Int64` equality hoisting/propagation).
+// constraints: pure abstract-domain lattice over boolean Expr trees.
+//
+// Summarizes a boolean expression into a bounded per-column domain (Values
+// over the engine's uniform i64 key space plus keeps_null for SQL
+// three-valued logic) and column equalities (a = b), using and and or
+// with NOT pushed to leaves via De Morgan's laws.
+// The lattice computation is pure and allocation-free.
+//
+// Three consumers share this single interpreter:
+// - Condition::new (row-group pruning on scans)
+// - FilterOp::estimate (cardinality estimation)
+// - simplify_filters (OR -> IN / merged ranges, dead-branch removal,
+//   multi-column OR factoring, and Int64 equality hoisting/propagation).
 
 use crate::allocator::AllocError;
 use crate::column::{Bounds, DataType};
@@ -21,30 +21,30 @@ use crate::expression::{Expr, ExprOp, ExprStep, Exprs};
 use crate::filter::{Comparison, Range, float_key};
 use crate::plan::{ColumnId, ColumnSchema, DynOp, FilterOp, LogicalPlan};
 
-/// Maximum distinct values collected when rewriting `OR` equalities to `IN`.
+// Maximum distinct values collected when rewriting OR equalities to IN.
 const SET_MAX: usize = 16;
 
-/// Maximum distinct columns tracked per `Summary`.
+// Maximum distinct columns tracked per Summary.
 const COLS_MAX: usize = 8;
 
-/// Maximum column-equality pairs tracked per `Summary`.
+// Maximum column-equality pairs tracked per Summary.
 const EQS_MAX: usize = 4;
 
-/// Maximum recursion depth when summarizing an expression tree.
+// Maximum recursion depth when summarizing an expression tree.
 const DEPTH_MAX: usize = 32;
 
 const EVERY: Range = Range { lo: i64::MIN, span: u64::MAX };
 
-/// Constraint on the non-null values of one column, in its uniform `i64` key
-/// space (`Int64` value, `ordered::float_key` for `Float64`, or interned
-/// `StringPool` id for `String`).
+// Constraint on the non-null values of one column, in its uniform i64 key
+// space (Int64 value, ordered::float_key for Float64, or interned
+// StringPool id for String).
 #[derive(Clone, Copy)]
 pub(crate) enum Values {
-    /// No non-null values.
+    // No non-null values.
     None,
-    /// Wrapping range of keys (as `filter::Range` tests). `exact` is true when
-    /// every key in the range is kept, false when only a subset may be kept
-    /// (`Range(EVERY, false)` is unconstrained / top).
+    // Wrapping range of keys (as filter::Range tests). exact is true when
+    // every key in the range is kept, false when only a subset may be kept
+    // (Range(EVERY, false) is unconstrained / top).
     Range(Range, bool),
 }
 
@@ -55,7 +55,7 @@ impl Values {
         matches!(self, Values::Range(r, false) if r.span == u64::MAX)
     }
 
-    /// Those not in this, for an ordered numeric type.
+    // Those not in this, for an ordered numeric type.
     #[inline(never)]
     pub(crate) fn not(self) -> Values {
         match self {
@@ -72,7 +72,7 @@ impl Values {
         }
     }
 
-    /// Whether any non-null value in `bounds` (if known) could be in `self`.
+    // Whether any non-null value in bounds (if known) could be in self.
     pub(crate) fn intersects(self, bounds: Option<Bounds>) -> bool {
         let kept = match bounds {
             Some(b) => and_values(self, Values::Range(Range::between(b.min, b.max), true)),
@@ -82,14 +82,14 @@ impl Values {
     }
 }
 
-/// Per-column abstract domain entry: column id, type, non-null `values`,
-/// whether `NULL` makes the predicate true, and optional `IN` cardinality.
+// Per-column abstract domain entry: column id, type, non-null values,
+// whether NULL makes the predicate true, and optional IN cardinality.
 #[derive(Clone, Copy)]
 pub(crate) struct Entry {
     pub(crate) col: ColumnId,
     pub(crate) data_type: DataType,
     pub(crate) keeps_null: bool,
-    /// Upper bound on distinct values for `FilterOp::estimate` (`0` = unknown).
+    // Upper bound on distinct values for FilterOp::estimate (0 = unknown).
     pub(crate) count: u16,
     pub(crate) values: Values,
 }
@@ -116,8 +116,8 @@ impl Entry {
     }
 }
 
-/// Sound over-approximation of a boolean expression: `expr(row) => summary(row)`.
-/// When `exact` is true, `expr(row) <=> summary(row)`.
+// Sound over-approximation of a boolean expression: expr(row) => summary(row).
+// When exact is true, expr(row) <=> summary(row).
 #[derive(Clone, Copy)]
 pub(crate) struct Summary {
     entries: [Entry; COLS_MAX],
@@ -177,7 +177,7 @@ impl Summary {
         self.entries().iter().position(|e| e.col == col)
     }
 
-    /// Domain for a single-column expression (used by `Condition::new`).
+    // Domain for a single-column expression (used by Condition::new).
     pub(crate) fn single_domain(&self) -> Option<Entry> {
         if self.empty {
             return Some(Entry::ZERO);
@@ -189,7 +189,7 @@ impl Summary {
     }
 }
 
-/// Summarizes one expression tree into `out` (pure, allocation-free).
+// Summarizes one expression tree into out (pure, allocation-free).
 #[inline(never)]
 pub(crate) fn summarize_one(
     nodes: &[ExprStep],
@@ -201,7 +201,7 @@ pub(crate) fn summarize_one(
     summarize(nodes, listed, root, true, 0, col_type, out);
 }
 
-/// Applies `summary` of one filter conjunct to cardinality `estimate`.
+// Applies summary of one filter conjunct to cardinality estimate.
 #[inline(never)]
 pub(crate) fn apply_estimate(summary: &Summary, out: &mut Estimate) {
     if summary.col_len == 0 {
@@ -232,8 +232,8 @@ pub(crate) fn apply_estimate(summary: &Summary, out: &mut Estimate) {
     }
 }
 
-/// Fixed buffer for building rewritten `FilterOp` conjuncts without
-/// intermediate `SmallVec` allocations or drop glue.
+// Fixed buffer for building rewritten FilterOp conjuncts without
+// intermediate SmallVec allocations or drop glue.
 struct OutExprs {
     buf: [Expr; 32],
     len: usize,
@@ -260,7 +260,7 @@ impl OutExprs {
     }
 }
 
-/// Runs the constraint-lattice pass over every `FilterOp` in `plan`.
+// Runs the constraint-lattice pass over every FilterOp in plan.
 #[inline(never)]
 pub(crate) fn simplify_filters(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
     let mut combined = Summary::new();
@@ -287,8 +287,8 @@ pub(crate) fn simplify_filters(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<
     Ok(())
 }
 
-/// Analyzes and rewrites one `FilterOp`'s `conjuncts` into `out`, returning
-/// whether at least one conjunct was replaced or hoisted.
+// Analyzes and rewrites one FilterOp's conjuncts into out, returning
+// whether at least one conjunct was replaced or hoisted.
 #[inline(never)]
 fn rewrite_filter(
     exprs: &mut Exprs,
@@ -366,7 +366,7 @@ fn rewrite_filter(
     Ok(!out.overflow && (replaced_any || out.len != before_hoist))
 }
 
-/// Whether `e` can be emitted as a tight `Eq`/`Ge`/`Le` filter conjunct.
+// Whether e can be emitted as a tight Eq/Ge/Le filter conjunct.
 #[inline(never)]
 fn emittable(e: Entry) -> bool {
     !e.keeps_null
@@ -379,8 +379,8 @@ fn emittable(e: Entry) -> bool {
         )
 }
 
-/// Pure `OR` -> `IN` collector for a tree of `col = const` / `col IN (...)`
-/// on one column.
+// Pure OR -> IN collector for a tree of col = const / col IN (...)
+// on one column.
 fn collect_or_in(
     nodes: &[ExprStep],
     listed: &[i64],
@@ -459,7 +459,7 @@ fn try_rewrite_or_in(
     Ok(true)
 }
 
-/// Bottom-up abstract interpretation of `nodes[root]` with polarity `want`.
+// Bottom-up abstract interpretation of nodes[root] with polarity want.
 fn summarize(
     nodes: &[ExprStep],
     listed: &[i64],
@@ -508,7 +508,7 @@ fn summarize(
     }
 }
 
-/// Whether a filter compares a numeric value of type `of` with `data_type`.
+// Whether a filter compares a numeric value of type of with data_type.
 fn numeric_compared(data_type: DataType, of: DataType) -> bool {
     matches!(
         (data_type, of),
@@ -517,8 +517,8 @@ fn numeric_compared(data_type: DataType, of: DataType) -> bool {
     )
 }
 
-/// Uniform `i64` key for a numeric constant of type `of` compared against a
-/// column of type `data_type`.
+// Uniform i64 key for a numeric constant of type of compared against a
+// column of type data_type.
 #[inline(never)]
 fn numeric_key(data_type: DataType, of: DataType, int: i64, double: f64) -> i64 {
     #[expect(clippy::cast_precision_loss, reason = "as filters widen it")]
@@ -716,7 +716,7 @@ fn or(a: &mut Summary, b: &Summary) {
     }
 }
 
-/// Pure intersection of two `Values`.
+// Pure intersection of two Values.
 #[inline(never)]
 fn and_values(a: Values, b: Values) -> Values {
     let (Values::Range(a, ea), Values::Range(b, eb)) = (a, b) else {
@@ -748,7 +748,7 @@ fn and_values(a: Values, b: Values) -> Values {
     out
 }
 
-/// Pure union of two `Values`.
+// Pure union of two Values.
 #[inline(never)]
 fn or_values(data_type: DataType, a: Values, b: Values) -> (Values, bool) {
     match (a, b) {

@@ -1,6 +1,6 @@
-//! Real data: the slices Perfetto exported for its own benchmarks, in
-//! `test/data` of a Perfetto checkout at `$PIPIT_PERFETTO` (`~/perfetto` by
-//! default). Not in CI, which has no checkout.
+// Real data: the slices Perfetto exported for its own benchmarks, in
+// test/data of a Perfetto checkout at $PIPIT_PERFETTO (~/perfetto by
+// default). Not in CI, which has no checkout.
 
 use pipit_kernel::containers::BitSlice;
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ fn data_dir() -> PathBuf {
     perfetto.join("test/data")
 }
 
-/// The `slice` table, or `None` if there's no Perfetto checkout.
+// The slice table, or None if there's no Perfetto checkout.
 pub fn slices() -> Option<&'static DynScannable<'static>> {
     let env = crate::env();
     let text = std::fs::read_to_string(data_dir().join("slice_table_for_benchmarks.csv")).ok()?;
@@ -29,13 +29,13 @@ pub fn slices() -> Option<&'static DynScannable<'static>> {
     Some(Box::leak(Box::new(DynScannable::new(env, table).ok()?)))
 }
 
-/// `query` over `slices`, compiled, optimized and lowered, ready to run.
+// query over slices, compiled, optimized and lowered, ready to run.
 pub fn slice_query(slices: &'static DynScannable<'static>, query: &str) -> Option<crate::Ready> {
     crate::plan(Box::leak(Box::new(Slices(slices))), query)
 }
 
-/// The PipeSQL of the query called `name` in `clickbench/queries.tsv`, if
-/// pipitdb can run it yet.
+// The PipeSQL of the query called name in clickbench/queries.tsv, if
+// pipitdb can run it yet.
 pub fn clickbench_query(name: &str) -> Option<&'static str> {
     let queries = include_str!("../clickbench/queries.tsv");
     let pipesql = queries.lines().find_map(|line| {
@@ -45,8 +45,8 @@ pub fn clickbench_query(name: &str) -> Option<&'static str> {
     pipesql.filter(|pipesql| !pipesql.is_empty())
 }
 
-/// The PipeSQL of query `number` of TPC suite `suite`, `tpch` or `tpcds`, in
-/// `tpc/SUITE.tsv`, if pipitdb can run it yet.
+// The PipeSQL of query number of TPC suite suite, tpch or tpcds, in
+// tpc/SUITE.tsv, if pipitdb can run it yet.
 pub fn tpc_query(suite: &str, number: &str) -> Option<&'static str> {
     let queries = match suite {
         "tpch" => include_str!("../tpc/tpch.tsv"),
@@ -68,9 +68,9 @@ impl Catalog for Slices {
     }
 }
 
-/// A table of CSV `text`, with a header. Every column is `Int64`: one whose
-/// values aren't all numbers holds an id for each distinct string, and
-/// `[NULL]` or nothing is null.
+// A table of CSV text, with a header. Every column is Int64: one whose
+// values aren't all numbers holds an id for each distinct string, and
+// [NULL] or nothing is null.
 fn csv_table(text: &str) -> Option<Table> {
     let env = crate::env();
     let mut lines = text.lines();
@@ -97,8 +97,8 @@ fn csv_table(text: &str) -> Option<Table> {
     Table::new(env, &schema, &groups).ok()
 }
 
-/// One column: numbers as they are, or ids for strings, with a validity
-/// bitmap if any is null.
+// One column: numbers as they are, or ids for strings, with a validity
+// bitmap if any is null.
 fn int64s(values: &[Option<String>]) -> Option<ColumnView> {
     let env = crate::env();
     let numbers = values.iter().flatten().all(|value| value.parse::<i64>().is_ok());
@@ -126,8 +126,8 @@ fn int64s(values: &[Option<String>]) -> Option<ColumnView> {
     .ok()
 }
 
-/// The fields of a CSV line: quoted ones can hold commas, and `""` for a
-/// quote.
+// The fields of a CSV line: quoted ones can hold commas, and `""` for a
+// quote.
 fn fields(line: &str) -> Vec<String> {
     let mut fields = Vec::new();
     let mut field = String::new();

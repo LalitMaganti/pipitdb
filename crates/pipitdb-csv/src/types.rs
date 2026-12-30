@@ -45,8 +45,8 @@ pub const FLOAT: u8 = 4;
 pub const DATE: u8 = 8;
 pub const ANY: u8 = 63;
 
-/// The orders dates are tried in: DuckDB's, so a date that reads day
-/// first and month first, such as 01/02/2024, is day first.
+// The orders dates are tried in: DuckDB's, so a date that reads day
+// first and month first, such as 01/02/2024, is day first.
 const ORDERS: [Order; 3] = [Order::YearMonthDay, Order::DayMonthYear, Order::MonthDayYear];
 
 /// TODO(#1087)

@@ -1,6 +1,6 @@
-//! Parquet's RLE and bit-packed hybrid encoding, of definition levels and
-//! dictionary indices: runs of one value, and groups of 8 values packed in
-//! `width` bits each.
+// Parquet's RLE and bit-packed hybrid encoding, of definition levels and
+// dictionary indices: runs of one value, and groups of 8 values packed in
+// width bits each.
 
 /// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,18 +21,18 @@ impl Run {
 /// TODO(#1087)
 #[derive(Clone, Copy, Default)]
 pub struct Hybrid {
-    /// Where the next run's header is.
+    // Where the next run's header is.
     pos: usize,
-    /// How many bits each value takes.
+    // How many bits each value takes.
     width: u32,
-    /// Values left in the run being read.
+    // Values left in the run being read.
     left: usize,
-    /// For a run of one value, the value.
+    // For a run of one value, the value.
     rle: Option<u32>,
-    /// For a packed run, where its next value starts, in bits from where
-    /// its values start.
+    // For a packed run, where its next value starts, in bits from where
+    // its values start.
     bit: usize,
-    /// For a packed run, where its values start.
+    // For a packed run, where its values start.
     packed: usize,
 }
 
@@ -68,9 +68,9 @@ impl Hybrid {
         Some(())
     }
 
-    /// Fills `values` from the packed run, whose bytes `start_run` checked
-    /// are there. The bits stream through a word, topped up 4 bytes at a
-    /// time.
+    // Fills values from the packed run, whose bytes start_run checked
+    // are there. The bits stream through a word, topped up 4 bytes at a
+    // time.
     #[expect(clippy::cast_possible_truncation, reason = "values are at most 32 bits")]
     fn unpack(&mut self, bytes: &[u8], values: &mut [u32]) {
         let width = self.width;
@@ -127,7 +127,7 @@ impl Hybrid {
         }
         let count = usize::try_from(header >> 1).ok()?;
         if header & 1 == 0 {
-            // A run of `count` copies of one value, in whole bytes.
+            // A run of count copies of one value, in whole bytes.
             let len = self.width.div_ceil(8) as usize;
             let mut value = 0_u32;
             for i in 0..len {
@@ -136,7 +136,7 @@ impl Hybrid {
             self.pos += len;
             (self.rle, self.left) = (Some(value), count);
         } else {
-            // `count` groups of 8 values, packed, which must all be there.
+            // count groups of 8 values, packed, which must all be there.
             self.packed = self.pos;
             self.bit = 0;
             self.pos = self.pos.checked_add(count.checked_mul(self.width as usize)?)?;
@@ -177,7 +177,7 @@ mod tests {
         assert_eq!(hybrid.skip(&bytes, 4), None);
     }
 
-    /// `values`, a multiple of 8 of them, packed `width` bits each.
+    // values, a multiple of 8 of them, packed width bits each.
     fn packed(values: &[u32], width: u32) -> std::vec::Vec<u8> {
         let groups = values.len() / 8;
         let mut bytes = std::vec![u8::try_from(groups << 1 | 1).unwrap()];

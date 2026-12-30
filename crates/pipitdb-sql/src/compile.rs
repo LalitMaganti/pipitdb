@@ -1,4 +1,4 @@
-//! Compiles `Tag::Select` AST nodes into `pipit_kernel` logical plans.
+// Compiles Tag::Select AST nodes into pipit_kernel logical plans.
 
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::ops::{Aggregate, Compute, Extension, JoinKind};
@@ -15,7 +15,7 @@ use pipit_syntax::window::compile_windows;
 
 use crate::parse::SqlSetOp;
 
-/// Compiles a SQL query `Tag::List` node into `compiler`.
+// Compiles a SQL query Tag::List node into compiler.
 pub(crate) fn compile_sql(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
     match node.child_count() {
         2 => {
@@ -38,8 +38,8 @@ pub(crate) fn compile_sql(compiler: &mut Compiler<'_, '_>, node: Node) -> Result
     }
 }
 
-/// Compiles a single `SELECT ... FROM ... [WHERE ...] [GROUP BY ...] [HAVING ...]`
-/// block, together with optional trailing `[order_by, limit, offset]`.
+// Compiles a single SELECT ... FROM ... [WHERE ...] [GROUP BY ...] [HAVING ...]
+// block, together with optional trailing [order_by, limit, offset].
 fn compile_select_block(
     compiler: &mut Compiler<'_, '_>,
     select: Node,
@@ -65,7 +65,7 @@ fn compile_select_block(
     }
 }
 
-/// Compiles `FROM` and all its comma/explicit joins.
+// Compiles FROM and all its comma/explicit joins.
 fn compile_from(compiler: &mut Compiler<'_, '_>, from: Node, select: Node) -> Result<(), Error> {
     if from.child_count() == 0 {
         return Err(Error::new(ErrorCode::ExpectedSource, compiler.span(select)));
@@ -77,7 +77,7 @@ fn compile_from(compiler: &mut Compiler<'_, '_>, from: Node, select: Node) -> Re
     Ok(())
 }
 
-/// Compiles one join item `[kind_marker, source, on, using]`.
+// Compiles one join item [kind_marker, source, on, using].
 fn compile_join(compiler: &mut Compiler<'_, '_>, item: Node) -> Result<(), Error> {
     let (kind, right_outer) = match compiler.child(item, 0).span().start {
         0 => (JoinKind::Inner, false),
@@ -94,7 +94,7 @@ fn compile_join(compiler: &mut Compiler<'_, '_>, item: Node) -> Result<(), Error
     )
 }
 
-/// Compiles a non-aggregated `SELECT [DISTINCT] ... [ORDER BY ...] [LIMIT ...]`.
+// Compiles a non-aggregated SELECT [DISTINCT] ... [ORDER BY ...] [LIMIT ...].
 fn compile_plain(
     compiler: &mut Compiler<'_, '_>,
     select: Node,
@@ -133,7 +133,7 @@ fn compile_plain(
     Ok(())
 }
 
-/// Compiles an aggregated `SELECT [DISTINCT] ... [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...]`.
+// Compiles an aggregated SELECT [DISTINCT] ... [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...].
 fn compile_grouped(
     compiler: &mut Compiler<'_, '_>,
     select: Node,
@@ -201,8 +201,8 @@ fn compile_grouped(
     Ok(())
 }
 
-/// Resolves a `GROUP BY` item: 1-based ordinal into `select_list`, `SELECT`
-/// alias fallback when not in `FROM` scope, or the expression itself.
+// Resolves a GROUP BY item: 1-based ordinal into select_list, SELECT
+// alias fallback when not in FROM scope, or the expression itself.
 fn resolve_group_key(
     compiler: &Compiler<'_, '_>,
     key: Node,
@@ -239,7 +239,7 @@ fn resolve_group_key(
     Ok(key)
 }
 
-/// Projects one `SELECT` item in a non-aggregated query (`*`, `t.*`, or expr).
+// Projects one SELECT item in a non-aggregated query (`*`, t.*, or expr).
 fn project_item(
     compiler: &mut Compiler<'_, '_>,
     item: Node,
@@ -259,7 +259,7 @@ fn project_item(
     Ok(())
 }
 
-/// Projects one `SELECT` item in an aggregated query using `compiler.substitutions`.
+// Projects one SELECT item in an aggregated query using compiler.substitutions.
 fn project_grouped_item(
     compiler: &mut Compiler<'_, '_>,
     item: Node,
@@ -290,7 +290,7 @@ fn project_grouped_item(
     Ok(())
 }
 
-/// Compiles trailing `[order_by, limit, offset]` against the current `scope`.
+// Compiles trailing [order_by, limit, offset] against the current scope.
 fn compile_trailing(compiler: &mut Compiler<'_, '_>, trailing: Node) -> Result<(), Error> {
     if trailing.is_empty() {
         return Ok(());
@@ -302,7 +302,7 @@ fn compile_trailing(compiler: &mut Compiler<'_, '_>, trailing: Node) -> Result<(
     compile_limit_from_trailing(compiler, trailing)
 }
 
-/// Compiles `LIMIT` and optional `OFFSET` from `trailing`.
+// Compiles LIMIT and optional OFFSET from trailing.
 fn compile_limit_from_trailing(
     compiler: &mut Compiler<'_, '_>,
     trailing: Node,
@@ -316,7 +316,7 @@ fn compile_limit_from_trailing(
     compiler.apply_limit(limit_node, offset)
 }
 
-/// Compiles a set operation (`UNION [ALL|DISTINCT]`, `INTERSECT`, `EXCEPT`).
+// Compiles a set operation (UNION [ALL|DISTINCT], INTERSECT, EXCEPT).
 fn compile_set_op(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
     let op = match compiler.child(node, 0).span().start {
         0 => SqlSetOp::UnionAll,
@@ -341,7 +341,7 @@ fn compile_set_op(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Err
     Ok(())
 }
 
-/// Compiles the left branch of a set operation into `compiler`.
+// Compiles the left branch of a set operation into compiler.
 fn compile_branch(compiler: &mut Compiler<'_, '_>, branch: Node) -> Result<(), Error> {
     if branch.tag() == Tag::Query {
         let scanned = compiler.compile_subquery(branch)?;
@@ -352,7 +352,7 @@ fn compile_branch(compiler: &mut Compiler<'_, '_>, branch: Node) -> Result<(), E
     compile_sql(compiler, branch)
 }
 
-/// Compiles the right branch of a set operation in an isolated scope.
+// Compiles the right branch of a set operation in an isolated scope.
 fn compile_right_branch<'q, 'c>(
     compiler: &mut Compiler<'q, 'c>,
     branch: Node,

@@ -1,6 +1,6 @@
-//! `lower`: a `LogicalPlan` to a `PhysicalPlan`, a pipeline ready to run.
-//! `plan_nodes` decides first, node by node, what each needs of its inputs
-//! and what it outputs; lowering then only adds the steps that does.
+// lower: a LogicalPlan to a PhysicalPlan, a pipeline ready to run.
+// plan_nodes decides first, node by node, what each needs of its inputs
+// and what it outputs; lowering then only adds the steps that does.
 
 use crate::allocator::AllocError;
 use crate::buffer::Buffer;
@@ -57,7 +57,7 @@ pub struct OutputColumn {
 /// TODO(#1087)
 pub struct PhysicalPlan<'c> {
     pipeline: Pipeline<'c>,
-    /// The pipelines that end in sinks, which its steps read by id.
+    // The pipelines that end in sinks, which its steps read by id.
     sinks: Sinks<'c>,
     names: Names,
     columns: SmallVec<OutputColumn>,
@@ -77,8 +77,8 @@ impl<'c> PhysicalPlan<'c> {
         lower(scoped, env, plan, planned)
     }
 
-    /// Starts a run of its statement, in `memory`, which the run grows if
-    /// it's too small, binding `params` to its declared parameter slots.
+    // Starts a run of its statement, in memory, which the run grows if
+    // it's too small, binding params to its declared parameter slots.
     #[inline]
     pub(crate) fn start<'r>(
         &'r self,
@@ -100,7 +100,7 @@ impl<'c> PhysicalPlan<'c> {
         self.statement.params()
     }
 
-    /// Writes its pipelines' steps, as `Sinks::explain` does.
+    // Writes its pipelines' steps, as Sinks::explain does.
     #[cfg(any(test, feature = "explain"))]
     pub(crate) fn explain(&self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         self.sinks.explain(out, &self.pipeline)
@@ -117,30 +117,30 @@ impl<'c> PhysicalPlan<'c> {
 
 /// TODO(#1087)
 pub struct Lowering<'a, 'p, 'c> {
-    /// Phase-scoped scratch for lowering.
+    // Phase-scoped scratch for lowering.
     scoped: &'p crate::allocator::ScopedAllocator<'p>,
-    /// The plan being lowered.
+    // The plan being lowered.
     plan: &'a LogicalPlan<'c>,
-    /// What planning decided of each node.
+    // What planning decided of each node.
     planned: &'a Planned<'p>,
-    /// What steps are made with.
+    // What steps are made with.
     env: &'a Env,
-    /// The pipeline's source, once a node sets it.
+    // The pipeline's source, once a node sets it.
     source: Option<DynSource<'c>>,
-    /// The steps after it, in order.
+    // The steps after it, in order.
     steps: SmallVec<Step<'c>>,
-    /// Static sink dependencies of the pipeline being built.
+    // Static sink dependencies of the pipeline being built.
     dependencies: SmallVec<Dependency>,
-    /// What is known of the rows the steps so far output.
+    // What is known of the rows the steps so far output.
     rows: &'a OutputProperties<'p>,
-    /// The values of the plan's expressions' `IN` lists, which each program
-    /// and predicate shares.
+    // The values of the plan's expressions' IN lists, which each program
+    // and predicate shares.
     expr_values: Option<Buffer>,
-    /// How many nodes are being lowered, each within the last.
+    // How many nodes are being lowered, each within the last.
     depth: usize,
-    /// The pipelines that end in sinks, by id.
+    // The pipelines that end in sinks, by id.
     sinks: Sinks<'c>,
-    /// Lowered shared CTEs: `(sink_id, cte_col_index -> spool_position)` for each CTE.
+    // Lowered shared CTEs: (sink_id, cte_col_index -> spool_position) for each CTE.
     cte_sinks: &'p mut [Option<(SinkId<SpoolSink>, &'p [u32])>],
 }
 
@@ -207,12 +207,12 @@ impl<'a, 'p, 'c> Lowering<'a, 'p, 'c> {
         }
     }
 
-    /// Adds a static sink dependency to the pipeline being built.
+    // Adds a static sink dependency to the pipeline being built.
     pub(crate) fn add_dependency(&mut self, dep: Dependency) -> Result<(), AllocError> {
         self.dependencies.push(dep)
     }
 
-    /// Returns the lowered sink and column-position map for shared CTE `cte`.
+    // Returns the lowered sink and column-position map for shared CTE cte.
     pub(crate) fn cte_sink(&self, cte: u32) -> (SinkId<SpoolSink>, &[u32]) {
         let Some((sink, map)) = *at!(self.cte_sinks, cte as usize) else { failed!() };
         (sink, map)
@@ -224,7 +224,7 @@ impl<'a, 'p, 'c> Lowering<'a, 'p, 'c> {
         self.add_dyn_breaker(sink)
     }
 
-    /// As `add_breaker`, of a breaker as `sink`.
+    // As add_breaker, of a breaker as sink.
     fn add_dyn_breaker(&mut self, sink: DynSink<'c>) -> Result<(), LowerError> {
         let input = self.end_pipeline()?;
         let breaker = self.sinks.add_breaker(input, sink)?;
@@ -233,7 +233,7 @@ impl<'a, 'p, 'c> Lowering<'a, 'p, 'c> {
         Ok(())
     }
 
-    /// The pipeline so far, ended, for the next to start afresh.
+    // The pipeline so far, ended, for the next to start afresh.
     fn end_pipeline(&mut self) -> Result<Pipeline<'c>, LowerError> {
         let Some(source) = self.source.take() else { failed!() };
         let after = SmallVec::new(self.env, LOWERED_STEPS_MAX)?;
@@ -264,32 +264,32 @@ impl<'a, 'p, 'c> Lowering<'a, 'p, 'c> {
         Ok((Pipeline::with_dependencies(side_source, side_steps, side_deps), side_rows))
     }
 
-    /// Records that the operator about to be added needs sink `id` before
-    /// its `start` runs.
+    // Records that the operator about to be added needs sink id before
+    // its start runs.
     pub(crate) fn depends_on_start<T>(&mut self, id: SinkId<T>) -> Result<(), AllocError> {
         let segment = self.current_segment() + 1;
         self.dependencies.push(Dependency::BeforeStart { segment, sink: id.index() })
     }
 
-    /// Number of caller-declared external parameters on the plan.
+    // Number of caller-declared external parameters on the plan.
     pub(crate) fn declared_params(&self) -> u32 {
         #[expect(clippy::cast_possible_truncation, reason = "at most `PARAMS_MAX`")]
         let count = self.plan.params().len() as u32;
         count
     }
 
-    /// Records a dependency on the publisher of dynamic `Bound` or computed
-    /// scalar `slot`. Set `operator` when attaching to an `Operator` about to
-    /// be added.
+    // Records a dependency on the publisher of dynamic Bound or computed
+    // scalar slot. Set operator when attaching to an Operator about to
+    // be added.
     #[inline(never)]
     pub(crate) fn depends_on_slot(&mut self, slot: u32, operator: bool) -> Result<(), AllocError> {
         let segment = self.current_segment() + u32::from(operator);
         self.dependencies.push(Dependency::BoundPublisher { segment, slot })
     }
 
-    /// Records dependencies on any dynamic `Bound` (`ExprOp::Bounded`) or
-    /// computed scalar (`ExprOp::Bound` with `b != 0`) read by `steps`.
-    /// Set `operator` when attaching to an `Operator` about to be added.
+    // Records dependencies on any dynamic Bound (ExprOp::Bounded) or
+    // computed scalar (ExprOp::Bound with b != 0) read by steps.
+    // Set operator when attaching to an Operator about to be added.
     pub(crate) fn depends_on_expr(
         &mut self,
         steps: &[ExprStep],
@@ -315,17 +315,17 @@ impl<'a, 'p, 'c> Lowering<'a, 'p, 'c> {
         count
     }
 
-    /// Ends `pipeline`, from `lower_side`, in `sink`. Returns the sink's id,
-    /// which the step that reads what it builds gets it by, with
-    /// `with_built`.
-    /// Notes that sink `id`, once built, has published a `Bound` in `slot`,
-    /// so a step waiting on it builds it first.
+    // Ends pipeline, from lower_side, in sink. Returns the sink's id,
+    // which the step that reads what it builds gets it by, with
+    // with_built.
+    // Notes that sink id, once built, has published a Bound in slot,
+    // so a step waiting on it builds it first.
     pub(crate) fn publishes<T>(&mut self, slot: u32, id: SinkId<T>) -> Result<(), AllocError> {
         self.sinks.publishes(slot, id)
     }
 
-    /// Lowers input `input` of `node` as a streaming side pipeline (no terminal
-    /// sink) and registers it, returning its id and output properties.
+    // Lowers input input of node as a streaming side pipeline (no terminal
+    // sink) and registers it, returning its id and output properties.
     pub(crate) fn lower_stream(
         &mut self,
         node: &PlanNode<'c>,
@@ -455,14 +455,14 @@ mod tests {
 
     use crate::row_batch::BATCH_ROWS_MAX;
 
-    /// The nodes of `column <comparison> value`.
+    // The nodes of column <comparison> value.
     fn compared(column: ColumnId, comparison: Comparison, value: i64) -> StdVec<ExprStep> {
         let column = ExprStep::new(ExprOp::Column, column, 0, 0);
         let value = ExprStep::new(ExprOp::Constant, 0, 0, value);
         [column, value, ExprStep::new(ExprOp::from(comparison), 0, 1, 0)].to_vec()
     }
 
-    /// A filter of the expression of `nodes`, added to `plan`'s.
+    // A filter of the expression of nodes, added to plan's.
     fn filter<'c>(plan: &mut LogicalPlan<'c>, nodes: &[ExprStep]) -> DynOp<'c> {
         let env = Env::current();
         let condition = plan.exprs.add(nodes).unwrap();
@@ -490,14 +490,14 @@ mod tests {
     use crate::selection::{Kept, Selection};
     use crate::step::DynSource;
 
-    /// How `plan` runs, as it explains it.
+    // How plan runs, as it explains it.
     fn explained(plan: &PhysicalPlan<'_>) -> alloc::string::String {
         let mut out = alloc::string::String::new();
         plan.explain(&mut out).unwrap();
         out
     }
 
-    /// Plans `plan`, then lowers it.
+    // Plans plan, then lowers it.
     fn lower_planned<'c>(plan: &mut LogicalPlan<'c>) -> Result<PhysicalPlan<'c>, LowerError> {
         let env = Env::current();
         let scoped = crate::allocator::ScopedAllocator::new(env);
@@ -505,11 +505,11 @@ mod tests {
         lower(&scoped, env, plan, planned)
     }
 
-    /// One batch of two rows: column `a` holds 1 and 2, `b` 10 and 20,
-    /// declared sorted in the orders it holds.
+    // One batch of two rows: column a holds 1 and 2, b 10 and 20,
+    // declared sorted in the orders it holds.
     struct Ab(&'static [&'static [(u32, bool)]]);
 
-    /// `Ab` sorted by `a` and then `b`.
+    // Ab sorted by a and then b.
     const AB: Ab = Ab(&[&[(0, false), (1, false)]]);
 
     impl Scannable for Ab {
@@ -608,13 +608,13 @@ mod tests {
         assert!(!execution.next(&mut batch).unwrap());
     }
 
-    /// Keys to group by, and keys to sort by within groups, each with whether
-    /// it descends.
+    // Keys to group by, and keys to sort by within groups, each with whether
+    // it descends.
     type Ask<'t> = (&'t [ColumnId], &'t [(ColumnId, bool)]);
 
-    /// Records which of `asks` hold of its input's rows: each is keys to
-    /// group by and keys to sort by within groups, by column, a sort key's
-    /// with whether it descends.
+    // Records which of asks hold of its input's rows: each is keys to
+    // group by and keys to sort by within groups, by column, a sort key's
+    // with whether it descends.
     struct Knows<'t> {
         asks: &'t [Ask<'t>],
         known: &'t RefCell<StdVec<bool>>,
@@ -652,13 +652,13 @@ mod tests {
         }
     }
 
-    /// Which of `asks` hold of `Ab`'s rows, scanning its columns `read`; and
-    /// how many keys `b` alone sorts by.
+    // Which of asks hold of Ab's rows, scanning its columns read; and
+    // how many keys b alone sorts by.
     fn knows(read: &[u32], asks: &[Ask]) -> (StdVec<bool>, usize) {
         knows_of(AB, read, asks)
     }
 
-    /// As `knows`, of `table`.
+    // As knows, of table.
     fn knows_of(table: Ab, read: &[u32], asks: &[Ask]) -> (StdVec<bool>, usize) {
         let env = Env::current();
         let (known, sorted_by_b) = (RefCell::new(StdVec::new()), RefCell::new(0));
@@ -690,9 +690,9 @@ mod tests {
 
     #[test]
     fn knows_the_order_scans_say_rows_are_in() {
-        // `Ab` is sorted by `a` and then `b`, so also grouped by `a`, and by
-        // `a` and `b`, and sorted by `b` within groups of `a`; but not grouped
-        // by `b`, nor sorted by `b` alone, nor descending.
+        // Ab is sorted by a and then b, so also grouped by a, and by
+        // a and b, and sorted by b within groups of a; but not grouped
+        // by b, nor sorted by b alone, nor descending.
         let asks: &[Ask] = &[
             (&[], &[]),
             (&[0], &[]),
@@ -706,16 +706,16 @@ mod tests {
         ];
         let expected = [true, true, true, true, true, true, false, false, false];
         assert_eq!(knows(&[0, 1], asks), (expected.to_vec(), 0));
-        // Without `a` read, nothing is known of `b`'s order.
+        // Without a read, nothing is known of b's order.
         assert_eq!(knows(&[1], &asks[6..8]), ([false, false].to_vec(), 0));
-        // Declared sorted by `b` alone too, it's known to be in both orders.
+        // Declared sorted by b alone too, it's known to be in both orders.
         let both = Ab(&[&[(0, false), (1, false)], &[(1, false)]]);
         assert_eq!(knows_of(both, &[0, 1], &asks[5..8]), ([true, true, true].to_vec(), 1));
     }
 
-    /// The steps of `Ab` scanned, its rows counted by `groups` of its
-    /// columns first, if given, then ordered by `keys`, by column, then
-    /// limited to `(count, offset)` rows, if given.
+    // The steps of Ab scanned, its rows counted by groups of its
+    // columns first, if given, then ordered by keys, by column, then
+    // limited to (count, offset) rows, if given.
     fn ordered(
         groups: Option<&[usize]>,
         keys: &[(usize, bool)],
@@ -778,12 +778,12 @@ mod tests {
 
     #[test]
     fn sorts_only_rows_not_known_to_be_in_order() {
-        // `Ab` is sorted by `a` and then `b`.
+        // Ab is sorted by a and then b.
         assert_eq!(ordered(None, &[(0, false)], None), "Scan");
         assert_eq!(ordered(None, &[(0, false), (1, false)], None), "Scan");
         assert_eq!(ordered(None, &[(1, false)], None), "Scan | Sort / Served");
         assert_eq!(ordered(None, &[(0, true)], None), "Scan | Sort / Served");
-        // Groups come out in the order first seen, so in `a`'s order.
+        // Groups come out in the order first seen, so in a's order.
         assert_eq!(ordered(Some(&[0]), &[(0, false)], None), "Scan | HashAggregate / Served");
         assert_eq!(
             ordered(Some(&[1]), &[(1, false)], None),
@@ -795,8 +795,8 @@ mod tests {
     fn keeps_only_the_first_rows_a_limit_reads() {
         assert_eq!(ordered(None, &[(1, false)], Some((10, 0))), "Scan | TopK / Served");
         assert_eq!(ordered(None, &[(1, false)], Some((10, 5))), "Scan | TopK / Served | Limit");
-        // A TopK counts its rows in `u32`, so keeping more is a sort and a
-        // LIMIT, which counts in `u64`.
+        // A TopK counts its rows in u32, so keeping more is a sort and a
+        // LIMIT, which counts in u64.
         assert_eq!(
             ordered(None, &[(1, false)], Some((1 << 40, 0))),
             "Scan | Sort / Served | Limit"
@@ -837,8 +837,8 @@ mod tests {
         assert_eq!(explained(&lower_planned(&mut plan).unwrap()), "Scan | Sort / Served");
     }
 
-    /// `Ab` scanned with `output` as the plan's output, and pruned.
-    /// The first batch's rows, its columns, and its first column's values.
+    // Ab scanned with output as the plan's output, and pruned.
+    // The first batch's rows, its columns, and its first column's values.
     fn pruned(output: &[usize]) -> (u32, usize, StdVec<i64>) {
         let env = Env::current();
         let table = DynScannable::new(env, AB).unwrap();
@@ -881,12 +881,12 @@ mod tests {
         assert_eq!(pruned(&[]), (2, 0, StdVec::new()));
     }
 
-    /// What a scan is given to skip by: its conditions' columns, and its
-    /// cutoff's column and whether descending.
+    // What a scan is given to skip by: its conditions' columns, and its
+    // cutoff's column and whether descending.
     type SkippedBy = (StdVec<u32>, Option<u32>);
 
-    /// One batch of four rows: `a` is 1, 2, null and 0, `b` 10, 20, 30 and
-    /// null.
+    // One batch of four rows: a is 1, 2, null and 0, b 10, 20, 30 and
+    // null.
     struct Nullable;
 
     impl Scannable for Nullable {
@@ -950,9 +950,9 @@ mod tests {
         }
     }
 
-    /// `WHERE a > 1 OR b IS NULL`, with only `b` in the output, pruned: the
-    /// rows kept, as whether `b` is null and its value, and how many columns
-    /// batches have.
+    // WHERE a > 1 OR b IS NULL, with only b in the output, pruned: the
+    // rows kept, as whether b is null and its value, and how many columns
+    // batches have.
     #[test]
     fn filters_and_keeps_the_columns_it_reads() {
         let env = Env::current();
@@ -994,14 +994,14 @@ mod tests {
             .iter()
             .map(|&row| (b.is_null(u32::from(row)), b.int64s()[usize::from(row)]))
             .collect();
-        // Row 1 has `a > 1`; row 3 has a null `b`.
+        // Row 1 has a > 1; row 3 has a null b.
         assert_eq!(kept, [(false, 20), (true, 0)]);
-        // `a` is read by the filter, so it isn't pruned.
+        // a is read by the filter, so it isn't pruned.
         assert_eq!(batch.column_count(), 2);
         assert!(!execution.next(&mut batch).unwrap());
     }
 
-    /// As many columns as it holds, with no rows.
+    // As many columns as it holds, with no rows.
     struct Wide(u32);
 
     impl Scannable for Wide {
@@ -1058,13 +1058,13 @@ mod tests {
         assert!(lower_planned(&mut plan).is_ok());
     }
 
-    /// Three batches of four rows of `a`, `b` and `c`: row `r` of batch `n`
-    /// holds `100 * k + 10 * n + r` in column `k`. Its columns can be lazy if
-    /// `lazy`, with handles saying which column and batch; each load is noted
-    /// in `loads`, as the column, the batch and the rows it read, and the
-    /// columns of each scan's conditions in `conditions`. If `applies`, it
-    /// says it applies conditions, but reads one row of 999s, which meets
-    /// none.
+    // Three batches of four rows of a, b and c: row r of batch n
+    // holds 100 * k + 10 * n + r in column k. Its columns can be lazy if
+    // lazy, with handles saying which column and batch; each load is noted
+    // in loads, as the column, the batch and the rows it read, and the
+    // columns of each scan's conditions in conditions. If applies, it
+    // says it applies conditions, but reads one row of 999s, which meets
+    // none.
     struct Counted<'a> {
         lazy: bool,
         loads: &'a RefCell<StdVec<(u8, u8, StdVec<u16>)>>,
@@ -1126,7 +1126,7 @@ mod tests {
             Ok(true)
         }
 
-        /// Notes them, and reads with `open`.
+        // Notes them, and reads with open.
         fn scan_within<'s>(
             &'s self,
             _: &Env,
@@ -1171,9 +1171,9 @@ mod tests {
         }
     }
 
-    /// Runs `Counted` through `WHERE`s that each keep rows with a column
-    /// less than or greater than a value, with `output` as the plan's output,
-    /// optimized: the kept rows of the output, and how many rows there were.
+    // Runs Counted through WHEREs that each keep rows with a column
+    // less than or greater than a value, with output as the plan's output,
+    // optimized: the kept rows of the output, and how many rows there were.
     fn counted(
         table: &DynScannable,
         filters: &[(usize, Comparison, i64)],
@@ -1183,7 +1183,7 @@ mod tests {
         (kept, rows)
     }
 
-    /// As `counted`, and the pipeline's steps.
+    // As counted, and the pipeline's steps.
     fn counted_steps(
         table: &DynScannable,
         filters: &[(usize, Comparison, i64)],
@@ -1244,14 +1244,14 @@ mod tests {
         let table =
             DynScannable::new(env, Counted { lazy: true, loads: &loads, conditions: &conditions })
                 .unwrap();
-        // `a > 11` keeps rows 2 and 3 of batch 1, and batch 2; `b < 122` then
+        // a > 11 keeps rows 2 and 3 of batch 1, and batch 2; b < 122 then
         // drops rows 2 and 3 of batch 2.
         let filters = [(0, Comparison::Greater, 11), (1, Comparison::Less, 122)];
         let (kept, _, steps) = counted_steps(&table, &filters, &[2, 0]);
         assert_eq!(kept, [[212, 12], [213, 13], [220, 20], [221, 21]]);
         assert_eq!(steps, "Scan | Filter | Materialize | Filter | Materialize");
-        // `a` is read by the scan's parent, so it isn't lazy. `b` is loaded
-        // for the second filter, and `c` for the output, only for the batches
+        // a is read by the scan's parent, so it isn't lazy. b is loaded
+        // for the second filter, and c for the output, only for the batches
         // and rows still kept.
         let b = [(1, 1, vec![2, 3]), (1, 2, vec![0, 1, 2, 3])];
         let c = [(2, 1, vec![2, 3]), (2, 2, vec![0, 1])];
@@ -1280,7 +1280,7 @@ mod tests {
             [(0, Comparison::Greater, 11), (1, Comparison::Less, 122), (0, Comparison::Less, 21)];
         // The filters still test them.
         assert_eq!(counted(&table, &filters, &[0]).0, [[12], [13], [20]]);
-        // Each filter's, for the scan to apply: two on `a`, one on `b`.
+        // Each filter's, for the scan to apply: two on a, one on b.
         assert_eq!(*conditions.borrow(), [(vec![0, 0, 1], None)]);
         // Without filters there's nothing to push down.
         counted(&table, &[], &[0]);
@@ -1300,8 +1300,8 @@ mod tests {
         assert!(loads.borrow().is_empty());
     }
 
-    /// What `Counted`'s scan is given to skip by, under `stages`, bottom up:
-    /// a filter `a > 0`, `ORDER BY b DESC` or a `LIMIT` of their count.
+    // What Counted's scan is given to skip by, under stages, bottom up:
+    // a filter a > 0, ORDER BY b DESC or a LIMIT of their count.
     fn skipped_by(stages: &[Stage]) -> StdVec<SkippedBy> {
         let env = Env::current();
         let (loads, conditions) = (RefCell::new(StdVec::new()), RefCell::new(StdVec::new()));
@@ -1345,7 +1345,7 @@ mod tests {
         conditions.borrow().clone()
     }
 
-    /// A stage of `skipped_by`'s plans.
+    // A stage of skipped_by's plans.
     enum Stage {
         Filter,
         OrderBy,
@@ -1366,8 +1366,8 @@ mod tests {
         assert!(skipped_by(&[Limit(5), OrderBy, Limit(2)]).is_empty());
     }
 
-    /// Three batches of 2,048 rows of `a`, each its row's number. Before each
-    /// batch, it notes in `seen` the cutoff it's been told to read, if any.
+    // Three batches of 2,048 rows of a, each its row's number. Before each
+    // batch, it notes in seen the cutoff it's been told to read, if any.
     struct Ascending<'a> {
         slot: core::cell::Cell<Option<u32>>,
         seen: &'a RefCell<StdVec<Option<i64>>>,
@@ -1464,12 +1464,12 @@ mod tests {
         }
         drop(execution);
         assert_eq!(rows, [0, 1, 2]);
-        // Once it holds two batches, the `TopK` publishes its third row.
+        // Once it holds two batches, the TopK publishes its third row.
         assert_eq!(*seen.borrow(), [None, None, Some(2)]);
     }
 
-    /// A table of one column, `a`, of 7 rows from -3 to 9, which it says
-    /// only through `summary`, if `knows`: it has no rows to read.
+    // A table of one column, a, of 7 rows from -3 to 9, which it says
+    // only through summary, if knows: it has no rows to read.
     struct Summarized {
         knows: bool,
     }
@@ -1516,8 +1516,8 @@ mod tests {
         }
     }
 
-    /// `COUNT(*)`, `MIN(a)` and `MAX(a)` of `Summarized`, optimized: the
-    /// pipeline's steps and its one row, or none.
+    // COUNT(*), MIN(a) and MAX(a) of Summarized, optimized: the
+    // pipeline's steps and its one row, or none.
     fn summarized(knows: bool) -> (alloc::string::String, StdVec<i64>) {
         use crate::aggregate::{AggregateCall, AggregateOp};
         use crate::aggregate_builtin::{Count, Max, Min};
@@ -1577,7 +1577,7 @@ mod tests {
         assert_eq!(summarized(false).0, "Scan | HashAggregate / Served");
     }
 
-    /// Reads one column, taking it in `accepts`; it's never lowered.
+    // Reads one column, taking it in accepts; it's never lowered.
     struct Reads {
         column: ColumnId,
         accepts: Forms,
@@ -1604,9 +1604,9 @@ mod tests {
         }
     }
 
-    /// How many nodes a plan has once its forms are chosen: a scan of
-    /// `Counted`, a filter on `a`, and ops reading `b`, each in its forms of
-    /// `accepts`, in turn.
+    // How many nodes a plan has once its forms are chosen: a scan of
+    // Counted, a filter on a, and ops reading b, each in its forms of
+    // accepts, in turn.
     fn nodes_with(accepts: &[Forms]) -> usize {
         let env = Env::current();
         let (loads, conditions) = (RefCell::new(StdVec::new()), RefCell::new(StdVec::new()));
@@ -1641,7 +1641,7 @@ mod tests {
 
     #[test]
     fn loads_lazy_columns_only_for_readers_that_dont_take_them_lazy() {
-        // `b` passes the filter before it's read, so it's made lazy: loaded
+        // b passes the filter before it's read, so it's made lazy: loaded
         // below a reader that takes it flat, by one more node, and handed as
         // it is to one that takes it lazy.
         assert_eq!(nodes_with(&[Forms::FLAT]), 4);

@@ -18,7 +18,7 @@ pub trait Function {
 /// TODO(#1087)
 pub struct DynFunction(Erased<'static, FunctionTable<Opaque>>);
 
-/// Holds `T`'s table.
+// Holds T's table.
 struct Functions<T>(PhantomData<T>);
 
 impl<T: Function> Functions<T> {

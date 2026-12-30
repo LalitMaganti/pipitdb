@@ -59,7 +59,7 @@ impl<'e> Database<'e> {
         Database { env, tables: Vec::new(), next_file: 0 }
     }
 
-    /// Returns the `Env` this database allocates from.
+    // Returns the Env this database allocates from.
     pub(crate) fn env(&self) -> &'e Env {
         self.env
     }
@@ -305,8 +305,8 @@ impl Run<'_> {
         Ok(Step::Row(Row { batch, columns: self.columns, at }))
     }
 
-    /// Drives the query synchronously, calling `fill` for each `NeedBytes`
-    /// request, and returns the next row.
+    // Drives the query synchronously, calling fill for each NeedBytes
+    // request, and returns the next row.
     pub(crate) fn next_with(
         &mut self,
         mut fill: impl FnMut(&mut NeedBytes<'_>) -> Result<(), Error>,

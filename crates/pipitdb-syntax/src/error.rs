@@ -131,8 +131,8 @@ pub struct Error {
     pub span: Span,
 }
 
-/// Where an error goes until it's placed: one from the kernel, placed by
-/// what's compiling the part of the query it's about.
+// Where an error goes until it's placed: one from the kernel, placed by
+// what's compiling the part of the query it's about.
 const UNPLACED: Span = Span { start: u32::MAX, len: 0 };
 
 /// TODO(#1087)
@@ -171,7 +171,7 @@ impl From<AllocError> for Error {
     }
 }
 
-// `from_u16` gives each code for its own value.
+// from_u16 gives each code for its own value.
 const _: () = {
     let mut value = 0;
     while value <= u16::MAX as usize {
@@ -183,7 +183,7 @@ const _: () = {
     }
 };
 
-// No code is 0, so `Option<ErrorCode>` uses 0 for `None` and needs no tag.
+// No code is 0, so Option<ErrorCode> uses 0 for None and needs no tag.
 const _: () = assert!(size_of::<Option<ErrorCode>>() == size_of::<ErrorCode>());
 
 impl ErrorCode {
@@ -247,7 +247,7 @@ impl Error {
         if self.span == UNPLACED { Error { span, ..self } } else { self }
     }
 
-    /// `ExpectedToken`, where `kind` was expected.
+    // ExpectedToken, where kind was expected.
     pub(crate) fn expected(kind: crate::lexer::TokenKind, span: Span) -> Error {
         Error { code: ErrorCode::ExpectedToken, detail: u16::from(kind as u8), span }
     }

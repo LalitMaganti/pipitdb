@@ -1,5 +1,5 @@
-//! Reading a CSV file to text that says everything a scan found, so two
-//! reads can be compared byte for byte.
+// Reading a CSV file to text that says everything a scan found, so two
+// reads can be compared byte for byte.
 
 use std::fmt::Write as _;
 
@@ -12,7 +12,7 @@ use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::Scannable;
 
-/// What sniffing found: dialect, preamble, header, names and kinds.
+// What sniffing found: dialect, preamble, header, names and kinds.
 pub fn summary(table: &CsvTable) -> String {
     let s = table.describe();
     let d = s.dialect;
@@ -30,8 +30,8 @@ pub fn summary(table: &CsvTable) -> String {
     )
 }
 
-/// Everything reading `bytes` with `options` in `budget` bytes finds, or
-/// the error it fails with; and the summary and row count alone.
+// Everything reading bytes with options in budget bytes finds, or
+// the error it fails with; and the summary and row count alone.
 pub fn read(bytes: &[u8], options: &Options, budget: usize) -> Result<(String, String), Error> {
     let env = Env::new(Memory::new(Heap, budget)).map_err(|_| Error::OutOfMemory)?;
     let sniffed = sniff::sniff(&env, &[(bytes, true)], options)?;

@@ -52,8 +52,8 @@ impl<const SLOTS: usize> KeywordTable<SLOTS> {
     }
 }
 
-/// Looks up `word` in `slots` by hash; one out-of-line copy shared by every
-/// `KeywordTable<SLOTS>` and closure.
+// Looks up word in slots by hash; one out-of-line copy shared by every
+// KeywordTable<SLOTS> and closure.
 #[inline(never)]
 fn lookup_slot(slots: &[Slot], word: &[u8]) -> Option<u16> {
     let hash = hash(word);

@@ -10,27 +10,27 @@ use crate::selection::Selection;
 
 pub const BATCH_ROWS_MAX: u32 = 2048;
 
-/// The most columns a batch can have.
+// The most columns a batch can have.
 const COLUMNS_MAX: usize = 1 << 31;
 
-/// How many columns a batch has room for once it has any, so most never
-/// grow.
+// How many columns a batch has room for once it has any, so most never
+// grow.
 const COLUMNS_FIRST: usize = 16;
 
 /// TODO(#1087)
 pub struct RowBatch<'a> {
-    /// How many rows each column has.
+    // How many rows each column has.
     row_count: u32,
-    /// Its columns, once it has had any.
+    // Its columns, once it has had any.
     columns: Option<SmallVec<ColumnView>>,
-    /// A bit for each of the first 64 columns, set if it's lent: a copy of
-    /// one that outlives the batch, as a table's are. Those after count as
-    /// the batch's own, which only means they're copied where they could be
-    /// shared.
+    // A bit for each of the first 64 columns, set if it's lent: a copy of
+    // one that outlives the batch, as a table's are. Those after count as
+    // the batch's own, which only means they're copied where they could be
+    // shared.
     lent: u64,
-    /// Which of the rows are kept.
+    // Which of the rows are kept.
     selection: Selection,
-    /// What the columns it's lent borrow from, and for how long.
+    // What the columns it's lent borrow from, and for how long.
     borrows: PhantomData<&'a ColumnView>,
 }
 
@@ -80,7 +80,7 @@ impl<'a> RowBatch<'a> {
         Ok(())
     }
 
-    /// Replaces the batch's columns with `columns`, clearing borrowed bits.
+    // Replaces the batch's columns with columns, clearing borrowed bits.
     pub(crate) fn replace_columns(&mut self, columns: SmallVec<ColumnView>) {
         self.columns = Some(columns);
         self.lent = 0;
@@ -92,7 +92,7 @@ impl<'a> RowBatch<'a> {
         self.room(env, 1)?.push(column)
     }
 
-    /// Marks every column currently in the batch as borrowed.
+    // Marks every column currently in the batch as borrowed.
     pub(crate) fn mark_all_borrowed(&mut self) {
         let n = self.column_count() as usize;
         self.lent = if n >= 64 { u64::MAX } else { (1 << n) - 1 };
@@ -114,13 +114,13 @@ impl<'a> RowBatch<'a> {
             column.clone()
         }));
         check!(views.len() == start + added);
-        // Bits `start` to `start + added`, of those there are.
+        // Bits start to start + added, of those there are.
         let all = |n: usize| if n >= 64 { u64::MAX } else { (1 << n) - 1 };
         self.lent |= all(start + added) & !all(start);
         Ok(())
     }
 
-    /// The columns, with room for `additional` more.
+    // The columns, with room for additional more.
     #[inline]
     fn room(
         &mut self,
@@ -144,8 +144,8 @@ impl<'a> RowBatch<'a> {
         self.columns.as_ref().map_or(0, |views| views.len() as u32)
     }
 
-    /// Whether column `index` is lent to the batch by something that
-    /// outlives it.
+    // Whether column index is lent to the batch by something that
+    // outlives it.
     pub(crate) fn is_borrowed(&self, index: u32) -> bool {
         check!(index < self.column_count());
         index < 64 && self.lent >> index & 1 != 0
@@ -172,14 +172,14 @@ impl<'a> RowBatch<'a> {
         self.forget(index as usize);
     }
 
-    /// Makes column `index` the batch's own, not lent.
+    // Makes column index the batch's own, not lent.
     fn forget(&mut self, index: usize) {
         if index < 64 {
             self.lent &= !(1 << index);
         }
     }
 
-    /// Drops the columns, keeping their memory.
+    // Drops the columns, keeping their memory.
     #[inline(never)]
     fn drop_columns(&mut self) {
         if let Some(views) = &mut self.columns {

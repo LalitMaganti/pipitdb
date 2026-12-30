@@ -1,8 +1,8 @@
-//! Scans Parquet files as one table, a column at a time, and prints each
-//! column's non-null count and checksum: the sum of its integers, or of its
-//! strings' lengths. For checking the reader against other engines.
-//!
-//! Usage: `cargo run --release -p pipitdb-parquet --features snappy --example scan -- FILE...`
+// Scans Parquet files as one table, a column at a time, and prints each
+// column's non-null count and checksum: the sum of its integers, or of its
+// strings' lengths. For checking the reader against other engines.
+//
+// Usage: cargo run --release -p pipitdb-parquet --features snappy --example scan -- FILE...
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};

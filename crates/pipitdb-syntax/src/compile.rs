@@ -42,9 +42,9 @@ pub struct Scanned<'q, 'c> {
     pub table: Option<&'c DynScannable<'c>>,
 }
 
-/// A table alias, as `GoogleSQL`'s: a name for the columns a table had when
-/// it was named, so `t.x` is that `x` whatever stages since have done to
-/// the scope. Its columns are `alias_columns[start..end]`.
+// A table alias, as GoogleSQL's: a name for the columns a table had when
+// it was named, so t.x is that x whatever stages since have done to
+// the scope. Its columns are alias_columns[start..end].
 #[derive(Clone, Copy)]
 struct TableAlias<'c> {
     name: Name,
@@ -53,38 +53,38 @@ struct TableAlias<'c> {
     table: Option<&'c DynScannable<'c>>,
 }
 
-/// The most aliases in scope at once, one for each table joined: as many
-/// as a plan has nodes.
+// The most aliases in scope at once, one for each table joined: as many
+// as a plan has nodes.
 const ALIASES_MAX: usize = PLAN_NODES_MAX;
 
-/// How many aliases are held in place, as most queries have no more.
+// How many aliases are held in place, as most queries have no more.
 const ALIASES_INLINE: usize = 8;
 
-/// The most `WITH` entries a query can define across all scopes.
+// The most WITH entries a query can define across all scopes.
 const CTES_MAX: usize = 64;
 
-/// One `WITH` entry in a [`CteStack`].
+// One WITH entry in a CteStack.
 struct CteEntry {
-    /// The CTE's name node.
+    // The CTE's name node.
     name: Node,
-    /// The CTE's `Query` body.
+    // The CTE's Query body.
     query: Node,
-    /// Index of the previous CTE visible in this CTE's lexical scope.
+    // Index of the previous CTE visible in this CTE's lexical scope.
     prev: Option<u32>,
-    /// Whether the CTE is referenced more than once and should be materialized.
+    // Whether the CTE is referenced more than once and should be materialized.
     shared: bool,
-    /// Once materialized as a shared CTE: `(cte_id, name_start, name_len)`.
+    // Once materialized as a shared CTE: (cte_id, name_start, name_len).
     compiled: Option<(CteId, usize, usize)>,
 }
 
-/// Lexically scoped `WITH` entries, forming a parent-linked active stack so
-/// lazily compiled outer CTEs see only the entries defined before them.
+// Lexically scoped WITH entries, forming a parent-linked active stack so
+// lazily compiled outer CTEs see only the entries defined before them.
 struct CteStack<'q> {
-    /// All entries pushed so far.
+    // All entries pushed so far.
     entries: &'q mut SmallVec<CteEntry>,
-    /// Innermost entry currently in scope, if any.
+    // Innermost entry currently in scope, if any.
     active: Option<u32>,
-    /// Column names of materialized shared CTEs, concatenated.
+    // Column names of materialized shared CTEs, concatenated.
     names: &'q mut SmallVec<Name>,
 }
 
@@ -109,8 +109,8 @@ impl<'q> CteStack<'q> {
         self.active = mark;
     }
 
-    /// Switches the active scope to the entries defined before `idx`, returning
-    /// the previous active mark to restore afterwards.
+    // Switches the active scope to the entries defined before idx, returning
+    // the previous active mark to restore afterwards.
     fn enter(&mut self, idx: u32) -> Option<u32> {
         let prev = at!(self.entries, idx as usize).prev;
         core::mem::replace(&mut self.active, prev)
@@ -164,41 +164,41 @@ impl<'q> CteStack<'q> {
 
 /// TODO(#1087)
 pub struct Compiler<'q, 'c> {
-    /// The query's text, which the tree's spans are into.
+    // The query's text, which the tree's spans are into.
     source: &'q [u8],
-    /// The query, parsed.
+    // The query, parsed.
     ast: &'q Ast,
-    /// The tables `FROM` can name.
+    // The tables FROM can name.
     catalog: &'c dyn Catalog,
-    /// The stages' rules and the functions calls can name.
+    // The stages' rules and the functions calls can name.
     registry: &'q Registry,
-    /// What the plan's memory comes from.
+    // What the plan's memory comes from.
     env: &'q Env,
-    /// Temporary planning allocations, freed when compilation finishes.
+    // Temporary planning allocations, freed when compilation finishes.
     scoped: &'q ScopedAllocator<'q>,
     /// TODO(#1087)
     pub builder: Builder<'c>,
-    /// The rows the stages so far make, once `FROM` has made some.
+    // The rows the stages so far make, once FROM has made some.
     rows: Option<Relation>,
     /// TODO(#1087)
     pub scope: &'q mut SmallVec<Named>,
-    /// The aliases `t.x` can name columns by.
+    // The aliases t.x can name columns by.
     aliases: SpillVec<'q, TableAlias<'c>, ALIASES_INLINE>,
-    /// The columns of `aliases`, each alias's after the one before's.
+    // The columns of aliases, each alias's after the one before's.
     alias_columns: &'q mut SmallVec<Named>,
-    /// The first of `aliases` the query being compiled has: those before are
-    /// the queries' it's within, which it can't name.
+    // The first of aliases the query being compiled has: those before are
+    // the queries' it's within, which it can't name.
     aliases_start: usize,
-    /// When true, `find_column` rejects all column references (used by
-    /// [`Compiler::without_columns`]).
+    // When true, find_column rejects all column references (used by
+    // Compiler::without_columns).
     scope_hidden: bool,
-    /// Lexically scoped `WITH` entries.
+    // Lexically scoped WITH entries.
     ctes: CteStack<'q>,
-    /// How many queries are being compiled, each within the last.
+    // How many queries are being compiled, each within the last.
     depth: usize,
-    /// How deep the expression a subquery being compiled is in nests: its
-    /// own expressions nest from there, so all of them take no more stack
-    /// than one expression can.
+    // How deep the expression a subquery being compiled is in nests: its
+    // own expressions nest from there, so all of them take no more stack
+    // than one expression can.
     pub(crate) expr_depth: usize,
     /// TODO(#1087)
     pub substitutions: &'q mut SmallVec<(Node, Column)>,
@@ -291,9 +291,9 @@ impl<'q, 'c> Compiler<'q, 'c> {
         self.scoped
     }
 
-    /// Whether two of `columns` have one name, ignoring case: a relation's
-    /// columns must each have their own, as in Perfetto. Each is put in a
-    /// table by its hash, so only names of one slot are compared.
+    // Whether two of columns have one name, ignoring case: a relation's
+    // columns must each have their own, as in Perfetto. Each is put in a
+    // table by its hash, so only names of one slot are compared.
     #[inline(never)]
     fn repeats_a_name(&self, columns: &[Named]) -> Result<bool, Error> {
         let names = self.builder.names();
@@ -749,7 +749,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         self.find_named(columns, self.bytes(name.span()), name.span())
     }
 
-    /// The one column of `columns` named `text`, ignoring case, for `span`.
+    // The one column of columns named text, ignoring case, for span.
     fn find_named(&self, columns: &[Named], text: &[u8], span: Span) -> Result<Named, Error> {
         let named =
             |column: &&Named| same_word(self.builder.names().get(column.name).as_bytes(), text);
@@ -894,9 +894,9 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(Scanned { rows: made, columns, table: None })
     }
 
-    /// Compiles `query`, a `Tag::Query`, pushing any leading `WITH` CTEs,
-    /// running the `Frontend` that parsed it, and restoring the CTE scope
-    /// afterwards so `WITH` and `|> WITH` stay local to it.
+    // Compiles query, a Tag::Query, pushing any leading WITH CTEs,
+    // running the Frontend that parsed it, and restoring the CTE scope
+    // afterwards so WITH and |> WITH stay local to it.
     fn compile_query(&mut self, query: Node) -> Result<(), Error> {
         let mark = self.ctes.mark();
         let result = self.compile_query_body(query);
@@ -983,11 +983,11 @@ impl<'q, 'c> Compiler<'q, 'c> {
     }
 }
 
-/// Bitmask of `WITH` entries in `list` referenced more than once.
-///
-/// Counts `Name` leaves matching each CTE name and subtracts occurrences in
-/// non-relation positions (`Qualified`, `Named` aliases/definitions, and
-/// `Call` targets).
+// Bitmask of WITH entries in list referenced more than once.
+//
+// Counts Name leaves matching each CTE name and subtracts occurrences in
+// non-relation positions (Qualified, Named aliases/definitions, and
+// Call targets).
 fn shared_ctes(ast: &Ast, source: &[u8], list: Node) -> u64 {
     let n = list.child_count();
     let mut counts = [0_i32; 64];

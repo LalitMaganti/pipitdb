@@ -1,12 +1,12 @@
-//! `JoinOp`: a join of its two children on any condition. The build side,
-//! the child planning chooses, runs as a pipeline of its own and is held
-//! whole first.
-//! Without keys the condition requires equal on both sides, it's tested on
-//! every pair of rows: a nested loop. With them, the build side is hashed by
-//! them, and only the pairs of equal keys are tested. With one integer key,
-//! unique and of values close enough, a key's build row is found by its
-//! value, as a perfect hash finds it: from an array, or with no array if
-//! each key is its row's number above the first, as a table's ids are.
+// JoinOp: a join of its two children on any condition. The build side,
+// the child planning chooses, runs as a pipeline of its own and is held
+// whole first.
+// Without keys the condition requires equal on both sides, it's tested on
+// every pair of rows: a nested loop. With them, the build side is hashed by
+// them, and only the pairs of equal keys are tested. With one integer key,
+// unique and of values close enough, a key's build row is found by its
+// value, as a perfect hash finds it: from an array, or with no array if
+// each key is its row's number above the first, as a table's ids are.
 
 use crate::allocator::AllocError;
 use crate::column::{ColumnView, DataType, Form, Forms};
@@ -47,31 +47,31 @@ pub enum JoinKind {
 
 /// TODO(#1087)
 pub struct JoinOp {
-    /// Which rows it outputs.
+    // Which rows it outputs.
     kind: JoinKind,
-    /// Which pairs of rows are joined: those every one of these conditions,
-    /// an `Int64`, is true for, not 0 or null. With none, every pair: a
-    /// cross join.
+    // Which pairs of rows are joined: those every one of these conditions,
+    // an Int64, is true for, not 0 or null. With none, every pair: a
+    // cross join.
     conjuncts: Conjuncts,
-    /// Each child's columns, and a bit for each it outputs, which pruning
-    /// clears: planning finds which child a column comes from by them all.
-    /// Only those it outputs need fit in a batch.
+    // Each child's columns, and a bit for each it outputs, which pruning
+    // clears: planning finds which child a column comes from by them all.
+    // Only those it outputs need fit in a batch.
     columns: [SmallVec<ColumnId>; 2],
     outputs: [Bitmap; 2],
-    /// A bit for each build column it outputs, by its place among them,
-    /// that all that read it take as a dictionary: the first of strings it
-    /// outputs as a dictionary of its distinct strings.
+    // A bit for each build column it outputs, by its place among them,
+    // that all that read it take as a dictionary: the first of strings it
+    // outputs as a dictionary of its distinct strings.
     dictionaries: u64,
-    /// Which child is the build side: the second, unless planning chooses
-    /// the first.
+    // Which child is the build side: the second, unless planning chooses
+    // the first.
     build: u32,
-    /// For a mark join, the column it makes.
+    // For a mark join, the column it makes.
     mark: Option<ColumnId>,
-    /// The slot its build side publishes its one integer key's `Bound` in,
-    /// for the probe side's scan, if planning gave it one.
+    // The slot its build side publishes its one integer key's Bound in,
+    // for the probe side's scan, if planning gave it one.
     publish: Option<u32>,
-    /// Whether the chosen build side is estimated to be filtered (or has
-    /// unknown row bounds), making a runtime probe bound worthwhile.
+    // Whether the chosen build side is estimated to be filtered (or has
+    // unknown row bounds), making a runtime probe bound worthwhile.
     selective_build: bool,
 }
 
@@ -105,7 +105,7 @@ impl JoinOp {
         })
     }
 
-    /// As it is, making `mark`, a mark join's column.
+    // As it is, making mark, a mark join's column.
     pub(crate) fn with_mark(mut self, mark: Option<ColumnId>) -> JoinOp {
         self.mark = mark;
         self
@@ -119,7 +119,7 @@ impl JoinOp {
         &self.conjuncts
     }
 
-    /// Child `child`'s columns, all of them.
+    // Child child's columns, all of them.
     pub(crate) fn all_columns(&self, child: usize) -> &[ColumnId] {
         at!(self.columns, child)
     }
@@ -128,25 +128,25 @@ impl JoinOp {
         1 - self.build
     }
 
-    /// The build side's columns it outputs.
-    /// Which child `column`, of one, is from.
+    // The build side's columns it outputs.
+    // Which child column, of one, is from.
     fn child_of(&self, column: ColumnId) -> u32 {
         if self.is_build_column(column) { self.build } else { self.probe() }
     }
 
-    /// Whether it outputs the probe rows no build row matched: a left join
-    /// that builds its second child.
+    // Whether it outputs the probe rows no build row matched: a left join
+    // that builds its second child.
     fn keeps_probe(&self) -> bool {
         self.kind == JoinKind::Left && self.build == 1
     }
 
-    /// Whether it outputs the build rows no probe row matched: a left join
-    /// that builds its first child.
+    // Whether it outputs the build rows no probe row matched: a left join
+    // that builds its first child.
     fn keeps_build(&self) -> bool {
         self.kind == JoinKind::Left && self.build == 0
     }
 
-    /// The build side's columns it outputs.
+    // The build side's columns it outputs.
     fn build_columns<'p>(
         &self,
         scoped: &'p crate::allocator::ScopedAllocator<'_>,
@@ -165,8 +165,8 @@ impl JoinOp {
         at!(self.columns, self.build as usize).iter().any(|&c| c == column)
     }
 
-    /// The best key either side has among the equalities at the top of its
-    /// condition: what decides which side to build.
+    // The best key either side has among the equalities at the top of its
+    // condition: what decides which side to build.
     fn side_keys(&self, exprs: &Exprs, inputs: &[Estimate]) -> [Key; 2] {
         let mut keys = [Key::None; 2];
         for &conjunct in self.conjuncts.iter() {
@@ -182,8 +182,8 @@ impl JoinOp {
         keys
     }
 
-    /// The build columns, then if `tested`, the other columns of `build` the
-    /// condition reads: what it holds of each build row.
+    // The build columns, then if tested, the other columns of build the
+    // condition reads: what it holds of each build row.
     fn held<'p>(
         scoped: &'p crate::allocator::ScopedAllocator<'_>,
         exprs: &Exprs,
@@ -209,7 +209,7 @@ impl JoinOp {
         Ok(held)
     }
 
-    /// `probe`'s columns, then the `held` columns of `build`: a pair's.
+    // probe's columns, then the held columns of build: a pair's.
     fn pairs<'p>(
         &self,
         scoped: &'p crate::allocator::ScopedAllocator<'_>,
@@ -227,8 +227,8 @@ impl JoinOp {
 }
 
 impl<'c> Op<'c> for JoinOp {
-    /// An inner join's probe side's key, if it has one, an integer: no row
-    /// outside the build side's keys pairs with one.
+    // An inner join's probe side's key, if it has one, an integer: no row
+    // outside the build side's keys pairs with one.
     fn give_bound(
         &mut self,
         exprs: &Exprs,
@@ -254,7 +254,7 @@ impl<'c> Op<'c> for JoinOp {
         Some(self)
     }
 
-    /// Keeps the columns needed above.
+    // Keeps the columns needed above.
     fn prune(&mut self, needed: &mut Needed) -> Pruned {
         for (columns, outputs) in self.columns.iter().zip(&mut self.outputs) {
             for (i, &column) in columns.iter().enumerate() {
@@ -267,8 +267,8 @@ impl<'c> Op<'c> for JoinOp {
         Pruned::Keep
     }
 
-    /// Its condition's columns, and the build columns, which it copies.
-    /// Each side's columns it lists.
+    // Its condition's columns, and the build columns, which it copies.
+    // Each side's columns it lists.
     fn scope(&self, scope: &mut Scope<'_>) -> Result<(), Error> {
         for &condition in self.conjuncts.iter() {
             scope.read_expr(condition)?;
@@ -300,11 +300,11 @@ impl<'c> Op<'c> for JoinOp {
         }
     }
 
-    /// An integer key's sequences, as a table's ids come: a build side's it
-    /// holds no hash table for. A string key's dictionaries and constants,
-    /// as its entries are each interned once, rather than each row's. A
-    /// string build column's dictionaries and constants, as one it outputs as
-    /// a dictionary interns each entry once. Every other column flat.
+    // An integer key's sequences, as a table's ids come: a build side's it
+    // holds no hash table for. A string key's dictionaries and constants,
+    // as its entries are each interned once, rather than each row's. A
+    // string build column's dictionaries and constants, as one it outputs as
+    // a dictionary interns each entry once. Every other column flat.
     fn accepts(&self, exprs: &Exprs, column: ColumnId, data_type: DataType) -> Forms {
         let key = self.conjuncts.iter().any(|&conjunct| {
             equality(exprs.nodes(conjunct)).is_some_and(|columns| columns.contains(&column))
@@ -319,7 +319,7 @@ impl<'c> Op<'c> for JoinOp {
         }
     }
 
-    /// Dictionaries of the build columns it outputs, where allowed.
+    // Dictionaries of the build columns it outputs, where allowed.
     fn allow(&mut self, column: ColumnId, allowed: Forms) -> Forms {
         let (columns, outputs) =
             (at!(self.columns, self.build as usize), at!(self.outputs, self.build as usize));
@@ -336,9 +336,9 @@ impl<'c> Op<'c> for JoinOp {
         Forms::FLAT | Forms::DICTIONARY
     }
 
-    /// A condition on a child's column can be applied to that child, but
-    /// for a left join's second: the join outputs each row of its first
-    /// whatever rows of its second it has.
+    // A condition on a child's column can be applied to that child, but
+    // for a left join's second: the join outputs each row of its first
+    // whatever rows of its second it has.
     fn moves_condition(&self, column: ColumnId) -> Option<u32> {
         if self.mark == Some(column) {
             return None;
@@ -347,12 +347,12 @@ impl<'c> Op<'c> for JoinOp {
         (self.kind == JoinKind::Inner || child == 0).then_some(child)
     }
 
-    /// Builds a side whose key is an id, as it's never hashed; otherwise the
-    /// side whose hash table is smaller by planning's estimates: its rows,
-    /// each a word for every column it outputs and one for its entry. Of
-    /// sides of one size, one whose key is unique, as each probe row then
-    /// has one build row. A left join that builds its first child outputs
-    /// its unmatched rows at the end.
+    // Builds a side whose key is an id, as it's never hashed; otherwise the
+    // side whose hash table is smaller by planning's estimates: its rows,
+    // each a word for every column it outputs and one for its entry. Of
+    // sides of one size, one whose key is unique, as each probe row then
+    // has one build row. A left join that builds its first child outputs
+    // its unmatched rows at the end.
     fn choose(&mut self, exprs: &Exprs, inputs: &[Estimate]) {
         let &[first, second] = inputs else { failed!() };
         // A mark join only looks for build rows.
@@ -372,8 +372,8 @@ impl<'c> Op<'c> for JoinOp {
         self.selective_build = build.rows.max == u64::MAX || build.rows.estimated < build.rows.max;
     }
 
-    /// As many rows as the probe side, narrowed by any inner-join build key's
-    /// known bounds and unique-key selectivity.
+    // As many rows as the probe side, narrowed by any inner-join build key's
+    // known bounds and unique-key selectivity.
     fn estimate(&self, exprs: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         let probe = at!(inputs, self.probe() as usize);
         let build = at!(inputs, self.build as usize);
@@ -401,17 +401,17 @@ impl<'c> Op<'c> for JoinOp {
         Some(out)
     }
 
-    /// The probe side's columns, as they are, even those pruned: its batches
-    /// still hold them. The build side's it outputs are copies, and a column
-    /// of neither side's it doesn't output.
+    // The probe side's columns, as they are, even those pruned: its batches
+    // still hold them. The build side's it outputs are copies, and a column
+    // of neither side's it doesn't output.
     fn passes_through(&self, column: ColumnId) -> bool {
         at!(self.columns, self.probe() as usize).contains(&column)
     }
 
-    /// Nothing of its own. A condition above only drops rows it would
-    /// output, but for one on a left join's build column: skipping build
-    /// rows by it could leave a probe row with none, whose nulls it may be
-    /// true for.
+    // Nothing of its own. A condition above only drops rows it would
+    // output, but for one on a left join's build column: skipping build
+    // rows by it could leave a probe row with none, whose nulls it may be
+    // true for.
     fn give_condition(
         &mut self,
         _: &Exprs,
@@ -424,8 +424,8 @@ impl<'c> Op<'c> for JoinOp {
         Ok(Given::Passed(None))
     }
 
-    /// The probe side's columns, less some rows, then the build columns of
-    /// an inner or left join, whose rows come out by build row, in no order.
+    // The probe side's columns, less some rows, then the build columns of
+    // an inner or left join, whose rows come out by build row, in no order.
     fn derive<'p>(
         &self,
         c: &mut DeriveContext<'p, '_, 'c>,
@@ -513,10 +513,10 @@ impl<'c> Op<'c> for JoinOp {
 }
 
 impl JoinOp {
-    /// The keys to hash the build side by, if any of `conjuncts` requires a
-    /// probe column equal to a build column of a type a hash table keys; and
-    /// in `tested`, the rest of them. A row with a null key, equal to none,
-    /// is paired with none.
+    // The keys to hash the build side by, if any of conjuncts requires a
+    // probe column equal to a build column of a type a hash table keys; and
+    // in tested, the rest of them. A row with a null key, equal to none,
+    // is paired with none.
     fn keys(
         exprs: &Exprs,
         probe: &OutputProperties<'_>,
@@ -553,134 +553,134 @@ impl JoinOp {
     }
 }
 
-/// The columns `nodes`, a conjunct, requires equal, if it's an equality of
-/// two columns.
+// The columns nodes, a conjunct, requires equal, if it's an equality of
+// two columns.
 pub(crate) fn equality(nodes: &[ExprStep]) -> Option<[ColumnId; 2]> {
     let root = nodes.last()?;
     let column = |i: u32| nodes.get(i as usize).filter(|n| n.op == ExprOp::Column).map(|n| n.a);
     (root.op == ExprOp::Eq).then_some([column(root.a)?, column(root.b)?])
 }
 
-/// The most keys a join hashes by. Equalities past them are tested, as the
-/// rest of its condition is. Finding groups holds as many columns on the
-/// stack each batch, so it's no more than joins need: some get more keys
-/// than written, as the planner adds the equalities between relations.
+// The most keys a join hashes by. Equalities past them are tested, as the
+// rest of its condition is. Finding groups holds as many columns on the
+// stack each batch, so it's no more than joins need: some get more keys
+// than written, as the planner adds the equalities between relations.
 const JOIN_KEYS_MAX: usize = 16;
 
-/// The columns a join hashes its build side by, which its condition
-/// requires equal on both sides.
+// The columns a join hashes its build side by, which its condition
+// requires equal on both sides.
 #[derive(Clone, Copy)]
 struct Keys {
-    /// Where each of the first `count` is in the probe side's batches.
+    // Where each of the first count is in the probe side's batches.
     probe: [u32; JOIN_KEYS_MAX],
-    /// Where each is in the build side's batches.
+    // Where each is in the build side's batches.
     build: [u32; JOIN_KEYS_MAX],
-    /// How many there are.
+    // How many there are.
     count: usize,
-    /// A bit for each key that's a string.
+    // A bit for each key that's a string.
     strings: u64,
-    /// A bit for each key that's a double.
+    // A bit for each key that's a double.
     floats: u64,
 }
 
-/// Tests its condition on each input batch's rows paired with build rows,
-/// a round at a time, outputting the pairs it's true for. Without keys, a
-/// round pairs every row with one build row, in turn. With keys, it pairs
-/// each row with its next build row of the same keys, found by hashing. Its
-/// `HashBuild` is built on the first input: an empty probe side never reads
-/// the build side.
+// Tests its condition on each input batch's rows paired with build rows,
+// a round at a time, outputting the pairs it's true for. Without keys, a
+// round pairs every row with one build row, in turn. With keys, it pairs
+// each row with its next build row of the same keys, found by hashing. Its
+// HashBuild is built on the first input: an empty probe side never reads
+// the build side.
 struct Join {
-    /// Which rows it outputs.
+    // Which rows it outputs.
     kind: JoinKind,
-    /// What holds the build side.
+    // What holds the build side.
     build: SinkId<HashBuild>,
-    /// How many build columns it holds.
+    // How many build columns it holds.
     held: usize,
-    /// The types of the build columns it holds.
+    // The types of the build columns it holds.
     build_types: SmallVec<DataType>,
-    /// How many of the build columns it holds it outputs.
+    // How many of the build columns it holds it outputs.
     outputs: usize,
-    /// Tests the condition on a round's pairs.
+    // Tests the condition on a round's pairs.
     condition: Option<Filter>,
-    /// The keys it hashes by, if any.
+    // The keys it hashes by, if any.
     keys: Option<Keys>,
-    /// Whether it outputs the build rows no probe row matched, at the end,
-    /// with nulls of `probe_types` for the probe side's columns.
+    // Whether it outputs the build rows no probe row matched, at the end,
+    // with nulls of probe_types for the probe side's columns.
     keeps_build: bool,
-    /// The types of the probe side's columns.
+    // The types of the probe side's columns.
     probe_types: SmallVec<DataType>,
 }
 
-/// Holds every row of a join's build side, and with keys, finds each one's
-/// group in a hash table, for the join to probe.
+// Holds every row of a join's build side, and with keys, finds each one's
+// group in a hash table, for the join to probe.
 struct HashBuild {
-    /// Where the first `held` build columns are in the build side's
-    /// batches: those the join outputs, then those only its condition reads.
+    // Where the first held build columns are in the build side's
+    // batches: those the join outputs, then those only its condition reads.
     build_columns: SmallVec<u32>,
-    /// How many build columns it holds.
+    // How many build columns it holds.
     held: usize,
-    /// The keys it hashes by, if any.
+    // The keys it hashes by, if any.
     keys: Option<Keys>,
-    /// The build column, by its place, of strings it holds as a dictionary,
-    /// if any, for the join to output as one.
+    // The build column, by its place, of strings it holds as a dictionary,
+    // if any, for the join to output as one.
     strings: Option<u32>,
-    /// The slot it publishes its one integer key's `Bound` in, if any.
+    // The slot it publishes its one integer key's Bound in, if any.
     publish: Option<u32>,
 }
 
-/// What a run of a `HashBuild`'s pipeline builds.
+// What a run of a HashBuild's pipeline builds.
 struct Building {
-    /// The build side so far, until it's combined.
+    // The build side so far, until it's combined.
     built: Option<Built>,
-    /// Each batch's groups, as hashing finds them: up to a batch of `u32`s,
-    /// zeroed as they're first needed.
+    // Each batch's groups, as hashing finds them: up to a batch of u32s,
+    // zeroed as they're first needed.
     groups: SmallVec<u32>,
 }
 
-/// What draining the build side makes.
+// What draining the build side makes.
 struct Built {
-    /// The build columns of every build row, in order.
+    // The build columns of every build row, in order.
     rows: RowStore,
-    /// How many build rows there are.
+    // How many build rows there are.
     count: u32,
-    /// With keys, each build row's group of keys, which holds its last build
-    /// row plus one.
+    // With keys, each build row's group of keys, which holds its last build
+    // row plus one.
     table: Option<GroupTable>,
-    /// With keys, each build row's one before it of its group, or `NONE`.
+    // With keys, each build row's one before it of its group, or NONE.
     before: SmallVec<u32>,
-    /// With keys, whether any group has more than one build row.
+    // With keys, whether any group has more than one build row.
     repeats: bool,
-    /// With keys, whether a build row's key is null.
+    // With keys, whether a build row's key is null.
     nulls: bool,
-    /// With one integer key, unique, of values close enough, how to find
-    /// a key's build row by its value, in place of `table`.
+    // With one integer key, unique, of values close enough, how to find
+    // a key's build row by its value, in place of table.
     direct: Option<Direct>,
-    /// With one integer key, the first build row's key while each build
-    /// row's has been its number above it, as a table's ids are: then none
-    /// is hashed, as `direct` finds them all.
+    // With one integer key, the first build row's key while each build
+    // row's has been its number above it, as a table's ids are: then none
+    // is hashed, as direct finds them all.
     sequence: Sequence,
-    /// With one integer key, while `sequence` is `Held`, each build row's
-    /// key: hashed only if `direct` can't find their rows.
+    // With one integer key, while sequence is Held, each build row's
+    // key: hashed only if direct can't find their rows.
     keys: SmallVec<i64>,
-    /// The build column of strings held as a dictionary, rather than in
-    /// `rows`.
+    // The build column of strings held as a dictionary, rather than in
+    // rows.
     strings: Option<Strings>,
 }
 
-/// A build column of strings held as a dictionary of its distinct strings:
-/// the join outputs it as one, so what reads it does each string's work
-/// once, rather than each row's.
+// A build column of strings held as a dictionary of its distinct strings:
+// the join outputs it as one, so what reads it does each string's work
+// once, rather than each row's.
 struct Strings {
-    /// Its place among the build columns.
+    // Its place among the build columns.
     at: u32,
-    /// Numbers each distinct string, its entry.
+    // Numbers each distinct string, its entry.
     table: GroupTable,
-    /// Each build row's entry.
+    // Each build row's entry.
     entries: SmallVec<u32>,
-    /// A zeroed column of integers, a batch long, that the row store holds
-    /// in its place.
+    // A zeroed column of integers, a batch long, that the row store holds
+    // in its place.
     filler: ColumnView,
-    /// Its distinct strings, by entry, once built.
+    // Its distinct strings, by entry, once built.
     dictionary: Option<ColumnView>,
 }
 
@@ -699,8 +699,8 @@ impl Strings {
         })
     }
 
-    /// Appends the rows `selection` keeps of `column`. Out of line, as it's
-    /// smaller.
+    // Appends the rows selection keeps of column. Out of line, as it's
+    // smaller.
     #[inline(never)]
     fn append(
         &mut self,
@@ -714,9 +714,9 @@ impl Strings {
         self.table.find_or_create(context, &[column], selection.indices(), entries)
     }
 
-    /// Its dictionary, a row for each of `rows`, build rows, of which those
-    /// `selection` keeps are read: the rest take the first entry, as they may
-    /// be past the last build row.
+    // Its dictionary, a row for each of rows, build rows, of which those
+    // selection keeps are read: the rest take the first entry, as they may
+    // be past the last build row.
     fn gather(
         &self,
         context: &mut Context,
@@ -741,44 +741,44 @@ impl Strings {
     }
 }
 
-/// What probing keeps, from one input batch to the next.
+// What probing keeps, from one input batch to the next.
 struct Probing {
-    /// Whether it's read the build side, once built.
+    // Whether it's read the build side, once built.
     read_build: bool,
-    /// Whether the input batch has had its first round.
+    // Whether the input batch has had its first round.
     started: bool,
-    /// Without keys, the build row of the next round; with keys, how many
-    /// rounds there have been.
+    // Without keys, the build row of the next round; with keys, how many
+    // rounds there have been.
     next: u32,
-    /// With keys, each input row's build row of the next round, or `NONE`.
+    // With keys, each input row's build row of the next round, or NONE.
     next_of: Array<u32>,
-    /// A bit for each row of the batch being joined, set once a build row
-    /// matched it.
+    // A bit for each row of the batch being joined, set once a build row
+    // matched it.
     matched: [u64; BATCH_ROWS_MAX as usize / 64],
-    /// For an inner or left join, a null column of each build column's
-    /// type, a batch long: an unmatched row's.
+    // For an inner or left join, a null column of each build column's
+    // type, a batch long: an unmatched row's.
     nulls: SmallVec<ColumnView>,
-    /// Each input row's build row in this round, for `gather`: always a
-    /// build row's number, as every row is gathered.
+    // Each input row's build row in this round, for gather: always a
+    // build row's number, as every row is gathered.
     paired: Array<u32>,
-    /// What testing the condition keeps.
+    // What testing the condition keeps.
     condition: Option<ComputeState>,
-    /// When it keeps the build rows, a bit for each, set once a probe row
-    /// matched it.
+    // When it keeps the build rows, a bit for each, set once a probe row
+    // matched it.
     build_matched: Bitmap,
-    /// When it keeps the build rows, the next it hasn't looked at for
-    /// output at the end.
+    // When it keeps the build rows, the next it hasn't looked at for
+    // output at the end.
     unmatched: u32,
-    /// When it keeps the build rows, a null column of each probe column's
-    /// type, a batch long.
+    // When it keeps the build rows, a null column of each probe column's
+    // type, a batch long.
     probe_nulls: SmallVec<ColumnView>,
-    /// The build columns gathered for a round's rows.
+    // The build columns gathered for a round's rows.
     gathered: RowBatch<'static>,
 }
 
-/// Writes to `groups` the group in `table` of the keys at `positions` of
-/// each kept row of `batch`, by its place among them, or `NONE` if a key is
-/// null, as a null is equal to none. Out of line, as both sides take it.
+// Writes to groups the group in table of the keys at positions of
+// each kept row of batch, by its place among them, or NONE if a key is
+// null, as a null is equal to none. Out of line, as both sides take it.
 #[inline(never)]
 fn find_groups(
     context: &mut Context,
@@ -810,7 +810,7 @@ fn find_groups(
     Ok(())
 }
 
-/// A null column of each of `types`, a batch long.
+// A null column of each of types, a batch long.
 fn null_columns(context: &mut Context, types: &[DataType]) -> Result<SmallVec<ColumnView>, Error> {
     let mut nulls = SmallVec::fixed(context.env(), types.len())?;
     for &data_type in types {
@@ -821,21 +821,21 @@ fn null_columns(context: &mut Context, types: &[DataType]) -> Result<SmallVec<Co
     Ok(nulls)
 }
 
-/// Group `group`'s last build row, which its payload holds plus one, or
-/// `NONE`.
+// Group group's last build row, which its payload holds plus one, or
+// NONE.
 fn last_of(table: &GroupTable, group: u32) -> u32 {
     u32::try_from(table.payload(group)).map_or(NONE, |last| last.wrapping_sub(1))
 }
 
 impl HashBuild {
-    /// Whether it joins on one integer key.
+    // Whether it joins on one integer key.
     fn one_integer(&self) -> bool {
         self.keys.as_ref().is_some_and(|keys| keys.count == 1 && keys.strings | keys.floats == 0)
     }
 
-    /// Finds the groups of `batch`'s keys, its rows numbered from `first`,
-    /// in the hash table, working in `next_of`: unless its one integer key
-    /// continues a sequence, which needs none.
+    // Finds the groups of batch's keys, its rows numbered from first,
+    // in the hash table, working in next_of: unless its one integer key
+    // continues a sequence, which needs none.
     fn hash(
         context: &mut Context,
         built: &mut Built,
@@ -892,7 +892,7 @@ impl HashBuild {
         chain(table, &mut built.before, &mut built.repeats, groups, first)
     }
 
-    /// Hashes the keys `built` holds, a batch at a time, and frees them.
+    // Hashes the keys built holds, a batch at a time, and frees them.
     fn hash_held(context: &mut Context, built: &mut Built) -> Result<(), Error> {
         let Built { table: Some(table), keys, before, repeats, .. } = built else { failed!() };
         let batch = BATCH_ROWS_MAX as usize;
@@ -911,9 +911,9 @@ impl HashBuild {
     }
 }
 
-/// Adds the kept rows of `column`, a join's one integer key, to `keys`,
-/// unless one is null or they're too far apart for `Direct`: then adds
-/// none, and returns false.
+// Adds the kept rows of column, a join's one integer key, to keys,
+// unless one is null or they're too far apart for Direct: then adds
+// none, and returns false.
 fn hold(
     keys: &mut SmallVec<i64>,
     column: &ColumnView,
@@ -948,8 +948,8 @@ fn hold(
     Ok(true)
 }
 
-/// Chains build rows `first` on, of groups `groups` of `table`: each one's
-/// last before it of its group to `before`, and it as its group's last.
+// Chains build rows first on, of groups groups of table: each one's
+// last before it of its group to before, and it as its group's last.
 fn chain(
     table: &mut GroupTable,
     before: &mut SmallVec<u32>,
@@ -1060,7 +1060,7 @@ impl Sink for HashBuild {
         built.rows.append(context, &columns)
     }
 
-    /// Takes what the one run built.
+    // Takes what the one run built.
     fn combine(
         &self,
         _: &mut Context,
@@ -1141,9 +1141,9 @@ impl Sink for HashBuild {
 }
 
 impl Built {
-    /// The held build columns of `rows`, build rows, as `RowStore::gather`
-    /// gives them: that of strings as a dictionary. Out of line, as the
-    /// joins share it.
+    // The held build columns of rows, build rows, as RowStore::gather
+    // gives them: that of strings as a dictionary. Out of line, as the
+    // joins share it.
     #[inline(never)]
     fn gather(
         &mut self,
@@ -1161,26 +1161,26 @@ impl Built {
     }
 }
 
-/// Retains only rows whose bit in `matched` is unset.
+// Retains only rows whose bit in matched is unset.
 #[inline(never)]
 fn retain_unmatched(selection: &mut Selection, matched: &[u64]) {
     selection.retain(|row| !BitSlice::of(matched).get(usize::from(row)));
 }
 
 impl Join {
-    /// Whether it outputs no row: no probe row can be joined, nor is output
-    /// without one.
+    // Whether it outputs no row: no probe row can be joined, nor is output
+    // without one.
     fn outputs_nothing(&self, built: &Built) -> bool {
         built.count == 0 && !self.keeps_probe() && self.kind != JoinKind::Mark
     }
 
-    /// Whether it outputs the probe rows no build row matched.
+    // Whether it outputs the probe rows no build row matched.
     fn keeps_probe(&self) -> bool {
         self.kind == JoinKind::Left && !self.keeps_build
     }
 
-    /// Starts joining `input`: no row matched, and with keys, each row's
-    /// first build row of its keys.
+    // Starts joining input: no row matched, and with keys, each row's
+    // first build row of its keys.
     fn start(
         &self,
         context: &mut Context,
@@ -1193,7 +1193,7 @@ impl Join {
         probing.matched.fill(0);
         let Some(keys) = &self.keys else { return Ok(()) };
         let selection = input.selection();
-        // `next_round` finds them by their keys' values.
+        // next_round finds them by their keys' values.
         if built.direct.is_some() {
             return Ok(());
         }
@@ -1212,10 +1212,10 @@ impl Join {
         Ok(())
     }
 
-    /// Narrows `pairs`, a copy of the input batch, to its rows with a build
-    /// row this round, writing each one's to `paired`, and readies the next
-    /// round. Returns `None` if none has one, else whether any has a build
-    /// row after this round's.
+    // Narrows pairs, a copy of the input batch, to its rows with a build
+    // row this round, writing each one's to paired, and readies the next
+    // round. Returns None if none has one, else whether any has a build
+    // row after this round's.
     fn next_round(
         &self,
         built: &Built,
@@ -1272,8 +1272,8 @@ impl Join {
         (!pairs.selection().is_empty()).then_some(more)
     }
 
-    /// Adds to `pairs` the build columns of each row's build row this
-    /// round, and keeps the rows the condition is true for.
+    // Adds to pairs the build columns of each row's build row this
+    // round, and keeps the rows the condition is true for.
     fn pair(
         &self,
         context: &mut Context,
@@ -1302,8 +1302,8 @@ impl Join {
         Ok(())
     }
 
-    /// Outputs the input's rows of this kind once every round is done: a
-    /// left join's unmatched rows, and an inner join's none.
+    // Outputs the input's rows of this kind once every round is done: a
+    // left join's unmatched rows, and an inner join's none.
     fn finish_input(
         &self,
         context: &mut Context,
@@ -1331,9 +1331,9 @@ impl Join {
         Ok(())
     }
 
-    /// A mark join's column for `input`'s rows: 1 for each that matched;
-    /// else, if there are build rows, null for each whose key, its one, is
-    /// null, or for all if a build row's is; else 0.
+    // A mark join's column for input's rows: 1 for each that matched;
+    // else, if there are build rows, null for each whose key, its one, is
+    // null, or for all if a build row's is; else 0.
     fn mark(
         &self,
         context: &mut Context,
@@ -1365,7 +1365,7 @@ impl Join {
 }
 
 impl Join {
-    /// First-time build initialization, kept cold so `with_build` stays small.
+    // First-time build initialization, kept cold so with_build stays small.
     #[cold]
     #[inline(never)]
     fn init_build(
@@ -1381,8 +1381,8 @@ impl Join {
         Ok(())
     }
 
-    /// Calls `f` with the build side, built the first time, and `probing`,
-    /// which the first time readies for the build side's rows.
+    // Calls f with the build side, built the first time, and probing,
+    // which the first time readies for the build side's rows.
     fn with_build<R>(
         &self,
         context: &mut Context,
@@ -1430,7 +1430,7 @@ impl Operator for Join {
         })
     }
 
-    /// Builds its build side, before reading any probe row.
+    // Builds its build side, before reading any probe row.
     fn start(&self, context: &mut Context, probing: &mut Probing) -> Result<Progress, Error> {
         self.with_build(context, probing, |_, built, _| {
             Ok(if self.outputs_nothing(built) { Progress::Done } else { Progress::NeedInput })
@@ -1449,8 +1449,8 @@ impl Operator for Join {
         })
     }
 
-    /// Outputs the build rows no probe row matched, if it keeps them, with
-    /// nulls for the probe side's columns, a batch at a time.
+    // Outputs the build rows no probe row matched, if it keeps them, with
+    // nulls for the probe side's columns, a batch at a time.
     fn finish(
         &self,
         context: &mut Context,
@@ -1467,7 +1467,7 @@ impl Operator for Join {
 }
 
 impl Join {
-    /// Joins `input` with the build side, as `execute`.
+    // Joins input with the build side, as execute.
     fn probe(
         &self,
         context: &mut Context,
@@ -1513,7 +1513,7 @@ impl Join {
         Ok(Progress::NeedInput)
     }
 
-    /// The build rows no probe row matched, a batch at a time, as `finish`.
+    // The build rows no probe row matched, a batch at a time, as finish.
     fn unmatched(
         &self,
         context: &mut Context,
@@ -1552,23 +1552,23 @@ impl Join {
 }
 
 struct KeySet {
-    /// The keys it may have.
+    // The keys it may have.
     range: Range,
-    /// Which keys within `range` it has, by their number above its start,
-    /// unless it has all of them.
+    // Which keys within range it has, by their number above its start,
+    // unless it has all of them.
     present: Option<RankBitmap>,
 }
 
 impl KeySet {
-    /// Every key in `range`.
+    // Every key in range.
     fn all(range: Range) -> KeySet {
         KeySet { range, present: None }
     }
 
-    /// The set of `keys`, whose least and greatest values are `min` and `max`,
-    /// if their span is at most `span_max`, so a bit can be held for each key
-    /// within it. If `distinct`, no key repeats, so when there are as many
-    /// keys as the span holds, none is missing.
+    // The set of keys, whose least and greatest values are min and max,
+    // if their span is at most span_max, so a bit can be held for each key
+    // within it. If distinct, no key repeats, so when there are as many
+    // keys as the span holds, none is missing.
     fn of(
         env: &Env,
         keys: &[i64],
@@ -1595,56 +1595,56 @@ impl KeySet {
         Ok(Some(KeySet { range, present: (!all).then_some(present) }))
     }
 
-    /// The range of keys it may have.
+    // The range of keys it may have.
     fn range(&self) -> Range {
         self.range
     }
 
-    /// Which keys within its range it has, by their number above its start,
-    /// unless it has all of them.
+    // Which keys within its range it has, by their number above its start,
+    // unless it has all of them.
     fn present(&self) -> Option<&RankBitmap> {
         self.present.as_ref()
     }
 
-    /// How far above the range's start `key`, one of its keys, is.
+    // How far above the range's start key, one of its keys, is.
     fn above(&self, key: i64) -> u32 {
         #[expect(clippy::cast_possible_truncation, reason = "within a span of 32 bits")]
         let above = key.wrapping_sub(self.range.lo).cast_unsigned() as u32;
         above
     }
 
-    /// How many of its keys come before the one `above` the range's start,
-    /// which it has: the key's place among them.
+    // How many of its keys come before the one above the range's start,
+    // which it has: the key's place among them.
     fn rank(&self, above: u32) -> u32 {
         self.present.as_ref().map_or(above, |present| present.rank(above as usize))
     }
 }
 
-/// How far apart the keys can be for `Direct` to find build rows by them:
-/// 256 keys a build row, so its bitmap takes at most 48 bytes a row.
+// How far apart the keys can be for Direct to find build rows by them:
+// 256 keys a build row, so its bitmap takes at most 48 bytes a row.
 const KEYS_PER_ROW: u64 = 256;
 
-/// Finds the build row of a key by its value, as a perfect hash does: by
-/// how far it is above the smallest key.
+// Finds the build row of a key by its value, as a perfect hash does: by
+// how far it is above the smallest key.
 struct Direct {
-    /// The keys that have a build row.
+    // The keys that have a build row.
     keys: KeySet,
-    /// The build rows in order of key, each at its key's place among them,
-    /// as in DuckDB's perfect hash join. None if each key's build row is its
-    /// number above the smallest, as a table's ids' are.
+    // The build rows in order of key, each at its key's place among them,
+    // as in DuckDB's perfect hash join. None if each key's build row is its
+    // number above the smallest, as a table's ids' are.
     rows: Option<Array<u32>>,
 }
 
 impl Direct {
-    /// For `count` build rows whose keys are each their number above the
-    /// first, `min`, as a table's ids are.
+    // For count build rows whose keys are each their number above the
+    // first, min, as a table's ids are.
     fn sequence(min: i64, count: u32) -> Direct {
         let keys = KeySet::all(Range { lo: min, span: u64::from(count - 1) });
         Direct { keys, rows: None }
     }
 
-    /// For build rows of keys `keys`, one integer each, with bounds `(min, max)`,
-    /// if they're close enough and none repeats.
+    // For build rows of keys keys, one integer each, with bounds (min, max),
+    // if they're close enough and none repeats.
     fn of(env: &Env, keys: &[i64], bounds: (i64, i64)) -> Result<Option<Direct>, AllocError> {
         let len = keys.len() as u64;
         // Keys that repeat are found below, so taken not to.
@@ -1668,8 +1668,8 @@ impl Direct {
         Ok(Some(Direct { keys: set, rows: Some(rows) }))
     }
 
-    /// Narrows `pairs` to its rows whose key, at `key`, has a build row,
-    /// writing each one's to `paired`.
+    // Narrows pairs to its rows whose key, at key, has a build row,
+    // writing each one's to paired.
     fn pair(&self, key: u32, paired: &mut [u32], pairs: &mut RowBatch) {
         let key = pairs.column(key).clone();
         let Range { lo, span } = self.keys.range();
@@ -1715,23 +1715,23 @@ impl Direct {
     }
 }
 
-/// Whether a join's build rows' keys have each been their number above the
-/// first's.
+// Whether a join's build rows' keys have each been their number above the
+// first's.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sequence {
-    /// No build row yet.
+    // No build row yet.
     Empty,
-    /// So far, from this first key.
+    // So far, from this first key.
     From(i64),
-    /// Not, but each build row's key is held, in `Built::keys`.
+    // Not, but each build row's key is held, in Built::keys.
     Held,
-    /// Not, or not one integer key: each build row is hashed.
+    // Not, or not one integer key: each build row is hashed.
     Broken,
 }
 
-/// The first of `key`'s first `count` values if each is one above the one
-/// before, as a table's ids are, flat or as a sequence, and `sequence` isn't
-/// broken already.
+// The first of key's first count values if each is one above the one
+// before, as a table's ids are, flat or as a sequence, and sequence isn't
+// broken already.
 fn consecutive(key: &ColumnView, count: u32, sequence: Sequence) -> Option<i64> {
     match key.form() {
         _ if matches!(sequence, Sequence::Held | Sequence::Broken) => None,
@@ -1758,14 +1758,14 @@ mod tests {
     use crate::estimate::RowEstimate;
     use crate::expression::ExprStep;
 
-    /// The steps of `a = b`, of columns `a` and `b`.
+    // The steps of a = b, of columns a and b.
     fn equal(a: ColumnId, b: ColumnId) -> [ExprStep; 3] {
         let column = |id| ExprStep::new(ExprOp::Column, id, 0, 0);
         [column(a), column(b), ExprStep::new(ExprOp::Eq, 0, 1, 0)]
     }
 
-    /// The child a join of `kind` on `a = b` builds, given its children's
-    /// rows and keys.
+    // The child a join of kind on a = b builds, given its children's
+    // rows and keys.
     fn built(kind: JoinKind, first: (u64, Key), second: (u64, Key)) -> u32 {
         let mut exprs = Exprs::new(Env::current()).unwrap();
         let nodes = equal(0, 1);
@@ -1822,10 +1822,10 @@ mod tests {
         assert!(reads.is_needed(99) && !reads.is_needed(0) && !reads.is_needed(100));
     }
 
-    /// A column of neither side, which a side's maker made but nothing kept,
-    /// isn't passed through, or a load of it goes above the join, which
-    /// doesn't output it. A probe column pruned is, as its batches still hold
-    /// it, so what holds them all must load it.
+    // A column of neither side, which a side's maker made but nothing kept,
+    // isn't passed through, or a load of it goes above the join, which
+    // doesn't output it. A probe column pruned is, as its batches still hold
+    // it, so what holds them all must load it.
     #[test]
     fn passes_through_its_probe_columns_only() {
         let env = Env::current();

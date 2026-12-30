@@ -1,5 +1,5 @@
-//! Explains a compact pipitdb error: `pipit-explain <error> [query file]`.
-//! Reads the query from stdin if no file is given.
+// Explains a compact pipitdb error: pipit-explain <error> [query file].
+// Reads the query from stdin if no file is given.
 
 use std::io::Read;
 use std::process::ExitCode;
@@ -24,7 +24,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// The query's text and name, from `path`, or stdin without one.
+// The query's text and name, from path, or stdin without one.
 fn read_query(path: Option<String>) -> Result<(String, String), String> {
     if let Some(path) = path {
         let source =

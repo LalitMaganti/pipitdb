@@ -1,15 +1,15 @@
-//! Type erasure: a `Dyn*` holds a value of any type, and a table of
-//! functions made for that type. The tables are `#[repr(C)]` structs of
-//! plain function pointers, called with one indirect jump, so code in other
-//! languages can implement them.
-//!
-//! HARD RULE: only this module, `erase` and the files under it, calls a
-//! table's functions, makes the pointers they take, or pairs a value with a
-//! table, or a state with the step that made it. Everything else fills
-//! tables with safe functions and calls the safe methods made here. Don't
-//! break this: a table called with another type's value is undefined
-//! behaviour, and keeping every such call here is what lets the rest of the
-//! kernel go without unsafe.
+// Type erasure: a Dyn* holds a value of any type, and a table of
+// functions made for that type. The tables are #[repr(C)] structs of
+// plain function pointers, called with one indirect jump, so code in other
+// languages can implement them.
+//
+// HARD RULE: only this module, erase and the files under it, calls a
+// table's functions, makes the pointers they take, or pairs a value with a
+// table, or a state with the step that made it. Everything else fills
+// tables with safe functions and calls the safe methods made here. Don't
+// break this: a table called with another type's value is undefined
+// behaviour, and keeping every such call here is what lets the rest of the
+// kernel go without unsafe.
 
 #![allow(unsafe_code)]
 
@@ -45,11 +45,11 @@ use crate::scannable::{Key, Summary, Unreadable};
 use crate::step::{DynSource, DynTransform, Name, Progress};
 use crate::window::{WindowArgs, WindowInfo, WindowPartition};
 
-/// Drops the `S` at `state`.
-///
-/// # Safety
-///
-/// `state` must point to a live `S`, which isn't used again.
+// Drops the S at state.
+//
+// # Safety
+//
+// state must point to a live S, which isn't used again.
 pub(crate) unsafe fn drop_state<S>(state: NonNull<u8>) {
     // SAFETY: upheld by the caller.
     unsafe { state.cast::<S>().drop_in_place() }
@@ -73,7 +73,7 @@ impl<V> Copy for ValueRef<'_, V> {}
 impl<'v, V> ValueRef<'v, V> {
     /// TODO(#1087)
     pub fn get(this: ValueRef<'v, V>) -> &'v V {
-        // SAFETY: made from a live `V`, which `'v` borrows.
+        // SAFETY: made from a live V, which 'v borrows.
         unsafe { this.0.as_ref() }
     }
 }
@@ -82,7 +82,7 @@ impl<V> Deref for ValueRef<'_, V> {
     type Target = V;
 
     fn deref(&self) -> &V {
-        // SAFETY: as in `get`.
+        // SAFETY: as in get.
         unsafe { self.0.as_ref() }
     }
 }
@@ -95,14 +95,14 @@ impl<V> Deref for ValueMut<'_, V> {
     type Target = V;
 
     fn deref(&self) -> &V {
-        // SAFETY: made from a live `V`, which `'v` borrows alone.
+        // SAFETY: made from a live V, which 'v borrows alone.
         unsafe { self.0.as_ref() }
     }
 }
 
 impl<V> DerefMut for ValueMut<'_, V> {
     fn deref_mut(&mut self) -> &mut V {
-        // SAFETY: as in `deref`.
+        // SAFETY: as in deref.
         unsafe { self.0.as_mut() }
     }
 }
@@ -136,22 +136,22 @@ impl<'a, Raw: 'a> Erased<'a, Raw> {
         value: Box<T>,
         table: &'a Of,
     ) -> Erased<'a, Raw> {
-        // SAFETY: as `TableOf` promises, the same table for `Opaque`.
+        // SAFETY: as TableOf promises, the same table for Opaque.
         let table = unsafe { NonNull::from(table).cast::<Raw>().as_ref() };
         Erased { value: value.erase(), table }
     }
 
-    /// The value, to pass to its table's functions.
+    // The value, to pass to its table's functions.
     fn value(&self) -> ValueRef<'_, Opaque> {
         ValueRef(self.value.as_ptr().cast(), PhantomData)
     }
 
-    /// The value, to pass to its table's functions that change it.
+    // The value, to pass to its table's functions that change it.
     fn value_mut(&mut self) -> ValueMut<'_, Opaque> {
         ValueMut(self.value.as_ptr().cast(), PhantomData)
     }
 
-    /// Where the value is, which no two live values share.
+    // Where the value is, which no two live values share.
     pub(crate) fn value_ptr(&self) -> NonNull<()> {
         self.value.as_ptr()
     }
@@ -178,23 +178,23 @@ impl<'a, Raw: 'a, const WORDS: usize> Copied<'a, Raw, WORDS> {
     ) -> Copied<'a, Raw, WORDS> {
         const { assert!(size_of::<T>() <= WORDS * 8 && align_of::<T>() <= 8) };
         let mut bytes = MaybeUninit::<[u64; WORDS]>::uninit();
-        // SAFETY: the bytes have room for a `T`, and are aligned for one.
+        // SAFETY: the bytes have room for a T, and are aligned for one.
         unsafe { bytes.as_mut_ptr().cast::<T>().write(value) };
-        // SAFETY: as `TableOf` promises, the same table for `Opaque`.
+        // SAFETY: as TableOf promises, the same table for Opaque.
         let table = unsafe { NonNull::from(table).cast::<Raw>().as_ref() };
         Copied { value: bytes, table }
     }
 
-    /// The value, to pass to its table's functions.
+    // The value, to pass to its table's functions.
     fn value(&self) -> ValueRef<'_, Opaque> {
         ValueRef(NonNull::from(&self.value).cast(), PhantomData)
     }
 }
 
-/// Declares tables of functions over a value of any type `V`, each a
-/// `#[repr(C)]` struct generic over it: code that knows `V` fills one with
-/// safe functions, and an `Erased` holding a `V` calls them through the same
-/// table for `Opaque`, which is what C sees.
+// Declares tables of functions over a value of any type V, each a
+// #[repr(C)] struct generic over it: code that knows V fills one with
+// safe functions, and an Erased holding a V calls them through the same
+// table for Opaque, which is what C sees.
 macro_rules! tables {
     ($(
         $(#[$meta:meta])*
@@ -211,7 +211,7 @@ macro_rules! tables {
             $( $(#[$field_meta])* pub $field: for<'v> fn(ValueRef<'v, V> $(, $ty)*) -> $ret, )*
         }
 
-        // SAFETY: the same struct, for `Opaque`.
+        // SAFETY: the same struct, for Opaque.
         unsafe impl<V> TableOf<V> for $name<V> {
             type Raw = $name<Opaque>;
         }
@@ -229,7 +229,7 @@ macro_rules! tables {
 }
 
 tables! {
-    /// A `Function` type's functions.
+    // A Function type's functions.
     pub struct FunctionTable {
         run: fn(
             value: ValueRef<V>,
@@ -238,7 +238,7 @@ tables! {
         ) -> Result<ColumnView, Error>,
     }
 
-    /// An `AggregateFunction` type's functions.
+    // An AggregateFunction type's functions.
     pub struct AggregateTable {
         info: fn(value: ValueRef<V>) -> AggregateInfo,
         update: fn(
@@ -255,7 +255,7 @@ tables! {
         ) -> Result<ColumnView, Error>,
     }
 
-    /// A `WindowFunction` type's functions.
+    // A WindowFunction type's functions.
     pub struct WindowTable {
         info: fn(value: ValueRef<V>) -> WindowInfo,
         update: fn(
@@ -343,14 +343,14 @@ impl<S> Deref for StateRef<'_, S> {
     type Target = S;
 
     fn deref(&self) -> &S {
-        // SAFETY: made from a live `S`, which `'v` borrows alone.
+        // SAFETY: made from a live S, which 'v borrows alone.
         unsafe { self.0.as_ref() }
     }
 }
 
 impl<S> DerefMut for StateRef<'_, S> {
     fn deref_mut(&mut self) -> &mut S {
-        // SAFETY: as in `deref`.
+        // SAFETY: as in deref.
         unsafe { self.0.as_mut() }
     }
 }
@@ -364,7 +364,7 @@ pub struct Written<'v>(PhantomData<fn(&'v ()) -> &'v ()>);
 
 impl<'v, S> Place<'v, S> {
     pub fn write(self, state: S) -> Written<'v> {
-        // SAFETY: the place has room for an `S`, aligned for it, which is
+        // SAFETY: the place has room for an S, aligned for it, which is
         // written once.
         unsafe { self.0.write(state) };
         Written(PhantomData)
@@ -390,7 +390,7 @@ impl<S> StateInfo<S> {
 pub type NewState<V, S> =
     for<'v> fn(ValueRef<'v, V>, &mut Context, Place<'v, S>) -> Result<Written<'v>, Error>;
 
-// The functions steps' tables hold, as `Source` and the rest describe.
+// The functions steps' tables hold, as Source and the rest describe.
 pub type SourceNext<'a, V, S> = for<'v> fn(
     ValueRef<'a, V>,
     &mut Context,
@@ -474,8 +474,8 @@ pub struct SinkTable<V, S, L> {
     pub serve: SinkServe<V, S>,
 }
 
-// SAFETY: each is the same struct, for `Opaque`.
-// Its batches' lifetime too, which `next` gives back, so a `DynSource`
+// SAFETY: each is the same struct, for Opaque.
+// Its batches' lifetime too, which next gives back, so a DynSource
 // can be lent for less than it lives, as a borrow can.
 unsafe impl<V, S> TableOf<V> for SourceTable<'_, V, S> {
     type Raw = SourceTable<'static, Opaque, Opaque>;
@@ -530,21 +530,21 @@ impl<Raw: StepTable> Erased<'_, Raw> {
         self.table.state().0.layout
     }
 
-    /// Makes this step's state at `at`, unless it fails.
-    ///
-    /// # Safety
-    ///
-    /// `at` must be valid for writes of the state's layout.
+    // Makes this step's state at at, unless it fails.
+    //
+    // # Safety
+    //
+    // at must be valid for writes of the state's layout.
     unsafe fn new_state_at(&self, context: &mut Context, at: NonNull<u8>) -> Result<(), Error> {
         let new_state = self.table.state().1;
         new_state(self.value(), context, Place(at.cast(), PhantomData)).map(|_| ())
     }
 
-    /// Drops this step's state at `at`.
-    ///
-    /// # Safety
-    ///
-    /// `at` must hold a state `new_state_at` made, which isn't used again.
+    // Drops this step's state at at.
+    //
+    // # Safety
+    //
+    // at must hold a state new_state_at made, which isn't used again.
     unsafe fn drop_state_at(&self, at: NonNull<u8>) {
         // SAFETY: upheld by the caller.
         unsafe { (self.table.state().0.drop)(at) }
@@ -552,11 +552,11 @@ impl<Raw: StepTable> Erased<'_, Raw> {
 }
 
 impl<'a> Erased<'a, SourceTable<'static, Opaque, Opaque>> {
-    /// As `Source::next`.
-    ///
-    /// # Safety
-    ///
-    /// `state` must hold a state `new_state_at` made, not otherwise borrowed.
+    // As Source::next.
+    //
+    // # Safety
+    //
+    // state must hold a state new_state_at made, not otherwise borrowed.
     unsafe fn next(
         &'a self,
         context: &mut Context,
@@ -566,18 +566,18 @@ impl<'a> Erased<'a, SourceTable<'static, Opaque, Opaque>> {
         let state = StateRef(state.cast(), PhantomData);
         let source = ValueRef(self.value.as_ptr().cast(), PhantomData);
         // SAFETY: as when the source's type was erased: its batches view it
-        // for as long as it lives, which `'a` doesn't outlast.
+        // for as long as it lives, which 'a doesn't outlast.
         let batch = unsafe { NonNull::from(batch).cast::<RowBatch<'static>>().as_mut() };
         (self.table.next)(source, context, state, batch)
     }
 }
 
 impl Erased<'_, TransformTable<Opaque, Opaque>> {
-    /// As `Transform::process`.
-    ///
-    /// # Safety
-    ///
-    /// As for `next`.
+    // As Transform::process.
+    //
+    // # Safety
+    //
+    // As for next.
     unsafe fn process(
         &self,
         context: &mut Context,
@@ -589,20 +589,20 @@ impl Erased<'_, TransformTable<Opaque, Opaque>> {
 }
 
 impl Erased<'_, OperatorTable<Opaque, Opaque>> {
-    /// As `Operator::start`.
-    ///
-    /// # Safety
-    ///
-    /// As for `next`.
+    // As Operator::start.
+    //
+    // # Safety
+    //
+    // As for next.
     unsafe fn start(&self, context: &mut Context, state: NonNull<u8>) -> Result<Progress, Error> {
         (self.table.start)(self.value(), context, StateRef(state.cast(), PhantomData))
     }
 
-    /// As `Operator::execute`.
-    ///
-    /// # Safety
-    ///
-    /// As for `next`.
+    // As Operator::execute.
+    //
+    // # Safety
+    //
+    // As for next.
     unsafe fn execute(
         &self,
         context: &mut Context,
@@ -614,11 +614,11 @@ impl Erased<'_, OperatorTable<Opaque, Opaque>> {
         (self.table.execute)(self.value(), context, state, input, output)
     }
 
-    /// As `Operator::finish`.
-    ///
-    /// # Safety
-    ///
-    /// As for `next`.
+    // As Operator::finish.
+    //
+    // # Safety
+    //
+    // As for next.
     unsafe fn finish(
         &self,
         context: &mut Context,
@@ -652,7 +652,7 @@ pub type Columns = SmallVec<(u32, Forms)>;
 /// TODO(#1087)
 pub type LazyColumns = (SmallVec<u32>, SmallVec<Forms>);
 
-/// `Scannable::unreadable_column` in a `ScannableTable`.
+// Scannable::unreadable_column in a ScannableTable.
 type UnreadableColumn<V> = for<'v> fn(ValueRef<'v, V>, u32) -> Option<(&'v str, Unreadable)>;
 
 /// TODO(#1087)
@@ -683,8 +683,8 @@ pub type ScanWithin<V> = for<'v> fn(
     &[Condition],
 ) -> Result<Option<DynSource<'v>>, AllocError>;
 
-// SAFETY: the same struct, for `Opaque`, and its steps' tables' lifetime
-// too, which `scan` and `materialize` give back, as `next` does.
+// SAFETY: the same struct, for Opaque, and its steps' tables' lifetime
+// too, which scan and materialize give back, as next does.
 unsafe impl<V> TableOf<V> for ScannableTable<'_, V> {
     type Raw = ScannableTable<'static, Opaque>;
 }
@@ -692,7 +692,7 @@ unsafe impl<V> TableOf<V> for ScannableTable<'_, V> {
 impl<'a, V, X, S> SourceTable<'a, Reads<'a, V, X>, S> {
     /// TODO(#1087)
     pub const fn of_reads(&'a self) -> &'a SourceTable<'a, Reads<'a, V, X>, Opaque> {
-        // SAFETY: the same struct, for `Opaque` as the state's type.
+        // SAFETY: the same struct, for Opaque as the state's type.
         unsafe { NonNull::from_ref(self).cast().as_ref() }
     }
 }
@@ -700,7 +700,7 @@ impl<'a, V, X, S> SourceTable<'a, Reads<'a, V, X>, S> {
 impl<'a, V, X, S> TransformTable<Reads<'a, V, X>, S> {
     /// TODO(#1087)
     pub const fn of_reads(&'a self) -> &'a TransformTable<Reads<'a, V, X>, Opaque> {
-        // SAFETY: as in `SourceTable::of_reads`.
+        // SAFETY: as in SourceTable::of_reads.
         unsafe { NonNull::from_ref(self).cast().as_ref() }
     }
 }
@@ -751,24 +751,24 @@ impl Erased<'_, ScannableTable<'static, Opaque>> {
         (self.table.scan_within)(self.value(), env, columns, conditions)
     }
 
-    /// A source of `columns` of it, from its first row: one type of step for
-    /// every scannable's, so only its table is made for each.
+    // A source of columns of it, from its first row: one type of step for
+    // every scannable's, so only its table is made for each.
     pub(crate) fn scan(&self, env: &Env, columns: Columns) -> Result<DynSource<'_>, AllocError> {
         let value = Box::new(env, Reads { value: self.value(), extra: columns })?.erase();
-        // SAFETY: the table is made for a `Reads` of the scannable's type,
-        // which `value` is, and its value lives as long as the source.
+        // SAFETY: the table is made for a Reads of the scannable's type,
+        // which value is, and its value lives as long as the source.
         let table = unsafe { NonNull::from(self.table.scan).cast().as_ref() };
         Ok(Erased { value, table })
     }
 
-    /// A transform that loads its lazy columns, as `scan`.
+    // A transform that loads its lazy columns, as scan.
     pub(crate) fn materialize(
         &self,
         env: &Env,
         lazy: LazyColumns,
     ) -> Result<DynTransform<'_>, AllocError> {
         let value = Box::new(env, Reads { value: self.value(), extra: lazy })?.erase();
-        // SAFETY: as in `scan`.
+        // SAFETY: as in scan.
         let table = unsafe { NonNull::from(self.table.materialize).cast().as_ref() };
         Ok(Erased { value, table })
     }
@@ -801,7 +801,7 @@ mod tests {
     }
 }
 
-/// A run's states: one block of memory, laid out and lent to its steps.
+// A run's states: one block of memory, laid out and lent to its steps.
 mod run {
     use core::alloc::{Layout, LayoutError};
     use core::marker::PhantomData;
@@ -815,28 +815,28 @@ mod run {
     use crate::row_batch::RowBatch;
     use crate::step::{Progress, Step};
 
-    /// One run of a pipeline's states, in one block of memory, lent to the run
-    /// or its own: the run's `heads` records of `H`, a record of `R` for each
-    /// step, where each step's state is, then the source's state and each
-    /// step's. Each state is made by its step, and lent only to it.
+    // One run of a pipeline's states, in one block of memory, lent to the run
+    // or its own: the run's heads records of H, a record of R for each
+    // step, where each step's state is, then the source's state and each
+    // step's. Each state is made by its step, and lent only to it.
     pub(crate) struct RunStates<'p, H, R> {
-        /// What's run, with a record of `H` for each of its segments.
+        // What's run, with a record of H for each of its segments.
         pipeline: &'p Pipeline<'p>,
         memory: NonNull<u8>,
-        /// Where the steps' records, their states' offsets, and the source's
-        /// state start.
+        // Where the steps' records, their states' offsets, and the source's
+        // state start.
         records: u32,
         offsets: u32,
         source_state: u32,
-        /// How many records of each are written, and states made: the
-        /// source's, then each step's, in order.
+        // How many records of each are written, and states made: the
+        // source's, then each step's, in order.
         written: (u32, u32),
         made: u32,
         _owned: Option<Array<u8>>,
         _lent: PhantomData<(&'p mut Array<u8>, H, R)>,
     }
 
-    /// A step's state's layout.
+    // A step's state's layout.
     fn state_layout(step: &Step<'_>) -> Layout {
         match step {
             Step::Transform(transform) => transform.state_layout(),
@@ -844,11 +844,11 @@ mod run {
         }
     }
 
-    /// Makes `step`'s state at `at`, unless it fails.
-    ///
-    /// # Safety
-    ///
-    /// As for `Erased::new_state_at`.
+    // Makes step's state at at, unless it fails.
+    //
+    // # Safety
+    //
+    // As for Erased::new_state_at.
     unsafe fn make_state(
         step: &Step<'_>,
         context: &mut Context,
@@ -863,11 +863,11 @@ mod run {
         }
     }
 
-    /// Drops `step`'s state at `at`.
-    ///
-    /// # Safety
-    ///
-    /// As for `Erased::drop_state_at`.
+    // Drops step's state at at.
+    //
+    // # Safety
+    //
+    // As for Erased::drop_state_at.
     unsafe fn drop_state(step: &Step<'_>, at: NonNull<u8>) {
         // SAFETY: upheld by the caller.
         unsafe {
@@ -879,10 +879,10 @@ mod run {
     }
 
     impl<'p, H, R> RunStates<'p, H, R> {
-        /// The states of `pipeline`'s source and steps, made in order, unless
-        /// one fails, a record for each of its segments, each `head` of its
-        /// index, and one for each step, each `record` of its index, in `lent`
-        /// memory, grown if it's too small, or memory of its own.
+        // The states of pipeline's source and steps, made in order, unless
+        // one fails, a record for each of its segments, each head of its
+        // index, and one for each step, each record of its index, in lent
+        // memory, grown if it's too small, or memory of its own.
         pub(crate) fn new(
             context: &mut Context,
             pipeline: &'p Pipeline<'p>,
@@ -927,7 +927,7 @@ mod run {
                 unsafe { memory.cast::<H>().add(k).write(head(k)) };
                 run.written.0 += 1;
             }
-            // SAFETY: each state's place is in the layout, and dropping `run`
+            // SAFETY: each state's place is in the layout, and dropping run
             // drops those made if one fails.
             unsafe { source.new_state_at(context, memory.add(source_state))? };
             run.made += 1;
@@ -950,9 +950,9 @@ mod run {
             Ok(run)
         }
 
-        /// The layout of a record for each segment, then a record and an offset
-        /// for each step, then the states, and where the records, the offsets
-        /// and the source's state start.
+        // The layout of a record for each segment, then a record and an offset
+        // for each step, then the states, and where the records, the offsets
+        // and the source's state start.
         fn layout(pipeline: &Pipeline<'_>) -> Result<(Layout, usize, usize, usize), LayoutError> {
             let steps = pipeline.steps();
             let layout = Layout::array::<H>(pipeline.segment_count())?;
@@ -969,22 +969,22 @@ mod run {
             self.pipeline
         }
 
-        /// Where step `i`'s state is.
-        ///
-        /// # Safety
-        ///
-        /// `i` must be one of the steps.
+        // Where step i's state is.
+        //
+        // # Safety
+        //
+        // i must be one of the steps.
         unsafe fn state(&self, i: usize) -> NonNull<u8> {
-            // SAFETY: `new` wrote an offset for each step, in the memory.
+            // SAFETY: new wrote an offset for each step, in the memory.
             unsafe { state_at(self.memory, self.offsets as usize, i) }
         }
 
-        /// The run's own records, its steps', and calls to the steps, with
-        /// their states.
+        // The run's own records, its steps', and calls to the steps, with
+        // their states.
         pub(crate) fn split(&mut self) -> (&mut [H], &mut [R], RunCalls<'_, 'p>) {
-            // SAFETY: `new` wrote `heads` records, then one for each step at
-            // `records`, apart from the offsets and states, which only
-            // `RunCalls` reads.
+            // SAFETY: new wrote heads records, then one for each step at
+            // records, apart from the offsets and states, which only
+            // RunCalls reads.
             let (heads, records) = unsafe {
                 let heads = self.memory.cast::<H>().as_ptr();
                 let records = self.memory.add(self.records as usize).cast::<R>().as_ptr();
@@ -1004,14 +1004,14 @@ mod run {
         }
     }
 
-    /// Where the state of step `i` is, in a run's `memory`, whose offsets are at
-    /// `offsets`.
-    ///
-    /// # Safety
-    ///
-    /// `i` must be one of the run's steps.
+    // Where the state of step i is, in a run's memory, whose offsets are at
+    // offsets.
+    //
+    // # Safety
+    //
+    // i must be one of the run's steps.
     unsafe fn state_at(memory: NonNull<u8>, offsets: usize, i: usize) -> NonNull<u8> {
-        // SAFETY: as the caller promises, and `RunStates::new` wrote it.
+        // SAFETY: as the caller promises, and RunStates::new wrote it.
         unsafe { memory.add(*memory.add(offsets).cast::<u32>().add(i).as_ptr() as usize) }
     }
 
@@ -1019,16 +1019,16 @@ mod run {
         fn drop(&mut self) {
             let pipeline = self.pipeline;
             if self.made > 0 {
-                // SAFETY: made by `new`, and dropped once.
+                // SAFETY: made by new, and dropped once.
                 let at = unsafe { self.memory.add(self.source_state as usize) };
                 // SAFETY: as above.
                 unsafe { pipeline.source().drop_state_at(at) };
             }
             for i in 0..self.made.saturating_sub(1) as usize {
-                // SAFETY: as above, of step `i`.
+                // SAFETY: as above, of step i.
                 unsafe { drop_state(at!(pipeline.steps(), i), self.state(i)) };
             }
-            // SAFETY: those `new` wrote, each dropped once.
+            // SAFETY: those new wrote, each dropped once.
             unsafe {
                 let (heads, records) = self.written;
                 let at = self.memory.cast::<H>().as_ptr();
@@ -1039,7 +1039,7 @@ mod run {
         }
     }
 
-    /// Calls to a run's source and steps, each lent its own state.
+    // Calls to a run's source and steps, each lent its own state.
     pub(crate) struct RunCalls<'r, 'p> {
         pipeline: &'p Pipeline<'p>,
         memory: NonNull<u8>,
@@ -1049,7 +1049,7 @@ mod run {
     }
 
     impl<'p> RunCalls<'_, 'p> {
-        /// As `Source::next`.
+        // As Source::next.
         pub(crate) fn next(
             &mut self,
             context: &mut Context,
@@ -1062,7 +1062,7 @@ mod run {
             }
         }
 
-        /// As `Transform::process`, of step `i`, which must be a transform.
+        // As Transform::process, of step i, which must be a transform.
         pub(crate) fn process(
             &mut self,
             i: usize,
@@ -1070,11 +1070,11 @@ mod run {
             batch: &mut RowBatch,
         ) -> Result<(), Error> {
             let Step::Transform(transform) = at!(self.pipeline.steps(), i) else { failed!() };
-            // SAFETY: as in `next`, of step `i`, which `at!` checked is a step.
+            // SAFETY: as in next, of step i, which at! checked is a step.
             unsafe { transform.process(context, state_at(self.memory, self.offsets, i), batch) }
         }
 
-        /// As `Operator::execute`, of step `i`, which must be an operator.
+        // As Operator::execute, of step i, which must be an operator.
         pub(crate) fn execute(
             &mut self,
             i: usize,
@@ -1083,17 +1083,17 @@ mod run {
             output: &mut RowBatch,
         ) -> Result<Progress, Error> {
             let Step::Operator(operator) = at!(self.pipeline.steps(), i) else { failed!() };
-            // SAFETY: as in `process`.
+            // SAFETY: as in process.
             unsafe {
                 let state = state_at(self.memory, self.offsets, i);
                 operator.execute(context, state, input, output)
             }
         }
 
-        /// As `Operator::finish`, of step `i`, which must be an operator.
+        // As Operator::finish, of step i, which must be an operator.
         pub(crate) fn start(&mut self, i: usize, context: &mut Context) -> Result<Progress, Error> {
             let Step::Operator(operator) = at!(self.pipeline.steps(), i) else { failed!() };
-            // SAFETY: as in `process`.
+            // SAFETY: as in process.
             unsafe { operator.start(context, state_at(self.memory, self.offsets, i)) }
         }
 
@@ -1104,13 +1104,13 @@ mod run {
             output: &mut RowBatch,
         ) -> Result<Progress, Error> {
             let Step::Operator(operator) = at!(self.pipeline.steps(), i) else { failed!() };
-            // SAFETY: as in `process`.
+            // SAFETY: as in process.
             unsafe { operator.finish(context, state_at(self.memory, self.offsets, i), output) }
         }
     }
 }
 
-/// A plan's sinks and each run's states of them.
+// A plan's sinks and each run's states of them.
 mod sinks {
     use core::alloc::Layout;
     use core::marker::PhantomData;
@@ -1133,26 +1133,26 @@ mod sinks {
     use crate::row_batch::RowBatch;
     use crate::step::{DynSink, Sink};
 
-    /// A plan's pipelines that end in sinks, which the steps of its other
-    /// pipelines read by id, with `with_built`.
+    // A plan's pipelines that end in sinks, which the steps of its other
+    // pipelines read by id, with with_built.
     pub struct Sinks<'a> {
         pipelines: SmallVec<SinkPipeline<'a>>,
-        /// Each slot a sink's state publishes a `Bound` in once built, and the
-        /// sink's index.
+        // Each slot a sink's state publishes a Bound in once built, and the
+        // sink's index.
         publishers: SmallVec<(u32, u32)>,
-        /// A number no other list has, which its ids carry, so an id is only
-        /// read in a run of its own list's plan.
+        // A number no other list has, which its ids carry, so an id is only
+        // read in a run of its own list's plan.
         list: u32,
     }
 
-    /// A side pipeline: either ending in a terminal `sink` (such as a join's hash
-    /// table or a breaker) or streamed directly (`sink: None`, as for `Union`).
+    // A side pipeline: either ending in a terminal sink (such as a join's hash
+    // table or a breaker) or streamed directly (sink: None, as for Union).
     pub(crate) struct SinkPipeline<'a> {
         pub(crate) pipeline: Pipeline<'a>,
         pub(crate) sink: Option<DynSink<'a>>,
     }
 
-    /// The next list's number. 0 is no list's: a run without sinks has it.
+    // The next list's number. 0 is no list's: a run without sinks has it.
     static LISTS: AtomicU32 = AtomicU32::new(1);
 
     impl<'a> Sinks<'a> {
@@ -1162,12 +1162,12 @@ mod sinks {
             Ok(Sinks { pipelines, publishers, list: LISTS.fetch_add(1, Ordering::Relaxed) })
         }
 
-        /// Notes that sink `id`, once built, has published a `Bound` in `slot`.
+        // Notes that sink id, once built, has published a Bound in slot.
         pub(crate) fn publishes<T>(&mut self, slot: u32, id: SinkId<T>) -> Result<(), AllocError> {
             self.publishers.push((slot, id.index))
         }
 
-        /// Ends `pipeline` in `sink`, and returns its id.
+        // Ends pipeline in sink, and returns its id.
         pub fn add<T: Sink + 'a>(
             &mut self,
             env: &Env,
@@ -1178,9 +1178,9 @@ mod sinks {
             Ok(SinkId { index, list, sink: PhantomData })
         }
 
-        /// Ends `pipeline` in a breaker, as `sink`, and returns its id, for the
-        /// source that serves what it builds. Not generic, so each breaker type
-        /// adds only what makes its sink.
+        // Ends pipeline in a breaker, as sink, and returns its id, for the
+        // source that serves what it builds. Not generic, so each breaker type
+        // adds only what makes its sink.
         pub(crate) fn add_breaker(
             &mut self,
             pipeline: Pipeline<'a>,
@@ -1192,8 +1192,8 @@ mod sinks {
             Ok(BreakerId { index, list: self.list })
         }
 
-        /// Registers a streaming side pipeline (with no terminal sink) and returns
-        /// its id, to be pulled batch-by-batch via `poll_stream`.
+        // Registers a streaming side pipeline (with no terminal sink) and returns
+        // its id, to be pulled batch-by-batch via poll_stream.
         pub(crate) fn add_stream(
             &mut self,
             pipeline: Pipeline<'a>,
@@ -1210,14 +1210,14 @@ mod sinks {
         }
     }
 
-    /// The id of a sink of type `T` in a list of `Sinks`, which makes it: so
-    /// the state `with_built` gives for it is a `T`'s.
+    // The id of a sink of type T in a list of Sinks, which makes it: so
+    // the state with_built gives for it is a T's.
     pub struct SinkId<T> {
-        /// Where it is in its list.
+        // Where it is in its list.
         index: u32,
-        /// Its list's number.
+        // Its list's number.
         list: u32,
-        /// Its type.
+        // Its type.
         sink: PhantomData<fn() -> T>,
     }
 
@@ -1235,13 +1235,13 @@ mod sinks {
         }
     }
 
-    /// The id of a breaker in a list of `Sinks`, of a type only its table
-    /// knows.
+    // The id of a breaker in a list of Sinks, of a type only its table
+    // knows.
     #[derive(Clone, Copy)]
     pub(crate) struct BreakerId {
-        /// Where it is in its list.
+        // Where it is in its list.
         index: u32,
-        /// Its list's number.
+        // Its list's number.
         list: u32,
     }
 
@@ -1251,11 +1251,11 @@ mod sinks {
         }
     }
 
-    /// A run's plan's sinks, and their states (or live runs for streaming side
-    /// pipelines), each at its index.
+    // A run's plan's sinks, and their states (or live runs for streaming side
+    // pipelines), each at its index.
     pub(crate) struct RunSinks<'a> {
         sinks: &'a Sinks<'a>,
-        /// Made when first built or streamed: most runs need none.
+        // Made when first built or streamed: most runs need none.
         built: Option<SmallVec<Option<OwnedState>>>,
     }
 
@@ -1265,16 +1265,16 @@ mod sinks {
         }
     }
 
-    /// Calls `f` with sink `id`, and its state, finalized: built by running its
-    /// pipeline to its end the first time the run asks for it. The run keeps it
-    /// until it ends, so it outlives the states of the steps that read it.
+    // Calls f with sink id, and its state, finalized: built by running its
+    // pipeline to its end the first time the run asks for it. The run keeps it
+    // until it ends, so it outlives the states of the steps that read it.
     pub(crate) fn with_built<T: Sink, R>(
         context: &mut Context,
         id: SinkId<T>,
         f: impl FnOnce(&mut Context, &T, &mut T::State) -> R,
     ) -> Result<R, Error> {
         let (sink, lent) = take(context, id.index, id.list)?;
-        // SAFETY: `Sinks::add` made sink `index` a `T`, and `take` lends its
+        // SAFETY: Sinks::add made sink index a T, and take lends its
         // shared state, which nothing else reaches until it's given back.
         let (sink, built) = unsafe {
             (sink.value_ptr().cast::<T>().as_ref(), lent.at().cast::<T::State>().as_mut())
@@ -1284,15 +1284,15 @@ mod sinks {
         Ok(made)
     }
 
-    /// As `Sink::serve`, of breaker `id`, its state built as `with_built` builds
-    /// it.
+    // As Sink::serve, of breaker id, its state built as with_built builds
+    // it.
     pub(crate) fn serve(
         context: &mut Context,
         id: BreakerId,
         output: &mut RowBatch,
     ) -> Result<bool, Error> {
         let (sink, lent) = take(context, id.index, id.list)?;
-        // The sink's own shared state, as in `with_built`.
+        // The sink's own shared state, as in with_built.
         let more = (sink.table.serve)(sink.value(), context, lent.lend(), output);
         lent.give_back();
         more
@@ -1348,22 +1348,22 @@ mod sinks {
         Ok(())
     }
 
-    /// Initializes a streaming side pipeline's `Run` into `OwnedState` storage.
+    // Initializes a streaming side pipeline's Run into OwnedState storage.
     #[expect(clippy::needless_pass_by_value, reason = "matches NewState signature")]
     fn init_stream<'v>(
         pipeline: ValueRef<'v, Opaque>,
         context: &mut Context,
         place: Place<'v, Opaque>,
     ) -> Result<Written<'v>, Error> {
-        // SAFETY: `poll_stream` passes a `ValueRef` pointing to a `Pipeline` that
-        // outlives the run, and `place` has the layout of `Run`.
+        // SAFETY: poll_stream passes a ValueRef pointing to a Pipeline that
+        // outlives the run, and place has the layout of Run.
         let pipeline = unsafe { pipeline.0.cast::<Pipeline>().as_ref() };
         let run = Run::new_deferred(pipeline, context, None)?;
         Ok(Place(place.0.cast::<Run>(), PhantomData).write(run))
     }
 
-    /// Pulls the next batch from streaming side pipeline `id` directly into
-    /// `output`. Returns `Ok(false)` once the stream ends.
+    // Pulls the next batch from streaming side pipeline id directly into
+    // output. Returns Ok(false) once the stream ends.
     #[inline(never)]
     pub(crate) fn poll_stream(
         context: &mut Context,
@@ -1396,8 +1396,8 @@ mod sinks {
             let Some(state) = slot else { failed!() };
             state.lend_out()
         };
-        // SAFETY: `id` is a streaming side pipeline (`sink.is_none()`), so its
-        // slot holds a `Run` initialized by `init_stream`, exclusively lent here.
+        // SAFETY: id is a streaming side pipeline (sink.is_none()), so its
+        // slot holds a Run initialized by init_stream, exclusively lent here.
         let stream = unsafe { lent.at().cast::<Run>().as_mut() };
         let polled = stream.poll_next(context, output);
         lent.give_back();
@@ -1465,14 +1465,14 @@ mod sinks {
     }
 
     impl<'s> DynSink<'s> {
-        /// A new local state, for a run of its pipeline.
+        // A new local state, for a run of its pipeline.
         pub(crate) fn new_local(&'s self, context: &mut Context) -> Result<LocalState<'s>, Error> {
             let table = self.table;
             let state = OwnedState::new(context, self.value(), &table.local, table.new_local)?;
             Ok(LocalState { sink: self, state })
         }
 
-        /// Its new shared state.
+        // Its new shared state.
         pub(crate) fn new_shared(
             &'s self,
             context: &mut Context,
@@ -1485,14 +1485,14 @@ mod sinks {
         }
     }
 
-    /// One of a sink's local states, and the sink, which made it.
+    // One of a sink's local states, and the sink, which made it.
     pub(crate) struct LocalState<'s> {
         sink: &'s DynSink<'s>,
         state: OwnedState,
     }
 
     impl LocalState<'_> {
-        /// As `Sink::consume`.
+        // As Sink::consume.
         pub(crate) fn consume(
             &mut self,
             context: &mut Context,
@@ -1503,14 +1503,14 @@ mod sinks {
         }
     }
 
-    /// A sink's shared state, and the sink, which made it.
+    // A sink's shared state, and the sink, which made it.
     pub(crate) struct SharedState<'s> {
         sink: &'s DynSink<'s>,
         state: OwnedState,
     }
 
     impl SharedState<'_> {
-        /// As `Sink::combine`, with one of the sink's local states.
+        // As Sink::combine, with one of the sink's local states.
         pub(crate) fn combine(
             &mut self,
             context: &mut Context,
@@ -1521,40 +1521,40 @@ mod sinks {
             (sink.table.combine)(sink.value(), context, self.state.lend(), local.state.lend())
         }
 
-        /// As `Sink::finalize`.
+        // As Sink::finalize.
         pub(crate) fn finalize(&mut self, context: &mut Context) -> Result<(), Error> {
             let sink = self.sink;
             (sink.table.finalize)(sink.value(), context, self.state.lend())
         }
 
-        /// The state, which must be `sink`'s.
+        // The state, which must be sink's.
         fn of(self, sink: &DynSink) -> OwnedState {
             check!(core::ptr::eq(self.sink, sink));
             self.state
         }
     }
 
-    /// A sink's state in memory of its own, from an `Env`: dropped with it. One
-    /// pointer, so moving it costs nothing, to a `StateHeader`, then the state,
-    /// `STATE_AT` bytes after it.
+    // A sink's state in memory of its own, from an Env: dropped with it. One
+    // pointer, so moving it costs nothing, to a StateHeader, then the state,
+    // STATE_AT bytes after it.
     pub(crate) struct OwnedState(NonNull<StateHeader>);
 
-    /// What an `OwnedState` keeps of its state, before it.
+    // What an OwnedState keeps of its state, before it.
     struct StateHeader {
-        /// Whether it's lent, which it can be once at a time.
+        // Whether it's lent, which it can be once at a time.
         lent: bool,
-        /// Drops it.
+        // Drops it.
         drop: unsafe fn(NonNull<u8>),
-        /// What its memory came from, and how much there is.
+        // What its memory came from, and how much there is.
         env: NonNull<Env>,
         bytes: usize,
     }
 
-    /// Where an `OwnedState`'s state is, after its header, aligned as any is.
+    // Where an OwnedState's state is, after its header, aligned as any is.
     const STATE_AT: usize = BUFFER_ALIGNMENT_BYTES;
 
     impl OwnedState {
-        /// A state of `info`'s, which `new` makes for `sink`.
+        // A state of info's, which new makes for sink.
         #[inline(never)]
         fn new(
             context: &mut Context,
@@ -1569,12 +1569,12 @@ mod sinks {
             let header =
                 StateHeader { lent: false, drop: info.drop, env: NonNull::from(env), bytes };
             // SAFETY: the memory has room for the header, then the state, each
-            // aligned as `allocate_bytes` aligns buffers.
+            // aligned as allocate_bytes aligns buffers.
             let at = unsafe {
                 memory.cast::<StateHeader>().write(header);
                 memory.add(STATE_AT)
             };
-            // The sink's own table's, which writes a state of `info`'s layout.
+            // The sink's own table's, which writes a state of info's layout.
             if let Err(error) = new(sink, context, Place(at.cast(), PhantomData)) {
                 // SAFETY: allocated above, with nothing to drop in it.
                 unsafe { free_bytes(env, memory, bytes) };
@@ -1583,20 +1583,20 @@ mod sinks {
             Ok(OwnedState(memory.cast()))
         }
 
-        /// Where the state is.
+        // Where the state is.
         fn at(&self) -> NonNull<u8> {
-            // SAFETY: `new` allocated room for the state there.
+            // SAFETY: new allocated room for the state there.
             unsafe { self.0.cast::<u8>().add(STATE_AT) }
         }
 
-        /// The state, for its sink's table.
+        // The state, for its sink's table.
         fn lend(&mut self) -> StateRef<'_, Opaque> {
             StateRef(self.at().cast(), PhantomData)
         }
 
-        /// The state, lent until it's given back, once at a time.
+        // The state, lent until it's given back, once at a time.
         fn lend_out(&self) -> Lent {
-            // SAFETY: `new` wrote the header, which only this file reads or
+            // SAFETY: new wrote the header, which only this file reads or
             // writes, and never while a reference to it lives.
             unsafe {
                 let lent = &raw mut (*self.0.as_ptr()).lent;
@@ -1607,25 +1607,25 @@ mod sinks {
         }
     }
 
-    /// A sink's state, lent from where it's kept, until it's given back: kept
-    /// apart from what lends it, so dropping that while it's lent leaks the
-    /// state rather than freeing it.
+    // A sink's state, lent from where it's kept, until it's given back: kept
+    // apart from what lends it, so dropping that while it's lent leaks the
+    // state rather than freeing it.
     struct Lent(NonNull<StateHeader>);
 
     impl Lent {
-        /// Where the state is.
+        // Where the state is.
         fn at(&self) -> NonNull<u8> {
-            // SAFETY: as in `OwnedState::at`.
+            // SAFETY: as in OwnedState::at.
             unsafe { self.0.cast::<u8>().add(STATE_AT) }
         }
 
-        /// The state, for its sink's table.
+        // The state, for its sink's table.
         fn lend(&self) -> StateRef<'_, Opaque> {
             StateRef(self.at().cast(), PhantomData)
         }
 
         fn give_back(self) {
-            // SAFETY: as in `lend_out`; the memory is freed only once it's given
+            // SAFETY: as in lend_out; the memory is freed only once it's given
             // back.
             unsafe { (&raw mut (*self.0.as_ptr()).lent).write(false) };
         }
@@ -1634,8 +1634,8 @@ mod sinks {
     impl Drop for OwnedState {
         #[inline(never)]
         fn drop(&mut self) {
-            // SAFETY: `new` made the state, which is dropped once, then frees
-            // its memory, from its `Env`, which outlives it.
+            // SAFETY: new made the state, which is dropped once, then frees
+            // its memory, from its Env, which outlives it.
             unsafe {
                 let StateHeader { lent, drop, env, bytes } = self.0.read();
                 // A state lent while what keeps it is dropped is leaked, as
@@ -1651,7 +1651,7 @@ mod sinks {
     }
 }
 
-/// A plan's ops' table: what the planner and lowering call each op through.
+// A plan's ops' table: what the planner and lowering call each op through.
 mod plan {
     use super::{Erased, Opaque, TableOf, ValueMut, ValueRef};
     use crate::allocator::AllocError;
@@ -1670,7 +1670,7 @@ mod plan {
     };
     use crate::scannable::Summary;
 
-    /// An `Op` type's table, for ops that live for `'c`.
+    // An Op type's table, for ops that live for 'c.
     #[repr(C)]
     pub struct OpTable<'c, V> {
         pub prune: for<'v> fn(ValueMut<'v, V>, &mut Needed) -> Pruned,
@@ -1699,15 +1699,15 @@ mod plan {
         pub lower: Lower<'c, V>,
     }
 
-    /// As `Op::give_condition`.
+    // As Op::give_condition.
     pub type GiveCondition<V> =
         for<'v> fn(ValueMut<'v, V>, &Exprs, &Env, ColumnId) -> Result<Given, AllocError>;
 
-    /// As `Op::give_bound`.
+    // As Op::give_bound.
     pub type GiveBound<V> =
         for<'v> fn(ValueMut<'v, V>, &Exprs, u32, Bounded<'_>) -> Option<(u32, ColumnId)>;
 
-    /// As `Op::take_condition`.
+    // As Op::take_condition.
     pub type TakeCondition<V> = for<'v> fn(
         ValueMut<'v, V>,
         &Exprs,
@@ -1717,31 +1717,31 @@ mod plan {
         Conjuncts,
     ) -> Result<(), AllocError>;
 
-    /// As `Op::materialize`.
+    // As Op::materialize.
     pub type Materialize<'c, V> = for<'v> fn(
         ValueRef<'v, V>,
         &Env,
         SmallVec<(ColumnId, Forms)>,
     ) -> Result<DynOp<'c>, AllocError>;
 
-    /// As `Op::split_below`.
+    // As Op::split_below.
     pub type SplitBelow<'c, V> =
         for<'v> fn(ValueMut<'v, V>, &Exprs, &Env, &DynOp<'c>) -> Result<Moved<'c>, AllocError>;
 
-    /// As `Op::derive`.
+    // As Op::derive.
     pub type Derive<'c, V> = for<'v, 'p, 'a> fn(
         ValueRef<'v, V>,
         &mut DeriveContext<'p, 'a, 'c>,
     ) -> Result<OutputProperties<'p>, LowerError>;
 
-    /// As `Op::lower`.
+    // As Op::lower.
     pub type Lower<'c, V> = for<'v, 'a, 'p> fn(
         ValueRef<'v, V>,
         &PlanNode<'c>,
         &mut Lowering<'a, 'p, 'c>,
     ) -> Result<(), LowerError>;
 
-    // SAFETY: the same struct, for `Opaque`.
+    // SAFETY: the same struct, for Opaque.
     unsafe impl<'c, V> TableOf<V> for OpTable<'c, V> {
         type Raw = OpTable<'c, Opaque>;
     }
@@ -1848,7 +1848,7 @@ mod plan {
         }
 
         #[inline]
-        /// The op's own estimate, if it gives one.
+        // The op's own estimate, if it gives one.
         pub(crate) fn op_estimate(&self, exprs: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
             (self.table.estimate)(self.value(), exprs, inputs)
         }

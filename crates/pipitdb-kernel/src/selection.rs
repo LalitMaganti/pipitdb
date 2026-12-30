@@ -5,13 +5,13 @@ use crate::simd::Halves;
 
 /// TODO(#1087)
 pub struct Selection {
-    /// How many rows are kept.
+    // How many rows are kept.
     len: u32,
-    /// Whether the rows kept are the first `len`, so need no indices.
+    // Whether the rows kept are the first len, so need no indices.
     prefix: bool,
-    /// Unless `prefix`, the kept rows, `len` of them, in increasing order.
-    /// Each is below the batch's row count, its bound. Kept whatever the
-    /// state, so narrowing never sets it up again.
+    // Unless prefix, the kept rows, len of them, in increasing order.
+    // Each is below the batch's row count, its bound. Kept whatever the
+    // state, so narrowing never sets it up again.
     indices: RowIndices,
 }
 
@@ -63,8 +63,8 @@ impl Selection {
         self.indices.bound()
     }
 
-    /// The rows kept, as indices below `rows()`: the selection's, or for a
-    /// prefix, `every`, written with them.
+    // The rows kept, as indices below rows(): the selection's, or for a
+    // prefix, every, written with them.
     pub(crate) fn kept_rows<'a>(&'a self, every: &'a mut RowIndices) -> &'a RowIndices {
         if self.prefix {
             every.write_first(self.rows(), self.len);
@@ -185,15 +185,15 @@ impl Selection {
         self.prefix = false;
     }
 
-    /// Back to all of `rows` rows.
+    // Back to all of rows rows.
     pub(crate) fn reset(&mut self, rows: u32) {
         self.indices.reset(rows);
         self.len = rows;
         self.prefix = true;
     }
 
-    /// Keeps the first `kept` of the rows, just written: a prefix all of
-    /// whose rows are kept stays one, which needs no indices.
+    // Keeps the first kept of the rows, just written: a prefix all of
+    // whose rows are kept stays one, which needs no indices.
     fn narrowed(&mut self, kept: u32) {
         self.prefix &= kept == self.len;
         self.len = kept;
@@ -207,7 +207,7 @@ impl Clone for Selection {
         selection
     }
 
-    /// Copies only the indices in use: none, for a prefix.
+    // Copies only the indices in use: none, for a prefix.
     fn clone_from(&mut self, other: &Selection) {
         self.len = other.len;
         self.prefix = other.prefix;

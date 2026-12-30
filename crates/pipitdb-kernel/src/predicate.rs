@@ -53,13 +53,13 @@ impl Filter {
     }
 }
 
-/// A step narrowing reaches, as a test or an `AND`, `OR` or `NOT`.
+// A step narrowing reaches, as a test or an AND, OR or NOT.
 const NARROWED: u8 = 1;
-/// A step narrowing computes, as a test reads it, or what it reads does.
+// A step narrowing computes, as a test reads it, or what it reads does.
 const COMPUTED: u8 = 2;
 
 impl Filter {
-    /// Steps of this filter's program.
+    // Steps of this filter's program.
     pub(crate) fn steps(&self) -> &[ExprStep] {
         &self.program.steps
     }
@@ -72,8 +72,8 @@ impl Transform for Filter {
     fn new_state(&self, context: &mut Context) -> Result<ComputeState, Error> {
         let (env, steps) = (context.env(), &self.program.steps);
         // Each step's depth, wanted true and wanted false: how many
-        // selections narrowing holds at once for it, at most. An `And` wanted
-        // true, or an `Or` wanted false, narrows in place; the other way, it
+        // selections narrowing holds at once for it, at most. An And wanted
+        // true, or an Or wanted false, narrows in place; the other way, it
         // holds one while its operands run, for the rows left.
         let mut held = crate::containers::Array::<u32>::zeroed(env, steps.len() * 3)?;
         let (found, _) = held.as_chunks_mut::<3>();
@@ -146,8 +146,8 @@ impl Transform for Filter {
     }
 }
 
-/// Marks each step of `found` with its role, from the root, as its users
-/// come after it, and gives how many steps to compute before narrowing.
+// Marks each step of found with its role, from the root, as its users
+// come after it, and gives how many steps to compute before narrowing.
 fn mark_roles(steps: &[ExprStep], found: &mut [[u32; 3]]) -> usize {
     at_mut!(found, steps.len() - 1)[2] = u32::from(NARROWED);
     let mut eager = 0;
@@ -186,10 +186,10 @@ fn mark_roles(steps: &[ExprStep], found: &mut [[u32; 3]]) -> usize {
     eager
 }
 
-/// The step test `step` of `steps` reads, if it's one narrowing makes rather
-/// than computes: an `IN`, a `LIKE` or a null test of a step, or a
-/// comparison of a step with a constant. A double compared by its key is
-/// its column, compared by its keys.
+// The step test step of steps reads, if it's one narrowing makes rather
+// than computes: an IN, a LIKE or a null test of a step, or a
+// comparison of a step with a constant. A double compared by its key is
+// its column, compared by its keys.
 fn tested(steps: &[ExprStep], step: u32) -> Option<u32> {
     let test = at!(steps, step as usize);
     let constant = |i: u32| at!(steps, i as usize).op == ExprOp::Constant;
@@ -205,24 +205,24 @@ fn tested(steps: &[ExprStep], step: u32) -> Option<u32> {
     Some(if comparison && keyed { operand.a } else { read })
 }
 
-/// What a filter narrows a batch's selection with.
+// What a filter narrows a batch's selection with.
 struct Narrowing<'b, 'c> {
-    /// What computing allocates from, and the statement's literals.
+    // What computing allocates from, and the statement's literals.
     context: &'b mut Context<'c>,
-    /// The condition.
+    // The condition.
     program: &'b ExprProgram,
-    /// What each step keeps, and computed for this batch.
+    // What each step keeps, and computed for this batch.
     state: &'b mut ComputeState,
-    /// The batch's columns.
+    // The batch's columns.
     columns: &'b [ColumnView],
-    /// How many of the steps it has computed for this batch.
+    // How many of the steps it has computed for this batch.
     computed: usize,
 }
 
 impl Narrowing<'_, '_> {
-    /// Narrows `selection` to the rows step `step` is `want` for. A step that
-    /// needs a selection takes the first of `scratch`, and its operands work
-    /// in the rest.
+    // Narrows selection to the rows step step is want for. A step that
+    // needs a selection takes the first of scratch, and its operands work
+    // in the rest.
     fn narrow(
         &mut self,
         scratch: &mut [Selection],
@@ -236,8 +236,8 @@ impl Narrowing<'_, '_> {
             // True for both, or false for both: each narrows the other's rows.
             ExprOp::And if want => self.both(scratch, test.a, test.b, true, selection)?,
             ExprOp::Or if !want => self.both(scratch, test.a, test.b, false, selection)?,
-            // False for either, or true for either: the rows `a` is `want` for,
-            // and those `b` is, tested among the rest only if `a` kept most.
+            // False for either, or true for either: the rows a is want for,
+            // and those b is, tested among the rest only if a kept most.
             ExprOp::And | ExprOp::Or => {
                 let Some((kept, scratch)) = scratch.split_first_mut() else {
                     failed!();
@@ -277,10 +277,10 @@ impl Narrowing<'_, '_> {
         }
     }
 
-    /// Narrows `selection` to the rows step `step`, which isn't an `AND`,
-    /// `OR` or `NOT`, is `want` for: by its test if it's one, else where its
-    /// value isn't null or 0, as SQL takes a condition. A step it reads that
-    /// isn't a batch's column is computed first, for every row.
+    // Narrows selection to the rows step step, which isn't an AND,
+    // OR or NOT, is want for: by its test if it's one, else where its
+    // value isn't null or 0, as SQL takes a condition. A step it reads that
+    // isn't a batch's column is computed first, for every row.
     fn leaf(&mut self, step: u32, want: bool, selection: &mut Selection) -> Result<(), Error> {
         let program = self.program;
         let test = at!(self.state.prepared, step as usize).tests;
@@ -309,10 +309,10 @@ impl Narrowing<'_, '_> {
     }
 }
 
-/// Narrows `selection` to the rows of `column` that `step`, a test of
-/// `program`, is `want` for: an `IN`, a `LIKE`, a null test, or a comparison
-/// with a constant. A dictionary's entries are each tested once, and the
-/// rows kept by their entry's; `prepared` keeps them, and the list's set.
+// Narrows selection to the rows of column that step, a test of
+// program, is want for: an IN, a LIKE, a null test, or a comparison
+// with a constant. A dictionary's entries are each tested once, and the
+// rows kept by their entry's; prepared keeps them, and the list's set.
 pub(crate) fn test(
     context: &Context,
     program: &ExprProgram,
@@ -393,8 +393,8 @@ pub(crate) fn test(
     }
 }
 
-/// Narrows `selection` to the rows `step`, `column IN (...)` of the strings
-/// whose ids are its values, is `want` for, as `test` does.
+// Narrows selection to the rows step, column IN (...) of the strings
+// whose ids are its values, is want for, as test does.
 #[expect(clippy::too_many_arguments, reason = "`test`'s, passed on")]
 fn in_strings(
     env: &Env,
@@ -420,8 +420,8 @@ fn in_strings(
     strings(env, &mut prepared.entries, column, want, &holds, selection)
 }
 
-/// Narrows `selection` to the rows of `column`, a string column, whose string
-/// `holds` is true for, as a test wanted `want`.
+// Narrows selection to the rows of column, a string column, whose string
+// holds is true for, as a test wanted want.
 fn strings(
     env: &Env,
     entries: &mut filter::Entries,
@@ -437,8 +437,8 @@ fn strings(
     keep_entries(env, entries, column, want, EntryTest::String(holds), selection)
 }
 
-/// Narrows `selection` to the rows of `column`, a dictionary, whose entry
-/// passes a test, wanted `want`, as `Entries::find` tests it.
+// Narrows selection to the rows of column, a dictionary, whose entry
+// passes a test, wanted want, as Entries::find tests it.
 fn keep_entries(
     env: &Env,
     entries: &mut filter::Entries,
@@ -452,7 +452,7 @@ fn keep_entries(
     Ok(())
 }
 
-/// The literal whose id in `literals` is `id`, which must be one.
+// The literal whose id in literals is id, which must be one.
 pub(crate) fn literal(literals: Option<&StringPool>, id: i64) -> &[u8] {
     let Ok(id) = u32::try_from(id) else { failed!() };
     let Some(string) = literals.and_then(|literals| literals.get(Id::raw(id))) else { failed!() };
@@ -461,7 +461,7 @@ pub(crate) fn literal(literals: Option<&StringPool>, id: i64) -> &[u8] {
 
 /// TODO(#1087)
 pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Forms {
-    // `None` before any test but for null, then the kind, if one.
+    // None before any test but for null, then the kind, if one.
     let mut found = None;
     let mut nulls = false;
     let mut test = |tested| {
@@ -529,7 +529,7 @@ mod tests {
     use crate::selection::Kept;
     use crate::statement::Statement;
 
-    /// `a` and `b`, with `None` for null.
+    // a and b, with None for null.
     const A: [Option<i64>; 6] = [Some(1), None, Some(3), None, Some(5), Some(3)];
     const B: [Option<i64>; 6] = [None, Some(2), None, Some(4), Some(5), Some(1)];
 
@@ -538,8 +538,8 @@ mod tests {
         ColumnView::from_int64s(context, cells.iter().copied()).unwrap()
     }
 
-    /// A condition's nodes, as a plan holds them, added one at a time: each
-    /// call returns where its node is.
+    // A condition's nodes, as a plan holds them, added one at a time: each
+    // call returns where its node is.
     struct Plan(ExprBuilder);
 
     impl Plan {
@@ -566,7 +566,7 @@ mod tests {
             self.0.push(node).unwrap()
         }
 
-        /// The `c` values from value `b` of the plan's, listed.
+        // The c values from value b of the plan's, listed.
         fn listed(&mut self, operand: u32, kind: DataType, start: u32, len: u32) -> u32 {
             let mut node = ExprStep::new(ExprOp::In, operand, start, 0);
             (node.data_type, node.c) = (kind, len);
@@ -574,9 +574,9 @@ mod tests {
         }
     }
 
-    /// The rows of each of `batches` a filter of `conjuncts`, each a plan's
-    /// nodes, keeps, one filter's state kept between them. Column `i` is
-    /// each batch's `i`th, and the plan's `IN` lists are of `values`.
+    // The rows of each of batches a filter of conjuncts, each a plan's
+    // nodes, keeps, one filter's state kept between them. Column i is
+    // each batch's ith, and the plan's IN lists are of values.
     fn kept_batches(
         conjuncts: &[&Plan],
         values: &[i64],
@@ -592,7 +592,7 @@ mod tests {
         run(&exprs, &conjuncts, statement, batches)
     }
 
-    /// As `kept_batches`, for `conjuncts` of `exprs`.
+    // As kept_batches, for conjuncts of exprs.
     fn run(
         exprs: &Exprs,
         conjuncts: &[Expr],
@@ -632,12 +632,12 @@ mod tests {
         kept
     }
 
-    /// The rows of `a` and `b` a filter of `conjuncts` keeps.
+    // The rows of a and b a filter of conjuncts keeps.
     fn kept(conjuncts: &[&Plan]) -> StdVec<u16> {
         kept_batches(conjuncts, &[], None, &[&[column_of(&A), column_of(&B)]]).remove(0)
     }
 
-    /// A condition to evaluate both ways: by a filter, and by hand.
+    // A condition to evaluate both ways: by a filter, and by hand.
     enum Condition {
         Greater(u32, i64),
         IsNull(u32),
@@ -646,7 +646,7 @@ mod tests {
         Not(&'static Condition),
     }
 
-    /// SQL's three-valued logic, row by row: `None` is null.
+    // SQL's three-valued logic, row by row: None is null.
     fn reference(condition: &Condition, row: usize) -> Option<bool> {
         let cell = |column: u32| if column == 0 { A[row] } else { B[row] };
         match *condition {
@@ -666,7 +666,7 @@ mod tests {
         }
     }
 
-    /// `condition`'s nodes, added to `plan`, returning its root.
+    // condition's nodes, added to plan, returning its root.
     fn add(plan: &mut Plan, condition: &Condition) -> u32 {
         let int = DataType::Int64;
         match *condition {
@@ -715,8 +715,8 @@ mod tests {
             &Condition::Not(&NULL_OR_B),
             &Condition::Not(&Condition::Not(&Condition::And(&EITHER, &Condition::Not(&BOTH)))),
         ];
-        // A scratch selection for each `OR` wanted true, or `AND` wanted
-        // false, nested in another: an `AND` wanted true narrows in place.
+        // A scratch selection for each OR wanted true, or AND wanted
+        // false, nested in another: an AND wanted true narrows in place.
         let depth = |condition: &Condition| {
             let env = Env::current();
             let scoped = crate::allocator::ScopedAllocator::new(env);
@@ -775,11 +775,11 @@ mod tests {
         assert_eq!(given(&A4_OR_NULL, 0), Some(kept(&[&plan_of(&A4_OR_NULL)])));
     }
 
-    /// Found by review: a computed step two tests read is computed for every
-    /// row the filter's given, so the second never reads a value that
-    /// wrapped. Here `m = b * 2^62` is first computed for the rows
-    /// where `a = 3`, which don't overflow, then read where `b` is 2, where
-    /// `m` wraps to the least integer.
+    // Found by review: a computed step two tests read is computed for every
+    // row the filter's given, so the second never reads a value that
+    // wrapped. Here m = b * 2^62 is first computed for the rows
+    // where a = 3, which don't overflow, then read where b is 2, where
+    // m wraps to the least integer.
     #[test]
     #[should_panic(expected = "Overflow")]
     fn never_reads_a_computed_value_that_wrapped() {
@@ -801,7 +801,7 @@ mod tests {
     #[test]
     fn computes_what_it_cannot_test() {
         let int = DataType::Int64;
-        // `a + b > 5`, `(a + b) IS NULL`, `b < a`, `a` and `NOT a - 3`.
+        // a + b > 5, (a + b) IS NULL, b < a, a and NOT a - 3.
         let mut sum = Plan::new();
         let (a, b) = (sum.column(0), sum.column(1));
         let added = sum.push(ExprOp::Add, int, a, b);
@@ -829,8 +829,8 @@ mod tests {
         assert_eq!(kept(&[&plan_of(&Condition::Greater(1, 1)), &null]), [1, 3]);
     }
 
-    /// Doubles are compared by their keys: below zero, -0 equal to 0, and NaN
-    /// above every number.
+    // Doubles are compared by their keys: below zero, -0 equal to 0, and NaN
+    // above every number.
     #[test]
     fn compares_doubles_by_their_keys() {
         let env = Env::current();
@@ -851,7 +851,7 @@ mod tests {
         assert_eq!(kept(ExprOp::Eq, &|plan| plan.int(0), false), [2]);
         assert_eq!(kept(ExprOp::Lt, &|plan| plan.double(-1.5), true), [2, 3, 4, 5]);
         assert_eq!(kept(ExprOp::Ge, &|plan| plan.double(f64::INFINITY), false), [4, 5]);
-        // A double's `IN` list, of integers taken as doubles.
+        // A double's IN list, of integers taken as doubles.
         let mut listed = Plan::new();
         let d = listed.column(0);
         listed.listed(d, DataType::Int64, 0, 2);
@@ -861,7 +861,7 @@ mod tests {
 
     #[test]
     fn keeps_rows_in_a_list() {
-        // `a IN (3, 5)`, `b IN (2)`, and either.
+        // a IN (3, 5), b IN (2), and either.
         let values: StdVec<i64> = [3, 5, 2, 7, 9, 11].into_iter().chain(100..120).collect();
         let int = DataType::Int64;
         let kept = |first: (u32, u32, u32), second: Option<(u32, u32, u32)>, not: bool| {
@@ -885,7 +885,7 @@ mod tests {
         assert_eq!(kept((0, 0, 2), None, false), [2, 4, 5]);
         // A list of more than four values.
         assert_eq!(kept((0, 0, 6), None, true), [0]);
-        // One of more than `IN_SCAN_MAX` values, looked up in a set.
+        // One of more than IN_SCAN_MAX values, looked up in a set.
         assert_eq!(kept((0, 0, 26), None, false), [2, 4, 5]);
         assert_eq!(kept((0, 0, 26), None, true), [0]);
         // A null is in no list, and not out of one either.
@@ -893,14 +893,14 @@ mod tests {
         assert_eq!(kept((0, 0, 2), Some((1, 2, 1)), false), [1, 2, 4, 5]);
     }
 
-    /// `values` as a string column, `None` null.
+    // values as a string column, None null.
     fn strings(values: &[Option<&str>]) -> ColumnView {
         let context = &mut Context::new(Env::current(), None);
         let value = |i: usize| values[i].map(str::as_bytes);
         ColumnView::from_strings(context, values.len(), value).unwrap()
     }
 
-    /// `values` with `indices` into them, as a dictionary column.
+    // values with indices into them, as a dictionary column.
     fn indexed(values: &ColumnView, indices: &[u32]) -> ColumnView {
         let env = Env::current();
         let mut buffer = Buffer::allocate(env, indices.len() * 4).unwrap();
@@ -908,7 +908,7 @@ mod tests {
         ColumnView::dictionary(&mut Context::new(env, None), values, buffer).unwrap()
     }
 
-    /// `x <op> 'b'`, or `NOT` that, of column 0, `b` being literal `b`.
+    // x <op> 'b', or NOT that, of column 0, b being literal b.
     fn compare_b(op: ExprOp, b: Id, not: bool) -> Plan {
         let mut plan = Plan::new();
         let x = plan.column(0);
@@ -926,7 +926,7 @@ mod tests {
         let mut statement = Statement::default();
         let mut literal = |string: &[u8]| statement.add_literal(env, string).unwrap();
         let (b, underscore) = (literal(b"b"), literal(b"_"));
-        // `'b'` and `'c'` then 20 strings of two bytes, and `'b'` again.
+        // 'b' and 'c' then 20 strings of two bytes, and 'b' again.
         let listed: StdVec<i64> = [b"b".to_vec(), b"c".to_vec()]
             .into_iter()
             .chain((0..20).map(|i| [b'x', i].to_vec()))
@@ -968,14 +968,14 @@ mod tests {
             }
             both(&plan)
         };
-        // `x LIKE '_'` keeps entries 0, 2 and 3, and `NOT x LIKE '_'` entry 4:
+        // x LIKE '_' keeps entries 0, 2 and 3, and NOT x LIKE '_' entry 4:
         // neither keeps the null, entry 1.
         assert_eq!(test(ExprOp::Like, underscore.raw_id(), 0, false), rows_of(&[0, 2, 3]));
         assert_eq!(test(ExprOp::Like, underscore.raw_id(), 0, true), rows_of(&[4]));
-        // `x IS NULL` keeps entry 1, and `x IS NOT NULL` the others.
+        // x IS NULL keeps entry 1, and x IS NOT NULL the others.
         assert_eq!(test(ExprOp::IsNull, 0, 0, false), rows_of(&[1]));
         assert_eq!(test(ExprOp::IsNotNull, 0, 0, false), rows_of(&[0, 2, 3, 4]));
-        // `x IN ('b', 'c')` keeps entries 0 and 3, and `NOT` that entries 2 and
+        // x IN ('b', 'c') keeps entries 0 and 3, and NOT that entries 2 and
         // 4, whether the list is scanned, or long enough for a set.
         for len in [2, 23] {
             assert_eq!(test(ExprOp::In, 0, len, false), rows_of(&[0, 3]));
@@ -1025,7 +1025,7 @@ mod tests {
             double_value: 0.0,
         };
         let (int, string) = (DataType::Int64, DataType::String);
-        // `s = 'b' AND n = 1 AND (t = 'b' AND t IS NULL)`, of columns 0 to 2.
+        // s = 'b' AND n = 1 AND (t = 'b' AND t IS NULL), of columns 0 to 2.
         let nodes = [
             step(ExprOp::Column, int, 0, 0),
             step(ExprOp::Constant, string, 0, 0),

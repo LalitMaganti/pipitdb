@@ -8,47 +8,47 @@ use crate::containers::{FlatHashMap, Key, prefetch};
 use crate::env::{Env, MemoryKind};
 use crate::row_batch::BATCH_ROWS_MAX;
 
-/// How many bits of an id say where in its block its string is.
+// How many bits of an id say where in its block its string is.
 const BLOCK_OFFSET_BITS: u32 = 21;
 
-/// How many bits of an id say which block its string is in: the rest of 31.
+// How many bits of an id say which block its string is in: the rest of 31.
 const BLOCK_INDEX_BITS: u32 = 31 - BLOCK_OFFSET_BITS;
 
 const LARGE_STRING_FLAG_MASK: u32 = 1 << 31;
 const BLOCK_OFFSET_MASK: u32 = (1 << BLOCK_OFFSET_BITS) - 1;
 const BLOCK_INDEX_MASK: u32 = !LARGE_STRING_FLAG_MASK & !BLOCK_OFFSET_MASK;
 
-/// The most a block's allocation takes, its buffer's header and its
-/// strings: 2 MB, so on Linux it's aligned to a huge page, which holds it.
+// The most a block's allocation takes, its buffer's header and its
+// strings: 2 MB, so on Linux it's aligned to a huge page, which holds it.
 const BLOCK_BYTES: usize = BLOCK_OFFSET_MASK as usize + 1;
 
-/// What the first block's allocation takes. Each next one takes twice the
-/// last's, up to `BLOCK_BYTES`, so a pool of a few strings costs a few KB
-/// of the budget, not 2 MB.
+// What the first block's allocation takes. Each next one takes twice the
+// last's, up to BLOCK_BYTES, so a pool of a few strings costs a few KB
+// of the budget, not 2 MB.
 const FIRST_BLOCK_BYTES: usize = 4096;
 
-/// Fewer in tests, so they can fill every block.
+// Fewer in tests, so they can fill every block.
 const BLOCKS_MAX: usize = if cfg!(test) { 8 } else { 1 << BLOCK_INDEX_BITS };
 
-/// Strings this long or longer aren't put in a block, but stored apart.
+// Strings this long or longer aren't put in a block, but stored apart.
 const LARGE_STRING_BYTES_MIN: usize = BLOCK_BYTES / 4;
 
-/// The bytes a string in a block takes besides its own: its size, and a nul
-/// after it.
+// The bytes a string in a block takes besides its own: its size, and a nul
+// after it.
 const METADATA_BYTES: usize = 5;
 
-/// The most slots an index has while it's taken to fit in cache: 512 KB of
-/// them, as a core's L2.
+// The most slots an index has while it's taken to fit in cache: 512 KB of
+// them, as a core's L2.
 pub(crate) const CACHED_SLOTS: usize = 1 << 15;
 
 /// TODO(#1087)
 pub const NO_NUMBER: u32 = u32::MAX;
 
-/// How many strings a batch is interned in at a time: each step's loads
-/// are started for all of them before the next step waits for any.
+// How many strings a batch is interned in at a time: each step's loads
+// are started for all of them before the next step waits for any.
 const CHUNK_ROWS: usize = 512;
 
-/// How many slots the index starts with.
+// How many slots the index starts with.
 const INDEX_CAPACITY: usize = 4096;
 
 /// TODO(#1087)
@@ -110,26 +110,26 @@ impl Id {
 }
 
 pub struct StringPool {
-    /// Where the strings are.
+    // Where the strings are.
     store: Store,
-    /// Each string's id and number, found by its hash and then its bytes.
+    // Each string's id and number, found by its hash and then its bytes.
     string_index: FlatHashMap<Interned, ()>,
 }
 
-/// Where a pool's strings are, apart from its index, so a string can be
-/// stored while its slot in the index is held.
+// Where a pool's strings are, apart from its index, so a string can be
+// stored while its slot in the index is held.
 struct Store {
-    /// The blocks, each twice as big as the one before up to `BLOCK_BYTES`.
-    /// Only what's written of each is read, so an id from another pool can't
-    /// reach bytes never written.
+    // The blocks, each twice as big as the one before up to BLOCK_BYTES.
+    // Only what's written of each is read, so an id from another pool can't
+    // reach bytes never written.
     blocks: SmallVec<Unwritten<u8>>,
-    /// Each string too large for a block, with a nul after it.
+    // Each string too large for a block, with a nul after it.
     large_strings: SmallVec<Array<u8>>,
 }
 
-/// A string's hash, which the index takes as already hashed, its id, and
-/// its number: strings are numbered from 0 in the order first interned. The
-/// number fits in what would be padding.
+// A string's hash, which the index takes as already hashed, its id, and
+// its number: strings are numbered from 0 in the order first interned. The
+// number fits in what would be padding.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Interned {
     hash: u64,
@@ -199,8 +199,8 @@ impl StringPool {
         Ok(())
     }
 
-    /// As `intern_strings`, for the `rows` strings from `first`: their
-    /// slots are loaded, then the strings they hold, then they're compared.
+    // As intern_strings, for the rows strings from first: their
+    // slots are loaded, then the strings they hold, then they're compared.
     fn intern_chunk<'s>(
         &mut self,
         env: &Env,
@@ -238,7 +238,7 @@ impl StringPool {
         Ok(())
     }
 
-    /// As `intern_numbered`, for `str`, hashed as `hash`.
+    // As intern_numbered, for str, hashed as hash.
     #[inline]
     fn intern_hashed(&mut self, env: &Env, str: &[u8], hash: u64) -> Result<(Id, u32), AllocError> {
         // Inserts the null id just to see if the string is already in, and
@@ -264,7 +264,7 @@ impl StringPool {
 }
 
 impl Store {
-    /// Whether the string whose id is `id`, not the null string's, is `str`.
+    // Whether the string whose id is id, not the null string's, is str.
     #[inline]
     fn equals(&self, id: Id, str: &[u8]) -> bool {
         if id.is_large_string() {
@@ -273,7 +273,7 @@ impl Store {
         self.block_string(id) == str
     }
 
-    /// Starts loading the string whose id is `id`, unless it's null or large.
+    // Starts loading the string whose id is id, unless it's null or large.
     #[inline]
     fn prefetch(&self, id: Id) {
         if !id.is_null()
@@ -295,8 +295,8 @@ impl Store {
         Some(self.block_string(id))
     }
 
-    /// The string whose id is `id`, one in a block. Its size is checked to
-    /// be in the block with one comparison, `offset + 4 <= len`.
+    // The string whose id is id, one in a block. Its size is checked to
+    // be in the block with one comparison, offset + 4 <= len.
     fn block_string(&self, id: Id) -> &[u8] {
         let block = at!(self.blocks, id.block_index() as usize).written();
         let offset = id.block_offset() as usize;
@@ -307,8 +307,8 @@ impl Store {
         at!(block, start..start + u32::from_ne_bytes(*size) as usize)
     }
 
-    /// Adds a block of room for at least `bytes`, which must fit in the
-    /// biggest.
+    // Adds a block of room for at least bytes, which must fit in the
+    // biggest.
     #[inline(never)]
     fn add_block(&mut self, env: &Env, bytes: usize) -> Result<(), AllocError> {
         let last = self.blocks.last().map_or(0, |block| block.capacity() + HEADER_BYTES);
@@ -347,8 +347,8 @@ impl Store {
         Ok(Id::large_string(self.large_strings.len() - 1))
     }
 
-    /// Writes `str` at the end of the last block, which has room for it, and
-    /// returns where it starts.
+    // Writes str at the end of the last block, which has room for it, and
+    // returns where it starts.
     #[inline(never)]
     fn insert_in_current_block(&mut self, str: &[u8]) -> u32 {
         let Some(block) = self.blocks.last_mut() else { failed!() };
@@ -387,7 +387,7 @@ mod tests {
         let mut long = StringPool::new(env).unwrap();
         long.intern_string(env, Some(b"a")).unwrap();
         let second = long.intern_string(env, Some(b"b")).unwrap();
-        // Past the one string `short` wrote, in bytes it never wrote.
+        // Past the one string short wrote, in bytes it never wrote.
         let _ = short.get(second);
     }
 
@@ -425,7 +425,7 @@ mod tests {
     #[test]
     fn interns_a_batch_as_one_at_a_time() {
         let env = Env::current();
-        // Small enough to intern a row at a time, then past `CACHED_SLOTS`,
+        // Small enough to intern a row at a time, then past CACHED_SLOTS,
         // when a batch is looked up at once.
         let mut pool = StringPool::new(env).unwrap();
         let mut one_at_a_time = StringPool::new(env).unwrap();
@@ -448,8 +448,8 @@ mod tests {
         assert_eq!(pool.string_index.len(), one_at_a_time.string_index.len());
     }
 
-    /// A pool of a few strings takes a block of a few KB, not 2 MB, so it
-    /// fits a budget smaller than one.
+    // A pool of a few strings takes a block of a few KB, not 2 MB, so it
+    // fits a budget smaller than one.
     #[test]
     fn starts_with_a_small_block() {
         let limited = Env::new(crate::env::Memory::new(Heap, 1 << 20)).unwrap();

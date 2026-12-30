@@ -1,5 +1,5 @@
-//! `Statement`: what a statement's plan holds for its runs to read, which
-//! the physical plan takes from the logical one.
+// Statement: what a statement's plan holds for its runs to read, which
+// the physical plan takes from the logical one.
 
 use crate::allocator::AllocError;
 use crate::column::DataType;
@@ -16,18 +16,18 @@ pub const PARAMS_MAX: usize = 1 << 10;
 
 #[derive(Default)]
 pub struct Statement {
-    /// The strings it compares with: made with the first, as most statements
-    /// have none.
+    // The strings it compares with: made with the first, as most statements
+    // have none.
     literals: Option<StringPool>,
-    /// The functions its expressions call, by id: made with the first.
+    // The functions its expressions call, by id: made with the first.
     functions: Option<SmallVec<DynFunction>>,
-    /// The types of the parameters its expressions read, by slot: made with
-    /// the first.
+    // The types of the parameters its expressions read, by slot: made with
+    // the first.
     params: Option<SmallVec<DataType>>,
-    /// Number of computed scalar slots allocated (`declared..declared + scalars`).
+    // Number of computed scalar slots allocated (declared..declared + scalars).
     scalars: u32,
-    /// Total bound scalar slots needed by a run (external `params` + `scalars`
-    /// + dynamic range bounds). Always at most `PARAMS_MAX`.
+    // Total bound scalar slots needed by a run (external params + scalars
+    // + dynamic range bounds). Always at most PARAMS_MAX.
     param_slots: u32,
 }
 
@@ -109,8 +109,8 @@ impl Statement {
         self.param_slots as usize
     }
 
-    /// Records the total bound parameter slots (external plus internal) needed
-    /// by this statement after optimization/lowering.
+    // Records the total bound parameter slots (external plus internal) needed
+    // by this statement after optimization/lowering.
     pub(crate) fn set_param_slots(&mut self, slots: u32) {
         let min = self.params().len() + self.scalars as usize;
         check!(slots as usize >= min && slots as usize <= PARAMS_MAX);

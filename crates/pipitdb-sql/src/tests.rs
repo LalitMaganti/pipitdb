@@ -20,11 +20,11 @@ use crate::SQL;
 
 static PIPESQL: PipeSql = PipeSql::new(&[RELATIONAL, AGGREGATION, JOINS]);
 
-/// Registry with both PipeSQL and SQL frontends, testing standalone SQL and
-/// query-boundary SQL <-> PipeSQL composability.
+// Registry with both PipeSQL and SQL frontends, testing standalone SQL and
+// query-boundary SQL <-> PipeSQL composability.
 static REGISTRY: Registry = Registry::new(&[&PIPESQL, &SQL]).with_functions(&[CHOICES]);
 
-/// SQL-only registry (no PipeSQL frontend at all).
+// SQL-only registry (no PipeSQL frontend at all).
 static SQL_ONLY: Registry = Registry::new(&[&SQL]).with_functions(&[CHOICES]);
 
 struct Tables {
@@ -82,18 +82,18 @@ fn str_col(values: &[&[u8]]) -> ColumnView {
 
 fn catalog() -> Tables {
     let env = pipit_testing::env();
-    // `t`: (k, v, s) = (1, 10, "a"), (1, 20, "b"), (2, 30, "a"), (3, 40, "c")
+    // t: (k, v, s) = (1, 10, "a"), (1, 20, "b"), (2, 30, "a"), (3, 40, "c")
     let t_cols =
         [int_col(&[1, 1, 2, 3]), int_col(&[10, 20, 30, 40]), str_col(&[b"a", b"b", b"a", b"c"])];
     let t_schema = [("k", DataType::Int64), ("v", DataType::Int64), ("s", DataType::String)];
     let t = Table::new(env, &t_schema, &[&t_cols]).unwrap();
 
-    // `u`: (k, w) = (1, 100), (2, 200), (4, 400)
+    // u: (k, w) = (1, 100), (2, 200), (4, 400)
     let u_cols = [int_col(&[1, 2, 4]), int_col(&[100, 200, 400])];
     let u_schema = [("k", DataType::Int64), ("w", DataType::Int64)];
     let u = Table::new(env, &u_schema, &[&u_cols]).unwrap();
 
-    // `n`: (k, x) = (1, Some(5)), (2, None), (3, Some(15))
+    // n: (k, x) = (1, Some(5)), (2, None), (3, Some(15))
     let n_cols = [int_col(&[1, 2, 3]), nullable_int_col(&[Some(5), None, Some(15)])];
     let n_schema = [("k", DataType::Int64), ("x", DataType::Int64)];
     let n = Table::new(env, &n_schema, &[&n_cols]).unwrap();
@@ -308,7 +308,7 @@ fn subqueries_and_ctes() {
 
 #[test]
 fn composes_sql_and_pipesql_at_query_boundaries() {
-    // Piping a SQL query requires an explicit query boundary: `FROM (SELECT ...) |> ...`.
+    // Piping a SQL query requires an explicit query boundary: FROM (SELECT ...) |> ....
     assert_eq!(err("SELECT k, v FROM t WHERE v >= 20 |> LIMIT 2"), ErrorCode::UnexpectedToken);
     assert_eq!(
         col0(

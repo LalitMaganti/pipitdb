@@ -1,6 +1,6 @@
-//! `top_k`: the breaker that outputs the first rows in the order `sort`
-//! would put them, as `ORDER BY` then `LIMIT` does, as Perfetto's
-//! `core/exec/top_k` does.
+// top_k: the breaker that outputs the first rows in the order sort
+// would put them, as ORDER BY then LIMIT does, as Perfetto's
+// core/exec/top_k does.
 
 use core::cmp::Ordering;
 
@@ -36,8 +36,8 @@ pub struct Kept {
     passed: RowBatch<'static>,
 }
 
-/// The last row kept: its keys laid out, and by key, where the strings of its
-/// string keys are in `bytes`, if not null.
+// The last row kept: its keys laid out, and by key, where the strings of its
+// string keys are in bytes, if not null.
 struct Cutoff {
     keys: SmallVec<u8>,
     strings: SmallVec<Option<(usize, usize)>>,
@@ -45,14 +45,14 @@ struct Cutoff {
 }
 
 impl Cutoff {
-    /// The string of key `k`, if it's a string key and not null.
+    // The string of key k, if it's a string key and not null.
     fn string(&self, k: usize) -> Option<&[u8]> {
         at!(self.strings, k).map(|(start, len)| at!(self.bytes, start..start + len))
     }
 }
 
-/// How row `row` of `values`, a string column, compares with the cutoff's
-/// string `theirs`.
+// How row row of values, a string column, compares with the cutoff's
+// string theirs.
 fn compare_string(
     values: Values,
     row: u32,
@@ -144,15 +144,15 @@ impl Breaker for TopK {
 }
 
 impl TopK {
-    /// Makes `kept.passed` the rows of `input` which come before the cutoff,
-    /// their keys laid out at the start of `kept.keys`. A row equal to the
-    /// cutoff comes after it, having arrived later.
+    // Makes kept.passed the rows of input which come before the cutoff,
+    // their keys laid out at the start of kept.keys. A row equal to the
+    // cutoff comes after it, having arrived later.
     fn before_cutoff(&self, env: &Env, kept: &mut Kept, input: &RowBatch) -> Result<(), Error> {
         let Kept { cutoff: Some(cutoff), keys, rows: held, passed } = kept else { failed!() };
         let (layout, columns) = (held.layout(), held.key_columns());
         check!(!columns.is_empty());
         let stride = layout.stride() as usize;
-        // Strings' slots are left as they were: `sort` lays them out.
+        // Strings' slots are left as they were: sort lays them out.
         let len = input.selection().len() as usize * stride;
         keys.extend_zeroed(len.saturating_sub(keys.len()))?;
         // Most rows come after the cutoff on the first key alone: they're
@@ -194,8 +194,8 @@ impl TopK {
         Ok(())
     }
 
-    /// Keeps only the first `count` rows held, in order, and makes the last
-    /// of them the cutoff.
+    // Keeps only the first count rows held, in order, and makes the last
+    // of them the cutoff.
     #[cold]
     #[inline(never)]
     fn prune(&self, context: &mut Context, kept: &mut Kept) -> Result<(), Error> {
@@ -235,9 +235,9 @@ impl TopK {
     }
 }
 
-/// Lays out at `laid_out` the keys of the `from`th row `input` keeps, which
-/// compares with the cutoff on its first key as `first`, and returns whether
-/// it comes before the cutoff. Few rows do, so it's kept out of the loop.
+// Lays out at laid_out the keys of the fromth row input keeps, which
+// compares with the cutoff on its first key as first, and returns whether
+// it comes before the cutoff. Few rows do, so it's kept out of the loop.
 #[cold]
 #[inline(never)]
 fn lay_out_passing(
@@ -255,9 +255,9 @@ fn lay_out_passing(
     first.is_lt() || compare(layout, columns, cutoff, input, row, laid_out).is_lt()
 }
 
-/// How the row `row` of `input`, its keys laid out at `laid_out` by
-/// `layout`, compares with the cutoff. String keys, whose ranks aren't known
-/// until rows are sorted, are compared by their bytes, as ranks order them.
+// How the row row of input, its keys laid out at laid_out by
+// layout, compares with the cutoff. String keys, whose ranks aren't known
+// until rows are sorted, are compared by their bytes, as ranks order them.
 fn compare(
     layout: &RowLayout,
     columns: &[KeyColumn],

@@ -1,6 +1,6 @@
-//! `sort`: the breaker that stably sorts rows by their keys, as Perfetto's
-//! `core/exec/sort` does. Nulls sort as in SQLite: first ascending, last
-//! descending.
+// sort: the breaker that stably sorts rows by their keys, as Perfetto's
+// core/exec/sort does. Nulls sort as in SQLite: first ascending, last
+// descending.
 
 use crate::containers::SmallVec;
 use crate::context::Context;
@@ -70,7 +70,7 @@ mod tests {
     use crate::step::{DynSource, Source};
     use crate::top_k::TopK;
 
-    /// Rows of a key, maybe null, a value and a name.
+    // Rows of a key, maybe null, a value and a name.
     type Row = (Option<i64>, i64, &'static str);
 
     fn batch_of(rows: &[Row], batch: &mut RowBatch) {
@@ -95,7 +95,7 @@ mod tests {
         }
     }
 
-    /// Batches of rows, keeping all but every `drop`th, if any.
+    // Batches of rows, keeping all but every dropth, if any.
     struct Rows {
         batches: Vec<Vec<Row>>,
         drop: Option<u16>,
@@ -125,7 +125,7 @@ mod tests {
         }
     }
 
-    /// Keys of `(column, descending)`.
+    // Keys of (column, descending).
     fn by(keys: &[(u32, bool)]) -> SmallVec<SortKey> {
         let env = Env::current();
         let keys = keys.iter().map(|&(column, descending)| SortKey {
@@ -136,10 +136,10 @@ mod tests {
         SmallVec::fixed_from(env, keys).unwrap()
     }
 
-    /// By the key ascending, then the value descending.
+    // By the key ascending, then the value descending.
     const KEY_THEN_VALUE: &[(u32, bool)] = &[(0, false), (1, true)];
 
-    /// Each row out of `breaker`, in order.
+    // Each row out of breaker, in order.
     fn run<B: Breaker + 'static>(rows: Rows, breaker: B) -> Vec<(Option<i64>, i64, Vec<u8>)> {
         let env = Env::current();
         let input =
@@ -171,7 +171,7 @@ mod tests {
         };
         let sorted = run(rows, Sort::new(by(KEY_THEN_VALUE)));
         let names: Vec<Vec<u8>> = sorted.into_iter().map(|row| row.2).collect();
-        // Nulls first, `5` before `3`; `b` and `e` tie and stay in order.
+        // Nulls first, 5 before 3; b and e tie and stay in order.
         assert_eq!(
             names,
             [
@@ -185,7 +185,7 @@ mod tests {
         );
     }
 
-    /// Doubles and each one's row, in one batch.
+    // Doubles and each one's row, in one batch.
     struct Doubles(&'static [f64]);
 
     impl Source for Doubles {
@@ -219,8 +219,8 @@ mod tests {
         }
     }
 
-    /// Doubles sort as filters compare them, every NaN above every number, its
-    /// sign aside, and -0 tied with 0, but stay as they are.
+    // Doubles sort as filters compare them, every NaN above every number, its
+    // sign aside, and -0 tied with 0, but stay as they are.
     #[test]
     fn sorts_doubles_as_filters_compare_them() {
         let env = Env::current();
@@ -312,7 +312,7 @@ mod tests {
     }
 }
 
-/// `OrderByOp`: its child's rows sorted by keys, as `ORDER BY` does.
+// OrderByOp: its child's rows sorted by keys, as ORDER BY does.
 mod order_by {
     use crate::containers::SmallVec;
     use crate::error::Error;
@@ -322,26 +322,26 @@ mod order_by {
     use crate::output_properties::{Arranged, DeriveContext, InputNeeds, OutputProperties};
     use crate::plan::{Bounded, ColumnId, Op, PlanNode, Scope, SortKey};
 
-    /// Outputs its child's rows, with the same columns, sorted stably by `keys`,
-    /// the first first. It needs its input sorted, which planning does only if
-    /// it isn't known to be, and only for as many rows as a LIMIT just above
-    /// reads. It reads every column, so each is made flat before it's held.
+    // Outputs its child's rows, with the same columns, sorted stably by keys,
+    // the first first. It needs its input sorted, which planning does only if
+    // it isn't known to be, and only for as many rows as a LIMIT just above
+    // reads. It reads every column, so each is made flat before it's held.
     pub struct OrderByOp {
         pub keys: SmallVec<SortKey>,
-        /// The slot a `TopK` it becomes publishes a `Bound` on its first key in,
-        /// if planning gave it one.
+        // The slot a TopK it becomes publishes a Bound on its first key in,
+        // if planning gave it one.
         pub publish: Option<u32>,
     }
 
     impl<'c> Op<'c> for OrderByOp {
-        /// A condition can be applied before the sort: sorting doesn't change
-        /// which rows pass.
+        // A condition can be applied before the sort: sorting doesn't change
+        // which rows pass.
         fn moves_condition(&self, _: ColumnId) -> Option<u32> {
             Some(0)
         }
 
-        /// Its first key, which a `TopK` it becomes publishes a bound on once
-        /// it holds enough rows.
+        // Its first key, which a TopK it becomes publishes a bound on once
+        // it holds enough rows.
         fn give_bound(
             &mut self,
             _: &Exprs,
@@ -355,7 +355,7 @@ mod order_by {
             })
         }
 
-        /// Its input's columns.
+        // Its input's columns.
         fn scope(&self, scope: &mut Scope<'_>) -> Result<(), Error> {
             for key in self.keys.iter() {
                 scope.read(0, key.column)?;
@@ -364,7 +364,7 @@ mod order_by {
             Ok(())
         }
 
-        /// Makes no columns, and needs its keys.
+        // Makes no columns, and needs its keys.
         fn prune(&mut self, needed: &mut Needed) -> Pruned {
             for key in self.keys.iter() {
                 needed.need(key.column);
@@ -395,12 +395,12 @@ mod order_by {
     }
 }
 
-/// `sort_row_layout`: stably sorts rows laid out by a `RowLayout`, as
-/// Perfetto's `core/util/row_layout_sort.cc` does. It sorts on the bytes
-/// which differ between rows, as many as fit packed above the row's number
-/// in one word, so that sorting doesn't read the rows again. Rows which
-/// agree on those bytes are then sorted on the next, and so on, with the
-/// same sort.
+// sort_row_layout: stably sorts rows laid out by a RowLayout, as
+// Perfetto's core/util/row_layout_sort.cc does. It sorts on the bytes
+// which differ between rows, as many as fit packed above the row's number
+// in one word, so that sorting doesn't read the rows again. Rows which
+// agree on those bytes are then sorted on the next, and so on, with the
+// same sort.
 mod row_layout_sort {
     use core::cmp::Ordering;
 
@@ -413,7 +413,7 @@ mod row_layout_sort {
     use crate::env::Env;
     use crate::row_batch::BATCH_ROWS_MAX;
 
-    /// Rows of `stride` bytes each.
+    // Rows of stride bytes each.
     #[derive(Clone, Copy)]
     struct Rows<'a> {
         blocks: &'a Blocks<u8>,
@@ -427,16 +427,16 @@ mod row_layout_sort {
         }
     }
 
-    /// The order rows are already in, as far as it helps.
+    // The order rows are already in, as far as it helps.
     struct ExistingOrder {
-        /// Whether the rows are sorted already.
+        // Whether the rows are sorted already.
         sorted: bool,
-        /// Whether each row sorts before the one before it.
+        // Whether each row sorts before the one before it.
         strictly_descending: bool,
     }
 
-    /// Stops as soon as the rows are neither sorted nor strictly descending,
-    /// which for most input is within a few rows.
+    // Stops as soon as the rows are neither sorted nor strictly descending,
+    // which for most input is within a few rows.
     fn find_existing_order(rows: Rows) -> ExistingOrder {
         let (mut sorted, mut descending) = (true, true);
         let mut r = 1;
@@ -449,7 +449,7 @@ mod row_layout_sort {
         ExistingOrder { sorted, strictly_descending: descending }
     }
 
-    /// The positions of the bytes which differ between any two rows.
+    // The positions of the bytes which differ between any two rows.
     fn find_varying_bytes(
         scoped: &crate::allocator::ScopedAllocator<'_>,
         env: &Env,
@@ -474,30 +474,30 @@ mod row_layout_sort {
         Ok(varying)
     }
 
-    /// Packs the bytes of `row` at `varying`, most significant first, into an
-    /// integer which orders as they do.
+    // Packs the bytes of row at varying, most significant first, into an
+    // integer which orders as they do.
     fn pack_key(row: &[u8], varying: &[u32]) -> u64 {
         varying.iter().fold(0, |key, &b| (key << 8) | u64::from(*at!(row, b as usize)))
     }
 
-    /// How a row's bytes and number are packed into a word.
+    // How a row's bytes and number are packed into a word.
     #[derive(Clone, Copy)]
     pub(crate) struct Words {
-        /// The low bits, which hold the row's number.
+        // The low bits, which hold the row's number.
         row_bits: u32,
-        /// How many of its varying bytes a word holds above them.
+        // How many of its varying bytes a word holds above them.
         key_bytes: usize,
     }
 
     impl Words {
-        /// For at least 2 rows.
+        // For at least 2 rows.
         fn of(count: u32) -> Words {
             let row_bits = u32::BITS - (count - 1).leading_zeros();
             Words { row_bits, key_bytes: ((u64::BITS - row_bits) / 8) as usize }
         }
 
-        /// The word of row `r`, `row`, holding its bytes at `varying`, at most
-        /// `key_bytes`.
+        // The word of row r, row, holding its bytes at varying, at most
+        // key_bytes.
         fn word(self, row: &[u8], varying: &[u32], r: u32) -> u64 {
             pack_key(row, varying) << self.row_bits | u64::from(r)
         }
@@ -513,8 +513,8 @@ mod row_layout_sort {
         }
     }
 
-    /// Sorts each run of words with equal keys on the varying bytes from
-    /// `from` on, as many at a time as a word holds, with the same sort.
+    // Sorts each run of words with equal keys on the varying bytes from
+    // from on, as many at a time as a word holds, with the same sort.
     fn sort_ties(
         words: &mut [u64],
         rows: Rows,
@@ -546,13 +546,16 @@ mod row_layout_sort {
         }
     }
 
-    /// Rows in order.
+    // Rows in order.
     pub(crate) enum Sorted {
-        /// The `count` rows in the order they're held, or reversed.
-        Held { reverse: bool, count: u32 },
-        /// Each row's word, in order. If they hold every byte that varies, at
-        /// `varying`, `fixed` is the bytes of the first row, as every other byte
-        /// is in every row.
+        // The count rows in the order they're held, or reversed.
+        Held {
+            reverse: bool,
+            count: u32,
+        },
+        // Each row's word, in order. If they hold every byte that varies, at
+        // varying, fixed is the bytes of the first row, as every other byte
+        // is in every row.
         Words {
             words: Array<u64>,
             packing: Words,
@@ -562,7 +565,7 @@ mod row_layout_sort {
     }
 
     impl Sorted {
-        /// The row `i`th in order.
+        // The row ith in order.
         pub(crate) fn row(&self, i: u32) -> u32 {
             match self {
                 Sorted::Held { reverse: false, .. } => i,
@@ -571,8 +574,8 @@ mod row_layout_sort {
             }
         }
 
-        /// The words, and how to read `slot`, of 8-byte integers, from them, if
-        /// they hold every key.
+        // The words, and how to read slot, of 8-byte integers, from them, if
+        // they hold every key.
         pub(crate) fn slot_in_words(&self, slot: Slot) -> Option<(&[u64], SlotInWords)> {
             let Sorted::Words { words, packing, varying, fixed: Some(fixed) } = self else {
                 return None;
@@ -581,26 +584,26 @@ mod row_layout_sort {
         }
     }
 
-    /// How to read a slot of 8-byte values from the words of rows whose every
-    /// key they hold: its bytes are `fixed`'s, but for those the word's key
-    /// holds.
+    // How to read a slot of 8-byte values from the words of rows whose every
+    // key they hold: its bytes are fixed's, but for those the word's key
+    // holds.
     pub(crate) struct SlotInWords {
-        /// How the varying bytes of each row are packed in its words.
+        // How the varying bytes of each row are packed in its words.
         packing: Words,
-        /// The slot it reads.
+        // The slot it reads.
         slot: Slot,
-        /// The value's bytes, big-endian, where the key doesn't hold them.
+        // The value's bytes, big-endian, where the key doesn't hold them.
         value: u64,
-        /// The flag's byte, where the key doesn't hold it.
+        // The flag's byte, where the key doesn't hold it.
         flag: u8,
-        /// Where the flag is in the key: none if it doesn't vary.
+        // Where the flag is in the key: none if it doesn't vary.
         flag_shift: u32,
-        /// The flag's bits at `flag_shift`: none if it doesn't vary.
+        // The flag's bits at flag_shift: none if it doesn't vary.
         flag_mask: u8,
-        /// Each run of the value's bytes the key holds: where it is in the key,
-        /// where in the value, and its bits.
+        // Each run of the value's bytes the key holds: where it is in the key,
+        // where in the value, and its bits.
         runs: [(u32, u32, u64); 8],
-        /// How many of `runs` there are.
+        // How many of runs there are.
         len: usize,
     }
 
@@ -651,8 +654,8 @@ mod row_layout_sort {
             in_words
         }
 
-        /// Writes the value of each of `words`' rows into `out`, if none is null
-        /// and their bytes are one run in the key, returning whether it did.
+        // Writes the value of each of words' rows into out, if none is null
+        // and their bytes are one run in the key, returning whether it did.
         pub(crate) fn decode_all(&self, words: &[u64], out: &mut Unwritten<i64>) -> bool {
             let invert = if self.slot.descending { u64::MAX } else { 0 };
             let flag_invert = if self.slot.nulls_first { 0 } else { u8::MAX };
@@ -668,8 +671,8 @@ mod row_layout_sort {
             true
         }
 
-        /// The value `word`'s row has in the slot, an integer or a float's
-        /// bits; `None` if none.
+        // The value word's row has in the slot, an integer or a float's
+        // bits; None if none.
         pub(crate) fn decode(&self, word: u64) -> Option<i64> {
             let key = self.packing.key(word);
             let mut value = self.value;
@@ -688,8 +691,8 @@ mod row_layout_sort {
         }
     }
 
-    /// Stably sorts the rows laid out in `row_layout`. Frees them once sorting
-    /// no longer needs them, before the memory the rest of the sort takes.
+    // Stably sorts the rows laid out in row_layout. Frees them once sorting
+    // no longer needs them, before the memory the rest of the sort takes.
     pub(crate) fn sort_row_layout(
         scoped: &crate::allocator::ScopedAllocator<'_>,
         env: &Env,
@@ -749,8 +752,8 @@ mod row_layout_sort {
 
         use super::*;
 
-        /// `count` rows of `stride` bytes, of a few values so many tie, with
-        /// `fixed` bytes the same in every row.
+        // count rows of stride bytes, of a few values so many tie, with
+        // fixed bytes the same in every row.
         fn rows(count: u32, stride: usize, fixed: &[usize]) -> Vec<u8> {
             let mut seed = 0x2545_f491_4f6c_dd1d_u64;
             let mut rows = Vec::new();
@@ -815,10 +818,10 @@ mod row_layout_sort {
     }
 }
 
-/// `SortedRows`: rows held so a breaker can output them in another order, as
-/// Perfetto's `core/exec/sorted_rows` holds them. Key values are laid out as
-/// rows arrive, the output order is a list of row numbers sorted by them,
-/// and rows are copied out once, in that order.
+// SortedRows: rows held so a breaker can output them in another order, as
+// Perfetto's core/exec/sorted_rows holds them. Key values are laid out as
+// rows arrive, the output order is a list of row numbers sorted by them,
+// and rows are copied out once, in that order.
 pub(crate) mod sorted_rows {
     use super::row_layout_sort::{SlotInWords, Sorted, sort_row_layout};
     use crate::algorithms::radix_sort::msd_radix_sort;
@@ -834,7 +837,7 @@ pub(crate) mod sorted_rows {
     use crate::row_store::RowStore;
     use crate::selection::Selection;
 
-    /// A column to sort by, its direction, and where nulls go.
+    // A column to sort by, its direction, and where nulls go.
     #[derive(Clone, Copy)]
     pub struct SortKey {
         pub column: u32,
@@ -842,42 +845,42 @@ pub(crate) mod sorted_rows {
         pub nulls_first: bool,
     }
 
-    /// A key's column, as the first batch has it.
+    // A key's column, as the first batch has it.
     #[derive(Clone, Copy)]
     pub(crate) struct KeyColumn {
-        /// Its number in each batch.
+        // Its number in each batch.
         column: u32,
-        /// Its type, which every batch's must match.
+        // Its type, which every batch's must match.
         data_type: DataType,
     }
 
     impl KeyColumn {
-        /// Its number if it's a string column, whose ranks among the rows'
-        /// strings are laid out only once all are in.
+        // Its number if it's a string column, whose ranks among the rows'
+        // strings are laid out only once all are in.
         pub(crate) fn string(self) -> Option<u32> {
             (self.data_type == DataType::String).then_some(self.column)
         }
     }
 
     pub struct SortedRows {
-        /// How each row's keys are laid out in `keys`, once the first batch says
-        /// their types.
+        // How each row's keys are laid out in keys, once the first batch says
+        // their types.
         layout: Option<RowLayout>,
-        /// Each key's column, once the first batch says.
+        // Each key's column, once the first batch says.
         columns: SmallVec<KeyColumn>,
-        /// Each row's keys, until they're sorted and nothing is decoded from
-        /// them, once the first batch says how long they are.
+        // Each row's keys, until they're sorted and nothing is decoded from
+        // them, once the first batch says how long they are.
         keys: Option<Blocks<u8>>,
-        /// The rows themselves, but for the columns `decoded`.
+        // The rows themselves, but for the columns decoded.
         rows: RowStore,
-        /// A bit for each key column not held, as its first key holds its
-        /// values.
+        // A bit for each key column not held, as its first key holds its
+        // values.
         decoded: u64,
-        /// The rows in output order: the first `order_len`.
+        // The rows in output order: the first order_len.
         order: Sorted,
-        /// How many of `order` there are.
+        // How many of order there are.
         order_len: u32,
-        /// How many rows of the order `serve` has output.
+        // How many rows of the order serve has output.
         served: u32,
     }
 
@@ -900,9 +903,9 @@ pub(crate) mod sorted_rows {
             self.rows.len()
         }
 
-        /// Holds the rows `batch` keeps and their values for `keys`, which must
-        /// be the same for every batch. Fails if a key's type isn't the one it
-        /// had in the first batch.
+        // Holds the rows batch keeps and their values for keys, which must
+        // be the same for every batch. Fails if a key's type isn't the one it
+        // had in the first batch.
         pub(crate) fn append(
             &mut self,
             context: &mut Context,
@@ -912,8 +915,8 @@ pub(crate) mod sorted_rows {
             self.store(context, batch, keys, None)
         }
 
-        /// As `append`, with the rows' keys at `laid_out` as `lay_out_keys_from`
-        /// lays them out, which saves doing so again.
+        // As append, with the rows' keys at laid_out as lay_out_keys_from
+        // lays them out, which saves doing so again.
         pub(crate) fn append_laid_out(
             &mut self,
             context: &mut Context,
@@ -971,8 +974,8 @@ pub(crate) mod sorted_rows {
             self.rows.append(context, batch)
         }
 
-        /// How keys are laid out, fixed by the first batch's keys' types, which
-        /// every batch's must match, as Perfetto checks.
+        // How keys are laid out, fixed by the first batch's keys' types, which
+        // every batch's must match, as Perfetto checks.
         pub(crate) fn check_keys(
             &mut self,
             env: &Env,
@@ -1007,43 +1010,43 @@ pub(crate) mod sorted_rows {
             Ok(self.layout())
         }
 
-        /// How keys are laid out, once the first batch's are checked.
+        // How keys are laid out, once the first batch's are checked.
         pub(crate) fn layout(&self) -> &RowLayout {
             let Some(layout) = &self.layout else { failed!() };
             layout
         }
 
-        /// Each key's column, once the first batch says.
+        // Each key's column, once the first batch says.
         pub(crate) fn key_columns(&self) -> &[KeyColumn] {
             &self.columns
         }
 
-        /// Holds the rows packed so far, so `string` can read every row.
+        // Holds the rows packed so far, so string can read every row.
         pub(crate) fn flush(&mut self, context: &mut Context) -> Result<(), Error> {
             self.rows.flush(context)
         }
 
-        /// The string of the held row `row` in column `column`, a string column,
-        /// if not null. Rows must be flushed first.
+        // The string of the held row row in column column, a string column,
+        // if not null. Rows must be flushed first.
         pub(crate) fn string(&self, column: u32, row: u32) -> Option<&[u8]> {
             self.rows.string(column, row)
         }
 
-        /// The keys of the held row `row`, laid out.
+        // The keys of the held row row, laid out.
         pub(crate) fn keys_of(&self, row: u32) -> &[u8] {
             let Some(keys) = &self.keys else { failed!() };
             keys.record(row as usize)
         }
 
-        /// How many rows the order has.
-        /// Keeps only the first `count` rows of the order.
+        // How many rows the order has.
+        // Keeps only the first count rows of the order.
         pub(crate) fn truncate_order(&mut self, count: u32) {
             self.order_len = self.order_len.min(count);
         }
 
-        /// Resets the order to the order rows came in, then sorts it stably by
-        /// the keys. Nulls sort as in SQLite: first ascending, last descending.
-        /// Strings sort by their bytes.
+        // Resets the order to the order rows came in, then sorts it stably by
+        // the keys. Nulls sort as in SQLite: first ascending, last descending.
+        // Strings sort by their bytes.
         pub(crate) fn sort(&mut self, context: &mut Context) -> Result<(), Error> {
             let env = context.env();
             self.order = Sorted::Held { reverse: false, count: self.rows.len() };
@@ -1071,10 +1074,10 @@ pub(crate) mod sorted_rows {
             Ok(())
         }
 
-        /// Copies up to a batch's worth of rows into `out`, from position `at` in
-        /// the order, returning how many.
-        /// Fills `out` with the next rows of the order, returning whether any
-        /// are left after them.
+        // Copies up to a batch's worth of rows into out, from position at in
+        // the order, returning how many.
+        // Fills out with the next rows of the order, returning whether any
+        // are left after them.
         pub(crate) fn serve(
             &mut self,
             context: &mut Context,
@@ -1153,9 +1156,9 @@ pub(crate) mod sorted_rows {
             self.rows.gather(context, out, (rows, &all), at, Some(&mut given))
         }
 
-        /// Copies the columns `RowStore::scatter` can into the order, once
-        /// sorted, so gathering them only views them. Rows still in the order
-        /// they're held are viewed where they are anyway.
+        // Copies the columns RowStore::scatter can into the order, once
+        // sorted, so gathering them only views them. Rows still in the order
+        // they're held are viewed where they are anyway.
         pub(crate) fn scatter(&mut self, context: &mut Context) -> Result<(), Error> {
             let Sorted::Words { words, packing, varying, fixed } = &mut self.order else {
                 return Ok(());
@@ -1206,7 +1209,7 @@ pub(crate) mod sorted_rows {
         }
     }
 
-    /// The bits set in `mask`, lowest first.
+    // The bits set in mask, lowest first.
     fn bits(mut mask: u64) -> impl Iterator<Item = u32> {
         core::iter::from_fn(move || {
             let bit = (mask != 0).then(|| mask.trailing_zeros());
@@ -1215,17 +1218,17 @@ pub(crate) mod sorted_rows {
         })
     }
 
-    /// The first of `columns` that is `column`.
+    // The first of columns that is column.
     fn first_key(columns: &[KeyColumn], column: u32) -> usize {
         let Some(k) = columns.iter().position(|c| c.column == column) else { failed!() };
         k
     }
 
-    /// A null row's rank.
+    // A null row's rank.
     const NULL_RANK: u32 = u32::MAX;
 
-    /// Each held row's rank among the strings of `column`, a string column, of
-    /// the rows held: equal strings rank equally. Null rows rank `NULL_RANK`.
+    // Each held row's rank among the strings of column, a string column, of
+    // the rows held: equal strings rank equally. Null rows rank NULL_RANK.
     fn rank_strings<'p>(
         scoped: &'p ScopedAllocator<'_>,
         rows: &RowStore,
@@ -1257,8 +1260,8 @@ pub(crate) mod sorted_rows {
         Ok(ranks)
     }
 
-    /// Lays out at `rows` the keys of the rows `batch` keeps, by `layout`, from
-    /// the `from`th, as many as `rows` holds.
+    // Lays out at rows the keys of the rows batch keeps, by layout, from
+    // the fromth, as many as rows holds.
     pub(crate) fn lay_out_keys_from(
         layout: &RowLayout,
         batch: &RowBatch,
@@ -1273,7 +1276,7 @@ pub(crate) mod sorted_rows {
         for (k, key) in keys.iter().enumerate() {
             let column = batch.column(key.column);
             let slot = layout.slot(k);
-            // Laid out by `sort`, once every string is in and ranked.
+            // Laid out by sort, once every string is in and ranked.
             if column.data_type() == DataType::String {
                 continue;
             }

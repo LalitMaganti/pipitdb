@@ -24,7 +24,7 @@ pub enum Comparison {
 }
 
 impl Comparison {
-    /// Whether it holds for a cell ordered `order` against the value.
+    // Whether it holds for a cell ordered order against the value.
     pub(crate) fn holds(self, order: Ordering) -> bool {
         match self {
             Comparison::Equal => order.is_eq(),
@@ -35,8 +35,8 @@ impl Comparison {
             Comparison::GreaterEqual => order.is_ge(),
         }
     }
-    /// Whether it holds for `cell` against `string`, byte by byte. Equality
-    /// needn't order, so reads no string of another length.
+    // Whether it holds for cell against string, byte by byte. Equality
+    // needn't order, so reads no string of another length.
     pub(crate) fn holds_for(self, cell: &[u8], string: &[u8]) -> bool {
         match self {
             Comparison::Equal => cell == string,
@@ -90,8 +90,8 @@ pub fn compare(column: &ColumnView, comparison: Comparison, key: i64, selection:
     within(column, range, selection);
 }
 
-/// Narrows `selection` to the rows of `column` within `range`: an integer
-/// column's values, or a double column's `float_key`s.
+// Narrows selection to the rows of column within range: an integer
+// column's values, or a double column's float_keys.
 pub(crate) fn within(column: &ColumnView, range: Range, selection: &mut Selection) {
     check_covers(column, selection);
     if column.data_type() == DataType::Float64 {
@@ -100,8 +100,8 @@ pub(crate) fn within(column: &ColumnView, range: Range, selection: &mut Selectio
     keep_within(column, range, selection);
 }
 
-/// Narrows `selection` to the rows of `column`, an integer column, within
-/// `range`.
+// Narrows selection to the rows of column, an integer column, within
+// range.
 pub(crate) fn keep_within(column: &ColumnView, range: Range, selection: &mut Selection) {
     check!(column.data_type() == DataType::Int64);
     if column.is_in(Forms::SEQUENCE) {
@@ -177,7 +177,7 @@ pub fn is_in(
             return;
         }
         Form::Constant => return drop_all(selection),
-        // Only string conditions take dictionaries: see `FilterOp::accepts`.
+        // Only string conditions take dictionaries: see FilterOp::accepts.
         Form::Dictionary(_) | Form::Sequence(_) => failed!(),
     }
     if values.len() > IN_SCAN_MAX {
@@ -198,8 +198,8 @@ pub fn is_in(
     }
 }
 
-/// Narrows `selection` to the rows of `column`, a flat integer column whose
-/// values `cells` are, that are among `list` if `want`, or not if not.
+// Narrows selection to the rows of column, a flat integer column whose
+// values cells are, that are among list if want, or not if not.
 fn scan<const N: usize>(
     column: &ColumnView,
     selection: &mut Selection,
@@ -211,9 +211,9 @@ fn scan<const N: usize>(
     retain_valid(column, selection, cells, listed);
 }
 
-/// As `is_in`, for `column`, a sequence from `first`: each listed value is
-/// one row, its number from `first`, so the rows are marked from the values
-/// if there are fewer of them, and no value is read.
+// As is_in, for column, a sequence from first: each listed value is
+// one row, its number from first, so the rows are marked from the values
+// if there are fewer of them, and no value is read.
 #[inline(never)]
 fn sequence_in(
     column: &ColumnView,
@@ -297,7 +297,7 @@ pub fn keep_strings(column: &ColumnView, holds: &dyn Fn(&[u8]) -> bool, selectio
         }
         Form::Constant => return drop_all(selection),
         // Only string conditions take dictionaries, which they test by entry:
-        // see `FilterOp::accepts`. Sequences are integers.
+        // see FilterOp::accepts. Sequences are integers.
         Form::Dictionary(_) | Form::Sequence(_) => failed!(),
     }
     keep_valid(column, false, selection);
@@ -318,16 +318,16 @@ pub enum EntryTest<'a> {
 /// TODO(#1087)
 #[derive(Default)]
 pub struct Entries {
-    /// A column of the dictionary they're for, kept so its values aren't
-    /// freed, and their address reused, while the bits are.
+    // A column of the dictionary they're for, kept so its values aren't
+    // freed, and their address reused, while the bits are.
     dictionary: Option<ColumnView>,
-    /// What the condition is wanted to be for the entries with bits set.
+    // What the condition is wanted to be for the entries with bits set.
     want: bool,
-    /// Bit `e` is set if the condition is `want` for entry `e`.
+    // Bit e is set if the condition is want for entry e.
     bits: Option<Array<u64>>,
-    /// How many bits are set.
+    // How many bits are set.
     matched: u32,
-    /// The entry whose bit is set, if it's the only one.
+    // The entry whose bit is set, if it's the only one.
     only: u32,
 }
 
@@ -401,7 +401,7 @@ pub fn keep_entries(column: &ColumnView, entries: &Entries, selection: &mut Sele
     keep_bits_at(selection, indices, bits);
 }
 
-/// `compare` for any form of `column`, whose values `cells` reads.
+// compare for any form of column, whose values cells reads.
 fn compare_form<T: Copy>(
     column: &ColumnView,
     cells: &[T],
@@ -418,17 +418,17 @@ fn compare_form<T: Copy>(
                 drop_all(selection);
             }
         }
-        // Only string comparisons take dictionaries: see `FilterOp::accepts`.
-        // `compare` takes sequences before reading values.
+        // Only string comparisons take dictionaries: see FilterOp::accepts.
+        // compare takes sequences before reading values.
         Form::Dictionary(_) | Form::Sequence(_) => failed!(),
     }
 }
 
-/// Narrows `selection` to the rows of `column`, a sequence from `first`,
-/// whose values are in `range`. Each row's value is its number from `first`,
-/// so no value is read, and when every row is kept and `range` doesn't wrap,
-/// those kept are one run of them, kept at once, as Perfetto keeps a range of
-/// ids.
+// Narrows selection to the rows of column, a sequence from first,
+// whose values are in range. Each row's value is its number from first,
+// so no value is read, and when every row is kept and range doesn't wrap,
+// those kept are one run of them, kept at once, as Perfetto keeps a range of
+// ids.
 #[inline(never)]
 fn keep_sequence(column: &ColumnView, range: Range, selection: &mut Selection) {
     let Form::Sequence(first) = column.form() else { failed!() };
@@ -454,14 +454,14 @@ pub fn is_null(column: &ColumnView, nulls: bool, selection: &mut Selection) {
         // A sequence has no nulls.
         Form::Sequence(_) if nulls => return drop_all(selection),
         Form::Sequence(_) => return,
-        // Tested by entry: see `Entries::find`.
+        // Tested by entry: see Entries::find.
         Form::Dictionary(_) => failed!(),
     }
     keep_valid(column, nulls, selection);
 }
 
-/// The keys `lo` to `lo + span`, wrapping from `i64::MAX` to `i64::MIN`, so
-/// one test covers every comparison: `!= v` is `v + 1` round to `v - 1`.
+// The keys lo to lo + span, wrapping from i64::MAX to i64::MIN, so
+// one test covers every comparison: != v is v + 1 round to v - 1.
 #[derive(Clone, Copy)]
 pub(crate) struct Range {
     pub(crate) lo: i64,
@@ -469,7 +469,7 @@ pub(crate) struct Range {
 }
 
 impl Range {
-    /// The keys `key <comparison> value` is true for, or `None` if none.
+    // The keys key <comparison> value is true for, or None if none.
     pub(crate) fn of(comparison: Comparison, value: i64) -> Option<Range> {
         let (lo, hi) = match comparison {
             Comparison::Equal => (value, value),
@@ -482,20 +482,20 @@ impl Range {
         Some(Range::between(lo, hi))
     }
 
-    /// The keys `lo` to `hi`, round from `i64::MAX` to `i64::MIN` if `hi`
-    /// is below `lo`.
+    // The keys lo to hi, round from i64::MAX to i64::MIN if hi
+    // is below lo.
     pub(crate) fn between(lo: i64, hi: i64) -> Range {
         Range { lo, span: hi.wrapping_sub(lo).cast_unsigned() }
     }
 
-    /// One subtraction and one comparison, with no branch.
+    // One subtraction and one comparison, with no branch.
     #[inline]
     pub(crate) fn contains(self, key: i64) -> bool {
         key.wrapping_sub(self.lo).cast_unsigned() <= self.span
     }
 }
 
-/// `compare` for `cells`, the values of `column`, whose keys are `key`.
+// compare for cells, the values of column, whose keys are key.
 fn compare_cells<T: Copy>(
     column: &ColumnView,
     cells: &[T],
@@ -506,8 +506,8 @@ fn compare_cells<T: Copy>(
     retain_valid(column, selection, cells, move |cell| range.contains(key(cell)));
 }
 
-/// As `keep_cells`, but first drops the null rows of `column`, in one loop
-/// every test shares, so `test` reads only rows that aren't null.
+// As keep_cells, but first drops the null rows of column, in one loop
+// every test shares, so test reads only rows that aren't null.
 pub(crate) fn retain_valid<T: Copy>(
     column: &ColumnView,
     selection: &mut Selection,
@@ -518,9 +518,9 @@ pub(crate) fn retain_valid<T: Copy>(
     keep_cells(selection, cells, test);
 }
 
-/// Narrows `selection` to the null rows of `column`, a flat column, if
-/// `nulls`, or else to the others. One loop for every test that drops null
-/// rows.
+// Narrows selection to the null rows of column, a flat column, if
+// nulls, or else to the others. One loop for every test that drops null
+// rows.
 #[inline(never)]
 fn keep_valid(column: &ColumnView, nulls: bool, selection: &mut Selection) {
     match column.validity() {
@@ -534,8 +534,8 @@ fn keep_valid(column: &ColumnView, nulls: bool, selection: &mut Selection) {
     }
 }
 
-/// Narrows `selection` to the rows whose bit of `bits`, from bit `start`,
-/// is `want`. One loop for null rows and marked ones.
+// Narrows selection to the rows whose bit of bits, from bit start,
+// is want. One loop for null rows and marked ones.
 #[inline(never)]
 fn keep_bits(selection: &mut Selection, bits: &[u8], start: u32, want: bool) {
     selection.retain_bits(bits, start, |bit| bit == want);
@@ -545,36 +545,36 @@ fn drop_all(selection: &mut Selection) {
     selection.keep_range(0, 0);
 }
 
-/// Narrows `selection` to the rows `test` is true for. Never inlined, so
-/// each test's loop is in a small function of its own, where it's aligned:
-/// inlined into a large one, it looks cold, and isn't.
+// Narrows selection to the rows test is true for. Never inlined, so
+// each test's loop is in a small function of its own, where it's aligned:
+// inlined into a large one, it looks cold, and isn't.
 #[inline(never)]
 fn keep(selection: &mut Selection, test: impl FnMut(u16) -> bool) {
     selection.retain(test);
 }
 
-/// As `keep`, giving `test` each row's value of `cells`, read without
-/// checking each, as `Selection::retain_cells` checks once.
+// As keep, giving test each row's value of cells, read without
+// checking each, as Selection::retain_cells checks once.
 #[inline(never)]
 fn keep_cells<T: Copy>(selection: &mut Selection, cells: &[T], test: impl FnMut(T) -> bool) {
     selection.retain_cells(cells, test);
 }
 
-/// Keeps the rows whose entry in `indices` has its bit in `bits` set. Never
-/// inlined, as `keep` isn't.
+// Keeps the rows whose entry in indices has its bit in bits set. Never
+// inlined, as keep isn't.
 #[inline(never)]
 fn keep_bits_at(selection: &mut Selection, indices: &[u32], bits: &[u64]) {
     selection.retain_bits_at(indices, bits);
 }
 
-/// As `keep`, giving `test` each row's string of `strings`, read without
-/// checking each, as `Strings::retain` checks once.
+// As keep, giving test each row's string of strings, read without
+// checking each, as Strings::retain checks once.
 #[inline(never)]
 fn retain_strings(selection: &mut Selection, strings: Strings, test: impl FnMut(&[u8]) -> bool) {
     strings.retain(selection, test);
 }
 
-/// Checks every row `selection` may keep is a row of `column`.
+// Checks every row selection may keep is a row of column.
 fn check_covers(column: &ColumnView, selection: &Selection) {
     check!(selection.rows() <= column.row_count());
 }
@@ -590,7 +590,7 @@ mod tests {
     use crate::context::Context;
     use crate::selection::Kept;
 
-    /// `0, 1, ..., 9`, with rows in `nulls` null.
+    // 0, 1, ..., 9, with rows in nulls null.
     fn int64s(nulls: &[u16]) -> ColumnView {
         let env = Env::current();
         let mut values = Buffer::allocate(env, 80).unwrap();
@@ -607,7 +607,7 @@ mod tests {
         ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, validity).unwrap()
     }
 
-    /// The rows `filter` keeps of all ten.
+    // The rows filter keeps of all ten.
     fn kept(filter: impl FnOnce(&mut Selection)) -> Vec<u16> {
         let mut selection = Selection::all(10);
         filter(&mut selection);
@@ -656,7 +656,7 @@ mod tests {
         assert_eq!(flat.int64s(), [103, 104, 105, 106, 107, 108, 109, 110, 111, 112]);
     }
 
-    /// Whether a comparison holds, as Rust's operators say.
+    // Whether a comparison holds, as Rust's operators say.
     type Holds = fn(&i64, &i64) -> bool;
 
     #[test]
@@ -826,9 +826,9 @@ mod tests {
         assert_eq!(selection.len(), 4);
     }
 
-    /// Ten strings, ordered as bytes, not as text: `B` is before `a`, and
-    /// `é`, two bytes from 0xc3, after `zz`. Row 3 is null, and its word
-    /// is `zz`'s, so it's in no comparison's result only if it's not read.
+    // Ten strings, ordered as bytes, not as text: B is before a, and
+    // é, two bytes from 0xc3, after zz. Row 3 is null, and its word
+    // is zz's, so it's in no comparison's result only if it's not read.
     const STRINGS: [&[u8]; 10] =
         [b"", b"a", b"ab", b"", b"B", "é".as_bytes(), b"ab", b"abc", b"\0", b"zz"];
 
@@ -869,7 +869,7 @@ mod tests {
                 .collect();
             assert_eq!(rows, expected, "{comparison:?}");
         }
-        // Bytes, not text: `B` and "" are below `a`, and `é` above `zz`.
+        // Bytes, not text: B and "" are below a, and é above zz.
         assert_eq!(kept(|s| compare_string(&column, Comparison::Less, b"a", s)), [0, 4, 8]);
         assert_eq!(kept(|s| compare_string(&column, Comparison::Greater, b"zz", s)), [5]);
     }

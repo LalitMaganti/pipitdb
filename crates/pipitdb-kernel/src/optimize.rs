@@ -1,6 +1,6 @@
-//! `optimize`: passes that make a `LogicalPlan` cheaper to run without
-//! changing its rows. Each op takes part through `Op`, so an extension's ops
-//! are optimized too.
+// optimize: passes that make a LogicalPlan cheaper to run without
+// changing its rows. Each op takes part through Op, so an extension's ops
+// are optimized too.
 
 use crate::allocator::AllocError;
 use crate::allocator::ScopedAllocator;
@@ -44,14 +44,14 @@ pub fn optimize(
 
 /// TODO(#1087)
 pub struct Needed<'e> {
-    /// Whether each column, by id, is used.
+    // Whether each column, by id, is used.
     columns: &'e mut [bool],
-    /// The plan's expressions, which ops' columns are read in.
+    // The plan's expressions, which ops' columns are read in.
     exprs: &'e Exprs,
 }
 
 impl<'e> Needed<'e> {
-    /// None of `count` columns, of a plan whose expressions are `exprs`.
+    // None of count columns, of a plan whose expressions are exprs.
     pub(crate) fn none(
         scoped: &'e ScopedAllocator<'_>,
         count: usize,
@@ -188,9 +188,9 @@ fn prune_tree(
     Ok(new_root)
 }
 
-/// Removes the nodes pruning or answering left unread, so nothing after it
-/// can reach them, and orders the rest so inputs come before what reads
-/// them: a pass may rebuild part of a plan in another order.
+// Removes the nodes pruning or answering left unread, so nothing after it
+// can reach them, and orders the rest so inputs come before what reads
+// them: a pass may rebuild part of a plan in another order.
 fn remove_unreachable_nodes(
     scoped: &ScopedAllocator<'_>,
     plan: &mut LogicalPlan<'_>,
@@ -253,7 +253,7 @@ fn remove_unreachable_nodes(
     Ok(())
 }
 
-/// Marks a node to visit as having its children visited.
+// Marks a node to visit as having its children visited.
 const DONE: PlanNodeId = 1 << 31;
 
 const _: () = assert!(PLAN_NODES_MAX < DONE as usize);
@@ -290,11 +290,11 @@ pub fn place_filters(
     Ok(())
 }
 
-/// Asks each op whether it publishes a `Bound`, as it runs, on a column of
-/// an input, giving each that does a slot of its own, and gives the scan
-/// that makes the column, if a condition on it reaches one, a `Bounded`
-/// conjunct on it: the scan skips row groups by it, and a filter above the
-/// filters on the scan drops rows by it once it's published.
+// Asks each op whether it publishes a Bound, as it runs, on a column of
+// an input, giving each that does a slot of its own, and gives the scan
+// that makes the column, if a condition on it reaches one, a Bounded
+// conjunct on it: the scan skips row groups by it, and a filter above the
+// filters on the scan drops rows by it once it's published.
 fn give_bounds(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> {
     #[expect(clippy::cast_possible_truncation, reason = "at most `PARAMS_MAX`")]
     let (mut slot, mut id) = (plan.param_slots() as u32, 0);
@@ -321,12 +321,12 @@ fn give_bounds(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<(), AllocError> 
     Ok(())
 }
 
-/// Gives `condition`, a conjunct on `column`, to the scan below input `input`
-/// of node `above` that makes the column, if it reaches one: past each op a
-/// condition on it moves below, and filters. If the scan can leave columns
-/// unread, a filter of it is added above the filters on the scan, so rows
-/// they drop aren't tested, and those it drops aren't read. Returns whether
-/// one is.
+// Gives condition, a conjunct on column, to the scan below input input
+// of node above that makes the column, if it reaches one: past each op a
+// condition on it moves below, and filters. If the scan can leave columns
+// unread, a filter of it is added above the filters on the scan, so rows
+// they drop aren't tested, and those it drops aren't read. Returns whether
+// one is.
 fn give_to_scan(
     env: &Env,
     plan: &mut LogicalPlan<'_>,
@@ -379,8 +379,8 @@ fn give_to_scan(
     }
 }
 
-/// Moves the conditions of the first filter that can move any. Returns
-/// whether one did.
+// Moves the conditions of the first filter that can move any. Returns
+// whether one did.
 fn move_one_filter(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<bool, AllocError> {
     for id in 0..plan.nodes.len() {
         let &[child] = &at!(plan.nodes, id).children[..] else { continue };
@@ -409,8 +409,8 @@ fn move_one_filter(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<bool, AllocE
     Ok(false)
 }
 
-/// Makes every node that reads node `id` read `child` instead, leaving `id`
-/// unreachable.
+// Makes every node that reads node id read child instead, leaving id
+// unreachable.
 fn bypass(plan: &mut LogicalPlan<'_>, id: PlanNodeId, child: PlanNodeId) {
     for node in plan.nodes.iter_mut() {
         for c in node.children.iter_mut() {
@@ -448,8 +448,8 @@ pub fn choose_by_estimates<'p>(
     Ok(estimates)
 }
 
-/// Each node's parent, and which of its children it is; `None` for the
-/// root.
+// Each node's parent, and which of its children it is; None for the
+// root.
 #[inline(never)]
 fn parents<'p>(
     scoped: &'p ScopedAllocator<'_>,
@@ -493,21 +493,21 @@ pub fn push_down_conditions(
     Ok(())
 }
 
-/// Where a lazy column is loaded.
+// Where a lazy column is loaded.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Load {
-    /// Just below the node with this id, from its child in this slot.
+    // Just below the node with this id, from its child in this slot.
     Below(PlanNodeId, usize),
-    /// Above the root (plan root or CTE root) with this id.
+    // Above the root (plan root or CTE root) with this id.
     AtRoot(PlanNodeId),
-    /// Nowhere: nothing reads it.
+    // Nowhere: nothing reads it.
     Never,
 }
 
-/// Walks up from `maker`, the node with that id, until an op doesn't pass
-/// `column` through. Returns where `column` is first read: below a node,
-/// above the root, or nowhere; whether that's higher than `maker`'s parent;
-/// and the forms accepted by every op on the way that reads it.
+// Walks up from maker, the node with that id, until an op doesn't pass
+// column through. Returns where column is first read: below a node,
+// above the root, or nowhere; whether that's higher than maker's parent;
+// and the forms accepted by every op on the way that reads it.
 fn first_read(
     plan: &LogicalPlan<'_>,
     parents: &[Option<(PlanNodeId, usize)>],
@@ -546,11 +546,11 @@ fn first_read(
     }
 }
 
-/// The forms the plan's output columns may come in: whoever takes the
-/// output can make them flat.
+// The forms the plan's output columns may come in: whoever takes the
+// output can make them flat.
 const OUTPUT_FORMS: Forms = Forms::FLAT.union(Forms::CONSTANT).union(Forms::DICTIONARY);
 
-/// Every form, which what reads a column narrows.
+// Every form, which what reads a column narrows.
 const ANY_FORM: Forms = OUTPUT_FORMS.union(Forms::LAZY).union(Forms::SEQUENCE);
 
 /// TODO(#1087)
@@ -561,7 +561,7 @@ pub fn choose_forms(
 ) -> Result<(), AllocError> {
     let (nodes, columns) = (plan.nodes.len(), plan.columns.len());
     let parents = parents(scoped, plan)?;
-    // One flat table: rows `0..nodes` for each node's reads, row `nodes` for the output.
+    // One flat table: rows 0..nodes for each node's reads, row nodes for the output.
     let reads = scoped.slice_fill((nodes + 1) * columns, false)?;
     for (id, node) in plan.nodes.iter().enumerate() {
         let mut read = Needed {
@@ -595,8 +595,8 @@ pub fn choose_forms(
         }
     }
     // One op loads the columns one node made lazy that are loaded at one
-    // place. Consumed entries are marked `Load::Never`, which never appears
-    // in `lazy`.
+    // place. Consumed entries are marked Load::Never, which never appears
+    // in lazy.
     for i in 0..lazy.len() {
         let (maker, load, ..) = *at!(lazy, i);
         if load == Load::Never {
@@ -637,8 +637,8 @@ pub fn choose_forms(
     Ok(())
 }
 
-/// Inserts `op` just before `parent`, wired between `parent`'s `slot` child
-/// and `parent` itself.
+// Inserts op just before parent, wired between parent's slot child
+// and parent itself.
 #[inline(never)]
 fn insert_below<'c>(
     plan: &mut LogicalPlan<'c>,
@@ -653,7 +653,7 @@ fn insert_below<'c>(
     Ok(())
 }
 
-/// Adds `node` to `plan` as node `id`, moving the nodes from `id` on up one.
+// Adds node to plan as node id, moving the nodes from id on up one.
 #[inline(never)]
 fn insert_node<'c>(
     plan: &mut LogicalPlan<'c>,
@@ -692,11 +692,11 @@ mod tests {
     use crate::output_properties::{DeriveContext, OutputProperties};
     use crate::plan::{Conjuncts, DynOp, Given, LogicalPlan, Op, PlanNode};
 
-    /// Makes column 0, and records the forms it's allowed in.
+    // Makes column 0, and records the forms it's allowed in.
     struct Maker<'a>(&'a Cell<Forms>);
 
-    /// Reads column 0 in the forms `accepts`, and passes it through if
-    /// `passes_through`.
+    // Reads column 0 in the forms accepts, and passes it through if
+    // passes_through.
     struct Reader {
         accepts: Forms,
         passes_through: bool,
@@ -743,8 +743,8 @@ mod tests {
         }
     }
 
-    /// Plans a maker, then a reader that takes `accepts`, then one that
-    /// only takes flat columns, and returns the forms the maker is allowed.
+    // Plans a maker, then a reader that takes accepts, then one that
+    // only takes flat columns, and returns the forms the maker is allowed.
     fn allowed(accepts: Forms, passes_through: bool) -> Forms {
         let env = Env::current();
         let allowed = Cell::new(Forms::FLAT);
@@ -780,13 +780,13 @@ mod tests {
         assert!(!allowed(sequences, true).contains(Forms::SEQUENCE));
     }
 
-    /// Takes conditions on column 0, and records that it took one.
+    // Takes conditions on column 0, and records that it took one.
     struct Taker<'a>(&'a Cell<bool>);
 
-    /// Gives the ops below it its condition, `IS NULL` on column 0.
+    // Gives the ops below it its condition, IS NULL on column 0.
     struct Giver(Expr);
 
-    /// Records, when it chooses, whether `taken` was set by then.
+    // Records, when it chooses, whether taken was set by then.
     struct Chooser<'a> {
         taken: &'a Cell<bool>,
         seen: &'a Cell<Option<bool>>,

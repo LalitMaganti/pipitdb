@@ -85,8 +85,8 @@ fn length(
     call_bound(compiler, (node, depth), STRING_TO_INT, bind)
 }
 
-/// `substr(s, start)` or `substr(s, start, length)`: the name and its
-/// arguments are the call's children.
+// substr(s, start) or substr(s, start, length): the name and its
+// arguments are the call's children.
 fn substr_call(
     compiler: &mut Compiler<'_, '_>,
     node: Node,
@@ -110,8 +110,8 @@ fn trim_call(
     call_bound(compiler, (node, depth), (trimmed(node), DataType::String), bind)
 }
 
-/// The arguments of a trim's call `node`: a string, and the characters to
-/// trim if not spaces.
+// The arguments of a trim's call node: a string, and the characters to
+// trim if not spaces.
 fn trimmed(node: Node) -> &'static [DataType] {
     if node.child_count() == 2 { &[DataType::String] } else { &[DataType::String; 2] }
 }
@@ -121,7 +121,7 @@ fn instr(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Va
     call_bound(compiler, (node, depth), (&[DataType::String; 2], DataType::Int64), bind)
 }
 
-/// `concat(a, b, ...)`: skips `NULL` arguments, returning `''` if none remain.
+// concat(a, b, ...): skips NULL arguments, returning `''` if none remain.
 fn concat_call(
     compiler: &mut Compiler<'_, '_>,
     node: Node,
@@ -140,7 +140,7 @@ fn concat_call(
     Ok(compiler.builder.call(function, typed, DataType::String)?)
 }
 
-/// `a || b`: returns `NULL` if either operand is `NULL`.
+// a || b: returns NULL if either operand is NULL.
 fn concat_op(
     compiler: &mut Compiler<'_, '_>,
     node: Node,
@@ -194,10 +194,10 @@ fn concat_pair(
     out.extend_from_slice(string(arguments, 1, row))
 }
 
-/// A string's arguments and an integer result.
+// A string's arguments and an integer result.
 const STRING_TO_INT: (&[DataType], DataType) = (&[DataType::String], DataType::Int64);
 
-/// A string's length: in bytes, or in characters.
+// A string's length: in bytes, or in characters.
 struct Length {
     bytes: bool,
 }
@@ -227,17 +227,17 @@ impl Function for Length {
     }
 }
 
-/// The characters in `text`: the bytes that don't continue one in UTF-8.
+// The characters in text: the bytes that don't continue one in UTF-8.
 fn characters(text: &[u8]) -> i64 {
     text.iter().map(|&byte| i64::from(starts(byte))).sum()
 }
 
-/// A string function: `self.0` appends its result at a row whose arguments
-/// aren't null to the bytes it's given. Through a pointer, so that each
-/// function doesn't have a loop of its own.
+// A string function: self.0 appends its result at a row whose arguments
+// aren't null to the bytes it's given. Through a pointer, so that each
+// function doesn't have a loop of its own.
 struct Strings(Appends);
 
-/// Appends a string function's result at a row to the bytes it's given.
+// Appends a string function's result at a row to the bytes it's given.
 type Appends = fn(&[&ColumnView], usize, &mut SmallVec<u8>) -> Result<(), AllocError>;
 
 impl Function for Strings {
@@ -276,12 +276,12 @@ impl Function for Strings {
     }
 }
 
-/// Argument `i`'s string at `row`.
+// Argument i's string at row.
 fn string<'a>(arguments: &[&'a ColumnView], i: usize, row: usize) -> &'a [u8] {
     at!(arguments, i).string_values().get(row)
 }
 
-/// Argument `i`'s integer at `row`.
+// Argument i's integer at row.
 fn int(arguments: &[&ColumnView], i: usize, row: usize) -> i64 {
     *at!(at!(arguments, i).int64s(), row)
 }
@@ -294,9 +294,9 @@ fn upper(arguments: &[&ColumnView], row: usize, out: &mut SmallVec<u8>) -> Resul
     cased(string(arguments, 0, row), char::to_uppercase, out)
 }
 
-/// Appends `text` with each character as `case` maps it if that's to one
-/// character, as Postgres and DuckDB do, so `ß` stays `ß` in `upper`, as in
-/// Postgres. Bytes that aren't UTF-8 are kept.
+// Appends text with each character as case maps it if that's to one
+// character, as Postgres and DuckDB do, so ß stays ß in upper, as in
+// Postgres. Bytes that aren't UTF-8 are kept.
 fn cased<I: ExactSizeIterator<Item = char>>(
     text: &[u8],
     case: fn(char) -> I,
@@ -313,14 +313,14 @@ fn cased<I: ExactSizeIterator<Item = char>>(
     Ok(())
 }
 
-/// Whether `byte` starts a character in UTF-8, rather than continuing one.
+// Whether byte starts a character in UTF-8, rather than continuing one.
 fn starts(byte: u8) -> bool {
     #[expect(clippy::cast_possible_wrap, reason = "bytes 0x80 to 0xbf continue")]
     let starts = byte as i8 >= -0x40;
     starts
 }
 
-/// Where in `text` character `n` starts, or its end if it has fewer.
+// Where in text character n starts, or its end if it has fewer.
 fn character(text: &[u8], n: i64) -> usize {
     let mut seen = 0;
     for (at, &byte) in text.iter().enumerate() {
@@ -334,9 +334,9 @@ fn character(text: &[u8], n: i64) -> usize {
     text.len()
 }
 
-/// `substr(s, start, length)`, of characters from 1: a negative start
-/// counts from the end, as all but Postgres's do, and a negative length
-/// takes the characters before the start, as DuckDB's and SQLite's do.
+// substr(s, start, length), of characters from 1: a negative start
+// counts from the end, as all but Postgres's do, and a negative length
+// takes the characters before the start, as DuckDB's and SQLite's do.
 fn substr(arguments: &[&ColumnView], row: usize, out: &mut SmallVec<u8>) -> Result<(), AllocError> {
     let text = string(arguments, 0, row);
     let len = i128::from(text.iter().map(|&byte| i64::from(starts(byte))).sum::<i64>());
@@ -372,24 +372,24 @@ fn substr(arguments: &[&ColumnView], row: usize, out: &mut SmallVec<u8>) -> Resu
     out.extend_from_slice(at!(text, start..end))
 }
 
-/// `trim(s)`, `s` without spaces at its ends, or `trim(s, chars)`, without
-/// any of the characters of `chars`.
+// trim(s), s without spaces at its ends, or trim(s, chars), without
+// any of the characters of chars.
 fn trim(arguments: &[&ColumnView], row: usize, out: &mut SmallVec<u8>) -> Result<(), AllocError> {
     out.extend_from_slice(trimmed_ends(arguments, row, (true, true)))
 }
 
-/// As `trim`, at the start.
+// As trim, at the start.
 fn ltrim(arguments: &[&ColumnView], row: usize, out: &mut SmallVec<u8>) -> Result<(), AllocError> {
     out.extend_from_slice(trimmed_ends(arguments, row, (true, false)))
 }
 
-/// As `trim`, at the end.
+// As trim, at the end.
 fn rtrim(arguments: &[&ColumnView], row: usize, out: &mut SmallVec<u8>) -> Result<(), AllocError> {
     out.extend_from_slice(trimmed_ends(arguments, row, (false, true)))
 }
 
-/// The string at `row` without the characters to trim at its `start` and
-/// its `end`.
+// The string at row without the characters to trim at its start and
+// its end.
 fn trimmed_ends<'a>(
     arguments: &[&'a ColumnView],
     row: usize,
@@ -397,7 +397,7 @@ fn trimmed_ends<'a>(
 ) -> &'a [u8] {
     let mut text = string(arguments, 0, row);
     let chars = if arguments.len() == 2 { string(arguments, 1, row) } else { b" " };
-    // Each character of `chars`, as its bytes.
+    // Each character of chars, as its bytes.
     let each = || {
         let mut rest = chars;
         core::iter::from_fn(move || {
@@ -416,9 +416,9 @@ fn trimmed_ends<'a>(
     text
 }
 
-/// `replace(s, from, to)`: `s` with each `from` in it, from the left, as
-/// `to`. An empty `from` leaves it as it is, and a null `to` makes it null,
-/// as all but SQLite's do.
+// replace(s, from, to): s with each from in it, from the left, as
+// to. An empty from leaves it as it is, and a null to makes it null,
+// as all but SQLite's do.
 fn replace(
     arguments: &[&ColumnView],
     row: usize,
@@ -437,13 +437,13 @@ fn replace(
     out.extend_from_slice(text)
 }
 
-/// Where `needle` first is in `text`.
+// Where needle first is in text.
 fn find(text: &[u8], needle: &[u8]) -> Option<usize> {
     text.windows(needle.len()).position(|window| window == needle)
 }
 
-/// `instr(s, sub)` or `strpos(s, sub)`: the character, from 1, where `sub`
-/// first is in `s`, 1 if it's empty, or 0 if it isn't in it.
+// instr(s, sub) or strpos(s, sub): the character, from 1, where sub
+// first is in s, 1 if it's empty, or 0 if it isn't in it.
 struct Instr;
 
 impl Function for Instr {
@@ -489,7 +489,7 @@ mod tests {
     static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[RELATIONAL]);
     static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[STRING_FUNCTIONS]);
 
-    /// Table `t`, of one row.
+    // Table t, of one row.
     struct Tables(DynScannable<'static>);
 
     impl Catalog for Tables {
@@ -498,7 +498,7 @@ mod tests {
         }
     }
 
-    /// The value of `expression` over `t`, as text, a null as "null".
+    // The value of expression over t, as text, a null as "null".
     fn value(expression: &str) -> String {
         let context = &mut Context::new(pipit_testing::env(), None);
         let i = ColumnView::from_int64s(context, [Some(1)].into_iter()).unwrap();
@@ -522,8 +522,8 @@ mod tests {
         out.concat()
     }
 
-    /// Each function, as DuckDB answers it, but for `ß`, which it uppercases
-    /// to `ẞ`, and `btrim`, which only Postgres has.
+    // Each function, as DuckDB answers it, but for ß, which it uppercases
+    // to ẞ, and btrim, which only Postgres has.
     #[test]
     fn computes_strings() {
         for (call, want) in [

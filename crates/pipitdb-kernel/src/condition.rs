@@ -15,21 +15,21 @@ pub const CONDITIONS_MAX: usize = 1 << 16;
 
 /// TODO(#1087)
 pub struct Condition {
-    /// Which of the scannable's columns.
+    // Which of the scannable's columns.
     column: u32,
-    /// The values it keeps that aren't null, a double's by its `float_key`.
+    // The values it keeps that aren't null, a double's by its float_key.
     values: Values,
-    /// Whether it keeps nulls, as `IS NULL` does.
+    // Whether it keeps nulls, as IS NULL does.
     nulls: bool,
-    /// The slot of the `Bound` a step publishes as the run goes on, if it's
-    /// that: it then keeps every row until one is published.
+    // The slot of the Bound a step publishes as the run goes on, if it's
+    // that: it then keeps every row until one is published.
     slot: Option<u32>,
 }
 
 impl Condition {
-    /// The condition node `root` of a plan's `nodes`, which reads only that
-    /// column, of type `data_type`, sets on `column`, its `IN` lists of
-    /// `listed` and string `literals`: none if it can't tell what that keeps.
+    // The condition node root of a plan's nodes, which reads only that
+    // column, of type data_type, sets on column, its IN lists of
+    // listed and string literals: none if it can't tell what that keeps.
     pub(crate) fn new(
         column: u32,
         data_type: DataType,
@@ -84,8 +84,8 @@ impl Condition {
     }
 }
 
-/// Bounding `string_key` range for a single-column string predicate (`=`, `<`,
-/// `<=`, `>`, `>=`, `IN`, or prefix `LIKE`).
+// Bounding string_key range for a single-column string predicate (`=`, `<`,
+// `<=`, `>`, `>=`, IN, or prefix LIKE).
 #[inline(never)]
 fn string_values(
     nodes: &[ExprStep],
@@ -166,7 +166,7 @@ impl Bound {
         Bound { range: Range::between(lo, hi), nulls }
     }
 
-    /// Its least and greatest values, and whether it keeps nulls.
+    // Its least and greatest values, and whether it keeps nulls.
     pub(crate) fn parts(self) -> (i64, i64, bool) {
         (self.range.lo, self.range.lo.wrapping_add_unsigned(self.range.span), self.nulls)
     }
@@ -186,7 +186,7 @@ impl Bound {
 
     /// TODO(#1087)
     pub fn keep(self, column: &ColumnView, selection: &mut Selection) {
-        // `within` drops nulls, so rows are dropped only where none are kept
+        // within drops nulls, so rows are dropped only where none are kept
         // or there are none.
         if !self.nulls || !column.has_nulls() {
             filter::within(column, self.range, selection);
@@ -232,7 +232,7 @@ mod tests {
     use crate::env::Env;
     use crate::filter::{Comparison, float_key};
 
-    /// A predicate on one column, to build and to evaluate by hand.
+    // A predicate on one column, to build and to evaluate by hand.
     #[derive(Clone)]
     enum Expr {
         Compare(Comparison, i64),
@@ -242,7 +242,7 @@ mod tests {
         Not(alloc::boxed::Box<Expr>),
     }
 
-    /// SQL's three-valued logic, for a row holding `value`: `None` is null.
+    // SQL's three-valued logic, for a row holding value: None is null.
     fn reference(expr: &Expr, value: Option<i64>) -> Option<bool> {
         match expr {
             Expr::Compare(comparison, v) => value.map(|value| match comparison {
@@ -268,8 +268,8 @@ mod tests {
         }
     }
 
-    /// Adds `expr`'s nodes to `nodes`, as a plan holds them, returning its
-    /// root.
+    // Adds expr's nodes to nodes, as a plan holds them, returning its
+    // root.
     fn build(expr: &Expr, nodes: &mut StdVec<ExprStep>) -> u32 {
         let mut push = |node: ExprStep| {
             nodes.push(node);
@@ -296,15 +296,15 @@ mod tests {
         u32::try_from(nodes.len() - 1).unwrap()
     }
 
-    /// The condition `expr` sets on an integer column.
+    // The condition expr sets on an integer column.
     fn condition_of(expr: &Expr) -> Condition {
         let mut nodes = StdVec::new();
         let root = build(expr, &mut nodes);
         Condition::new(0, DataType::Int64, &nodes, root, &[], None).unwrap()
     }
 
-    /// An `IN` list of integers keeps no more than its least to its greatest,
-    /// and `NOT` of it may keep anything.
+    // An IN list of integers keeps no more than its least to its greatest,
+    // and NOT of it may keep anything.
     #[test]
     fn keeps_an_in_lists_values() {
         let listed = [9, 7, 12, -3];
@@ -327,8 +327,8 @@ mod tests {
         assert!(keeps(&condition(true), 8, 9));
     }
 
-    /// What's computed says nothing: `a / 0 IS NULL` is true where `a`
-    /// isn't null.
+    // What's computed says nothing: a / 0 IS NULL is true where a
+    // isn't null.
     #[test]
     fn says_nothing_of_what_is_computed() {
         let step = |op, a, b, value| ExprStep::new(op, a, b, value);
@@ -341,8 +341,8 @@ mod tests {
         assert!(Condition::new(0, DataType::Int64, &divided, 3, &[], None).is_none());
     }
 
-    /// A double is kept by its key, as filters compare it, where -0 is 0 and
-    /// NaN is above every number. An integer it's compared with is widened.
+    // A double is kept by its key, as filters compare it, where -0 is 0 and
+    // NaN is above every number. An integer it's compared with is widened.
     #[test]
     fn keeps_doubles_by_their_keys() {
         let keys = |min: f64, max: f64| Some(Bounds { min: float_key(min), max: float_key(max) });
@@ -491,7 +491,7 @@ mod tests {
         // Until one is published, nothing is skipped.
         assert!(scan.may_keep(&context, bounds, Some(0), 10));
         context.reserve_bound(2).unwrap();
-        // As a `TopK` ascending publishes: at most 5, and nulls, which come
+        // As a TopK ascending publishes: at most 5, and nulls, which come
         // first.
         context.set_bound(2, Some(Bound::between(i64::MIN, 5, true)));
         assert!(!scan.may_keep(&context, bounds, Some(0), 10));

@@ -1,6 +1,6 @@
-//! Expressions over a row's columns, as Perfetto's: `Expr`, as a plan holds
-//! one; `ComputeOp`, the op that adds columns computed by them; and
-//! `Compute`, the transform that runs it.
+// Expressions over a row's columns, as Perfetto's: Expr, as a plan holds
+// one; ComputeOp, the op that adds columns computed by them; and
+// Compute, the transform that runs it.
 
 use crate::containers::{BitSlice, SmallVec, SpillVec};
 use core::ops::BitOr;
@@ -157,32 +157,32 @@ pub struct Compute {
 
 /// TODO(#1087)
 pub struct ComputeState {
-    /// By program, then step, what's made for the step once per run, all
-    /// in one list.
+    // By program, then step, what's made for the step once per run, all
+    // in one list.
     pub(crate) prepared: SmallVec<Prepared>,
-    /// By step, what each computed for the program last run.
+    // By step, what each computed for the program last run.
     pub(crate) registers: SmallVec<Option<ColumnView>>,
-    /// How many of a filter's steps it computes for every row before
-    /// narrowing: up to the last that two tests read, so neither reads a
-    /// value computed for rows it wasn't checked at.
+    // How many of a filter's steps it computes for every row before
+    // narrowing: up to the last that two tests read, so neither reads a
+    // value computed for rows it wasn't checked at.
     pub(crate) eager: usize,
 }
 
-/// What a run makes for a step once, rather than for each batch.
+// What a run makes for a step once, rather than for each batch.
 #[derive(Default)]
 pub(crate) struct Prepared {
-    /// Whether the run computes it, rather than a filter testing it.
+    // Whether the run computes it, rather than a filter testing it.
     pub(crate) computes: bool,
-    /// The step a filter's test of it reads, if a filter tests it.
+    // The step a filter's test of it reads, if a filter tests it.
     pub(crate) tests: Option<u32>,
-    /// A computed constant step's value at every row a batch can have.
+    // A computed constant step's value at every row a batch can have.
     constant: Option<ColumnView>,
-    /// An `In` step's integers, as the keys of the doubles they equal, if
-    /// it tests a double.
+    // An In step's integers, as the keys of the doubles they equal, if
+    // it tests a double.
     pub(crate) keys: Option<Buffer>,
-    /// An `In` step's values, if more than `IN_SCAN_MAX`, in a set.
+    // An In step's values, if more than IN_SCAN_MAX, in a set.
     pub(crate) set: Option<Set>,
-    /// The entries of a dictionary its test found.
+    // The entries of a dictionary its test found.
     pub(crate) entries: Entries,
 }
 
@@ -231,8 +231,8 @@ impl Transform for Compute {
     }
 }
 
-/// What a run makes for `step`, one of `program`'s, once: its constant if
-/// it `computes` it, and its `In` list's set and keys.
+// What a run makes for step, one of program's, once: its constant if
+// it computes it, and its In list's set and keys.
 pub(crate) fn prepare(
     context: &mut Context,
     program: &ExprProgram,
@@ -275,7 +275,7 @@ pub(crate) fn prepare(
     Ok(Prepared { computes, constant, keys, set, ..Prepared::default() })
 }
 
-/// The values of `step`'s `IN` list, one of `program`'s, or its `keys`.
+// The values of step's IN list, one of program's, or its keys.
 pub(crate) fn listed<'p>(
     program: &'p ExprProgram,
     keys: Option<&'p Buffer>,
@@ -288,7 +288,7 @@ pub(crate) fn listed<'p>(
     at!(values.as_slice::<i64>(), step.b as usize..(step.b + step.c) as usize)
 }
 
-/// `step`'s value at every row a batch can have, if it's a constant.
+// step's value at every row a batch can have, if it's a constant.
 pub(crate) fn constant(
     context: &mut Context,
     step: &ExprStep,
@@ -305,8 +305,8 @@ pub(crate) fn constant(
     Ok(Some(repeated_scalar(context, step.data_type, valid, word, false)?))
 }
 
-/// Returns a `Bound` step's value sliced to `rows`, lazily materializing it
-/// from `context` on first use.
+// Returns a Bound step's value sliced to rows, lazily materializing it
+// from context on first use.
 fn bound_slice(
     context: &mut Context,
     cache: &mut Option<ColumnView>,
@@ -322,7 +322,7 @@ fn bound_slice(
     Ok(constant.slice(0, rows))
 }
 
-/// Materializes `BATCH_ROWS_MAX` copies of one scalar (or null) value.
+// Materializes BATCH_ROWS_MAX copies of one scalar (or null) value.
 #[inline(never)]
 fn repeated_scalar(
     context: &mut Context,
@@ -349,8 +349,8 @@ fn repeated_scalar(
     ColumnView::new(context, data_type, values.finish(), validity)
 }
 
-/// Widens an `Int64` column (in any form) to a flat `Float64` column, or
-/// converts a `Float64` column to its sortable `Int64` key when `key` is set.
+// Widens an Int64 column (in any form) to a flat Float64 column, or
+// converts a Float64 column to its sortable Int64 key when key is set.
 #[inline(never)]
 pub(crate) fn widen_int64(
     context: &mut Context,
@@ -374,9 +374,9 @@ pub(crate) fn widen_int64(
     Ok(ColumnView::new(context, data_type, values.finish(), validity)?)
 }
 
-/// Computes `program`'s steps `steps` that `prepared` says it computes,
-/// into `registers`, for a batch of `columns`, of which `selection` keeps
-/// the rows that can fail. Out of line, as filters run it too.
+// Computes program's steps steps that prepared says it computes,
+// into registers, for a batch of columns, of which selection keeps
+// the rows that can fail. Out of line, as filters run it too.
 #[inline(never)]
 pub(crate) fn run(
     context: &mut Context,
@@ -448,10 +448,10 @@ pub(crate) fn run(
     Ok(())
 }
 
-/// How many arguments a call holds in place: more than most functions take.
+// How many arguments a call holds in place: more than most functions take.
 const ARGUMENTS_INLINE: usize = 8;
 
-/// Calls `step`'s function with its arguments' registers.
+// Calls step's function with its arguments' registers.
 #[inline(never)]
 fn call(
     context: &mut Context,
@@ -471,14 +471,14 @@ fn call(
     Ok(result)
 }
 
-/// The value register `index` holds.
+// The value register index holds.
 fn register(registers: &[Option<ColumnView>], index: u32) -> &ColumnView {
     let Some(register) = at!(registers, index as usize) else { failed!() };
     register
 }
 
-/// Computes `step`, which reads two registers. Fails if an integer result
-/// doesn't fit at a row the batch keeps.
+// Computes step, which reads two registers. Fails if an integer result
+// doesn't fit at a row the batch keeps.
 fn arithmetic(
     context: &mut Context,
     step: &ExprStep,
@@ -506,7 +506,7 @@ fn arithmetic(
     Ok(out)
 }
 
-/// Computes `op` for every row, returning whether each result fit.
+// Computes op for every row, returning whether each result fit.
 fn int_arithmetic(op: ExprOp, x: &[i64], y: &[i64], o: &mut Unwritten<i64>) -> bool {
     // A zero divisor gives null, so any value will do for its row.
     let nonzero = |b: i64| b | i64::from(b == 0);
@@ -537,7 +537,7 @@ fn int_arithmetic(op: ExprOp, x: &[i64], y: &[i64], o: &mut Unwritten<i64>) -> b
     }
 }
 
-/// As `int_arithmetic`, for doubles, given and written as their bits.
+// As int_arithmetic, for doubles, given and written as their bits.
 fn double_arithmetic(op: ExprOp, x: &[i64], y: &[i64], o: &mut Unwritten<i64>) {
     let d = |bits: i64| f64::from_bits(bits.cast_unsigned());
     let bits = |value: f64| (value.to_bits().cast_signed(), false);
@@ -550,8 +550,8 @@ fn double_arithmetic(op: ExprOp, x: &[i64], y: &[i64], o: &mut Unwritten<i64>) {
     };
 }
 
-/// Computes the comparison `step`, as `Eq`, `Ne`, `Lt` or `Le`, so that there
-/// are fewer copies of the loops: `a > b` is `b < a`, and `a >= b` is `b <= a`.
+// Computes the comparison step, as Eq, Ne, Lt or Le, so that there
+// are fewer copies of the loops: a > b is b < a, and a >= b is b <= a.
 #[inline(never)]
 fn compare(
     context: &mut Context,
@@ -569,7 +569,7 @@ fn compare(
     let rows = a.row_count() as usize;
     let validity = validity(context, a, Some(b), None)?;
     let mut values = context.values::<i64>(rows)?;
-    // Doubles are compared by their `Key`s.
+    // Doubles are compared by their Keys.
     if a.data_type() == DataType::String {
         compare_strings(op, a, b, &mut values);
     } else {
@@ -578,7 +578,7 @@ fn compare(
     ColumnView::new(context, DataType::Int64, values.finish(), validity)
 }
 
-/// `x op y` at every row, as 0 or 1, for `op` `Eq`, `Ne`, `Lt` or `Le`.
+// x op y at every row, as 0 or 1, for op Eq, Ne, Lt or Le.
 fn compare_numbers(op: ExprOp, x: &[i64], y: &[i64], o: &mut Unwritten<i64>) {
     match op {
         ExprOp::Eq => compare_each(x, y, o, |a, b| a == b),
@@ -588,16 +588,16 @@ fn compare_numbers(op: ExprOp, x: &[i64], y: &[i64], o: &mut Unwritten<i64>) {
     }
 }
 
-/// The loop for each comparison and type, kept to the comparison itself.
+// The loop for each comparison and type, kept to the comparison itself.
 #[inline(never)]
 fn compare_each<T: Copy>(x: &[T], y: &[T], o: &mut Unwritten<i64>, f: impl Fn(T, T) -> bool) {
     o.extend_zip(x, y, |x, y| i64::from(f(x, y)));
 }
 
-/// As `compare_numbers`, for strings, by their bytes, at the rows where
-/// neither is null. Every row is compared, a null's too, as a null's view is
-/// of its column's bytes, an empty string's. Equality compares lengths
-/// first, so most unequal strings' bytes aren't read.
+// As compare_numbers, for strings, by their bytes, at the rows where
+// neither is null. Every row is compared, a null's too, as a null's view is
+// of its column's bytes, an empty string's. Equality compares lengths
+// first, so most unequal strings' bytes aren't read.
 fn compare_strings(op: ExprOp, a: &ColumnView, b: &ColumnView, o: &mut Unwritten<i64>) {
     let Some(comparison) = op.comparison() else { failed!() };
     let (left, right) = (a.string_values(), b.string_values());
@@ -613,7 +613,7 @@ fn compare_strings(op: ExprOp, a: &ColumnView, b: &ColumnView, o: &mut Unwritten
     }));
 }
 
-/// Whether each row of `step`'s register is null, or isn't, as 0 or 1.
+// Whether each row of step's register is null, or isn't, as 0 or 1.
 #[inline(never)]
 fn null_test(
     context: &mut Context,
@@ -627,8 +627,8 @@ fn null_test(
     ColumnView::new(context, DataType::Int64, values.finish(), None)
 }
 
-/// Whether `step`'s test, `IN` or `LIKE`, is true of its operand at every
-/// row, as 0 or 1: null where the operand is. Tested as a filter tests it.
+// Whether step's test, IN or LIKE, is true of its operand at every
+// row, as 0 or 1: null where the operand is. Tested as a filter tests it.
 #[inline(never)]
 fn test(
     context: &mut Context,
@@ -651,8 +651,8 @@ fn test(
     ColumnView::new(context, DataType::Int64, values.finish(), validity)
 }
 
-/// `step`'s `AND`, `OR` or `NOT` at every row, as 0 or 1, or null where
-/// it's unknown.
+// step's AND, OR or NOT at every row, as 0 or 1, or null where
+// it's unknown.
 #[inline(never)]
 fn logic(
     context: &mut Context,
@@ -686,16 +686,16 @@ fn logic(
     ColumnView::new(context, DataType::Int64, values.finish(), validity)
 }
 
-/// The branch `k` of a choice: its condition, or `None` to take the rows
-/// where its value isn't null, and its value.
+// The branch k of a choice: its condition, or None to take the rows
+// where its value isn't null, and its value.
 type Branch<'r> = dyn Fn(usize) -> (Option<&'r ColumnView>, &'r ColumnView) + 'r;
 
-/// Each row's value from the first of `branches` branches that takes it,
-/// else from `otherwise`: a `Case`'s. Going through them
-/// from the last, each overwrites the rows it takes, through a mask of 0s
-/// and 1s so the loops vectorize, and the first wins; strings keep which
-/// branch each row took, then copy the chosen ones' bytes once. Validity is
-/// worked out a word at a time.
+// Each row's value from the first of branches branches that takes it,
+// else from otherwise: a Case's. Going through them
+// from the last, each overwrites the rows it takes, through a mask of 0s
+// and 1s so the loops vectorize, and the first wins; strings keep which
+// branch each row took, then copy the chosen ones' bytes once. Validity is
+// worked out a word at a time.
 #[inline(never)]
 fn pick<'r>(
     context: &mut Context,
@@ -707,7 +707,7 @@ fn pick<'r>(
     let strings = otherwise.data_type() == DataType::String;
     let otherwise_validity = otherwise.validity();
     let mut nullable = otherwise_validity.is_some();
-    // Each row's value, or for strings the branch it took, the `ELSE` last.
+    // Each row's value, or for strings the branch it took, the ELSE last.
     let mut out = context.values::<i64>(rows)?;
     if strings {
         #[expect(clippy::cast_possible_wrap, reason = "a step's branches")]
@@ -751,8 +751,8 @@ fn pick<'r>(
     choose_strings(context, &column, out.as_slice(), validity)
 }
 
-/// Writes 1 for each of `o`'s rows `validity` has present, else 0, or the
-/// opposite if `null`.
+// Writes 1 for each of o's rows validity has present, else 0, or the
+// opposite if null.
 #[inline(never)]
 fn present(validity: Option<Validity>, null: bool, o: &mut Unwritten<i64>) {
     let (flip, rows) = (u64::from(null), o.capacity());
@@ -763,9 +763,9 @@ fn present(validity: Option<Validity>, null: bool, o: &mut Unwritten<i64>) {
     }
 }
 
-/// Sets each of `o`'s rows, from row `at` of `x`, to `x`'s where its bit of
-/// `take` is set, keeping it elsewhere. `x` of one value is that value at
-/// every row.
+// Sets each of o's rows, from row at of x, to x's where its bit of
+// take is set, keeping it elsewhere. x of one value is that value at
+// every row.
 #[inline(never)]
 fn blend_bits(x: &[i64], at: usize, take: u64, o: &mut [i64]) {
     let mask = |j: usize| -((take >> j & 1).cast_signed());
@@ -781,8 +781,8 @@ fn blend_bits(x: &[i64], at: usize, take: u64, o: &mut [i64]) {
     }
 }
 
-/// Writes `word`'s bytes to `buffer`, as many as there's room for: a
-/// validity's last word can be past its rows.
+// Writes word's bytes to buffer, as many as there's room for: a
+// validity's last word can be past its rows.
 #[inline(never)]
 fn push_word(buffer: &mut Unwritten<u8>, word: u64) {
     let room = buffer.capacity() - buffer.written().len();
@@ -790,7 +790,7 @@ fn push_word(buffer: &mut Unwritten<u8>, word: u64) {
     buffer.extend_from_slice(at!(bytes, ..room.min(8)));
 }
 
-/// A validity of `rows` rows from `words`, a bit each.
+// A validity of rows rows from words, a bit each.
 fn pack_words(context: &mut Context, rows: usize, words: &[u64]) -> Result<Buffer, AllocError> {
     let mut buffer = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
     for word in words {
@@ -799,8 +799,8 @@ fn pack_words(context: &mut Context, rows: usize, words: &[u64]) -> Result<Buffe
     Ok(buffer.finish())
 }
 
-/// The strings of a choice, row `r` from `column(which[r])`: the chosen
-/// ones' bytes, copied into one buffer. A null is left empty.
+// The strings of a choice, row r from column(which[r]): the chosen
+// ones' bytes, copied into one buffer. A null is left empty.
 fn choose_strings<'r>(
     context: &mut Context,
     column: &dyn Fn(usize) -> &'r ColumnView,
@@ -819,10 +819,10 @@ fn choose_strings<'r>(
     ColumnView::built_strings(context, built, validity)
 }
 
-/// The loop for each operation and type, kept to the arithmetic itself so
-/// that each copy is small. `f` gives each row's value and whether it
-/// overflowed, as a bool or a word's sign: returns them or'd together, so
-/// that's checked once at the end rather than at each row.
+// The loop for each operation and type, kept to the arithmetic itself so
+// that each copy is small. f gives each row's value and whether it
+// overflowed, as a bool or a word's sign: returns them or'd together, so
+// that's checked once at the end rather than at each row.
 #[inline(never)]
 fn each<T: Primitive, F: Copy + Default + BitOr<Output = F>>(
     x: &[T],
@@ -839,9 +839,9 @@ fn each<T: Primitive, F: Copy + Default + BitOr<Output = F>>(
     overflows
 }
 
-/// Whether `op` overflows at some row `selection` keeps where `out` isn't
-/// null. The loops compute every row, so this only runs once one of them
-/// has overflowed somewhere.
+// Whether op overflows at some row selection keeps where out isn't
+// null. The loops compute every row, so this only runs once one of them
+// has overflowed somewhere.
 #[inline(never)]
 fn kept_row_fails(
     op: ExprOp,
@@ -856,8 +856,8 @@ fn kept_row_fails(
     })
 }
 
-/// Whether `a op b` overflows, as `int_arithmetic` finds it: a zero divisor
-/// gives null, not an overflow.
+// Whether a op b overflows, as int_arithmetic finds it: a zero divisor
+// gives null, not an overflow.
 fn overflows(op: ExprOp, a: i64, b: i64) -> bool {
     match op {
         ExprOp::Add => a.checked_add(b).is_none(),
@@ -868,9 +868,9 @@ fn overflows(op: ExprOp, a: i64, b: i64) -> bool {
     }
 }
 
-/// Which rows of a step reading `a`, and `b` if any, aren't null: those where
-/// each isn't, and for a division, where `divisor`, the divisor's words and
-/// whether they're doubles' bits, isn't zero. `None` if that's every row.
+// Which rows of a step reading a, and b if any, aren't null: those where
+// each isn't, and for a division, where divisor, the divisor's words and
+// whether they're doubles' bits, isn't zero. None if that's every row.
 #[inline(never)]
 fn validity(
     context: &mut Context,
@@ -927,8 +927,8 @@ pub fn validity_of(
     Ok(Some(buffer.finish()))
 }
 
-/// Which of the `count` rows from `at`, a multiple of 64, aren't null, as
-/// the bits of a word.
+// Which of the count rows from at, a multiple of 64, aren't null, as
+// the bits of a word.
 #[inline(never)]
 fn word(validity: Option<Validity>, at: usize, count: usize) -> u64 {
     let Some(validity) = validity else { return u64::MAX };
@@ -950,9 +950,9 @@ fn word(validity: Option<Validity>, at: usize, count: usize) -> u64 {
     })
 }
 
-/// Which of the `count` divisors from `at` aren't zero, as the bits of a
-/// word: all if there are none. A double is zero if every bit but its sign
-/// is.
+// Which of the count divisors from at aren't zero, as the bits of a
+// word: all if there are none. A double is zero if every bit but its sign
+// is.
 fn nonzero(divisor: Option<(&[i64], bool)>, at: usize, count: usize) -> u64 {
     let Some((words, doubles)) = divisor else { return u64::MAX };
     let words = at!(words, at..at + count);
@@ -1051,8 +1051,8 @@ impl Exprs {
         Ok(Expr { start, root })
     }
 
-    /// Adds a value of an `IN` list, and returns where it is.
-    /// The values from `start` on, to change.
+    // Adds a value of an IN list, and returns where it is.
+    // The values from start on, to change.
     pub(crate) fn values_from(&mut self, start: u32) -> &mut [i64] {
         at_mut!(self.values, start as usize..)
     }
@@ -1075,20 +1075,20 @@ impl Exprs {
     }
 }
 
-/// How an op whose operands are typed alike is typed.
+// How an op whose operands are typed alike is typed.
 #[derive(Clone, Copy)]
 struct Rule {
-    /// The error if an operand is a string, then if one is a double.
+    // The error if an operand is a string, then if one is a double.
     errors: [Option<TypeError>; 2],
-    /// Whether a NULL operand makes it NULL.
+    // Whether a NULL operand makes it NULL.
     null_is_null: bool,
-    /// Whether it's an integer, rather than of its operands' type.
+    // Whether it's an integer, rather than of its operands' type.
     integer: bool,
 }
 
 const OP_COUNT: usize = ExprOp::Bounded as usize + 1;
 
-/// By op, how it's typed, if by a `Rule`.
+// By op, how it's typed, if by a Rule.
 static RULES: [Option<Rule>; OP_COUNT] = rules();
 
 const fn rules() -> [Option<Rule>; OP_COUNT] {
@@ -1113,33 +1113,33 @@ const fn rules() -> [Option<Rule>; OP_COUNT] {
     rules
 }
 
-/// A step of no value, reading registers `a` and `b`.
+// A step of no value, reading registers a and b.
 const fn step(op: ExprOp, data_type: DataType, a: u32, b: u32) -> ExprStep {
     ExprStep { op, data_type, a, b, c: 0, int_value: 0, double_value: 0.0 }
 }
 
-/// Types an expression's nodes in order and, given the rows it reads,
-/// appends the steps computing them to a program. Without them it only
-/// checks, as compiling does.
+// Types an expression's nodes in order and, given the rows it reads,
+// appends the steps computing them to a program. Without them it only
+// checks, as compiling does.
 struct Typer<'t> {
-    /// What its lists, longer than it holds in place, come from.
+    // What its lists, longer than it holds in place, come from.
     env: &'t Env,
-    /// Each column's type.
+    // Each column's type.
     type_of: &'t dyn Fn(ColumnId) -> DataType,
-    /// The rows the program reads, and its steps so far, if building one.
+    // The rows the program reads, and its steps so far, if building one.
     build: Option<(&'t OutputProperties<'t>, &'t mut SmallVec<ExprStep>)>,
-    /// By node, its type, the register holding it, and whether the root
-    /// reads it. A bare NULL has no type of its own: it takes the type of
-    /// whatever it meets.
+    // By node, its type, the register holding it, and whether the root
+    // reads it. A bare NULL has no type of its own: it takes the type of
+    // whatever it meets.
     nodes: &'t mut [Typed],
 }
 
-/// A node's type, the register holding it, and whether the root reads it,
-/// as `Typer` finds them.
+// A node's type, the register holding it, and whether the root reads it,
+// as Typer finds them.
 type Typed = (Option<DataType>, u32, bool);
 
 impl Typer<'_> {
-    /// The type of the expression's result.
+    // The type of the expression's result.
     #[inline(never)]
     fn run(&mut self, nodes: &[ExprStep]) -> Result<Option<DataType>, Error> {
         check!(!nodes.is_empty() && nodes.len() <= EXPR_NODES_MAX);
@@ -1154,8 +1154,8 @@ impl Typer<'_> {
         Ok(at!(self.nodes, nodes.len() - 1).0)
     }
 
-    /// The register holding node `i` as `data_type`: a null of that type for
-    /// a bare NULL, an integer widened for a double.
+    // The register holding node i as data_type: a null of that type for
+    // a bare NULL, an integer widened for a double.
     #[inline(never)]
     fn materialize(&mut self, i: u32, data_type: DataType) -> Result<u32, Error> {
         let (node_type, register, _) = *at!(self.nodes, i as usize);
@@ -1168,8 +1168,8 @@ impl Typer<'_> {
         }
     }
 
-    /// Appends a plain step with `op`, `data_type`, `a`, `b`, `c`. Out of line
-    /// so call sites pass scalars instead of building a 48-byte `ExprStep`.
+    // Appends a plain step with op, data_type, a, b, c. Out of line
+    // so call sites pass scalars instead of building a 48-byte ExprStep.
     #[inline(never)]
     fn emit_c(
         &mut self,
@@ -1184,14 +1184,14 @@ impl Typer<'_> {
         self.add(s)
     }
 
-    /// Appends a plain step with `op`, `data_type`, `a`, `b`.
+    // Appends a plain step with op, data_type, a, b.
     #[inline]
     fn emit(&mut self, op: ExprOp, data_type: DataType, a: u32, b: u32) -> Result<u32, Error> {
         self.emit_c(op, data_type, a, b, 0)
     }
 
-    /// Appends `step`, if building, and returns its register. Out of line:
-    /// typing adds steps from many places.
+    // Appends step, if building, and returns its register. Out of line:
+    // typing adds steps from many places.
     #[inline(never)]
     fn add(&mut self, step: ExprStep) -> Result<u32, Error> {
         let Some((_, steps)) = &mut self.build else { return Ok(0) };
@@ -1200,7 +1200,7 @@ impl Typer<'_> {
         Ok(steps.len() as u32 - 1)
     }
 
-    /// `node`, one of `nodes`, its type, and the register holding it.
+    // node, one of nodes, its type, and the register holding it.
     fn type_node(
         &mut self,
         nodes: &[ExprStep],
@@ -1219,7 +1219,7 @@ impl Typer<'_> {
                 Ok((Some(data_type), self.emit(ExprOp::Column, data_type, col, 0)?))
             }
             ExprOp::Constant | ExprOp::Bound => Ok((Some(node.data_type), self.add(*node)?)),
-            // Its `Case` types a `When`.
+            // Its Case types a When.
             ExprOp::Null | ExprOp::When => Ok((None, 0)),
             ExprOp::Argument | ExprOp::Call => self.type_call(node),
             #[cfg(feature = "cast")]
@@ -1248,7 +1248,7 @@ impl Typer<'_> {
             ExprOp::Like => {
                 let (a_type, a, _) = *at!(self.nodes, node.a as usize);
                 match a_type {
-                    // `NULL LIKE p` is NULL.
+                    // NULL LIKE p is NULL.
                     None => Ok((None, 0)),
                     Some(DataType::String) => Ok((
                         Some(DataType::Int64),
@@ -1273,8 +1273,8 @@ impl Typer<'_> {
         }
     }
 
-    /// Types `node` by its op's `Rule`: its operands, which are of one
-    /// type, a double where any is, or an integer if all are NULL.
+    // Types node by its op's Rule: its operands, which are of one
+    // type, a double where any is, or an integer if all are NULL.
     fn type_by_rule(&mut self, node: &ExprStep) -> Result<(Option<DataType>, u32), Error> {
         let Some(rule) = *at!(RULES, node.op as usize) else { failed!() };
         let [(a, _), (b, b_len)] = node.operands();
@@ -1312,18 +1312,18 @@ impl Typer<'_> {
             };
         }
         let result = if rule.integer { DataType::Int64 } else { data_type };
-        // One operand's `b` is its own, such as a bound's slot.
+        // One operand's b is its own, such as a bound's slot.
         let [a, b] = registers;
         let b = if b_len == 0 { node.b } else { b };
         Ok((Some(result), self.emit(node.op, result, a, b)?))
     }
 
-    /// Types `node`, an `In`, whose operand must be of its list's kind:
-    /// numbers, or strings. A double is tested by its key, and integers met
-    /// with a double are widened, as a comparison widens them.
+    // Types node, an In, whose operand must be of its list's kind:
+    // numbers, or strings. A double is tested by its key, and integers met
+    // with a double are widened, as a comparison widens them.
     fn type_in(&mut self, node: &ExprStep) -> Result<(Option<DataType>, u32), Error> {
         let (a_type, mut a, _) = *at!(self.nodes, node.a as usize);
-        // `NULL IN (...)` is NULL.
+        // NULL IN (...) is NULL.
         let Some(a_type) = a_type else { return Ok((None, 0)) };
         let string = |data_type| data_type == DataType::String;
         if string(a_type) != string(node.data_type) {
@@ -1339,9 +1339,9 @@ impl Typer<'_> {
         Ok((Some(DataType::Int64), self.add(test)?))
     }
 
-    /// Types `node`, a `Case` of the `When`s from node `a`, one of `nodes`:
-    /// its values and `ELSE` of one type, `NULL` going with any, and its
-    /// conditions numbers.
+    // Types node, a Case of the Whens from node a, one of nodes:
+    // its values and ELSE of one type, NULL going with any, and its
+    // conditions numbers.
     fn type_case(
         &mut self,
         nodes: &[ExprStep],
@@ -1357,8 +1357,8 @@ impl Typer<'_> {
         }
         let types = whens.iter().map(|when| at(when.b).0).chain([at(node.c).0]);
         let Some(data_type) = one_type(types)? else { return Ok((None, 0)) };
-        // Each branch's condition and value, then its `When`s together, as
-        // the `Case` reads them.
+        // Each branch's condition and value, then its Whens together, as
+        // the Case reads them.
         let mut branches = SmallVec::<(u32, u32)>::fixed(self.env, whens.len())?;
         for when in whens {
             let condition = if when.a == PRESENT { PRESENT } else { self.condition(when.a)? };
@@ -1376,9 +1376,9 @@ impl Typer<'_> {
         ))
     }
 
-    /// Types `node`, an `Argument`, which must be of the type its function
-    /// takes, or an integer for a double, or `NULL`; or a `Call` of the
-    /// `Argument`s from node `a`, which it adds the steps of together.
+    // Types node, an Argument, which must be of the type its function
+    // takes, or an integer for a double, or NULL; or a Call of the
+    // Arguments from node a, which it adds the steps of together.
     fn type_call(&mut self, node: &ExprStep) -> Result<(Option<DataType>, u32), Error> {
         let (a, b) = (node.a as usize, node.b as usize);
         if node.op == ExprOp::Argument {
@@ -1403,8 +1403,8 @@ impl Typer<'_> {
         ))
     }
 
-    /// The register holding node `i` as an Int64 condition: a double is true
-    /// unless it's zero.
+    // The register holding node i as an Int64 condition: a double is true
+    // unless it's zero.
     #[inline(never)]
     fn condition(&mut self, i: u32) -> Result<u32, Error> {
         let (data_type, register, _) = *at!(self.nodes, i as usize);
@@ -1417,7 +1417,7 @@ impl Typer<'_> {
         self.emit(ExprOp::Ne, DataType::Int64, key, zero)
     }
 
-    /// Types the comparison `node`, one of `nodes`, which is an Int64.
+    // Types the comparison node, one of nodes, which is an Int64.
     fn type_comparison(
         &mut self,
         nodes: &[ExprStep],
@@ -1441,9 +1441,9 @@ impl Typer<'_> {
         Ok((Some(DataType::Int64), self.emit(node.op, DataType::Int64, a, b)?))
     }
 
-    /// The register holding the key `float_key` gives node `i`, one of
-    /// `nodes`, a number, as a double: a literal's found now, as a filter
-    /// compares it, and an integer's an error if it isn't exact.
+    // The register holding the key float_key gives node i, one of
+    // nodes, a number, as a double: a literal's found now, as a filter
+    // compares it, and an integer's an error if it isn't exact.
     fn key(&mut self, nodes: &[ExprStep], i: u32) -> Result<u32, Error> {
         let literal = at!(nodes, i as usize);
         if literal.op != ExprOp::Constant {
@@ -1467,9 +1467,9 @@ impl Typer<'_> {
     }
 }
 
-/// The one type of `types`, `None` for NULL going with any: `None` if all are,
-/// a double if integers and doubles mix, as in arithmetic, and an error if a
-/// string meets a number.
+// The one type of types, None for NULL going with any: None if all are,
+// a double if integers and doubles mix, as in arithmetic, and an error if a
+// string meets a number.
 fn one_type(types: impl Iterator<Item = Option<DataType>>) -> Result<Option<DataType>, Error> {
     let mut one = None;
     for data_type in types.flatten() {
@@ -1503,10 +1503,10 @@ pub fn expr_can_be_null(nodes: &[ExprStep], nullable_of: &dyn Fn(ColumnId) -> bo
     })
 }
 
-/// Types `nodes` and, given the rows they read and the steps so far, adds
-/// the steps computing the last: as a condition if `condition`. Returns its
-/// type and the register holding it. Shared, so both callers make and free
-/// the table of what it finds in one place.
+// Types nodes and, given the rows they read and the steps so far, adds
+// the steps computing the last: as a condition if condition. Returns its
+// type and the register holding it. Shared, so both callers make and free
+// the table of what it finds in one place.
 #[inline(never)]
 fn type_nodes(
     env: &Env,
@@ -1544,8 +1544,8 @@ impl ExprStep {
         ExprStep { op, data_type: DataType::Int64, a, b, c: 0, int_value, double_value: 0.0 }
     }
 
-    /// The nodes this reads, as `a`, `b` and `c` say by its op: the first
-    /// of a run, and how many, or one.
+    // The nodes this reads, as a, b and c say by its op: the first
+    // of a run, and how many, or one.
     pub(crate) fn operands(&self) -> [(u32, u32); 2] {
         // 0 = none, 1 = unary(a), 2 = binary(a, b), 3 = when, 4 = case, 5 = call
         const N: usize = OP_COUNT + cfg!(feature = "cast") as usize;
@@ -1595,8 +1595,8 @@ impl ExprStep {
     }
 }
 
-/// Flags in `found` the nodes the last of `nodes` reads, and it: from the
-/// last back, as a node's operands come before it.
+// Flags in found the nodes the last of nodes reads, and it: from the
+// last back, as a node's operands come before it.
 fn mark_reached(nodes: &[ExprStep], found: &mut [Typed]) {
     at_mut!(found, nodes.len() - 1).2 = true;
     for (i, node) in nodes.iter().enumerate().rev() {
@@ -1697,7 +1697,7 @@ pub struct ComputeOp {
     pub items: SmallVec<ComputeItem>,
 }
 
-/// An error typing the expression of `column`, as lowering reports it.
+// An error typing the expression of column, as lowering reports it.
 fn lower_error(error: Error, column: ColumnId) -> LowerError {
     match error {
         Error::OutOfMemory => LowerError::OutOfMemory,
@@ -1706,13 +1706,13 @@ fn lower_error(error: Error, column: ColumnId) -> LowerError {
 }
 
 impl<'c> Op<'c> for ComputeOp {
-    /// A condition on a column it doesn't compute can be applied to its
-    /// input: it neither drops nor adds rows.
+    // A condition on a column it doesn't compute can be applied to its
+    // input: it neither drops nor adds rows.
     fn moves_condition(&self, column: ColumnId) -> Option<u32> {
         (!self.items.iter().any(|item| item.output == column)).then_some(0)
     }
 
-    /// The same as its input's: it keeps every row, in order.
+    // The same as its input's: it keeps every row, in order.
     fn estimate(&self, _: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         Some(inputs.first().map_or_else(
             || Estimate::of(crate::estimate::RowEstimate::UNKNOWN),
@@ -1720,8 +1720,8 @@ impl<'c> Op<'c> for ComputeOp {
         ))
     }
 
-    /// Drops the items whose columns aren't needed, and itself with the
-    /// last of them.
+    // Drops the items whose columns aren't needed, and itself with the
+    // last of them.
     fn prune(&mut self, needed: &mut Needed) -> Pruned {
         self.items.retain(|item| needed.is_needed(item.output));
         if self.items.is_empty() {
@@ -1731,14 +1731,14 @@ impl<'c> Op<'c> for ComputeOp {
         Pruned::Keep
     }
 
-    /// Its expressions' columns.
+    // Its expressions' columns.
     fn reads(&self, reads: &mut Needed) {
         for item in self.items.iter() {
             mark_expr_columns(item.expr, reads);
         }
     }
 
-    /// Its input's columns, then its items'.
+    // Its input's columns, then its items'.
     fn scope(&self, scope: &mut Scope<'_>) -> Result<(), Error> {
         if !scope.inputs.is_empty() {
             scope.pass(0);
@@ -1750,8 +1750,8 @@ impl<'c> Op<'c> for ComputeOp {
         Ok(())
     }
 
-    /// Its input's, with each item's column after them, of the type it was
-    /// built with.
+    // Its input's, with each item's column after them, of the type it was
+    // built with.
     fn derive<'p>(
         &self,
         c: &mut DeriveContext<'p, '_, 'c>,
@@ -1805,9 +1805,9 @@ mod tests {
 
     use crate::env::Env;
 
-    /// A batch's `n`, with a null.
+    // A batch's n, with a null.
     const N: [Option<i64>; 5] = [Some(10), Some(20), None, Some(40), Some(50)];
-    /// A batch's `u`, with zeros.
+    // A batch's u, with zeros.
     const U: [Option<i64>; 5] = [Some(1), Some(0), Some(3), Some(0), Some(5)];
 
     fn column(cells: &[Option<i64>]) -> ColumnView {
@@ -1824,8 +1824,8 @@ mod tests {
         batch
     }
 
-    /// Builds a program a step at a time; each call returns the step's
-    /// register.
+    // Builds a program a step at a time; each call returns the step's
+    // register.
     struct Builder(StdVec<ExprStep>);
 
     impl Builder {
@@ -1859,8 +1859,8 @@ mod tests {
         Compute { programs: SmallVec::fixed_from(Env::current(), programs).unwrap() }
     }
 
-    /// `program`'s column of `batch`, at its kept rows, as words, or the
-    /// run's error.
+    // program's column of batch, at its kept rows, as words, or the
+    // run's error.
     fn process(program: Builder, mut batch: RowBatch) -> Result<StdVec<Option<i64>>, Error> {
         let compute = compute([program.program()].into_iter());
         let mut context = Context::new(Env::current(), None);
@@ -1897,7 +1897,7 @@ mod tests {
         assert_eq!(cells, [Some(21), Some(40), None, Some(80), Some(105)]);
     }
 
-    /// Both sides' nulls, each starting on a byte, as most batches' do.
+    // Both sides' nulls, each starting on a byte, as most batches' do.
     #[test]
     fn nulls_on_both_sides() {
         let mut b = Builder(StdVec::new());
@@ -1935,8 +1935,8 @@ mod tests {
         assert_eq!(process(d, batch(&[column(&N)])), Err(Error::Overflow));
     }
 
-    /// The null row holds a value which would overflow, but has no value to
-    /// overflow.
+    // The null row holds a value which would overflow, but has no value to
+    // overflow.
     #[test]
     fn null_rows_do_not_overflow() {
         let mut b = Builder(StdVec::new());
@@ -1971,8 +1971,8 @@ mod tests {
         assert_eq!(doubles(run(z, batch(&[column(&U)]))), [None; 5]);
     }
 
-    /// Doubles compare by their keys as filters compare them: NaN equals NaN
-    /// and is above every other number, and -0 is 0.
+    // Doubles compare by their keys as filters compare them: NaN equals NaN
+    // and is above every other number, and -0 is 0.
     #[test]
     fn doubles_compare_as_filters_do() {
         let (float, nan, inf) = (DataType::Float64, f64::NAN, f64::INFINITY);
@@ -1996,8 +1996,8 @@ mod tests {
         }
     }
 
-    /// Every row is computed, but only the rows kept can fail, and are
-    /// returned.
+    // Every row is computed, but only the rows kept can fail, and are
+    // returned.
     #[test]
     fn dropped_rows_do_not_overflow() {
         let mut b = Builder(StdVec::new());
@@ -2008,8 +2008,8 @@ mod tests {
         assert_eq!(run(b, batch), [Some(20), Some(40), Some(80)]);
     }
 
-    /// Columns which start mid-byte of their validity, as a scan's later
-    /// batches do, over more than a byte of rows.
+    // Columns which start mid-byte of their validity, as a scan's later
+    // batches do, over more than a byte of rows.
     #[test]
     fn windowed_batch() {
         let cells: StdVec<Option<i64>> = (0..30).map(|i| (i % 3 != 0).then_some(i)).collect();
@@ -2023,7 +2023,7 @@ mod tests {
         assert_eq!(run(b, batch(&[n, m])), expected);
     }
 
-    /// Each comparison, as 0 or 1, null where either side is.
+    // Each comparison, as 0 or 1, null where either side is.
     #[test]
     fn comparisons() {
         let cases = [
@@ -2043,9 +2043,9 @@ mod tests {
         }
     }
 
-    /// `coalesce`, a `PRESENT` branch, fills nulls from its second argument,
-    /// and `CASE` takes each row from its first branch whose condition is
-    /// true, else its `ELSE`.
+    // coalesce, a PRESENT branch, fills nulls from its second argument,
+    // and CASE takes each row from its first branch whose condition is
+    // true, else its ELSE.
     #[test]
     fn choices() {
         let mut c = Builder(StdVec::new());
@@ -2056,8 +2056,8 @@ mod tests {
         let cells = run(c, batch(&[column(&N), column(&U)]));
         assert_eq!(cells, [Some(10), Some(20), Some(3), Some(40), Some(50)]);
 
-        // `CASE WHEN u THEN n ELSE u END`, then with a second branch,
-        // `WHEN n THEN 7`, for the rows the first doesn't take.
+        // CASE WHEN u THEN n ELSE u END, then with a second branch,
+        // WHEN n THEN 7, for the rows the first doesn't take.
         for (second, expected) in [(false, [10, 0, -1, 0, 50]), (true, [10, 7, -1, 7, 50])] {
             let mut i = Builder(StdVec::new());
             let (n, u) = (i.push(ExprOp::Column, INT, 0, 0), i.push(ExprOp::Column, INT, 1, 0));
@@ -2074,7 +2074,7 @@ mod tests {
         }
     }
 
-    /// Whether each row is null, or isn't, as 0 or 1, never null.
+    // Whether each row is null, or isn't, as 0 or 1, never null.
     #[test]
     fn null_tests() {
         for (op, expected) in
@@ -2087,8 +2087,8 @@ mod tests {
         }
     }
 
-    /// A string constant is every row's, read from the statement's literals,
-    /// and a string null none.
+    // A string constant is every row's, read from the statement's literals,
+    // and a string null none.
     #[test]
     fn string_constants() {
         let mut statement = crate::statement::Statement::default();
@@ -2110,7 +2110,7 @@ mod tests {
         }
     }
 
-    /// Each program reads the batch as it came, and adds its column.
+    // Each program reads the batch as it came, and adds its column.
     #[test]
     fn adds_a_column_for_each_program() {
         let mut first = Builder(StdVec::new());

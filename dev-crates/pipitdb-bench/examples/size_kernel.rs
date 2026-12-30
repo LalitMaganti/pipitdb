@@ -1,6 +1,6 @@
-//! Kernel-only binary size example: exercises every built-in kernel operator,
-//! expression, aggregate, and window function over an in-memory `Table`,
-//! without any query frontend or file reader.
+// Kernel-only binary size example: exercises every built-in kernel operator,
+// expression, aggregate, and window function over an in-memory Table,
+// without any query frontend or file reader.
 
 #![allow(unsafe_code)]
 #![no_std]
@@ -23,12 +23,12 @@ use pipit_kernel::scannable::DynScannable;
 use pipit_kernel::session::{Prepared, Session, Step};
 use pipit_kernel::table::Table;
 
-/// Runs a kernel-only query over `count` `i64` values in `budget` bytes and
-/// returns a hash of every output value, or `u64::MAX` on error.
-///
-/// # Safety
-///
-/// `rows` must be valid for `count` `i64` values.
+// Runs a kernel-only query over count i64 values in budget bytes and
+// returns a hash of every output value, or u64::MAX on error.
+//
+// # Safety
+//
+// rows must be valid for count i64 values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn run_kernel(
     rows: *const i64,
@@ -215,7 +215,7 @@ unsafe extern "C" {
 
 struct LibcAllocator;
 
-// SAFETY: `aligned_alloc` returns memory valid for the layout.
+// SAFETY: aligned_alloc returns memory valid for the layout.
 unsafe impl GlobalAlloc for LibcAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let layout = layout.pad_to_align();
@@ -224,7 +224,7 @@ unsafe impl GlobalAlloc for LibcAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, _: Layout) {
-        // SAFETY: `ptr` came from `aligned_alloc`.
+        // SAFETY: ptr came from aligned_alloc.
         unsafe { free(ptr) }
     }
 }

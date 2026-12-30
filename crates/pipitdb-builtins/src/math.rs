@@ -14,7 +14,7 @@ use pipit_syntax::error::Error as CompileError;
 use pipit_syntax::expression::{Bind, call_bound, compile_arguments};
 use pipit_syntax::registry::FunctionRule;
 
-/// A function of one double, `$f`, called `$name`.
+// A function of one double, $f, called $name.
 macro_rules! unary {
     ($name:literal, $f:path) => {
         FunctionRule {
@@ -27,7 +27,7 @@ macro_rules! unary {
     };
 }
 
-/// A function of two doubles, `$f`, called `$name`.
+// A function of two doubles, $f, called $name.
 macro_rules! binary {
     ($name:literal, $f:path) => {
         FunctionRule {
@@ -46,7 +46,7 @@ pub const MATH_FUNCTIONS: &[FunctionRule] = &[
     unary!("floor", float::floor),
     unary!("ceil", float::ceil),
     unary!("ceiling", float::ceil),
-    // `round(x)` or `round(x, digits)`, and `trunc` likewise.
+    // round(x) or round(x, digits), and trunc likewise.
     FunctionRule {
         name: "round",
         compile: |compiler, node, depth| {
@@ -74,8 +74,8 @@ pub const MATH_FUNCTIONS: &[FunctionRule] = &[
     unary!("ln", float::ln),
     unary!("log10", float::log10),
     unary!("log2", float::log2),
-    // `log(x)` is `log10(x)`, and `log(b, x)` x's log to base b, as all but
-    // `BigQuery`'s, whose base comes second and default is e.
+    // log(x) is log10(x), and log(b, x) x's log to base b, as all but
+    // BigQuery's, whose base comes second and default is e.
     FunctionRule {
         name: "log",
         compile: |compiler, node, depth| {
@@ -93,18 +93,18 @@ pub const MATH_FUNCTIONS: &[FunctionRule] = &[
     FunctionRule { name: "least", compile: |c, node, depth| extreme(c, (node, depth), false) },
 ];
 
-/// A double, and a double result.
+// A double, and a double result.
 const DOUBLE: (&[DataType], DataType) = (&[DataType::Float64], DataType::Float64);
 
-/// Two doubles, and a double result.
+// Two doubles, and a double result.
 const DOUBLES: (&[DataType], DataType) = (&[DataType::Float64; 2], DataType::Float64);
 
 fn log(base: f64, x: f64) -> f64 {
     float::ln(x) / float::ln(base)
 }
 
-/// A function of a double, at each row: called through a pointer, so that
-/// each function doesn't have a loop of its own.
+// A function of a double, at each row: called through a pointer, so that
+// each function doesn't have a loop of its own.
 struct Map(fn(f64) -> f64);
 
 impl Function for Map {
@@ -117,7 +117,7 @@ impl Function for Map {
     }
 }
 
-/// A function of two doubles, at each row, as `Map`'s.
+// A function of two doubles, at each row, as Map's.
 struct Zip(fn(f64, f64) -> f64);
 
 impl Function for Zip {
@@ -130,8 +130,8 @@ impl Function for Zip {
     }
 }
 
-/// `abs(x)`: `CASE WHEN x < 0 THEN x * -1 ELSE x END`, which, as the
-/// others', overflows at the smallest integer.
+// abs(x): CASE WHEN x < 0 THEN x * -1 ELSE x END, which, as the
+// others', overflows at the smallest integer.
 fn abs(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, CompileError> {
     let x = only_argument(compiler, node, depth)?;
     let builder = &mut compiler.builder;
@@ -142,7 +142,7 @@ fn abs(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Valu
     Ok(builder.case(&[(Some(negative), negated)], x)?)
 }
 
-/// `sign(x)`: -1, 0 or 1, or null where `x` is null or NaN.
+// sign(x): -1, 0 or 1, or null where x is null or NaN.
 fn sign(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Value, CompileError> {
     let x = only_argument(compiler, node, depth)?;
     let builder = &mut compiler.builder;
@@ -155,7 +155,7 @@ fn sign(compiler: &mut Compiler<'_, '_>, node: Node, depth: usize) -> Result<Val
     Ok(builder.case(&branches, null)?)
 }
 
-/// The one argument of the call `node`, `depth` deep.
+// The one argument of the call node, depth deep.
 fn only_argument(
     compiler: &mut Compiler<'_, '_>,
     node: Node,
@@ -165,8 +165,8 @@ fn only_argument(
     Ok(*pipit_kernel::at!(values, 0))
 }
 
-/// `greatest(a, …)`, or `least` if not `greatest`: its arguments' greatest,
-/// or least, ignoring nulls, as Postgres's.
+// greatest(a, …), or least if not greatest: its arguments' greatest,
+// or least, ignoring nulls, as Postgres's.
 fn extreme(
     compiler: &mut Compiler<'_, '_>,
     (node, depth): (Node, usize),
@@ -204,7 +204,7 @@ mod tests {
     static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[RELATIONAL]);
     static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[MATH_FUNCTIONS]);
 
-    /// Table `t`, whose `i` is integers, `x` doubles, and `n` nulls.
+    // Table t, whose i is integers, x doubles, and n nulls.
     struct Tables(DynScannable<'static>);
 
     impl Catalog for Tables {
@@ -225,7 +225,7 @@ mod tests {
         Tables(DynScannable::new(pipit_testing::env(), table).unwrap())
     }
 
-    /// The values of `query`'s one column, as text, a null as "null".
+    // The values of query's one column, as text, a null as "null".
     fn values(query: &str) -> Vec<String> {
         let catalog = catalog();
         let mut session = Session::new(pipit_testing::env());
