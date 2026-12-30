@@ -796,41 +796,42 @@ pub fn leaf(token: Token) -> Result<Node, Error> {
 // token, and composed at query boundaries (`WITH` and subqueries).
 
 impl Parser<'_> {
-    /// Whether the current token starts a subquery inside parentheses: an
-    /// identifier claimed by any registered `Frontend`.
+    /// Whether the current token starts a subquery inside parentheses: `WITH`
+    /// or an identifier claimed by any registered `Frontend`.
     fn starts_subquery(&self) -> bool {
         self.current().kind == TokenKind::Identifier
-            && self.registry.is_some_and(|r| r.frontend_for(self).is_some())
+            && self.registry.is_some_and(|r| self.at_word("with") || r.frontend_for(self).is_some())
     }
 
-    /// Parses a top-level query (with optional leading `WITH` and trailing `;`).
+    /// Parses a top-level query (with optional trailing `;`).
     fn root_query(&mut self) -> Result<Node, Error> {
-        let with = if self.eat_word("with")? { self.with_list(false)? } else { Node::empty() };
-        let root = self.query_with(with)?;
+        let root = self.query()?;
         if self.current().kind == TokenKind::Semicolon {
             self.advance()?;
         }
         self.end(root)
     }
 
-    /// Parses a query using whichever registered `Frontend` claims the
-    /// current token, returning a `Tag::Query` node (not yet in the tree).
+    /// Parses a query (with optional leading `WITH`) using whichever registered
+    /// `Frontend` claims its body, returning a `Tag::Query` node (not yet in
+    /// the tree).
     pub fn query(&mut self) -> Result<Node, Error> {
-        self.query_with(Node::empty())
-    }
-
-    fn query_with(&mut self, with: Node) -> Result<Node, Error> {
-        let Some(registry) = self.registry else { pipit_kernel::failed!() };
         if self.queries == QUERIES_NESTED_MAX {
             return Err(Error::new(ErrorCode::NestingTooDeep, self.current().span));
         }
+        self.queries += 1;
+        let parsed = self.query_body();
+        self.queries -= 1;
+        parsed
+    }
+
+    fn query_body(&mut self) -> Result<Node, Error> {
+        let Some(registry) = self.registry else { pipit_kernel::failed!() };
+        let with = if self.eat_word("with")? { self.with_list(false)? } else { Node::empty() };
         let Some(id) = registry.frontend_for(self) else {
             return Err(Error::new(ErrorCode::ExpectedSource, self.current().span));
         };
-        self.queries += 1;
-        let body = registry.frontend(id).parse(self);
-        self.queries -= 1;
-        let body = body?;
+        let body = registry.frontend(id).parse(self)?;
         Ok(Node::query(id, self.write(&[body, with])))
     }
 

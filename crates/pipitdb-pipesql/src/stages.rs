@@ -569,6 +569,10 @@ mod tests {
             parse("FROM t |> WITH a AS (FROM t), |> SELECT a"),
             "(Query (FROM (List t)) (WITH (List (Named (Query (FROM (List t))) a))) (SELECT (List a)))"
         );
+        assert_eq!(
+            parse("FROM (WITH a AS (FROM t) FROM a) AS s"),
+            "(Query (FROM (List (Named (With (List (Named (Query (FROM (List t))) a)) (Query (FROM (List a)))) s))))"
+        );
     }
 
     #[test]
