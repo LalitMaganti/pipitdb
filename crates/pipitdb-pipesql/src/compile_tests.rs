@@ -656,6 +656,15 @@ fn filters_by_computed_conditions() {
     assert_eq!(kept("FROM t |> SELECT 0.1 + 0.2 AS x |> LIMIT 1"), [0.1 + 0.2]);
     let precise = "FROM t |> SELECT 0.12345678901234567 AS x";
     assert_eq!(error(precise), (ErrorCode::Unsupported, 17));
+    // Scientific notation is read with the same exact-double bounds.
+    assert_eq!(kept("FROM t |> SELECT 1e6 AS x |> LIMIT 1"), [1e6]);
+    assert_eq!(kept("FROM t |> SELECT -1e6 AS x |> LIMIT 1"), [-1e6]);
+    assert_eq!(kept("FROM t |> SELECT 1.5E+3 AS x |> LIMIT 1"), [1500.0]);
+    assert_eq!(kept("FROM t |> SELECT 1.5e-3 AS x |> LIMIT 1"), [0.0015]);
+    assert_eq!(kept("FROM t |> SELECT 1.23e2 AS x |> LIMIT 1"), [123.0]);
+    assert_eq!(error("FROM t |> SELECT 1e23 AS x"), (ErrorCode::Unsupported, 17));
+    assert_eq!(error("FROM t |> SELECT 1e-23 AS x"), (ErrorCode::Unsupported, 17));
+    assert_eq!(error("FROM t |> SELECT 1e999 AS x"), (ErrorCode::Unsupported, 17));
     // With a NULL, a list is true or null, never false, so its NOT is
     // false or null.
     assert_eq!(kept("FROM t |> SELECT a IN (2, NULL) AS x"), [f64::NEG_INFINITY, 1.0]);

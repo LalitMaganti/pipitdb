@@ -378,29 +378,56 @@ fn integer(compiler: &Compiler<'_, '_>, node: Node, negative: bool) -> Result<i6
 }
 
 /// The double `node`, a float literal, is, negated if `negative`. It's
-/// read exactly, as one division of two doubles that hold their values
-/// exactly, so only with digits that fit 53 bits and at most 22 after the
-/// point.
+/// read exactly, as one multiplication or division of two doubles that
+/// hold their values exactly, so only with digits that fit 53 bits and
+/// a net decimal exponent within `[-22, 22]`.
 fn double(compiler: &Compiler<'_, '_>, node: Node, negative: bool) -> Result<f64, Error> {
+    const EXPONENT_MAX: u32 = 22;
+    let bytes = compiler.bytes(node.span());
     let mut digits = 0_u64;
-    let mut scale = None;
-    for &byte in compiler.bytes(node.span()) {
+    let mut frac: Option<i32> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = *at!(bytes, i);
+        i += 1;
         if byte == b'.' {
-            scale = Some(0_u32);
+            frac = Some(0);
             continue;
         }
+        if matches!(byte, b'e' | b'E') {
+            break;
+        }
+        check!(byte.is_ascii_digit());
         digits = digits * 10 + u64::from(byte - b'0');
-        scale = scale.map(|scale| scale + 1);
-        if digits >> f64::MANTISSA_DIGITS != 0 || scale > Some(22) {
+        frac = frac.map(|count| count.saturating_add(1));
+        if digits >> f64::MANTISSA_DIGITS != 0 {
             return Err(Error::unsupported(Unsupported::Decimal, node.span()));
         }
     }
-    let mut divisor = 1.0;
-    for _ in 0..scale.unwrap_or(0) {
-        divisor *= 10.0;
+    let mut exp = 0_i32;
+    if i < bytes.len() {
+        let neg = *at!(bytes, i) == b'-';
+        if neg || *at!(bytes, i) == b'+' {
+            i += 1;
+        }
+        check!(i < bytes.len());
+        let mut mag = 0_i32;
+        for &byte in at!(bytes, i..) {
+            check!(byte.is_ascii_digit());
+            mag = mag.saturating_mul(10).saturating_add(i32::from(byte - b'0'));
+        }
+        exp = if neg { -mag } else { mag };
+    }
+    let scale = exp.saturating_sub(frac.unwrap_or(0));
+    if scale.unsigned_abs() > EXPONENT_MAX {
+        return Err(Error::unsupported(Unsupported::Decimal, node.span()));
+    }
+    let mut power = 1.0;
+    for _ in 0..scale.unsigned_abs() {
+        power *= 10.0;
     }
     #[expect(clippy::cast_precision_loss, reason = "below 2^53, so exact")]
-    let value = digits as f64 / divisor;
+    let value = if scale < 0 { digits as f64 / power } else { digits as f64 * power };
     Ok(if negative { -value } else { value })
 }
 
