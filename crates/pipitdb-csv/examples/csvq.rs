@@ -10,8 +10,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use pipit_csv::{CsvFile, CsvTable, OpenStep};
+use pipit_csv::{CsvFile, CsvTable};
 use pipit_kernel::allocator::Heap;
+use pipit_kernel::bytes::drive;
 use pipit_kernel::column::{ColumnView, DataType, Forms};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::{Env, Memory};
@@ -86,20 +87,13 @@ fn open_csv<'a>(
     options: &pipit_csv::Options<'a>,
 ) -> Result<CsvTable<'a>, String> {
     let id = u32::try_from(id).map_err(|e| e.to_string())?;
-    let mut open = CsvTable::open(env, &[CsvFile { id, len }], *options)
+    let open = CsvTable::open(env, &[CsvFile { id, len }], *options)
         .map_err(|e| format!("can't read {name}: {}", overrides::explain_open(e)))?;
-    loop {
-        match open
-            .step()
-            .map_err(|e| format!("can't read {name}: {}", overrides::explain_open(e)))?
-        {
-            OpenStep::NeedBytes(mut req) => {
-                read_at(file, req.offset(), req.dst())?;
-                req.complete();
-            }
-            OpenStep::Done(table) => return Ok(table),
-        }
-    }
+    drive(
+        open,
+        |o| o.step().map_err(|e| format!("can't read {name}: {}", overrides::explain_open(e))),
+        |req| read_at(file, req.offset(), req.dst()),
+    )
 }
 
 fn run(

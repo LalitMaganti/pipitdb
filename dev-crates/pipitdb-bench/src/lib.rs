@@ -175,20 +175,12 @@ pub fn open_parquet<'a>(
     files: &[(u32, &dyn pipitdb::io::Source)],
 ) -> Result<pipit_parquet::table::ParquetTable<'a>, pipit_parquet::Error> {
     let specs: Vec<(u32, u64)> = files.iter().map(|&(id, s)| (id, s.len())).collect();
-    let mut open = pipit_parquet::table::ParquetTable::open(env, codecs, &specs)?;
-    let table = loop {
-        match open.step()? {
-            pipit_parquet::table::OpenStep::NeedBytes(mut req) => {
-                let &(_, source) = files
-                    .iter()
-                    .find(|&&(id, _)| id == req.file())
-                    .ok_or(pipit_parquet::Error::Io)?;
-                source.read(req.offset(), req.dst()).map_err(|_| pipit_parquet::Error::Io)?;
-                req.complete();
-            }
-            pipit_parquet::table::OpenStep::Done(table) => break table,
-        }
-    };
+    let open = pipit_parquet::table::ParquetTable::open(env, codecs, &specs)?;
+    let table = pipit_kernel::bytes::drive(open, pipit_parquet::table::ParquetOpen::step, |req| {
+        let &(_, source) =
+            files.iter().find(|&&(id, _)| id == req.file()).ok_or(pipit_parquet::Error::Io)?;
+        source.read(req.offset(), req.dst()).map_err(|_| pipit_parquet::Error::Io)
+    })?;
     for &(_, source) in files {
         source.done();
     }

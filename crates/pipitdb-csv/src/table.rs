@@ -7,7 +7,7 @@
 use core::cell::Cell;
 
 use pipit_kernel::buffer::Buffer;
-use pipit_kernel::bytes::ReadRequest;
+use pipit_kernel::bytes::{NeedBytes, ReadStep};
 use pipit_kernel::column::{ColumnView, DataType, Forms, StringsBuilder};
 use pipit_kernel::containers::{BitSlice, SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::context::Context;
@@ -90,7 +90,7 @@ pub enum RowErrorKind {
 impl<'a> CsvTable<'a> {
     /// Starts opening a sans-I/O CSV table from `(id, len)` files.
     /// Drive the returned [`CsvOpen`] with [`CsvOpen::step`] until
-    /// [`OpenStep::Done`].
+    /// [`ReadStep::Done`].
     pub fn open<'e>(
         env: &'e Env,
         files: &[CsvFile],
@@ -171,18 +171,6 @@ impl<'a> CsvTable<'a> {
 /// Maximum prefix bytes read per CSV file for sniffing.
 const SNIFF_BYTES: u64 = 1 << 20;
 
-/// Result of one [`CsvOpen::step`] call.
-#[cfg_attr(
-    target_pointer_width = "64",
-    expect(clippy::large_enum_variant, reason = "no_std open result returned once")
-)]
-pub enum OpenStep<'r, 'o> {
-    /// Fill `dst()` with bytes from `(file(), offset())` and call `complete()`.
-    NeedBytes(ReadRequest<'r>),
-    /// Sniffing finished and the [`CsvTable`] is ready.
-    Done(CsvTable<'o>),
-}
-
 /// Sans-I/O state machine for sniffing CSV files and opening a [`CsvTable`].
 pub struct CsvOpen<'e, 'o> {
     env: &'e Env,
@@ -195,8 +183,8 @@ pub struct CsvOpen<'e, 'o> {
 
 impl<'o> CsvOpen<'_, 'o> {
     /// Advances opening the table, returning the next byte range to fill or
-    /// [`OpenStep::Done`].
-    pub fn step(&mut self) -> Result<OpenStep<'_, 'o>, Error> {
+    /// [`ReadStep::Done`].
+    pub fn step(&mut self) -> Result<ReadStep<'_, CsvTable<'o>>, Error> {
         if self.filled {
             self.filled = false;
             self.index += 1;
@@ -212,7 +200,7 @@ impl<'o> CsvOpen<'_, 'o> {
             let files = core::mem::replace(&mut self.specs, SmallVec::fixed(self.env, 0)?);
             let table =
                 CsvTable::from_sniffed(self.env, files.iter().copied(), sniffed, &self.options)?;
-            return Ok(OpenStep::Done(table));
+            return Ok(ReadStep::Done(table));
         }
         let file = *at!(self.specs, self.index);
         let len = file.len.min(SNIFF_BYTES);
@@ -221,7 +209,7 @@ impl<'o> CsvOpen<'_, 'o> {
             self.samples.push(Buffer::allocate(self.env, size)?)?;
         }
         let dst = at_mut!(self.samples, self.index).as_mut_slice::<u8>();
-        Ok(OpenStep::NeedBytes(ReadRequest::new(file.id, 0, dst, &mut self.filled)))
+        Ok(ReadStep::NeedBytes(NeedBytes::new(file.id, 0, dst, &mut self.filled)))
     }
 }
 

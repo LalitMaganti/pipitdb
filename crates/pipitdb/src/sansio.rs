@@ -13,7 +13,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub use pipit_kernel::bytes::{ByteRange, NeedBytes, ReadRequest};
+pub use pipit_kernel::bytes::{ByteRange, NeedBytes, ReadStep, drive};
 use pipit_kernel::env::Env;
 #[cfg(feature = "parquet")]
 use pipit_kernel::error::Error as KernelError;
@@ -35,14 +35,6 @@ use crate::{Column, Error, REGISTRY, Row};
 pub enum Format {
     Parquet,
     Csv,
-}
-
-/// Result of one [`OpenTable::step`] call.
-pub enum OpenStep<'a> {
-    /// Fill `dst()` with bytes from `(file(), offset())` and call `complete()`.
-    NeedBytes(ReadRequest<'a>),
-    /// Table metadata is parsed and the table is registered in the database.
-    Done,
 }
 
 /// Result of one [`Run::step`] call.
@@ -88,7 +80,7 @@ impl<'e> Database<'e> {
     ///
     /// File IDs are assigned sequentially starting from
     /// [`OpenTable::first_file`]. Drive the returned [`OpenTable`] with
-    /// [`OpenTable::step`] until [`OpenStep::Done`].
+    /// [`OpenTable::step`] until [`ReadStep::Done`].
     pub fn open_table<'db>(
         &'db mut self,
         name: &str,
@@ -215,17 +207,17 @@ impl OpenTable<'_, '_> {
     }
 
     /// Advances opening the table, returning a byte range to fill or
-    /// [`OpenStep::Done`].
-    pub fn step(&mut self) -> Result<OpenStep<'_>, Error> {
+    /// [`ReadStep::Done`].
+    pub fn step(&mut self) -> Result<ReadStep<'_, ()>, Error> {
         if self.done {
-            return Ok(OpenStep::Done);
+            return Ok(ReadStep::Done(()));
         }
         match &mut self.mode {
             #[cfg(feature = "parquet")]
             OpenMode::Parquet(open) => {
                 match open.step().map_err(|e| parquet_error(&self.name, e))? {
-                    pipit_parquet::table::OpenStep::NeedBytes(req) => Ok(OpenStep::NeedBytes(req)),
-                    pipit_parquet::table::OpenStep::Done(table) => {
+                    ReadStep::NeedBytes(req) => Ok(ReadStep::NeedBytes(req)),
+                    ReadStep::Done(table) => {
                         if let Some((file, codec)) = table.missing_codec() {
                             let codec = pipit_parquet::footer::codec_name(codec);
                             return Err(Error::Open(format!(
@@ -237,18 +229,18 @@ impl OpenTable<'_, '_> {
                         self.db.add_table(&self.name, table)?;
                         self.db.next_file += self.count;
                         self.done = true;
-                        Ok(OpenStep::Done)
+                        Ok(ReadStep::Done(()))
                     }
                 }
             }
             #[cfg(feature = "csv")]
             OpenMode::Csv(open) => match open.step().map_err(|e| csv_error(&self.name, e))? {
-                pipit_csv::OpenStep::NeedBytes(req) => Ok(OpenStep::NeedBytes(req)),
-                pipit_csv::OpenStep::Done(table) => {
+                ReadStep::NeedBytes(req) => Ok(ReadStep::NeedBytes(req)),
+                ReadStep::Done(table) => {
                     self.db.add_table(&self.name, table)?;
                     self.db.next_file += self.count;
                     self.done = true;
-                    Ok(OpenStep::Done)
+                    Ok(ReadStep::Done(()))
                 }
             },
             #[cfg(not(any(feature = "parquet", feature = "csv")))]
@@ -364,7 +356,7 @@ mod tests {
 
         let mut open = db.open_table("t", Format::Parquet, &[data.len() as u64]).unwrap();
         let mut open_reads = 0;
-        while let OpenStep::NeedBytes(mut req) = open.step().unwrap() {
+        while let ReadStep::NeedBytes(mut req) = open.step().unwrap() {
             open_reads += 1;
             let start = usize::try_from(req.offset()).unwrap();
             let dst = req.dst();
@@ -405,7 +397,7 @@ mod tests {
         let tiny = Env::new(Memory::new(Heap, 768)).unwrap();
         let mut tiny_db = Database::with_env(&tiny);
         let mut open = tiny_db.open_table("t", Format::Parquet, &[data.len() as u64]).unwrap();
-        let OpenStep::NeedBytes(mut req) = open.step().unwrap() else { panic!("expected tail") };
+        let ReadStep::NeedBytes(mut req) = open.step().unwrap() else { panic!("expected tail") };
         let start = usize::try_from(req.offset()).unwrap();
         let dst = req.dst();
         dst.copy_from_slice(&data[start..start + dst.len()]);
@@ -421,7 +413,7 @@ mod tests {
         let mut db = Database::with_env(&env);
 
         let mut open = db.open_table("t", Format::Csv, &[data.len() as u64]).unwrap();
-        while let OpenStep::NeedBytes(mut req) = open.step().unwrap() {
+        while let ReadStep::NeedBytes(mut req) = open.step().unwrap() {
             let start = usize::try_from(req.offset()).unwrap();
             let dst = req.dst();
             dst.copy_from_slice(&data[start..start + dst.len()]);

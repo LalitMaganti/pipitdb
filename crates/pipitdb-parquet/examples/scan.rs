@@ -8,13 +8,14 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
 
+use pipit_kernel::bytes::drive;
 use pipit_kernel::column::{DataType, Forms};
 use pipit_kernel::context::Context;
 use pipit_kernel::error::Error;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::scannable::Scannable;
 use pipit_parquet::codecs::Codecs;
-use pipit_parquet::table::{OpenStep, ParquetTable};
+use pipit_parquet::table::ParquetTable;
 
 fn read_at(file: &mut File, offset: u64, dst: &mut [u8]) -> Result<(), String> {
     file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
@@ -33,16 +34,12 @@ fn main() -> Result<(), String> {
         specs.push((id, len));
         files.push(file);
     }
-    let mut open = ParquetTable::open(env, &Codecs, &specs).map_err(|e| format!("{e:?}"))?;
-    let table = loop {
-        match open.step().map_err(|e| format!("{e:?}"))? {
-            OpenStep::NeedBytes(mut req) => {
-                read_at(&mut files[req.file() as usize], req.offset(), req.dst())?;
-                req.complete();
-            }
-            OpenStep::Done(table) => break table,
-        }
-    };
+    let open = ParquetTable::open(env, &Codecs, &specs).map_err(|e| format!("{e:?}"))?;
+    let table = drive(
+        open,
+        |o| o.step().map_err(|e| format!("{e:?}")),
+        |req| read_at(&mut files[req.file() as usize], req.offset(), req.dst()),
+    )?;
     let start = Instant::now();
     for column in 0..table.column_count() {
         let mut context = Context::new(env, None);
