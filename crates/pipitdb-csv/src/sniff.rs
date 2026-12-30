@@ -6,7 +6,7 @@
 //! whatever the budget or the size of reads, so the answer is too.
 
 use pipit_kernel::containers::SmallVec;
-use pipit_kernel::env::Env;
+use pipit_kernel::memory::Env;
 
 use crate::dialect::{Dialect, Field, Machine, Row};
 use crate::reader::count_lines_in;

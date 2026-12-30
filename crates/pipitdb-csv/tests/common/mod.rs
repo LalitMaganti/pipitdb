@@ -5,13 +5,13 @@ use std::fmt::Write as _;
 
 use pipit_csv::{CsvFile, CsvOpen, CsvTable, Error, Options};
 use pipit_kernel::Error as KernelError;
-use pipit_kernel::bytes::drive;
-use pipit_kernel::column::{DataType, Forms};
-use pipit_kernel::context::Context;
-use pipit_kernel::env::Heap;
-use pipit_kernel::env::{Env, Memory};
-use pipit_kernel::row_batch::RowBatch;
-use pipit_kernel::scannable::Scannable;
+use pipit_kernel::batch::Context;
+use pipit_kernel::batch::RowBatch;
+use pipit_kernel::batch::{DataType, Forms};
+use pipit_kernel::io::drive;
+use pipit_kernel::memory::Heap;
+use pipit_kernel::memory::{Env, Memory};
+use pipit_kernel::table::Scannable;
 
 /// What sniffing found: dialect, preamble, header, names and kinds.
 pub fn summary(table: &CsvTable) -> String {

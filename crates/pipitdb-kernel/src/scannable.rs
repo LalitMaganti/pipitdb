@@ -9,7 +9,7 @@ use core::marker::PhantomData;
 
 use crate::allocator::AllocError;
 use crate::column::{Bounds, ColumnView, DataType, Forms};
-pub use crate::condition::{Bound, CONDITIONS_MAX, Condition, Dynamic, float_key, string_key};
+use crate::condition::{CONDITIONS_MAX, Condition};
 use crate::containers::SmallVec;
 use crate::context::Context;
 use crate::env::Env;
@@ -21,7 +21,6 @@ use crate::error::Error;
 use crate::row_batch::RowBatch;
 use crate::selection::Selection;
 use crate::step::{DynSource, DynTransform, Name};
-pub use crate::table::Table;
 
 /// Named, typed columns, read into batches. Where a read is lives in
 /// `State`, which each run opens, as for a step.

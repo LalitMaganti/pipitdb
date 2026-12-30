@@ -1,7 +1,7 @@
 //! Shared aggregate function lookup and post-aggregate expression helpers,
 //! used by both PipeSQL's `AGGREGATE` stage and plain SQL's `GROUP BY`.
 
-use pipit_kernel::column::DataType;
+use pipit_kernel::batch::DataType;
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::function::DynAggregate;
 use pipit_kernel::function::aggregates::{Avg, Count, Max, Min, Sum};

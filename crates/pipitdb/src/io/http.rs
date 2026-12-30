@@ -19,8 +19,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::vec::Vec;
 
-use pipit_kernel::bytes::ByteRange;
-use pipit_kernel::env::Env;
+use pipit_kernel::io::ByteRange;
+use pipit_kernel::memory::Env;
 
 use super::read_ahead::ReadAhead;
 use super::{Plan, ReadError, Source};

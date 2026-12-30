@@ -1,15 +1,16 @@
 //! `ParquetTable`: Parquet files with the same columns, scanned as one table.
 
-use pipit_kernel::bytes::{ByteRange, NeedBytes, ReadStep};
-use pipit_kernel::column::{Bounds, ColumnView, DataType, Forms};
-use pipit_kernel::containers::Buffer;
+use pipit_kernel::batch::Context;
+use pipit_kernel::batch::{BATCH_ROWS_MAX, RowBatch};
+use pipit_kernel::batch::{ColumnView, DataType, Forms};
+use pipit_kernel::batch::{Kept, Selection};
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
-use pipit_kernel::context::Context;
-use pipit_kernel::env::AllocError;
-use pipit_kernel::env::Env;
-use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
-use pipit_kernel::row_batch::{Kept, Selection};
-use pipit_kernel::scannable::{CONDITIONS_MAX, Condition, Dynamic, Scannable, Summary, Unreadable};
+use pipit_kernel::io::{ByteRange, NeedBytes, ReadStep};
+use pipit_kernel::memory::AllocError;
+use pipit_kernel::memory::Buffer;
+use pipit_kernel::memory::Env;
+use pipit_kernel::table::Bounds;
+use pipit_kernel::table::{CONDITIONS_MAX, Condition, Dynamic, Scannable, Summary, Unreadable};
 
 use crate::chunk::ChunkReader;
 use crate::footer::ParquetFile;
@@ -607,8 +608,8 @@ mod tests {
     use std::string::{String, ToString};
     use std::vec::Vec;
 
-    use pipit_kernel::env::Env;
-    use pipit_kernel::scannable::float_key;
+    use pipit_kernel::memory::Env;
+    use pipit_kernel::table::float_key;
 
     use super::*;
     use crate::Uncompressed;
@@ -623,7 +624,7 @@ mod tests {
             .map(|(i, s)| (u32::try_from(i).unwrap(), s.len() as u64))
             .collect();
         let open = ParquetTable::open(env, &Uncompressed, &specs)?;
-        pipit_kernel::bytes::drive(open, ParquetOpen::step, |req| {
+        pipit_kernel::io::drive(open, ParquetOpen::step, |req| {
             if req.copy_from(slices[req.file() as usize]) { Ok(()) } else { Err(Error::Io) }
         })
     }
@@ -1004,8 +1005,7 @@ mod tests {
         let ids = kept(&table, &conditions, &files, |context, read| {
             if read >= 4096 {
                 context.reserve_bound(0).unwrap();
-                context
-                    .set_bound(0, Some(pipit_kernel::scannable::Bound::between(i64::MIN, 2, true)));
+                context.set_bound(0, Some(pipit_kernel::table::Bound::between(i64::MIN, 2, true)));
             }
         });
         assert_eq!(ids, (0..4096).chain(0..2048).collect::<Vec<i64>>());
@@ -1042,7 +1042,7 @@ mod tests {
                     .unwrap()
             );
             let column = batch.column(0).clone();
-            let dictionary = matches!(column.form(), pipit_kernel::column::Form::Dictionary(_));
+            let dictionary = matches!(column.form(), pipit_kernel::batch::Form::Dictionary(_));
             let mut flat = column;
             flat.make_in(&mut context, Forms::FLAT).unwrap();
             let strings = flat.string_values();
@@ -1057,12 +1057,12 @@ mod tests {
     #[test]
     fn scans_and_materializes_lazy_columns_via_need_bytes() {
         use pipit_kernel::query::{Binary, Builder, Named};
-        use pipit_kernel::scannable::DynScannable;
-        use pipit_kernel::session::{Session, Step as RunStep};
+        use pipit_kernel::query::{Session, Step as RunStep};
+        use pipit_kernel::table::DynScannable;
 
         let env = pipit_testing::env();
         let open = ParquetTable::open(env, &Uncompressed, &[(7, SMALL.len() as u64)]).unwrap();
-        let table = pipit_kernel::bytes::drive(open, ParquetOpen::step, |req| {
+        let table = pipit_kernel::io::drive(open, ParquetOpen::step, |req| {
             assert_eq!(req.file(), 7);
             if req.copy_from(SMALL) { Ok(()) } else { Err(Error::Io) }
         })
@@ -1120,8 +1120,8 @@ mod tests {
     #[test]
     fn prunes_row_groups_by_string_statistics() {
         use pipit_kernel::query::{Binary, Builder, Named};
-        use pipit_kernel::scannable::DynScannable;
-        use pipit_kernel::session::{Session, Step as RunStep};
+        use pipit_kernel::query::{Session, Step as RunStep};
+        use pipit_kernel::table::DynScannable;
 
         let env = pipit_testing::env();
         let table = open_slices(env, &[SMALL]).unwrap();

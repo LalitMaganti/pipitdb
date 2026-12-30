@@ -5,12 +5,12 @@
 
 use libfuzzer_sys::fuzz_target;
 use pipit_csv::{CsvTable, Options};
-use pipit_kernel::env::Heap;
-use pipit_kernel::column::Forms;
-use pipit_kernel::context::Context;
-use pipit_kernel::env::{Env, Memory};
-use pipit_kernel::row_batch::RowBatch;
-use pipit_kernel::scannable::Scannable;
+use pipit_kernel::memory::Heap;
+use pipit_kernel::batch::Forms;
+use pipit_kernel::batch::Context;
+use pipit_kernel::memory::{Env, Memory};
+use pipit_kernel::batch::RowBatch;
+use pipit_kernel::table::Scannable;
 
 fuzz_target!(|data: &[u8]| {
     let Some((&pick, bytes)) = data.split_first() else { return };

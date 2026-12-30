@@ -4,8 +4,8 @@
 
 #![allow(unsafe_code)]
 
-use pipit_kernel::env::Heap;
-use pipit_kernel::env::{Env, Memory, OwnedEnv};
+use pipit_kernel::memory::Heap;
+use pipit_kernel::memory::{Env, Memory, OwnedEnv};
 
 /// This thread's `Env`, made the first time it's asked for, and freed when
 /// the thread exits unless something allocated from it is still held.

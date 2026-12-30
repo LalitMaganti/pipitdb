@@ -5,20 +5,20 @@ extern crate std;
 use std::format;
 use std::vec::Vec as StdVec;
 
-use pipit_kernel::column::{ColumnView, DataType};
-use pipit_kernel::containers::Buffer;
-use pipit_kernel::context::Context;
+use pipit_kernel::batch::Context;
+use pipit_kernel::batch::{ColumnView, DataType};
+use pipit_kernel::memory::Buffer;
 
-use pipit_kernel::row_batch::Kept;
-use pipit_kernel::scannable::DynScannable;
-use pipit_kernel::scannable::Table;
-use pipit_kernel::session::{Prepared, Session};
+use pipit_kernel::batch::Kept;
+use pipit_kernel::query::{Prepared, Session};
+use pipit_kernel::table::DynScannable;
+use pipit_kernel::table::Table;
 
 use pipit_kernel::function::Function;
 use pipit_kernel::function::validity_of;
 
 use crate::stages::{AGGREGATION, JOINS, RELATIONAL};
-use pipit_kernel::scannable::Catalog;
+use pipit_kernel::table::Catalog;
 use pipit_syntax::error::ErrorCode;
 use pipit_syntax::expression::{Bind, call_bound};
 use pipit_syntax::parser::QUERIES_NESTED_MAX;

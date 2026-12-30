@@ -15,11 +15,11 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "parquet")]
 use pipit_kernel::Error as KernelError;
-pub use pipit_kernel::bytes::{ByteRange, NeedBytes, ReadStep, drive};
-use pipit_kernel::env::Env;
-use pipit_kernel::row_batch::Kept;
-use pipit_kernel::scannable::{Catalog, DynScannable, Scannable};
-use pipit_kernel::session::{self, OutputColumn, Prepared as KernelPrepared, Session};
+use pipit_kernel::batch::Kept;
+pub use pipit_kernel::io::{ByteRange, NeedBytes, ReadStep, drive};
+use pipit_kernel::memory::Env;
+use pipit_kernel::query::{self, OutputColumn, Prepared as KernelPrepared, Session};
+use pipit_kernel::table::{Catalog, DynScannable, Scannable};
 use pipit_syntax::compile::{compile, compile_next};
 
 #[cfg(any(feature = "parquet", feature = "csv"))]
@@ -312,7 +312,7 @@ impl Statement<'_> {
 
 /// A running query, driven by [`Run::step`].
 pub struct Run<'s> {
-    rows: session::Rows<'s>,
+    rows: query::Rows<'s>,
     columns: &'s [OutputColumn],
     next: u32,
 }
@@ -327,14 +327,14 @@ impl Run<'_> {
                 break false;
             }
             match self.rows.step()? {
-                session::Step::NeedBytes(_) => break true,
-                session::Step::Done => return Ok(Step::Done),
-                session::Step::Batch(_) => self.next = 0,
+                query::Step::NeedBytes(_) => break true,
+                query::Step::Done => return Ok(Step::Done),
+                query::Step::Batch(_) => self.next = 0,
             }
         };
         if need_batch {
             match self.rows.step()? {
-                session::Step::NeedBytes(req) => return Ok(Step::NeedBytes(req)),
+                query::Step::NeedBytes(req) => return Ok(Step::NeedBytes(req)),
                 _ => pipit_kernel::failed!(),
             }
         }
@@ -359,12 +359,12 @@ impl Run<'_> {
                 break;
             }
             match self.rows.step()? {
-                session::Step::NeedBytes(mut req) => {
+                query::Step::NeedBytes(mut req) => {
                     fill(&mut req)?;
                     req.complete();
                 }
-                session::Step::Done => return Ok(None),
-                session::Step::Batch(_) => self.next = 0,
+                query::Step::Done => return Ok(None),
+                query::Step::Batch(_) => self.next = 0,
             }
         }
         let Some(batch) = self.rows.batch() else { return Ok(None) };
@@ -379,8 +379,8 @@ impl Run<'_> {
 
 #[cfg(test)]
 mod tests {
-    use pipit_kernel::env::Heap;
-    use pipit_kernel::env::Memory;
+    use pipit_kernel::memory::Heap;
+    use pipit_kernel::memory::Memory;
 
     use super::*;
     use crate::Value;

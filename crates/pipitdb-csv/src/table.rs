@@ -7,14 +7,14 @@
 use core::cell::Cell;
 
 use pipit_kernel::Error as KernelError;
-use pipit_kernel::bytes::{NeedBytes, ReadStep};
-use pipit_kernel::column::{ColumnView, DataType, Forms, StringsBuilder};
-use pipit_kernel::containers::Buffer;
+use pipit_kernel::batch::Context;
+use pipit_kernel::batch::{BATCH_ROWS_MAX, RowBatch};
+use pipit_kernel::batch::{ColumnView, DataType, Forms, StringsBuilder};
 use pipit_kernel::containers::{BitSlice, SMALL_VEC_MAX, SmallVec};
-use pipit_kernel::context::Context;
-use pipit_kernel::env::Env;
-use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
-use pipit_kernel::scannable::Scannable;
+use pipit_kernel::io::{NeedBytes, ReadStep};
+use pipit_kernel::memory::Buffer;
+use pipit_kernel::memory::Env;
+use pipit_kernel::table::Scannable;
 
 use crate::dialect::{ESCAPED, Field};
 use crate::reader::{Rows, Step};
@@ -23,7 +23,7 @@ use crate::types::{self, Kind};
 use crate::{Error, Options};
 
 /// A CSV file whose bytes are supplied by the caller via
-/// [`NeedBytes`](pipit_kernel::bytes::NeedBytes).
+/// [`NeedBytes`](pipit_kernel::io::NeedBytes).
 #[derive(Clone, Copy, Debug)]
 pub struct CsvFile {
     /// Opaque file identifier reported in `NeedBytes::file`.
@@ -801,8 +801,8 @@ mod tests {
     #[test]
     fn scans_csv_via_need_bytes() {
         use pipit_kernel::query::{Builder, Named};
-        use pipit_kernel::scannable::DynScannable;
-        use pipit_kernel::session::{Session, Step as RunStep};
+        use pipit_kernel::query::{Session, Step as RunStep};
+        use pipit_kernel::table::DynScannable;
 
         let env = pipit_testing::env();
         let data: &[u8] = b"id,name\n1,alice\n2,bob\n3,carol\n";

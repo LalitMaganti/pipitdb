@@ -29,6 +29,7 @@ pub use crate::ops::{
 pub use crate::plan::PLAN_NODES_MAX;
 use crate::plan::{CHILDREN_MAX, ColumnId, DynOp, LogicalPlan, PlanNodeId, Scope, has};
 use crate::scalar::BindScalarOp;
+pub use crate::session::{OutputColumn, ParamValue, Prepared, Rows, Session, Step};
 pub use crate::settings::{PLAN_DEPTH_MAX, PREDICATE_NODES_MAX, build_setting};
 pub use crate::window_builtin::Ranking;
 

@@ -18,8 +18,7 @@ use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
 use crate::allocator::{AllocError, DeferredDrop, ScopedAllocator, drop_value, layout};
-use crate::buffer::BUFFER_ALIGNMENT_BYTES;
-pub use crate::buffer::{Buffer, Primitive, Unwritten};
+use crate::buffer::{BUFFER_ALIGNMENT_BYTES, Primitive};
 use crate::env::{Env, MemoryKind};
 pub use crate::names::{Name, Names};
 /// `len` values, zeroed when made, in one allocation of exactly their size,

@@ -2,13 +2,13 @@ extern crate std;
 
 use std::vec::Vec;
 
-use pipit_kernel::column::{ColumnView, DataType};
-use pipit_kernel::containers::Buffer;
-use pipit_kernel::context::Context;
-use pipit_kernel::row_batch::Kept;
-use pipit_kernel::scannable::Table;
-use pipit_kernel::scannable::{Catalog, DynScannable};
-use pipit_kernel::session::Session;
+use pipit_kernel::batch::Context;
+use pipit_kernel::batch::Kept;
+use pipit_kernel::batch::{ColumnView, DataType};
+use pipit_kernel::memory::Buffer;
+use pipit_kernel::query::Session;
+use pipit_kernel::table::Table;
+use pipit_kernel::table::{Catalog, DynScannable};
 use pipit_pipesql::PipeSql;
 use pipit_pipesql::stages::{AGGREGATION, JOINS, RELATIONAL};
 use pipit_syntax::compile::compile;

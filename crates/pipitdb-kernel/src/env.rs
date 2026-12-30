@@ -9,7 +9,7 @@
 
 use core::ops::Deref;
 
-pub use crate::allocator::{AllocError, Allocator, Heap, ScopedAllocator};
+use crate::allocator::{AllocError, Allocator};
 use crate::allocator::{
     Budget, INDICES_BYTES, SMALL_BYTES, SelfOwned, SlabAllocator, VALUES_BYTES,
 };

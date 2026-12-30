@@ -10,12 +10,12 @@ pub use self::regex::REGEX_FUNCTIONS;
 
 use pipit_kernel::Error;
 use pipit_kernel::at;
-use pipit_kernel::column::{ColumnView, DataType};
+use pipit_kernel::batch::Context;
+use pipit_kernel::batch::{ColumnView, DataType};
 use pipit_kernel::containers::SmallVec;
-use pipit_kernel::context::Context;
-use pipit_kernel::env::AllocError;
 use pipit_kernel::function::Function;
 use pipit_kernel::function::validity_of;
+use pipit_kernel::memory::AllocError;
 use pipit_kernel::query::{SMALL_VEC_MAX, Value};
 use pipit_syntax::ast::Node;
 use pipit_syntax::compile::Compiler;
@@ -480,9 +480,9 @@ mod tests {
     use std::string::String;
     use std::vec::Vec;
 
-    use pipit_kernel::scannable::Table;
-    use pipit_kernel::scannable::{Catalog, DynScannable};
-    use pipit_kernel::session::Session;
+    use pipit_kernel::query::Session;
+    use pipit_kernel::table::Table;
+    use pipit_kernel::table::{Catalog, DynScannable};
     use pipit_pipesql::stages::RELATIONAL;
     use pipit_syntax::compile::compile;
     use pipit_syntax::registry::Registry;

@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
-use pipit_kernel::env::Heap;
-use pipit_kernel::env::{Env, Memory};
+use pipit_kernel::memory::Heap;
+use pipit_kernel::memory::{Env, Memory};
 use pipit_syntax::error::ErrorKind;
 use pipit_syntax::parser::parse_next_query;
 use pipit_syntax::registry::Registry;
