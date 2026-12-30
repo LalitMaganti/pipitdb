@@ -456,6 +456,7 @@ dependencies = [
  "pipitdb-parquet",
  "pipitdb-pipesql",
  "pipitdb-sql",
+ "pipitdb-syntax",
  "pipitdb-testing",
  "ureq",
 ]
@@ -473,6 +474,7 @@ dependencies = [
  "pipitdb-parquet",
  "pipitdb-pipesql",
  "pipitdb-sql",
+ "pipitdb-syntax",
  "pipitdb-testing",
 ]
 
@@ -496,6 +498,7 @@ dependencies = [
  "csv-core",
  "pipitdb-kernel",
  "pipitdb-pipesql",
+ "pipitdb-syntax",
  "pipitdb-testing",
 ]
 

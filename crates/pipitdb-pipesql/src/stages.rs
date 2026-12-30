@@ -5,15 +5,16 @@ use pipit_kernel::containers::SmallVec;
 use pipit_kernel::ops::{Aggregate, Compute, JoinKind};
 use pipit_kernel::query::SMALL_VEC_MAX;
 
-use crate::aggregate::{aggregate, compile_aggregate_call};
-use crate::ast::{Node, Tag};
-use crate::compile::{Compiler, Named, SetOp};
-use crate::error::{Error, ErrorCode, Unsupported};
-use crate::frontend::Rule;
-use crate::keywords::same_word;
-use crate::lexer::TokenKind;
-use crate::parser::Parser;
+use pipit_syntax::aggregate::{aggregate, compile_aggregate_call};
+use pipit_syntax::ast::{Node, Tag};
+use pipit_syntax::compile::{Compiler, Named, SetOp};
+use pipit_syntax::error::{Error, ErrorCode, Unsupported};
+use pipit_syntax::keywords::same_word;
+use pipit_syntax::lexer::TokenKind;
+use pipit_syntax::parser::Parser;
 use pipit_syntax::window::compile_windows;
+
+use crate::frontend::Rule;
 
 /// Selecting and filtering rows.
 #[expect(clippy::redundant_closure_for_method_calls, reason = "HRTB fn pointer coercion")]
@@ -437,10 +438,10 @@ mod tests {
     use std::string::{String, ToString};
     use std::vec::Vec;
 
-    use crate::ast::{Ast, Tag};
-    use crate::error::ErrorCode;
-    use crate::parser::parse_query;
-    use crate::registry::Registry;
+    use pipit_syntax::ast::{Ast, Tag};
+    use pipit_syntax::error::ErrorCode;
+    use pipit_syntax::parser::parse_query;
+    use pipit_syntax::registry::Registry;
 
     use super::*;
 

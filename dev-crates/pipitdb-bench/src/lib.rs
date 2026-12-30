@@ -9,10 +9,10 @@ use pipit_kernel::row_batch::BATCH_ROWS_MAX;
 use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::session::{Prepared, Session};
 use pipit_kernel::table::Table;
-use pipit_pipesql::compile::compile;
-use pipit_pipesql::lexer::{Lexer, TokenKind};
-use pipit_pipesql::parser::{parse_expression, parse_query};
-use pipit_pipesql::registry::Registry;
+use pipit_syntax::compile::compile;
+use pipit_syntax::lexer::{Lexer, TokenKind};
+use pipit_syntax::parser::{parse_expression, parse_query};
+use pipit_syntax::registry::Registry;
 
 /// This thread's `Env`.
 pub fn env() -> &'static Env {

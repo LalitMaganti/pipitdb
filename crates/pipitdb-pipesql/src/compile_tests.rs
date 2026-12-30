@@ -1,4 +1,4 @@
-use crate::compile::*;
+use pipit_syntax::compile::*;
 
 extern crate std;
 
@@ -17,13 +17,13 @@ use pipit_kernel::table::Table;
 use pipit_kernel::function::Function;
 use pipit_kernel::function::validity_of;
 
-use crate::choices::CHOICES;
-use crate::error::ErrorCode;
-use crate::expression::{Bind, call_bound};
-use crate::parser::QUERIES_NESTED_MAX;
-use crate::registry::{FunctionRule, Registry};
 use crate::stages::{AGGREGATION, JOINS, RELATIONAL};
 use pipit_kernel::scannable::Catalog;
+use pipit_syntax::choices::CHOICES;
+use pipit_syntax::error::ErrorCode;
+use pipit_syntax::expression::{Bind, call_bound};
+use pipit_syntax::parser::QUERIES_NESTED_MAX;
+use pipit_syntax::registry::{FunctionRule, Registry};
 
 static PIPESQL: crate::PipeSql = crate::PipeSql::new(&[RELATIONAL, AGGREGATION, JOINS]);
 static REGISTRY: Registry = Registry::new(&[&PIPESQL]).with_functions(&[CHOICES, HALF, TOTAL]);
@@ -1100,9 +1100,9 @@ fn reports_what_it_cant_compile() {
     assert_eq!(error("FROM t |> SELECT 9223372036854775808 AS x"), (ErrorCode::NumberTooLarge, 17));
     // A chain of operators is as deep as it is long.
     let chain = |n| format!("FROM t |> SELECT a{} AS x", " + a".repeat(n));
-    let deepest = chain(crate::parser::NESTING_MAX - 1);
+    let deepest = chain(pipit_syntax::parser::NESTING_MAX - 1);
     assert!(compile(pipit_testing::env(), &REGISTRY, &catalog(), deepest.as_bytes()).is_ok());
-    assert_eq!(error(&chain(crate::parser::NESTING_MAX)), (ErrorCode::NestingTooDeep, 17));
+    assert_eq!(error(&chain(pipit_syntax::parser::NESTING_MAX)), (ErrorCode::NestingTooDeep, 17));
     assert_eq!(error("FROM t |> WHERE c > 1"), (ErrorCode::UnknownColumn, 16));
     // Computed, as a predicate can't test them.
     assert_eq!(kept("FROM t |> WHERE a > b |> SELECT a"), []);
@@ -1112,8 +1112,8 @@ fn reports_what_it_cant_compile() {
     assert_eq!(error("FROM t |> WHERE a > 9223372036854775808"), (ErrorCode::NumberTooLarge, 20));
     // As wide as nesting and the tree allow: an `OR` of comparisons nests
     // as deep as it has terms, of four nodes each.
-    let room = crate::ast::BLOCK_NODES * crate::ast::BLOCK_SLOTS / 8;
-    let terms = (crate::parser::NESTING_MAX - 1).min(room);
+    let room = pipit_syntax::ast::BLOCK_NODES * pipit_syntax::ast::BLOCK_SLOTS / 8;
+    let terms = (pipit_syntax::parser::NESTING_MAX - 1).min(room);
     let wide = (0..terms).map(|i| format!("a = {i}")).collect::<StdVec<_>>().join(" OR ");
     assert_eq!(kept(&format!("FROM t |> WHERE {wide} |> SELECT a")), [1.0, 2.0]);
     // As `a = 'a'` is.

@@ -17,9 +17,9 @@ use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::session::Session;
 use pipit_kernel::table::Table;
 
-use crate::compile::compile;
-use crate::registry::Registry;
 use crate::stages::{AGGREGATION, JOINS, RELATIONAL};
+use pipit_syntax::compile::compile;
+use pipit_syntax::registry::Registry;
 
 static PIPESQL: crate::PipeSql = crate::PipeSql::new(&[RELATIONAL, JOINS, AGGREGATION]);
 static REGISTRY: Registry = Registry::new(&[&PIPESQL]);
@@ -681,7 +681,7 @@ fn takes_the_value_of_a_subquery() {
     let code = |query: &str| {
         compile(pipit_testing::env(), &REGISTRY, &tables, query.as_bytes()).err().unwrap().code
     };
-    let unsupported = crate::error::ErrorCode::Unsupported;
+    let unsupported = pipit_syntax::error::ErrorCode::Unsupported;
     for query in [
         "FROM p |> WHERE pv = (FROM b |> WHERE bk = pk |> AGGREGATE max(bv))",
         "FROM p AS x |> WHERE pv = (FROM b |> WHERE bk = x.pk |> AGGREGATE max(bv))",
@@ -689,7 +689,7 @@ fn takes_the_value_of_a_subquery() {
         assert_eq!(code(query), unsupported, "{query}");
     }
     let typo = "FROM p |> WHERE pv = (FROM b |> WHERE bk = pz |> AGGREGATE max(bv))";
-    assert_eq!(code(typo), crate::error::ErrorCode::UnknownColumn);
+    assert_eq!(code(typo), pipit_syntax::error::ErrorCode::UnknownColumn);
     // Nor of two columns.
     for query in [
         "FROM p |> WHERE pv = (FROM b |> WHERE bk = pk |> AGGREGATE max(bv))",
@@ -752,5 +752,5 @@ fn tests_whether_a_subquery_has_a_row_or_a_value() {
     // Not `IN` of values of two types, whose nulls the join couldn't find.
     let mixed = "FROM p |> WHERE pk * 1.5 IN (FROM b |> SELECT bk)";
     let compiled = compile(pipit_testing::env(), &REGISTRY, &tables, mixed.as_bytes());
-    assert_eq!(compiled.err().unwrap().code, crate::error::ErrorCode::Unsupported);
+    assert_eq!(compiled.err().unwrap().code, pipit_syntax::error::ErrorCode::Unsupported);
 }

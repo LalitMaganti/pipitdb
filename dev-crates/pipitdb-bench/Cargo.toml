@@ -15,6 +15,7 @@ pipitdb-kernel = { path = "../../crates/pipitdb-kernel" }
 pipitdb-parquet = { path = "../../crates/pipitdb-parquet" }
 pipitdb-pipesql = { path = "../../crates/pipitdb-pipesql" }
 pipitdb-sql = { path = "../../crates/pipitdb-sql", optional = true }
+pipitdb-syntax = { path = "../../crates/pipitdb-syntax" }
 pipitdb-testing = { path = "../pipitdb-testing" }
 pipitdb-csv = { path = "../../crates/pipitdb-csv", optional = true }
 

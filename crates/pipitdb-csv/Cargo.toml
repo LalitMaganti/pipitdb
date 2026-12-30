@@ -19,6 +19,7 @@ csv-core = { version = "0.1.13", default-features = false }
 # Tests and examples use each thread's `Env`.
 pipitdb-testing = { path = "../../dev-crates/pipitdb-testing" }
 pipitdb-pipesql = { path = "../pipitdb-pipesql" }
+pipitdb-syntax = { path = "../pipitdb-syntax" }
 
 [lints]
 workspace = true
