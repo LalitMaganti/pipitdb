@@ -186,7 +186,7 @@ impl Bound {
     /// of `bounds` is outside it. Testing costs the rows it keeps too, and
     /// rows it drops leave the rest sparse for every step after. Nulls are
     /// left to what reads the bound's rows to drop.
-    pub fn worth_testing(self, bounds: Option<Bounds>) -> bool {
+    pub(crate) fn worth_testing(self, bounds: Option<Bounds>) -> bool {
         let Some(bounds) = bounds else { return true };
         let hi = self.range.lo.wrapping_add_unsigned(self.range.span);
         // A range that wraps round is rare: it's tested.

@@ -3,7 +3,6 @@
 use crate::containers::BitSlice;
 use alloc::borrow::Cow;
 use core::cell::Cell;
-use core::mem::MaybeUninit;
 
 use crate::allocator::AllocError;
 pub(crate) use crate::buffer::StringRef;
@@ -77,14 +76,14 @@ pub enum DataType {
 impl DataType {
     /// How many bytes a value takes: a word, or for a string, a view: where
     /// its bytes start, and how many there are.
-    pub fn width_bytes(self) -> usize {
+    pub(crate) fn width_bytes(self) -> usize {
         match self {
             DataType::Int64 | DataType::Float64 | DataType::String => 8,
         }
     }
 
     /// Whether a column's values are views into a buffer of bytes.
-    pub fn has_bytes(self) -> bool {
+    pub(crate) fn has_bytes(self) -> bool {
         matches!(self, DataType::String)
     }
 }
@@ -547,7 +546,7 @@ impl ColumnView {
     /// one, or else a flat copy. For a reader that must take a form the core
     /// couldn't rule out ahead.
     #[inline]
-    pub fn in_forms(
+    pub(crate) fn in_forms(
         &self,
         context: &mut Context,
         forms: Forms,
@@ -560,7 +559,7 @@ impl ColumnView {
 
     /// Whether this view's values are `other`'s: the same values of the same
     /// buffer, as two batches of a dictionary column from one chunk share.
-    pub fn shares_values(&self, other: &ColumnView) -> bool {
+    pub(crate) fn shares_values(&self, other: &ColumnView) -> bool {
         let (mine, theirs) = (self.header(), other.header());
         core::ptr::eq(mine.storage.values().as_ptr::<u8>(), theirs.storage.values().as_ptr::<u8>())
             && (mine.value_start, mine.len) == (theirs.value_start, theirs.len)
@@ -660,14 +659,14 @@ impl ColumnView {
     }
 
     /// Whether any row may be null.
-    pub fn has_nulls(&self) -> bool {
+    pub(crate) fn has_nulls(&self) -> bool {
         check!(!self.is_lazy());
         self.header().validity.is_some()
     }
 
     /// Which rows of a flat view aren't null, or `None` if none are, for
     /// reading in a loop.
-    pub fn validity(&self) -> Option<Validity<'_>> {
+    pub(crate) fn validity(&self) -> Option<Validity<'_>> {
         self.check_flat();
         self.values().validity()
     }
@@ -754,7 +753,7 @@ impl<'a> Values<'a> {
     }
 
     /// Which values aren't null, or `None` if none are, for reading in a loop.
-    pub fn validity(self) -> Option<Validity<'a>> {
+    pub(crate) fn validity(self) -> Option<Validity<'a>> {
         let bits = self.header.validity.as_ref()?.as_slice::<u8>();
         Some(Validity { bits, start: self.start, row_count: self.len })
     }
@@ -930,16 +929,6 @@ impl StringsBuilder {
         self.0.push_iter(bytes);
     }
 
-    /// Adds the string `write` writes in place, in the room after the
-    /// strings so far, as `Unwritten::write_in_place` lets it.
-    #[inline]
-    pub fn push_with(
-        &mut self,
-        write: impl for<'a> FnOnce(&'a mut [MaybeUninit<u8>]) -> &'a mut [u8],
-    ) {
-        self.0.push_with(write);
-    }
-
     /// The column, with `validity`, once every string is added. Bytes room
     /// was made for and not used are zeroed, so every byte is written.
     pub fn finish(
@@ -987,19 +976,15 @@ pub(crate) fn string_buffers<'s>(
 
 /// A view's bitmap of the rows that aren't null.
 #[derive(Clone, Copy)]
-pub struct Validity<'a> {
+pub(crate) struct Validity<'a> {
     bits: &'a [u8],
     start: u32,
     row_count: u32,
 }
 
 impl<'a> Validity<'a> {
-    pub fn row_count(self) -> u32 {
-        self.row_count
-    }
-
     /// Whether row `row` isn't null.
-    pub fn is_valid(self, row: usize) -> bool {
+    pub(crate) fn is_valid(self, row: usize) -> bool {
         check!(row < self.row_count as usize);
         BitSlice::of(self.bits).get(self.start as usize + row)
     }

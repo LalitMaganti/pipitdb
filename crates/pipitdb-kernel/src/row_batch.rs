@@ -71,7 +71,7 @@ impl<'a> RowBatch<'a> {
     }
 
     /// The columns, to read, and the selection, to narrow, at once.
-    pub fn columns_and_selection(&mut self) -> (&[ColumnView], &mut Selection) {
+    pub(crate) fn columns_and_selection(&mut self) -> (&[ColumnView], &mut Selection) {
         let columns = self.columns.as_deref().unwrap_or_default();
         (columns, &mut self.selection)
     }
@@ -108,7 +108,7 @@ impl<'a> RowBatch<'a> {
     /// Adds a copy of each of `columns`, which outlive the batch, lent to it.
     /// Fails, adding none, if the batch can't grow.
     #[inline]
-    pub fn push_borrowed<I>(&mut self, env: &Env, columns: I) -> Result<(), AllocError>
+    pub(crate) fn push_borrowed<I>(&mut self, env: &Env, columns: I) -> Result<(), AllocError>
     where
         I: IntoIterator<Item = &'a ColumnView>,
         I::IntoIter: ExactSizeIterator,
@@ -165,7 +165,7 @@ impl<'a> RowBatch<'a> {
     }
 
     /// Drops the last column.
-    pub fn pop_column(&mut self) {
+    pub(crate) fn pop_column(&mut self) {
         let Some(views) = &mut self.columns else { failed!() };
         let Some(_) = views.pop() else { failed!() };
         let last = views.len();
@@ -173,7 +173,7 @@ impl<'a> RowBatch<'a> {
     }
 
     /// Replaces column `index` with `column`, of as many rows.
-    pub fn set_column(&mut self, index: u32, column: ColumnView) {
+    pub(crate) fn set_column(&mut self, index: u32, column: ColumnView) {
         check!(column.row_count() == self.row_count);
         let Some(views) = &mut self.columns else { failed!() };
         *at_mut!(views, index as usize) = column;

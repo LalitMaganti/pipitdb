@@ -17,7 +17,7 @@ use crate::statement::{PARAMS_MAX, Statement};
 use crate::string_pool::{Id, StringPool};
 
 /// The most scratch selections a run can have.
-pub const SCRATCH_SELECTIONS_MAX: usize = 1 << 10;
+pub(crate) const SCRATCH_SELECTIONS_MAX: usize = 1 << 10;
 
 /// A scalar value bound to a query parameter for a run.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -77,7 +77,7 @@ pub struct Context<'a> {
 }
 
 /// An exact bitset of present `Int64` join keys over `[lo, lo + span]`.
-pub struct KeyBitset {
+pub(crate) struct KeyBitset {
     /// Smallest key in the set.
     lo: i64,
     /// Distance from `lo` to the largest key (`hi - lo`).
@@ -88,7 +88,12 @@ pub struct KeyBitset {
 
 impl KeyBitset {
     /// Builds an exact bitset for `keys` spanning `[lo, hi]`.
-    pub fn from_keys(env: &Env, keys: &[i64], lo: i64, hi: i64) -> Result<KeyBitset, AllocError> {
+    pub(crate) fn from_keys(
+        env: &Env,
+        keys: &[i64],
+        lo: i64,
+        hi: i64,
+    ) -> Result<KeyBitset, AllocError> {
         let span = hi.wrapping_sub(lo).cast_unsigned();
         #[expect(clippy::cast_possible_truncation, reason = "bounded by caller")]
         let mut bits = Bitmap::new(env, span as usize + 1)?;
@@ -265,7 +270,7 @@ impl<'a> Context<'a> {
     /// this when making their states, so no batch allocates. Steps never
     /// run at once, so they share them: there are as many as the most any
     /// step reserved.
-    pub fn reserve_selections(&mut self, count: usize) -> Result<(), AllocError> {
+    pub(crate) fn reserve_selections(&mut self, count: usize) -> Result<(), AllocError> {
         if count > SCRATCH_SELECTIONS_MAX {
             return Err(AllocError);
         }
@@ -281,12 +286,12 @@ impl<'a> Context<'a> {
 
     /// Takes the scratch selections, for a step to use while it runs and
     /// then give back. They hold whatever the last step left in them.
-    pub fn take_selections(&mut self) -> Option<SmallVec<Selection>> {
+    pub(crate) fn take_selections(&mut self) -> Option<SmallVec<Selection>> {
         self.selections.take()
     }
 
     /// Gives back the scratch selections `take_selections` took.
-    pub fn give_selections(&mut self, selections: Option<SmallVec<Selection>>) {
+    pub(crate) fn give_selections(&mut self, selections: Option<SmallVec<Selection>>) {
         self.selections = selections;
     }
 
@@ -323,7 +328,7 @@ impl<'a> Context<'a> {
     }
 
     /// Publishes an exact key bitset alongside the bound in `slot`.
-    pub fn set_bitset(&mut self, slot: u32, bitset: KeyBitset) -> Result<(), AllocError> {
+    pub(crate) fn set_bitset(&mut self, slot: u32, bitset: KeyBitset) -> Result<(), AllocError> {
         let bitsets = match &mut self.bitsets {
             Some(b) => b,
             None => self.bitsets.insert(SmallVec::new(self.env, PARAMS_MAX)?),
@@ -332,13 +337,13 @@ impl<'a> Context<'a> {
     }
 
     /// The exact key bitset published alongside the bound in `slot`, if any.
-    pub fn bitset(&self, slot: u32) -> Option<&KeyBitset> {
+    pub(crate) fn bitset(&self, slot: u32) -> Option<&KeyBitset> {
         self.bitsets.as_deref()?.iter().rev().find(|(s, _)| *s == slot).map(|(_, b)| b)
     }
 
     /// The run's string pool, so the ids of strings interned anywhere in it
     /// can be compared.
-    pub fn string_pool(&mut self) -> Result<&mut StringPool, AllocError> {
+    pub(crate) fn string_pool(&mut self) -> Result<&mut StringPool, AllocError> {
         if self.string_pool.is_none() {
             self.string_pool = Some(StringPool::new(self.env)?);
         }

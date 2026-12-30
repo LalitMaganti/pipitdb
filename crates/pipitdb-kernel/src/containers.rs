@@ -1868,7 +1868,7 @@ impl<W: Word> BitSlice<W> {
     ///
     /// `at` must be within the bits.
     #[inline]
-    pub unsafe fn get_unchecked(&self, at: usize) -> bool {
+    pub(crate) unsafe fn get_unchecked(&self, at: usize) -> bool {
         // SAFETY: guaranteed by the caller.
         unsafe { self.0.get_unchecked(at / W::BITS) }.bit(at % W::BITS)
     }
@@ -1923,7 +1923,7 @@ impl BitSlice<u8> {
 
 impl BitSlice {
     /// Sets each bit `other` sets.
-    pub fn or_with(&mut self, other: &BitSlice) {
+    pub(crate) fn or_with(&mut self, other: &BitSlice) {
         for (word, &other) in self.0.iter_mut().zip(other.words()) {
             *word |= other;
         }
