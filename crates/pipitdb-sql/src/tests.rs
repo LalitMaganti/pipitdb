@@ -12,7 +12,7 @@ use pipit_kernel::table::{Catalog, DynScannable};
 use pipit_pipesql::PipeSql;
 use pipit_pipesql::stages::{AGGREGATION, JOINS, RELATIONAL};
 use pipit_syntax::compile::compile;
-use pipit_syntax::error::ErrorCode;
+use pipit_syntax::error::{ErrorCode, Unsupported};
 use pipit_syntax::registry::CHOICES;
 use pipit_syntax::registry::Registry;
 
@@ -163,6 +163,13 @@ fn err(sql: &str) -> ErrorCode {
     compile(pipit_testing::env(), &REGISTRY, &cat, sql.as_bytes()).err().unwrap().code
 }
 
+fn unsupported_detail(sql: &str) -> u16 {
+    let cat = catalog();
+    let error = compile(pipit_testing::env(), &REGISTRY, &cat, sql.as_bytes()).err().unwrap();
+    assert_eq!(error.code, ErrorCode::Unsupported, "{sql}");
+    error.detail
+}
+
 #[test]
 fn select_where_order_limit_and_aliases() {
     assert_eq!(col0("SELECT v FROM t WHERE k = 1 ORDER BY v DESC"), nums(&[20, 10]));
@@ -219,6 +226,32 @@ fn joins_inner_left_right_cross_using() {
     // Comma join + CROSS JOIN
     assert_eq!(col0("SELECT count(*) FROM t, u"), nums(&[12]));
     assert_eq!(col0("SELECT count(*) FROM t CROSS JOIN u"), nums(&[12]));
+    // Explicit AS semi/anti aliases still work.
+    assert_eq!(
+        col0("SELECT semi.v FROM t AS semi JOIN u AS anti ON semi.k = anti.k ORDER BY semi.v"),
+        nums(&[10, 20, 30])
+    );
+}
+
+#[test]
+fn rejects_semi_and_anti_joins_as_unsupported() {
+    let join = Unsupported::Join as u16;
+    for sql in [
+        "SELECT * FROM t SEMI JOIN u USING (k)",
+        "SELECT * FROM t SEMI JOIN u ON t.k = u.k",
+        "SELECT * FROM t ANTI JOIN u USING (k)",
+        "SELECT * FROM t ANTI JOIN u ON t.k = u.k",
+        "SELECT * FROM t LEFT SEMI JOIN u USING (k)",
+        "SELECT * FROM t LEFT SEMI JOIN u ON t.k = u.k",
+        "SELECT * FROM t LEFT ANTI JOIN u USING (k)",
+        "SELECT * FROM t LEFT ANTI JOIN u ON t.k = u.k",
+        "SELECT * FROM t RIGHT SEMI JOIN u USING (k)",
+        "SELECT * FROM t RIGHT ANTI JOIN u ON t.k = u.k",
+        "SELECT * FROM t a SEMI JOIN u USING (k)",
+        "SELECT * FROM t AS a ANTI JOIN u ON a.k = u.k",
+    ] {
+        assert_eq!(unsupported_detail(sql), join, "{sql}");
+    }
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! `Tag::Select` nodes in the shared `pipit_syntax` AST.
 
 use pipit_syntax::ast::{Node, Tag};
-use pipit_syntax::error::{Error, ErrorCode, Span};
+use pipit_syntax::error::{Error, ErrorCode, Span, Unsupported};
 use pipit_syntax::lexer::TokenKind;
 use pipit_syntax::lexer::same_word;
 use pipit_syntax::parser::Parser;
@@ -64,6 +64,8 @@ const FROM_CLAUSE_WORDS: &[&[u8]] = &[
     b"full",
     b"natural",
     b"outer",
+    b"semi",
+    b"anti",
     b"on",
     b"using",
     b"as",
@@ -214,7 +216,7 @@ fn parse_from(parser: &mut Parser<'_>) -> Result<Node, Error> {
 }
 
 /// Parses `[INNER | LEFT [OUTER] | RIGHT [OUTER] | CROSS] JOIN`, returning
-/// `(kind, is_cross)`.
+/// `(kind, is_cross)`. Rejects `SEMI` and `ANTI` joins as unsupported.
 fn parse_join_keyword(parser: &mut Parser<'_>) -> Result<Option<(SqlJoinKind, bool)>, Error> {
     if parser.eat_word("join")? {
         return Ok(Some((SqlJoinKind::Inner, false)));
@@ -227,13 +229,24 @@ fn parse_join_keyword(parser: &mut Parser<'_>) -> Result<Option<(SqlJoinKind, bo
         parser.expect_word("join")?;
         return Ok(Some((SqlJoinKind::Inner, true)));
     }
+    if parser.at_word("semi") || parser.at_word("anti") {
+        let span = parser.current().span;
+        parser.advance()?;
+        parser.expect_word("join")?;
+        return Err(Error::unsupported(Unsupported::Join, span));
+    }
     if parser.at_word("left") || parser.at_word("right") {
+        let span = parser.current().span;
         let kind = if parser.eat_word("left")? {
             SqlJoinKind::Left
         } else {
             parser.advance()?;
             SqlJoinKind::Right
         };
+        if parser.eat_word("semi")? || parser.eat_word("anti")? {
+            parser.expect_word("join")?;
+            return Err(Error::unsupported(Unsupported::Join, span));
+        }
         parser.eat_word("outer")?;
         parser.expect_word("join")?;
         return Ok(Some((kind, false)));
