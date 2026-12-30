@@ -466,32 +466,30 @@ impl Parser<'_> {
     /// only.
     fn in_list(&mut self, operand: Node) -> Result<Node, Error> {
         self.advance()?;
-        self.expect(TokenKind::LeftParen)?;
-        if self.starts_subquery() {
-            let query = self.query()?;
-            self.expect(TokenKind::RightParen)?;
-            return Ok(self.operation(Tag::Binary, Operator::In, &[operand, query]));
-        }
-        let list = self.items(Tag::List, TokenKind::Comma, &mut |parser, _| {
-            let negative = parser.current().kind == TokenKind::Minus;
-            if negative {
-                parser.advance()?;
+        let rhs = self.parens(|parser| {
+            if parser.starts_subquery() {
+                return parser.query();
             }
-            let null = !negative && parser.at_word("null");
-            let token = parser.advance()?;
-            let number = matches!(token.kind, TokenKind::Integer | TokenKind::Float);
-            if !number && !null && (negative || token.kind != TokenKind::String) {
-                return Err(Error::new(ErrorCode::ExpectedExpression, token.span));
-            }
-            let item = if null { Node::leaf(Tag::Word, token.span) } else { leaf(token)? };
-            Ok(if negative {
-                parser.operation(Tag::Unary, Operator::Negate, &[item])
-            } else {
-                item
+            parser.comma_list(|parser| {
+                let negative = parser.current().kind == TokenKind::Minus;
+                if negative {
+                    parser.advance()?;
+                }
+                let null = !negative && parser.at_word("null");
+                let token = parser.advance()?;
+                let number = matches!(token.kind, TokenKind::Integer | TokenKind::Float);
+                if !number && !null && (negative || token.kind != TokenKind::String) {
+                    return Err(Error::new(ErrorCode::ExpectedExpression, token.span));
+                }
+                let item = if null { Node::leaf(Tag::Word, token.span) } else { leaf(token)? };
+                Ok(if negative {
+                    parser.operation(Tag::Unary, Operator::Negate, &[item])
+                } else {
+                    item
+                })
             })
         })?;
-        self.expect(TokenKind::RightParen)?;
-        Ok(self.operation(Tag::Binary, Operator::In, &[operand, list]))
+        Ok(self.operation(Tag::Binary, Operator::In, &[operand, rhs]))
     }
 
     /// `operand IS NULL` or `operand IS NOT NULL`, from the `IS`.
@@ -830,10 +828,7 @@ impl Parser<'_> {
 
     /// A query in parentheses.
     pub fn subquery(&mut self) -> Result<Node, Error> {
-        self.expect(TokenKind::LeftParen)?;
-        let query = self.query()?;
-        self.expect(TokenKind::RightParen)?;
-        Ok(query)
+        self.parens(Self::query)
     }
 
     /// `a AS (query), b AS (query)` as a `List` of `Named`s. When
@@ -842,10 +837,9 @@ impl Parser<'_> {
     pub fn with_list(&mut self, trailing_comma: bool) -> Result<Node, Error> {
         self.items_separated(Tag::List, TokenKind::Comma, trailing_comma, &mut |parser, _| {
             let name = Node::leaf(Tag::Name, parser.name()?.span);
-            if !parser.at_word("as") {
+            if !parser.eat_word("as")? {
                 return Err(Error::new(ErrorCode::ExpectedAs, parser.current().span));
             }
-            parser.advance()?;
             let query = parser.subquery()?;
             Ok(Node::list(Tag::Named, 2, parser.write(&[query, name])))
         })
@@ -864,33 +858,28 @@ impl Parser<'_> {
     /// `call`, returning `call` unchanged if the current word isn't `OVER`.
     #[inline(never)]
     fn over(&mut self, call: Node) -> Result<Node, Error> {
-        if !self.at_word("over") {
+        if !self.eat_word("over")? {
             return Ok(call);
         }
         self.has_window = true;
-        self.advance()?;
-        self.expect(TokenKind::LeftParen)?;
-        let empty = self.list(Tag::List, &[]);
-        let mut clauses = [empty, empty];
-        for (i, word) in ["partition", "order"].into_iter().enumerate() {
-            if self.at_word(word) {
-                self.advance()?;
-                if !self.at_word("by") {
-                    return Err(Error::new(ErrorCode::ExpectedWord, self.current().span));
+        let clauses = self.parens(|parser| {
+            let empty = parser.list(Tag::List, &[]);
+            let mut clauses = [empty, empty];
+            for (i, word) in ["partition", "order"].into_iter().enumerate() {
+                if parser.eat_word(word)? {
+                    parser.expect_word("by")?;
+                    *at_mut!(clauses, i) =
+                        parser.comma_list(|p| if i == 0 { p.expression() } else { p.ordered() })?;
                 }
-                self.advance()?;
-                *at_mut!(clauses, i) = self.items(Tag::List, TokenKind::Comma, &mut |p, _| {
-                    if i == 0 { p.expression() } else { p.ordered() }
-                })?;
             }
-        }
-        if self.at_word("rows") || self.at_word("range") || self.at_word("groups") {
-            return Err(Error::unsupported(
-                crate::error::Unsupported::WindowFrame,
-                self.current().span,
-            ));
-        }
-        self.expect(TokenKind::RightParen)?;
+            if parser.at_word("rows") || parser.at_word("range") || parser.at_word("groups") {
+                return Err(Error::unsupported(
+                    crate::error::Unsupported::WindowFrame,
+                    parser.current().span,
+                ));
+            }
+            Ok(clauses)
+        })?;
         Ok(Node::list(Tag::Over, 3, self.write(&[call, clauses[0], clauses[1]])))
     }
 
@@ -898,17 +887,14 @@ impl Parser<'_> {
     /// `SortKey`.
     pub fn ordered(&mut self) -> Result<Node, Error> {
         let expression = self.expression()?;
-        let descending = self.at_word("desc");
-        if descending || self.at_word("asc") {
-            self.advance()?;
+        let descending = self.eat_word("desc")?;
+        if !descending {
+            self.eat_word("asc")?;
         }
-        let nulls_first = if self.at_word("nulls") {
-            self.advance()?;
-            if self.at_word("first") {
-                self.advance()?;
+        let nulls_first = if self.eat_word("nulls")? {
+            if self.eat_word("first")? {
                 true
-            } else if self.at_word("last") {
-                self.advance()?;
+            } else if self.eat_word("last")? {
                 false
             } else {
                 return Err(Error::new(ErrorCode::ExpectedWord, self.current().span));
@@ -923,6 +909,59 @@ impl Parser<'_> {
     pub fn at_word(&self, word: &str) -> bool {
         let current = self.current();
         current.kind == TokenKind::Identifier && same_word(self.text(current), word.as_bytes())
+    }
+
+    /// Consumes `word` (ignoring ASCII case) if it is the current token.
+    pub fn eat_word(&mut self, word: &str) -> Result<bool, Error> {
+        if !self.at_word(word) {
+            return Ok(false);
+        }
+        self.advance()?;
+        Ok(true)
+    }
+
+    /// Consumes `word` (ignoring ASCII case) or fails with `ExpectedWord`.
+    pub fn expect_word(&mut self, word: &str) -> Result<(), Error> {
+        if !self.eat_word(word)? {
+            return Err(Error::new(ErrorCode::ExpectedWord, self.current().span));
+        }
+        Ok(())
+    }
+
+    /// Parses `(` `f` `)`.
+    pub fn parens<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        self.expect(TokenKind::LeftParen)?;
+        let value = f(self)?;
+        self.expect(TokenKind::RightParen)?;
+        Ok(value)
+    }
+
+    /// Comma-separated items as a `List` node.
+    pub fn comma_list(
+        &mut self,
+        mut item: impl FnMut(&mut Self) -> Result<Node, Error>,
+    ) -> Result<Node, Error> {
+        self.items(Tag::List, TokenKind::Comma, &mut |parser, _| item(parser))
+    }
+
+    /// Byte offset where the current token starts, including an opening quote.
+    pub fn token_start(&self) -> u32 {
+        self.current.span.start - u32::from(self.current.kind == TokenKind::Quoted)
+    }
+
+    /// Wraps a non-column `expr` starting at byte offset `start` in `Named`
+    /// using its source text as the name (when valid UTF-8).
+    pub fn written_name(&mut self, expr: Node, start: u32) -> Result<Node, Error> {
+        if matches!(expr.tag(), Tag::Name | Tag::Qualified) {
+            return Ok(expr);
+        }
+        let end = self.previous_end();
+        let span = Span { start, len: end - start };
+        if core::str::from_utf8(self.bytes(span)).is_ok() {
+            let name = leaf(Token { kind: TokenKind::Identifier, span })?;
+            return Ok(self.list(Tag::Named, &[expr, name]));
+        }
+        Ok(expr)
     }
 
     /// The name `first`, or `first.x` (or `first.*`), column `x` of alias
