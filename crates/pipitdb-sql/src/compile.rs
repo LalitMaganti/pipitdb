@@ -104,9 +104,10 @@ fn compile_plain(
     let order_by = if trailing.is_empty() { Node::empty() } else { compiler.child(trailing, 0) };
     compile_windows(compiler, &[select_list, order_by])?;
     let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
+    let aliases = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     let mut extension = compiler.builder.extend(select_list.child_count() as usize)?;
     for i in 0..select_list.child_count() {
-        project_item(compiler, compiler.child(select_list, i), scope, &mut extension)?;
+        project_item(compiler, compiler.child(select_list, i), scope, aliases, &mut extension)?;
     }
     compiler.apply_extension(extension)?;
     if distinct {
@@ -114,7 +115,13 @@ fn compile_plain(
         compiler.apply_distinct(scope)?;
         compiler.scope = scope;
         compiler.clear_aliases();
-        return compile_trailing(compiler, trailing);
+        if !trailing.is_empty() {
+            if order_by.child_count() > 0 {
+                compiler.apply_order_by(order_by, None, aliases)?;
+            }
+            compile_limit_from_trailing(compiler, trailing)?;
+        }
+        return Ok(());
     }
     if trailing.is_empty() {
         compiler.substitutions.retain(|_| false);
@@ -122,7 +129,7 @@ fn compile_plain(
         compiler.clear_aliases();
     } else {
         if order_by.child_count() > 0 {
-            compiler.apply_order_by(order_by, Some(scope))?;
+            compiler.apply_order_by(order_by, Some(scope), aliases)?;
         }
         compiler.substitutions.retain(|_| false);
         compiler.scope = scope;
@@ -181,9 +188,16 @@ fn compile_grouped(
     }
     compile_windows(compiler, &[select_list, order_by])?;
     let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
+    let aliases = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     let mut post_ext = compiler.builder.extend(select_list.child_count() as usize)?;
     for i in 0..select_list.child_count() {
-        project_grouped_item(compiler, compiler.child(select_list, i), scope, &mut post_ext)?;
+        project_grouped_item(
+            compiler,
+            compiler.child(select_list, i),
+            scope,
+            aliases,
+            &mut post_ext,
+        )?;
     }
     compiler.apply_extension(post_ext)?;
     if distinct {
@@ -191,7 +205,7 @@ fn compile_grouped(
     }
     compiler.scope = scope;
     if !order_by.is_empty() && order_by.child_count() > 0 {
-        compiler.apply_order_by(order_by, None)?;
+        compiler.apply_order_by(order_by, None, aliases)?;
     }
     compiler.substitutions.retain(|_| false);
     if !trailing.is_empty() {
@@ -243,6 +257,7 @@ fn project_item(
     compiler: &mut Compiler<'_, '_>,
     item: Node,
     scope: &mut SmallVec<Named>,
+    aliases: &mut SmallVec<Named>,
     extension: &mut Extension,
 ) -> Result<(), Error> {
     if item.tag() == Tag::Star {
@@ -254,7 +269,11 @@ fn project_item(
         scope.extend_from_slice(cols)?;
         return Ok(());
     }
-    scope.push(compiler.compile_named(item, extension)?)?;
+    let named = compiler.compile_named(item, extension)?;
+    scope.push(named)?;
+    if item.tag() == Tag::Named {
+        aliases.push(named)?;
+    }
     Ok(())
 }
 
@@ -263,6 +282,7 @@ fn project_grouped_item(
     compiler: &mut Compiler<'_, '_>,
     item: Node,
     scope: &mut SmallVec<Named>,
+    aliases: &mut SmallVec<Named>,
     extension: &mut Extension,
 ) -> Result<(), Error> {
     if item.tag() == Tag::Star
@@ -285,7 +305,11 @@ fn project_grouped_item(
         let expr = compile_expr(compiler, value)?;
         compiler.builder.compute(extension, expr)?
     };
-    scope.push(Named { name, column })?;
+    let named = Named { name, column };
+    scope.push(named)?;
+    if alias.is_some() {
+        aliases.push(named)?;
+    }
     Ok(())
 }
 
@@ -296,7 +320,7 @@ fn compile_trailing(compiler: &mut Compiler<'_, '_>, trailing: Node) -> Result<(
     }
     let order_by = compiler.child(trailing, 0);
     if order_by.child_count() > 0 {
-        compiler.apply_order_by(order_by, None)?;
+        compiler.apply_order_by(order_by, None, &[])?;
     }
     compile_limit_from_trailing(compiler, trailing)
 }

@@ -31,7 +31,7 @@ pub const RELATIONAL: &[Rule] = &[
             p.expect_word("by")?;
             p.comma_list(Parser::ordered)
         },
-        |c, l| c.apply_order_by(l, None),
+        |c, l| c.apply_order_by(l, None, &[]),
     ),
     Rule::stage("limit", parse_limit, compile_limit),
     Rule::stage("as", |p| p.name_node(), compile_as),
