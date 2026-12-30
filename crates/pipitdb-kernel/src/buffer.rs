@@ -229,8 +229,13 @@ pub struct Unwritten<T: Primitive> {
 }
 
 impl<T: Primitive> Unwritten<T> {
+    /// Room for `len` values from `env`'s base allocator.
+    pub fn allocate(env: &Env, len: usize) -> Result<Unwritten<T>, AllocError> {
+        Self::new(env, MemoryKind::Base, len)
+    }
+
     /// Room for `len` values from `env`'s allocator of `kind`.
-    pub fn new(env: &Env, kind: MemoryKind, len: usize) -> Result<Unwritten<T>, AllocError> {
+    pub(crate) fn new(env: &Env, kind: MemoryKind, len: usize) -> Result<Unwritten<T>, AllocError> {
         let size_bytes = len.checked_mul(size_of::<T>()).ok_or(AllocError)?;
         // SAFETY: only values written are read, through `written`.
         let bytes = unsafe { Buffer::allocate_with((env, kind), size_bytes, false) }?;
