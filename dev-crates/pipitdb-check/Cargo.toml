@@ -11,11 +11,7 @@ publish = false
 # Native-only verification tool; builds empty on wasm32.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 pipitdb = { path = "../../crates/pipitdb" }
-pipitdb-builtins = { path = "../../crates/pipitdb-builtins", default-features = false, features = ["strings", "dates", "math"] }
 pipitdb-kernel = { path = "../../crates/pipitdb-kernel", features = ["check-lines"] }
-pipitdb-pipesql = { path = "../../crates/pipitdb-pipesql" }
-pipitdb-sql = { path = "../../crates/pipitdb-sql" }
-pipitdb-syntax = { path = "../../crates/pipitdb-syntax" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

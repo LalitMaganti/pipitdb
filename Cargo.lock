@@ -496,11 +496,7 @@ name = "pipitdb-check"
 version = "0.0.0"
 dependencies = [
  "pipitdb",
- "pipitdb-builtins",
  "pipitdb-kernel",
- "pipitdb-pipesql",
- "pipitdb-sql",
- "pipitdb-syntax",
  "serde",
  "serde_json",
 ]
