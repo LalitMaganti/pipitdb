@@ -8,6 +8,69 @@ use pipitdb::{Database, Value};
 
 const SMALL: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../pipitdb-parquet/tests/data/small.parquet");
+const NULLS: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../pipitdb-parquet/tests/data/nulls.parquet");
+
+#[test]
+fn unions_and_excepts_parquet_files() {
+    let mut db = Database::builder().build();
+    db.add("a", SMALL).unwrap();
+    db.add("b", NULLS).unwrap();
+    db.add("c", SMALL).unwrap();
+
+    // Filtered UNION ALL with a lazy string column on the right branch:
+    // the right stream suspends in `Load` while `Union::finish` polls it.
+    let left = db.query("SELECT id, name FROM a WHERE id < 100").unwrap();
+    let right = db.query("SELECT id, name FROM b WHERE id IS NOT NULL AND id < 50").unwrap();
+    let union_filtered = db
+        .query(
+            "SELECT id, name FROM a WHERE id < 100 \
+             UNION ALL \
+             SELECT id, name FROM b WHERE id IS NOT NULL AND id < 50",
+        )
+        .unwrap();
+    assert_eq!(union_filtered.rows.len(), left.rows.len() + right.rows.len());
+
+    // Unfiltered multi-column UNION ALL: right stream suspends mid-batch
+    // between column reads while `Union::finish` polls it.
+    let union_all = db.query("SELECT id, name FROM a UNION ALL SELECT id, name FROM b").unwrap();
+    assert_eq!(union_all.rows.len(), 10_000);
+
+    // Nested EXCEPT over three Parquet tables.
+    let except = db
+        .query(
+            "SELECT id FROM a WHERE id < 20 \
+             EXCEPT SELECT id FROM b WHERE id < 10 \
+             EXCEPT SELECT id FROM c WHERE id >= 15",
+        )
+        .unwrap();
+    // `b` has nulls at id % 7 == 3 (i.e. 3 is null in `b`), so ids in 0..20
+    // not in `b`'s non-null 0..10 and not >= 15 are: 3, 10, 11, 12, 13, 14.
+    let mut got: Vec<i64> = except
+        .rows
+        .iter()
+        .map(|row| match row[0] {
+            Value::Int64(v) => v,
+            ref other => panic!("expected Int64, got {other:?}"),
+        })
+        .collect();
+    got.sort_unstable();
+    assert_eq!(got, [3, 10, 11, 12, 13, 14]);
+
+    // UNION ALL inside a hash-join build side.
+    let joined = db
+        .query(
+            "SELECT COUNT(*) AS n \
+             FROM a JOIN ( \
+                 SELECT id, name FROM b WHERE id < 10 \
+                 UNION ALL \
+                 SELECT id, name FROM c WHERE id < 10 \
+             ) u ON a.id = u.id",
+        )
+        .unwrap();
+    // `b` has 9 non-null rows with id < 10 (id=3 is null); `c` has 10.
+    assert_eq!(joined.rows, [[Value::Int64(19)]]);
+}
 
 #[test]
 fn queries_local_and_remote_files() {
