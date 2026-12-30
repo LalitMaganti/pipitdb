@@ -50,7 +50,7 @@ pub fn parse_query<'a>(
 /// `offset`, skipping any empty statements. Returns `Ok(None)` when no more
 /// statements remain, or `Ok(Some((ast, next_offset)))` where all spans in
 /// `ast` (and any error) are byte offsets into the full `source`.
-pub(crate) fn parse_next_query<'a>(
+pub fn parse_next_query<'a>(
     env: &'a Env,
     registry: &'a Registry,
     source: &'a [u8],

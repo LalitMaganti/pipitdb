@@ -221,16 +221,6 @@ macro_rules! tables {
         unsafe impl<V> TableOf<V> for $name<V> {
             type Raw = $name<Opaque>;
         }
-
-        impl Erased<'_, $name<Opaque>> {
-            $(
-                $(#[$field_meta])*
-                #[inline]
-                pub fn $field(&self $(, $arg: $ty)*) -> $ret {
-                    (self.table.$field)(self.value() $(, $arg)*)
-                }
-            )*
-        }
     )*};
 }
 
@@ -279,6 +269,17 @@ tables! {
             partition: &mut WindowPartition<'_>,
             args: WindowArgs<'_>,
         ) -> Result<ColumnView, Error>,
+    }
+}
+
+impl Erased<'_, FunctionTable<Opaque>> {
+    #[inline]
+    pub fn run(
+        &self,
+        context: &mut Context,
+        arguments: &[&ColumnView],
+    ) -> Result<ColumnView, Error> {
+        (self.table.run)(self.value(), context, arguments)
     }
 }
 
@@ -503,6 +504,7 @@ unsafe impl<V, S, L> TableOf<V> for SinkTable<V, S, L> {
 
 /// What every step's table has: its name, and its state's.
 pub trait StepTable {
+    #[cfg(any(test, feature = "explain"))]
     fn name(&self) -> Name;
     fn state(&self) -> (&StateInfo<Opaque>, NewState<Opaque, Opaque>);
 }
@@ -510,6 +512,7 @@ pub trait StepTable {
 macro_rules! step_tables {
     ($($table:ty),*) => {$(
         impl StepTable for $table {
+            #[cfg(any(test, feature = "explain"))]
             fn name(&self) -> Name {
                 self.name
             }
@@ -658,7 +661,7 @@ impl<'a, V, X> Reads<'a, V, X> {
 
 /// Which of its columns a scan reads, in order, each with the forms it may
 /// be written in.
-pub type Columns = SmallVec<(u32, Forms)>;
+pub type Columns = (SmallVec<(u32, Forms)>, SmallVec<Condition>);
 
 /// Which lazy columns a `Materialize` loads: where they are in batches, and
 /// the forms each may be loaded in.
@@ -680,21 +683,12 @@ pub struct ScannableTable<'a, V> {
     pub forms: for<'v> fn(ValueRef<'v, V>, u32) -> Forms,
     pub summary: for<'v> fn(ValueRef<'v, V>, Option<u32>) -> Option<Summary>,
     pub sorted_by: SortedBy<V>,
-    pub scan_within: ScanWithin<V>,
     pub scan: &'a SourceTable<'a, Reads<'a, V, Columns>, Opaque>,
     pub materialize: &'a TransformTable<Reads<'a, V, LazyColumns>, Opaque>,
 }
 
 /// The orders a scannable's rows are in, as `Scannable::sorted_by`.
 pub type SortedBy<V> = for<'v> fn(ValueRef<'v, V>) -> &'v [&'v [(u32, bool)]];
-
-/// A scannable's source that may skip rows, as `Scannable::scan_within`.
-pub type ScanWithin<V> = for<'v> fn(
-    ValueRef<'v, V>,
-    &Env,
-    &[(u32, Forms)],
-    &[Condition],
-) -> Result<Option<DynSource<'v>>, AllocError>;
 
 // SAFETY: the same struct, for `Opaque`, and its steps' tables' lifetime
 // too, which `scan` and `materialize` give back, as `next` does.
@@ -756,15 +750,6 @@ impl Erased<'_, ScannableTable<'static, Opaque>> {
         (self.table.sorted_by)(self.value())
     }
 
-    pub(crate) fn scan_within(
-        &self,
-        env: &Env,
-        columns: &[(u32, Forms)],
-        conditions: &[Condition],
-    ) -> Result<Option<DynSource<'_>>, AllocError> {
-        (self.table.scan_within)(self.value(), env, columns, conditions)
-    }
-
     /// A source of `columns` of it, from its first row: one type of step for
     /// every scannable's, so only its table is made for each.
     pub(crate) fn scan(&self, env: &Env, columns: Columns) -> Result<DynSource<'_>, AllocError> {
@@ -809,7 +794,7 @@ mod tests {
         let erased =
             Erased::with_table(Env::current(), (alloc::vec![1, 2, 3], live.clone()), &table)
                 .unwrap();
-        assert_eq!(erased.sum(4), 10);
+        assert_eq!((erased.table.sum)(erased.value(), 4), 10);
         drop(erased);
         assert_eq!(Rc::strong_count(&live), 1);
     }

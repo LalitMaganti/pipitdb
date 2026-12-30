@@ -20,8 +20,7 @@ use crate::erase::{
 use crate::error::Error;
 use crate::row_batch::RowBatch;
 use crate::selection::Selection;
-pub use crate::step::{DynSource, Source};
-use crate::step::{DynTransform, Name};
+use crate::step::{DynSource, DynTransform, Name};
 pub use crate::table::Table;
 
 /// Named, typed columns, read into batches. Where a read is lives in
@@ -89,21 +88,18 @@ pub trait Scannable {
         batch: &mut RowBatch<'s>,
     ) -> Result<bool, Error>;
 
-    /// A source of `columns`, read as `open` would, that may leave out rows
-    /// failing `conditions`, which the plan pushed down from filters, some
-    /// of them `Bound`s steps publish as the run goes on: the filters still
-    /// test every row. It's of whatever type suits, such as
-    /// one that skips what statistics rule out, or `None` to read with
-    /// `open`. Its lazy columns are loaded by this, as `open`'s are. By
-    /// default, `None`.
-    fn scan_within<'s>(
+    /// Opens a scan of `columns` that may skip rows failing `conditions`,
+    /// which the plan pushed down from filters (some of them `Bound`s steps
+    /// publish as the run goes on). Filters still test every row. By default,
+    /// ignores `conditions` and calls `open`.
+    fn open_within<'s>(
         &'s self,
-        env: &Env,
+        context: &mut Context,
         columns: &[(u32, Forms)],
         conditions: &[Condition],
-    ) -> Result<Option<DynSource<'s>>, AllocError> {
-        let _ = (env, columns, conditions);
-        Ok(None)
+    ) -> Result<Self::State<'s>, Error> {
+        let _ = conditions;
+        self.open(context, columns)
     }
 
     /// How many rows it has, and with `column`, the least and greatest of
@@ -233,9 +229,6 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
         forms: |scannable, column| scannable.forms(column),
         summary: |scannable, column| scannable.summary(column),
         sorted_by: |scannable| ValueRef::get(scannable).sorted_by(),
-        scan_within: |scannable, env, columns, conditions| {
-            ValueRef::get(scannable).scan_within(env, columns, conditions)
-        },
         scan: SourceTable::of_reads(&Self::SCAN),
         materialize: TransformTable::of_reads(&Self::MATERIALIZE),
     };
@@ -246,11 +239,17 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
         state: StateInfo::new(),
         new_state: |scan, context, state| {
             let scan = ValueRef::get(scan);
-            Ok(state.write(scan.value().open(context, scan.extra())?))
+            let (columns, conditions) = scan.extra();
+            let opened = if conditions.is_empty() {
+                scan.value().open(context, columns)?
+            } else {
+                scan.value().open_within(context, columns, conditions)?
+            };
+            Ok(state.write(opened))
         },
         next: |scan, context, mut state, batch| {
             let scan = ValueRef::get(scan);
-            scan.value().next(context, scan.extra(), &mut state, batch)
+            scan.value().next(context, &scan.extra().0, &mut state, batch)
         },
     };
 
@@ -322,11 +321,11 @@ impl<'a> DynScannable<'a> {
     /// A source of `columns` of this, in that order, each written in one of
     /// the forms with it, maybe skipping rows failing `conditions`, on those
     /// columns.
-    pub fn scan(
+    pub(crate) fn scan(
         &self,
         env: &Env,
         columns: impl ExactSizeIterator<Item = (u32, Forms)>,
-        conditions: &[Condition],
+        conditions: SmallVec<Condition>,
     ) -> Result<DynSource<'_>, AllocError> {
         let columns = SmallVec::fixed_from(env, columns)?;
         let column_count = self.column_count();
@@ -339,18 +338,13 @@ impl<'a> DynScannable<'a> {
         check!(conditions.len() <= CONDITIONS_MAX);
         let read = |condition: &Condition| columns.iter().any(|&(c, _)| c == condition.column());
         check!(conditions.iter().all(read));
-        if !conditions.is_empty()
-            && let Some(source) = self.0.scan_within(env, &columns, conditions)?
-        {
-            return Ok(source);
-        }
-        self.0.scan(env, columns)
+        self.0.scan(env, (columns, conditions))
     }
 
     /// A transform that loads the lazy columns at `positions` in batches,
     /// which this wrote, for the rows each batch keeps, each in one of its
     /// `forms`.
-    pub fn materialize(
+    pub(crate) fn materialize(
         &self,
         env: &Env,
         positions: SmallVec<u32>,
@@ -481,9 +475,10 @@ mod tests {
         let env = Env::current();
         let scannable = DynScannable::new(env, Columns).unwrap();
         let columns = [(2, Forms::FLAT), (0, Forms::FLAT)].into_iter();
-        let pipeline = Pipeline::new(
-            scannable.scan(env, columns, &[]).unwrap(),
+        let pipeline = Pipeline::with_dependencies(
+            scannable.scan(env, columns, SmallVec::fixed(env, 0).unwrap()).unwrap(),
             SmallVec::new(env, 1).unwrap(),
+            SmallVec::fixed(env, 0).unwrap(),
         );
         let query = Env::current();
         let mut execution = pipeline.start(query, None).unwrap();
@@ -595,14 +590,22 @@ mod tests {
         let env = Env::current();
         let loads = RefCell::new(StdVec::new());
         let scannable = DynScannable::new(env, Counted { loads: &loads }).unwrap();
-        let source =
-            scannable.scan(env, [(0, Forms::FLAT | Forms::LAZY)].into_iter(), &[]).unwrap();
+        let source = scannable
+            .scan(
+                env,
+                [(0, Forms::FLAT | Forms::LAZY)].into_iter(),
+                SmallVec::fixed(env, 0).unwrap(),
+            )
+            .unwrap();
         let keep = Step::Transform(DynTransform::new(env, KeepOdd).unwrap());
         let positions = SmallVec::fixed_from(env, [0].into_iter()).unwrap();
         let flat = SmallVec::fixed_from(env, [Forms::FLAT].into_iter()).unwrap();
         let load = Step::Transform(scannable.materialize(env, positions, flat).unwrap());
-        let pipeline =
-            Pipeline::new(source, SmallVec::fixed_from(env, [keep, load].into_iter()).unwrap());
+        let pipeline = Pipeline::with_dependencies(
+            source,
+            SmallVec::fixed_from(env, [keep, load].into_iter()).unwrap(),
+            SmallVec::fixed(env, 0).unwrap(),
+        );
         let query = Env::current();
         let mut execution = pipeline.start(query, None).unwrap();
         let mut batch = RowBatch::new();

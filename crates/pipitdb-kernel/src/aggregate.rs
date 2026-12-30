@@ -1109,8 +1109,11 @@ mod tests {
         spec: HashAggregate,
     ) -> Result<Vec<Vec<Option<i64>>>, Error> {
         let env = Env::current();
-        let input =
-            Pipeline::new(DynSource::new(env, rows).unwrap(), SmallVec::new(env, 1).unwrap());
+        let input = Pipeline::with_dependencies(
+            DynSource::new(env, rows).unwrap(),
+            SmallVec::new(env, 1).unwrap(),
+            SmallVec::fixed(env, 0).unwrap(),
+        );
         let (sinks, pipeline) = after_breaker(input, spec, []);
         let mut execution = pipeline.start_with_sinks(env, None, &sinks, None, &[])?;
         let mut batch = RowBatch::new();

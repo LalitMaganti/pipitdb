@@ -143,8 +143,11 @@ mod tests {
     /// Each row out of `breaker`, in order.
     fn run<B: Breaker + 'static>(rows: Rows, breaker: B) -> Vec<(Option<i64>, i64, Vec<u8>)> {
         let env = Env::current();
-        let input =
-            Pipeline::new(DynSource::new(env, rows).unwrap(), SmallVec::new(env, 1).unwrap());
+        let input = Pipeline::with_dependencies(
+            DynSource::new(env, rows).unwrap(),
+            SmallVec::new(env, 1).unwrap(),
+            SmallVec::fixed(env, 0).unwrap(),
+        );
         let (sinks, pipeline) = after_breaker(input, breaker, []);
         let mut execution = pipeline.start_with_sinks(env, None, &sinks, None, &[]).unwrap();
         let mut batch = RowBatch::new();
@@ -226,9 +229,10 @@ mod tests {
     fn sorts_doubles_as_filters_compare_them() {
         let env = Env::current();
         let doubles = &[f64::NAN, -f64::NAN, -0.0, 1.0, -1.0, 0.0];
-        let input = Pipeline::new(
+        let input = Pipeline::with_dependencies(
             DynSource::new(env, Doubles(doubles)).unwrap(),
             SmallVec::new(env, 1).unwrap(),
+            SmallVec::fixed(env, 0).unwrap(),
         );
         // By the double, then by row, descending, to break ties.
         let (sinks, pipeline) = after_breaker(input, Sort::new(by(&[(0, false), (1, true)])), []);
