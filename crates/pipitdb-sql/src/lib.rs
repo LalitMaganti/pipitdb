@@ -1,6 +1,4 @@
-//! Plain SQL frontend for pipitdb (`SELECT ... FROM ...`), implementing
-//! `pipit_syntax::registry::Frontend` so it composes with PipeSQL and any
-//! other frontend at query boundaries (`WITH` CTEs and subqueries).
+//! TODO(#1087)
 
 #![no_std]
 
@@ -21,10 +19,10 @@ use pipit_syntax::lexer::TokenKind;
 use pipit_syntax::parser::Parser;
 use pipit_syntax::registry::Frontend;
 
-/// Plain SQL query frontend (`SELECT ...`, set operations, `ORDER BY`, `LIMIT`).
+/// TODO(#1087)
 pub struct Sql;
 
-/// Shared static instance of [`Sql`], passed to `Registry::new(&[&SQL, ...])`.
+/// TODO(#1087)
 pub static SQL: Sql = Sql;
 
 impl Frontend for Sql {

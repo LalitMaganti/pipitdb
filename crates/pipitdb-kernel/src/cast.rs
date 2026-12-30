@@ -12,22 +12,22 @@ use crate::error::Error;
 use crate::expression::validity_of;
 use crate::selection::{Kept, Selection};
 
-/// Target type of [`Builder::cast`](crate::query::Builder::cast).
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
 pub enum CastTarget {
-    /// 64-bit signed integer (`INT64` / `BIGINT` / `INT` / `INTEGER`).
+    /// TODO(#1087)
     Int64 = 0,
-    /// 64-bit IEEE-754 float (`FLOAT64` / `DOUBLE` / `FLOAT` / `REAL`).
+    /// TODO(#1087)
     Float64 = 1,
-    /// UTF-8 byte string (`STRING` / `VARCHAR` / `TEXT`).
+    /// TODO(#1087)
     String = 2,
-    /// Boolean stored as `Int64` `0` or `1` (`BOOL` / `BOOLEAN`).
+    /// TODO(#1087)
     Bool = 3,
 }
 
 impl CastTarget {
-    /// The kernel [`DataType`] produced by casting to `self`.
+    /// TODO(#1087)
     pub const fn data_type(self) -> DataType {
         match self {
             CastTarget::Int64 | CastTarget::Bool => DataType::Int64,

@@ -7,7 +7,7 @@ use crate::column::Bounds;
 use crate::plan::ColumnId;
 use crate::scannable::Key;
 
-/// The most rows there can be, and how many planning expects.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RowEstimate {
     pub max: u64,
@@ -15,19 +15,19 @@ pub struct RowEstimate {
 }
 
 impl RowEstimate {
-    /// Nothing known, so as many rows as there could possibly be.
+    /// TODO(#1087)
     pub const UNKNOWN: RowEstimate = RowEstimate { max: u64::MAX, estimated: u64::MAX };
 
-    /// Exactly `rows`.
+    /// TODO(#1087)
     pub fn exactly(rows: u64) -> RowEstimate {
         RowEstimate { max: rows, estimated: rows }
     }
 }
 
-/// The rows a node will make, and what's known about their columns.
+/// TODO(#1087)
 #[derive(Clone, Copy, Debug)]
 pub struct Estimate {
-    /// How many rows it will make.
+    /// TODO(#1087)
     pub rows: RowEstimate,
     /// When several selective filters run one after another, the rows
     /// expected before the first of them. Each estimates from this count
@@ -54,7 +54,7 @@ const KEYS_MAX: usize = 4;
 const BOUNDS_MAX: usize = 16;
 
 impl Estimate {
-    /// Nothing known.
+    /// TODO(#1087)
     pub const UNKNOWN: Estimate = Estimate {
         rows: RowEstimate::UNKNOWN,
         selective_base: None,
@@ -64,7 +64,7 @@ impl Estimate {
         bounded_count: 0,
     };
 
-    /// `rows` rows, with nothing known about their columns.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn of(rows: RowEstimate) -> Estimate {
         Estimate {
@@ -77,13 +77,13 @@ impl Estimate {
         }
     }
 
-    /// What kind of key `column` is known to be.
+    /// TODO(#1087)
     pub fn key(&self, column: ColumnId) -> Key {
         let found = self.known_keys().iter().find(|&&(c, _)| c == column);
         found.map_or(Key::None, |&(_, key)| key)
     }
 
-    /// Records that `column` is a key of kind `key`, if there's room.
+    /// TODO(#1087)
     pub fn add_key(&mut self, column: ColumnId, key: Key) {
         let Some(slot) = self.keys.get_mut(self.key_count as usize) else { return };
         if key != Key::None {
@@ -96,22 +96,21 @@ impl Estimate {
         at!(self.keys, ..self.key_count as usize)
     }
 
-    /// Records that `column`'s values lie within `bounds`, if there's room.
+    /// TODO(#1087)
     pub fn add_bounds(&mut self, column: ColumnId, bounds: Bounds) {
         let Some(slot) = self.bounds.get_mut(self.bounded_count as usize) else { return };
         *slot = (column, bounds);
         self.bounded_count += 1;
     }
 
-    /// The known bounds of `column`, if any.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn bounds_of(&self, column: ColumnId) -> Option<Bounds> {
         let &(_, bounds) = self.known_bounds().iter().find(|&&(c, _)| c == column)?;
         Some(bounds)
     }
 
-    /// How many values `column` can take, if its bounds are known: as many
-    /// as lie within them.
+    /// TODO(#1087)
     pub fn span(&self, column: ColumnId) -> Option<u64> {
         Some(self.bounds_of(column)?.count())
     }
@@ -120,41 +119,32 @@ impl Estimate {
         at!(self.bounds, ..self.bounded_count as usize)
     }
 
-    /// For an op that may drop rows: its keys stay unique, but a sequence
-    /// may now have gaps, so none is known to be a sequence any more.
+    /// TODO(#1087)
     pub fn demote_ids(&mut self) {
         for (_, key) in at_mut!(self.keys, ..self.key_count as usize) {
             *key = (*key).min(Key::Unique);
         }
     }
 
-    /// For an op other than a filter: filters after it don't share a
-    /// selective base with filters before it.
+    /// TODO(#1087)
     pub fn after_filters(mut self) -> Estimate {
         self.selective_base = None;
         self
     }
 
-    /// Applies a filter whose selectivity can't be estimated: it is assumed
-    /// to keep half the rows.
+    /// TODO(#1087)
     pub fn keep_some(&mut self) {
         if self.rows.estimated > 1 {
             self.rows.estimated /= 2;
         }
     }
 
-    /// Applies a filter keeping the rows where `column` has one value. On a
-    /// unique column that leaves at most one row. Otherwise it leaves the
-    /// rows one value would have, assuming twice the log of the row count
-    /// distinct values.
+    /// TODO(#1087)
     pub fn keep_equal(&mut self, column: ColumnId) {
         self.keep_values(column, 1);
     }
 
-    /// Applies a filter keeping the rows where `column` is from `min` to
-    /// `max`. If its bounds are known, the rows kept are the share of them
-    /// that range covers, as if its values were spread evenly, and it
-    /// narrows them; otherwise, as `keep_some`.
+    /// TODO(#1087)
     pub fn keep_within(&mut self, column: ColumnId, min: i64, max: i64) {
         let count = self.bounded_count as usize;
         let Some((_, bounds)) =
@@ -172,7 +162,7 @@ impl Estimate {
         }
     }
 
-    /// Scales `self.rows.estimated` by `kept / of`, clamping to `[1, current]`.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn scale(&mut self, kept: u64, of: u64) {
         if kept >= of || of == 0 {
@@ -185,8 +175,7 @@ impl Estimate {
         self.rows.estimated = rows.max(1).min(self.rows.estimated);
     }
 
-    /// Applies a filter keeping the rows where `column` has one of `count`
-    /// values: `keep_equal`'s estimate for each of them.
+    /// TODO(#1087)
     pub fn keep_in(&mut self, column: ColumnId, count: u64) {
         self.keep_values(column, count);
     }
@@ -206,7 +195,7 @@ impl Estimate {
         self.rows.estimated = self.rows.estimated.min(kept);
     }
 
-    /// Applies a limit: skipping `skip` rows, then keeping at most `count`.
+    /// TODO(#1087)
     pub fn keep_at_most(&mut self, skip: u64, count: u64) {
         self.rows.max = self.rows.max.saturating_sub(skip).min(count);
         self.rows.estimated = self.rows.estimated.saturating_sub(skip).min(self.rows.max);

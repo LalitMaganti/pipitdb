@@ -1,13 +1,4 @@
-//! Sans-I/O interface for hosts without blocking I/O (such as Wasm or async
-//! runtimes).
-//!
-//! Opening a table and running a query are driven by explicit `step()` loops.
-//! Whenever the engine needs bytes, `step()` returns a `NeedBytes` request
-//! whose `dst()` points directly into the engine's `Env`-budgeted `Buffer`;
-//! the caller fills `dst()`, calls `complete()`, and calls `step()` again.
-//!
-//! No intermediate staging buffer or extra copy is used, and every buffer
-//! counts against the caller's [`Env`] budget.
+//! TODO(#1087)
 
 use alloc::format;
 use alloc::string::String;
@@ -30,33 +21,32 @@ use crate::describe;
 use crate::describe_csv;
 use crate::{Column, Error, REGISTRY, Row, RunError};
 
-/// Format of files opened through [`Database::open_table`].
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
     Parquet,
     Csv,
 }
 
-/// Result of one [`OpenTable::step`] call.
+/// TODO(#1087)
 pub enum OpenStep<'a> {
-    /// Fill `dst()` with bytes from `(file(), offset())` and call `complete()`.
+    /// TODO(#1087)
     NeedBytes(ReadRequest<'a>),
-    /// Table metadata is parsed and the table is registered in the database.
+    /// TODO(#1087)
     Done,
 }
 
-/// Result of one [`Run::step`] call.
+/// TODO(#1087)
 pub enum Step<'a> {
-    /// Fill `dst()` with bytes from `(file(), offset())` and call `complete()`.
+    /// TODO(#1087)
     NeedBytes(NeedBytes<'a>),
-    /// Next output row, borrowed until the next `step()` call.
+    /// TODO(#1087)
     Row(Row<'a>),
-    /// Query finished.
+    /// TODO(#1087)
     Done,
 }
 
-/// A sans-I/O database: tables are opened and queried by stepping and filling
-/// `NeedBytes` requests directly into `Env`-budgeted buffers.
+/// TODO(#1087)
 pub struct Database<'e> {
     env: &'e Env,
     tables: Vec<(String, DynScannable<'e>)>,
@@ -64,7 +54,7 @@ pub struct Database<'e> {
 }
 
 impl<'e> Database<'e> {
-    /// Creates a sans-I/O database whose tables and queries allocate from `env`.
+    /// TODO(#1087)
     pub fn with_env(env: &'e Env) -> Database<'e> {
         Database { env, tables: Vec::new(), next_file: 0 }
     }
@@ -74,7 +64,7 @@ impl<'e> Database<'e> {
         self.env
     }
 
-    /// Registers any `Scannable` table directly (e.g. an in-memory or sync table).
+    /// TODO(#1087)
     pub fn add_table(&mut self, name: &str, table: impl Scannable + 'e) -> Result<(), Error> {
         if self.find(name).is_some() {
             return Err(Error::Open(format!("{name}: a table has this name already")));
@@ -84,11 +74,7 @@ impl<'e> Database<'e> {
         Ok(())
     }
 
-    /// Starts opening a table of `file_sizes.len()` files of `format`.
-    ///
-    /// File IDs are assigned sequentially starting from
-    /// [`OpenTable::first_file`]. Drive the returned [`OpenTable`] with
-    /// [`OpenTable::step`] until [`OpenStep::Done`].
+    /// TODO(#1087)
     pub fn open_table<'db>(
         &'db mut self,
         name: &str,
@@ -154,7 +140,7 @@ impl<'e> Database<'e> {
         Ok(OpenTable { db: self, name: name.into(), first_id, count, mode, done: false })
     }
 
-    /// Compiles and prepares `pipesql` against this database's tables.
+    /// TODO(#1087)
     pub fn prepare(&self, pipesql: &str) -> Result<Statement<'_>, Error> {
         let query =
             compile(self.env, &REGISTRY, self, pipesql.as_bytes()).map_err(
@@ -201,7 +187,7 @@ enum OpenMode<'e> {
     None(core::marker::PhantomData<&'e ()>),
 }
 
-/// State machine for opening a sans-I/O table before querying it.
+/// TODO(#1087)
 #[cfg_attr(not(any(feature = "parquet", feature = "csv")), expect(dead_code))]
 pub struct OpenTable<'db, 'e> {
     db: &'db mut Database<'e>,
@@ -213,13 +199,12 @@ pub struct OpenTable<'db, 'e> {
 }
 
 impl OpenTable<'_, '_> {
-    /// First file ID assigned to this table's files.
+    /// TODO(#1087)
     pub fn first_file(&self) -> u32 {
         self.first_id
     }
 
-    /// Advances opening the table, returning a byte range to fill or
-    /// [`OpenStep::Done`].
+    /// TODO(#1087)
     pub fn step(&mut self) -> Result<OpenStep<'_>, Error> {
         if self.done {
             return Ok(OpenStep::Done);
@@ -261,14 +246,14 @@ impl OpenTable<'_, '_> {
     }
 }
 
-/// A prepared query, runnable through [`Statement::run`].
+/// TODO(#1087)
 pub struct Statement<'db> {
     prepared: Prepared<'db>,
     session: Session<'db>,
 }
 
 impl Statement<'_> {
-    /// The result's columns, in order: name, type, and nullability.
+    /// TODO(#1087)
     pub fn columns(&self) -> impl ExactSizeIterator<Item = Column<'_>> {
         self.prepared.columns().iter().map(|&column| Column {
             name: self.prepared.name(column),
@@ -277,14 +262,14 @@ impl Statement<'_> {
         })
     }
 
-    /// Starts a sans-I/O run driven by [`Run::step`].
+    /// TODO(#1087)
     pub fn run(&mut self) -> Result<Run<'_>, Error> {
         let rows = self.prepared.run(&mut self.session)?;
         Ok(Run { rows, columns: self.prepared.columns(), next: 0 })
     }
 }
 
-/// A running query, driven by [`Run::step`].
+/// TODO(#1087)
 pub struct Run<'s> {
     rows: session::Rows<'s>,
     columns: &'s [OutputColumn],
@@ -292,8 +277,7 @@ pub struct Run<'s> {
 }
 
 impl Run<'_> {
-    /// Advances the query, returning a byte range to fill, the next row, or
-    /// [`Step::Done`].
+    /// TODO(#1087)
     pub fn step(&mut self) -> Result<Step<'_>, Error> {
         let need_batch = loop {
             let kept = self.rows.batch().map_or(0, |batch| batch.selection().len());

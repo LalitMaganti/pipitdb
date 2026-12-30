@@ -1,9 +1,4 @@
-//! Sniffing a file's dialect, preamble, header, column names and types from
-//! a fixed sample of it, as DuckDB does: each candidate dialect parses the
-//! first 64 KB, and the one with the largest share of rows of the same
-//! width wins, then the one with more columns. A dialect that's in the
-//! sample, such as a backslash escape, wins a tie. The sample is the same
-//! whatever the budget or the size of reads, so the answer is too.
+//! TODO(#1087)
 
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::env::Env;
@@ -13,10 +8,10 @@ use crate::reader::count_lines_in;
 use crate::types::{self, ANY, Kind};
 use crate::{Error, Options};
 
-/// How much of a file its dialect is sniffed from.
+/// TODO(#1087)
 pub const DIALECT_BYTES: usize = 64 << 10;
 const DIALECT_ROWS: usize = 1000;
-/// How many rows of data types are sniffed from.
+/// TODO(#1087)
 pub const SAMPLE_ROWS: u64 = 20 << 10;
 /// Rows before the table that a preamble can have.
 const PREAMBLE_ROWS_MAX: usize = 20;
@@ -26,60 +21,57 @@ const EVIDENCE_BYTES: usize = 40;
 const DELIMITERS: [u8; 4] = *b",;\t|";
 const QUOTES: [Option<u8>; 3] = [Some(b'"'), None, Some(b'\'')];
 
-/// What sniffing found, and why.
+/// TODO(#1087)
 pub struct Sniffed {
     pub dialect: Dialect,
-    /// Of the rows the dialect was chosen from, how many had the commonest
-    /// width, and how many there were.
+    /// TODO(#1087)
     pub consistent: (u32, u32),
-    /// How many rows come before the header, or the data if there's none,
-    /// and how many lines they take.
+    /// TODO(#1087)
     pub skip_rows: u32,
     pub skip_lines: u64,
     pub header: bool,
     pub header_why: HeaderWhy,
     pub columns: SmallVec<Column>,
-    /// Every column's name, and the values that decided their kinds.
+    /// TODO(#1087)
     pub text: SmallVec<u8>,
 }
 
 pub struct Column {
     pub kind: Kind,
-    /// Its name, in `Sniffed::text`.
+    /// TODO(#1087)
     pub name: (u32, u32),
     pub why: KindWhy,
 }
 
-/// Why a column has its kind.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KindWhy {
     Override,
-    /// Every sampled value fits it. The last to rule out a kind was in row
-    /// `row` of the file, from 1, and is in `Sniffed::text`, cut short.
+    /// TODO(#1087)
     Sampled {
         row: u64,
         value: (u32, u32),
     },
-    /// No sampled value wasn't null.
+    /// TODO(#1087)
     Nulls,
 }
 
-/// Why the first row is, or isn't, a header.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HeaderWhy {
     Override,
-    /// A value in it isn't of column `column`'s kind.
+    /// TODO(#1087)
     NotOfKind {
         column: u32,
     },
-    /// Every column is strings, as DuckDB assumes.
+    /// TODO(#1087)
     Strings,
     Empty,
-    /// It's years over columns of numbers, as in a wide time series.
+    /// TODO(#1087)
     Years,
-    /// It's the only row, and not all numbers or dates.
+    /// TODO(#1087)
     Alone,
-    /// Every value in it fits its column's kind.
+    /// TODO(#1087)
     Fits,
 }
 
@@ -105,9 +97,7 @@ struct Stats {
 
 const FRESH: Stats = Stats { can: ANY, why: None, filled: false };
 
-/// Sniffs `samples`, where each `(bytes, whole)` is a prefix of a file and
-/// whether it is the entire file. Finds the dialect from the first sample with
-/// any rows, and types from as many as it takes to have `SAMPLE_ROWS` rows.
+/// TODO(#1087)
 pub fn sniff(env: &Env, samples: &[(&[u8], bool)], options: &Options) -> Result<Sniffed, Error> {
     let sniffed = (|| {
         for (i, &(bytes, whole)) in samples.iter().enumerate() {

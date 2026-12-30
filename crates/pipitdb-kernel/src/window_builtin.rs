@@ -1,6 +1,4 @@
-//! The built-in window functions: `RowNumber`, `Rank`, `DenseRank`, `Lag`,
-//! `Lead`, and `WindowAggregate` (lifting any `AggregateFunction` into a
-//! window function).
+//! TODO(#1087)
 
 use crate::aggregate::{Accumulators, AggregateCall, DynAggregate};
 use crate::column::{ColumnView, DataType};
@@ -16,7 +14,7 @@ enum RankKind {
     DenseRank,
 }
 
-/// Shared implementation of `ROW_NUMBER()`, `RANK()`, and `DENSE_RANK()`.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Ranking {
     kind: RankKind,
@@ -108,7 +106,7 @@ impl WindowFunction for Ranking {
     }
 }
 
-/// `LAG(value, [offset], [default])` or `LEAD(value, [offset], [default])`.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Shift {
     data_type: DataType,
@@ -174,8 +172,7 @@ impl WindowFunction for Shift {
     }
 }
 
-/// Lifts any [`AggregateFunction`](crate::aggregate::AggregateFunction) into a
-/// [`WindowFunction`].
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct WindowAggregate {
     function: DynAggregate,

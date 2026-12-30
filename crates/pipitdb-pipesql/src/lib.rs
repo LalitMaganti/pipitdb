@@ -1,4 +1,4 @@
-//! PipeSQL: query text, parsed into an `Ast`.
+//! TODO(#1087)
 
 #![no_std]
 

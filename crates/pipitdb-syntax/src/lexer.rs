@@ -1,7 +1,4 @@
-//! Splits query text into tokens.
-//!
-//! Keywords come out as identifiers: the parser decides what they mean, so
-//! modules can add their own.
+//! TODO(#1087)
 
 use crate::error::{Error, ErrorCode, Span};
 
@@ -35,7 +32,7 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
-    /// The kind whose value is `value`, if any.
+    /// TODO(#1087)
     pub const fn from_u8(value: u8) -> Option<TokenKind> {
         Some(match value {
             0 => TokenKind::Identifier,
@@ -179,7 +176,7 @@ impl<'a> Lexer<'a> {
         Ok(Lexer { source, position: 0, previous_end: 0 })
     }
 
-    /// Returns `TokenKind::End` once the source is used up.
+    /// TODO(#1087)
     pub fn next_token(&mut self) -> Result<Token, Error> {
         self.previous_end = self.position;
         self.skip_whitespace_and_comments()?;
@@ -215,7 +212,7 @@ impl<'a> Lexer<'a> {
         Ok(self.token(kind, start))
     }
 
-    /// Where the token before the one last returned ends, past any quote.
+    /// TODO(#1087)
     pub fn previous_end(&self) -> u32 {
         self.previous_end
     }

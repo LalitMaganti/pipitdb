@@ -50,7 +50,7 @@ pub(crate) enum Dependency {
     BoundPublisher { segment: u32, slot: u32 },
 }
 
-/// Read-only, so it can be run any number of times. Owns its source and steps.
+/// TODO(#1087)
 pub struct Pipeline<'a> {
     source: DynSource<'a>,
     steps: SmallVec<Step<'a>>,
@@ -89,10 +89,7 @@ impl<'a> Pipeline<'a> {
     }
 
     #[cfg(test)]
-    /// Creates the state of a run, in one allocation from `env`'s base
-    /// allocator, which steps' states also allocate from; batches allocate
-    /// from its slab allocators. Its steps read its `statement`, if it has
-    /// one.
+    /// TODO(#1087)
     pub fn start<'r>(
         &'r self,
         env: &'r Env,
@@ -108,9 +105,7 @@ impl<'a> Pipeline<'a> {
         })
     }
 
-    /// As `start`, of a plan whose pipelines that end in sinks are `sinks`,
-    /// which its steps read by their ids, binding `params` to `statement`'s
-    /// declared parameter slots if any.
+    /// TODO(#1087)
     #[inline]
     pub fn start_with_sinks<'r>(
         &'r self,
@@ -137,9 +132,7 @@ impl<'a> Pipeline<'a> {
     }
 
     #[cfg(test)]
-    /// This pipeline as a source of the batches it outputs. Each run of it
-    /// is on the `Context` of the run it's in, so shares its memory, string
-    /// pool and statement.
+    /// TODO(#1087)
     pub fn as_source(&'a self, env: &Env) -> Result<DynSource<'a>, crate::allocator::AllocError> {
         DynSource::new(env, AsSource(self))
     }
@@ -355,7 +348,7 @@ impl<'a> Source for AsSource<'a> {
 
 impl<'p> Execution<'p> {
     #[cfg(test)]
-    /// As `Run::next`.
+    /// TODO(#1087)
     pub fn next(&mut self, output: &mut RowBatch<'p>) -> Result<bool, Error> {
         self.run.next(&mut self.context, output)
     }
@@ -371,9 +364,7 @@ impl<'p> Execution<'p> {
         }
     }
 
-    /// As `next_batch`, returning [`RunStep::NeedBytes`] when a source or
-    /// transform needs bytes filled before continuing. Sinks are built in this
-    /// top-level loop, only once a step needs them.
+    /// TODO(#1087)
     pub fn step(&mut self) -> Result<RunStep<'_>, Error> {
         let result = loop {
             if let Some(top) = self.builds.last_mut() {

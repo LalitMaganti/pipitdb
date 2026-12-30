@@ -1,8 +1,4 @@
-//! Error messages and compact encoding for query errors.
-//!
-//! Errors carry no text, so that small builds stay small. They can be printed
-//! in a compact form, `pipit:E0007:2+0:5` (code, span start and length,
-//! detail), and explained later against the query.
+//! TODO(#1087)
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -47,19 +43,19 @@ struct Message {
     label: String,
 }
 
-/// `error` in its compact form, `pipit:E0007:2+0:5`.
+/// TODO(#1087)
 pub fn compact(error: &Error) -> String {
     let Span { start, len } = error.span;
     Compact { code: error.code as u16, start, len, detail: error.detail }.format()
 }
 
-/// The error a compact form describes, or `None` if it isn't one.
+/// TODO(#1087)
 pub fn parse_compact(text: &str) -> Option<Error> {
     let Compact { code, start, len, detail } = Compact::parse(text)?;
     Some(Error { code: ErrorCode::from_u16(code)?, detail, span: Span { start, len } })
 }
 
-/// `error` as a message about `source`, which is called `name`.
+/// TODO(#1087)
 pub fn render(source: &str, name: &str, error: &Error) -> String {
     let Span { start, len } = error.span;
     let message = describe(&found(source, start, len), error);

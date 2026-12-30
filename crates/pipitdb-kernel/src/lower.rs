@@ -25,14 +25,14 @@ use crate::statement::Statement;
 use crate::step::{Breaker, DynSink, DynSource, Sink, Step};
 use crate::top_k::TopK;
 
-/// Why a plan couldn't be planned or lowered.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LowerError {
-    /// An allocation failed.
+    /// TODO(#1087)
     OutOfMemory,
-    /// An op reads a column of a type it doesn't take.
+    /// TODO(#1087)
     WrongType(ColumnId),
-    /// The plan is deeper than `PLAN_DEPTH_MAX`.
+    /// TODO(#1087)
     TooDeep,
 }
 
@@ -42,11 +42,10 @@ impl From<AllocError> for LowerError {
     }
 }
 
-/// The most steps a pipeline from a plan can have.
+/// TODO(#1087)
 pub const LOWERED_STEPS_MAX: usize = 1 << 16;
 
-/// A column of a plan's result: its name, type, nullability, and position in
-/// the batches the pipeline makes.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct OutputColumn {
     pub name: Name,
@@ -55,7 +54,7 @@ pub struct OutputColumn {
     pub nullable: bool,
 }
 
-/// Read-only once built, so it can be run any number of times.
+/// TODO(#1087)
 pub struct PhysicalPlan<'c> {
     pipeline: Pipeline<'c>,
     /// The pipelines that end in sinks, which its steps read by id.
@@ -66,7 +65,7 @@ pub struct PhysicalPlan<'c> {
 }
 
 impl<'c> PhysicalPlan<'c> {
-    /// `plan` optimized, planned and lowered: what an embedder runs.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn from_logical<'p>(
         scoped: &'p crate::allocator::ScopedAllocator<'p>,
@@ -96,7 +95,7 @@ impl<'c> PhysicalPlan<'c> {
         )
     }
 
-    /// The declared parameters' types, by slot.
+    /// TODO(#1087)
     pub fn params(&self) -> &[DataType] {
         self.statement.params()
     }
@@ -116,8 +115,7 @@ impl<'c> PhysicalPlan<'c> {
     }
 }
 
-/// A pipeline being built from a planned plan, which each operation adds
-/// to.
+/// TODO(#1087)
 pub struct Lowering<'a, 'p, 'c> {
     /// Phase-scoped scratch for lowering.
     scoped: &'p crate::allocator::ScopedAllocator<'p>,
@@ -146,25 +144,24 @@ pub struct Lowering<'a, 'p, 'c> {
     cte_sinks: &'p mut [Option<(SinkId<SpoolSink>, &'p [u32])>],
 }
 
-/// Its methods are named by what they do. Building ones add to the
-/// pipeline, and `query_` ones only read what's known.
+/// TODO(#1087)
 impl<'a, 'p, 'c> Lowering<'a, 'p, 'c> {
-    /// Phase-scoped scratch for lowering.
+    /// TODO(#1087)
     pub fn scoped(&self) -> &'p crate::allocator::ScopedAllocator<'p> {
         self.scoped
     }
 
-    /// What to make steps with.
+    /// TODO(#1087)
     pub fn env(&self) -> &'a Env {
         self.env
     }
 
-    /// The plan's expressions.
+    /// TODO(#1087)
     pub fn exprs(&self) -> &'a Exprs {
         &self.plan.exprs
     }
 
-    /// The values of the plan's expressions' `IN` lists, if any.
+    /// TODO(#1087)
     pub fn expr_values(&self) -> Option<&Buffer> {
         self.expr_values.as_ref()
     }
@@ -184,8 +181,7 @@ impl<'a, 'p, 'c> Lowering<'a, 'p, 'c> {
         Ok(())
     }
 
-    /// Lowers input `input` of `node`, the node being lowered, then the
-    /// steps planning chose to meet its needs.
+    /// TODO(#1087)
     pub fn lower_input(&mut self, node: &PlanNode<'c>, input: u32) -> Result<(), LowerError> {
         let id = self.plan.id_of(node);
         self.lower_node(*at!(node.children, input as usize))?;
@@ -222,8 +218,7 @@ impl<'a, 'p, 'c> Lowering<'a, 'p, 'c> {
         (sink, map)
     }
 
-    /// Ends the pipeline so far in `breaker`, as a sink, and starts the next
-    /// with the source that serves what it builds.
+    /// TODO(#1087)
     pub fn add_breaker<B: Breaker + 'c>(&mut self, breaker: B) -> Result<(), LowerError> {
         let sink = DynSink::new(self.env, breaker)?;
         self.add_dyn_breaker(sink)
@@ -248,10 +243,7 @@ impl<'a, 'p, 'c> Lowering<'a, 'p, 'c> {
         Ok(Pipeline::with_dependencies(source, steps, dependencies))
     }
 
-    /// Lowers input `input` of `node`, the node being lowered, as a pipeline
-    /// of its own, as Perfetto's `AddSidePipeline` does, for an op that reads
-    /// that input whole, such as a join's build side: to end in a sink,
-    /// added with `add_sink`. Returns it, and what is known of its rows.
+    /// TODO(#1087)
     pub fn lower_side(
         &mut self,
         node: &PlanNode<'c>,
@@ -351,8 +343,7 @@ impl<'a, 'p, 'c> Lowering<'a, 'p, 'c> {
         Ok(self.sinks.add(self.env, pipeline, sink)?)
     }
 
-    /// How many of its first rows the open sort just below outputs, if it
-    /// outputs only those.
+    /// TODO(#1087)
     pub fn query_sort_keep(&self) -> Option<u32> {
         let sort = self.query_rows().open_sort?;
         let node = at!(self.planned, sort.node as usize);
@@ -362,32 +353,30 @@ impl<'a, 'p, 'c> Lowering<'a, 'p, 'c> {
         *keep
     }
 
-    /// What is known of the rows the steps added so far output.
+    /// TODO(#1087)
     pub fn query_rows(&self) -> &'a OutputProperties<'p> {
         self.rows
     }
 
-    /// Makes `source` the pipeline's.
+    /// TODO(#1087)
     pub fn set_source(&mut self, source: DynSource<'c>) {
         check!(self.source.is_none());
         self.source = Some(source);
     }
 
-    /// Adds `step`.
+    /// TODO(#1087)
     pub fn add_operator(&mut self, step: Step<'c>) -> Result<(), LowerError> {
         Ok(self.steps.push(step)?)
     }
 
-    /// Where `column` is in batches.
+    /// TODO(#1087)
     pub fn query_position(&self, column: ColumnId) -> u32 {
         let Some(position) = self.query_rows().position_of(column) else { failed!() };
         position
     }
 }
 
-/// Builds the pipeline of `plan`, once `planned` by `plan_nodes`, from its
-/// root, with memory from `env`. The physical plan takes the plan's
-/// statement.
+/// TODO(#1087)
 pub fn lower<'p, 'c>(
     scoped: &'p crate::allocator::ScopedAllocator<'p>,
     env: &Env,

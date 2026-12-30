@@ -1,11 +1,4 @@
-//! `Env`: the environment queries run in, which every part of them is
-//! passed: the resources they use, each a piece of its own, such as its
-//! `Memory`.
-//!
-//! What's allocated from an `Env` points back to it, without a lifetime,
-//! so it must be dropped before its `Env`. Dropping an `Env` while
-//! something allocated from it is held is a bug, which fails a check before
-//! anything is freed, so nothing is left pointing to freed memory.
+//! TODO(#1087)
 
 use core::ops::Deref;
 
@@ -14,14 +7,7 @@ use crate::allocator::{
     VALUES_BYTES,
 };
 
-/// A query's environment. Its memory is its budget, which plans, states,
-/// lists and column data of no fixed size come from, and a `SlabAllocator`
-/// for each kind of column buffer its batches are made of, taking their slabs
-/// from it, so everything a query takes counts against its budget, this
-/// included.
-///
-/// It lives in memory from the allocator it was made with, so it never
-/// moves.
+/// TODO(#1087)
 pub struct Env {
     /// Where plans, states, lists and column data of no fixed size come
     /// from, and the slab allocators' slabs.
@@ -36,22 +22,21 @@ pub struct Env {
     allocation_bytes: usize,
 }
 
-/// Which of an `Env`'s allocators memory comes from.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum MemoryKind {
-    /// Its budget.
+    /// TODO(#1087)
     Base,
-    /// Slots for a batch's 8-byte values, with their buffer's header.
+    /// TODO(#1087)
     Values,
-    /// Slots for a batch's 4-byte values, such as dictionary indices.
+    /// TODO(#1087)
     Indices,
-    /// Slots for the small things a batch's columns need.
+    /// TODO(#1087)
     Small,
 }
 
-/// An `Env`'s memory: the allocator it comes from, and the most bytes of
-/// it the `Env` takes, itself included.
+/// TODO(#1087)
 pub struct Memory<A> {
     /// Where the memory comes from.
     allocator: A,
@@ -66,7 +51,7 @@ impl<A: Allocator + 'static> Memory<A> {
 }
 
 impl Env {
-    /// An environment with `memory`, which it owns.
+    /// TODO(#1087)
     #[expect(clippy::new_ret_no_self, reason = "it lives in memory it owns, held by the owner")]
     pub fn new<A: Allocator + 'static>(memory: Memory<A>) -> Result<OwnedEnv, AllocError> {
         let owned = SelfOwned::new(
@@ -118,24 +103,23 @@ impl Env {
         fixed.iter().all(|fixed| fixed.is_idle()) && self.used() == self.allocation_bytes + slabs
     }
 
-    /// The bytes allocated now, this included.
+    /// TODO(#1087)
     pub fn used(&self) -> usize {
         self.budget.used()
     }
 
-    /// The most bytes allocated at once.
+    /// TODO(#1087)
     pub fn peak(&self) -> usize {
         self.budget.peak()
     }
 
-    /// How many more bytes can be allocated.
+    /// TODO(#1087)
     pub fn left(&self) -> usize {
         self.budget.left()
     }
 }
 
-/// Owns an `Env` from `Env::new`, and frees it when dropped, checking first
-/// that nothing allocated from it is held.
+/// TODO(#1087)
 pub struct OwnedEnv(SelfOwned<Env>);
 
 impl Deref for OwnedEnv {
@@ -147,9 +131,7 @@ impl Deref for OwnedEnv {
 }
 
 impl OwnedEnv {
-    /// Frees the `Env` if nothing allocated from it is held, and keeps it
-    /// for good if something is, which can then still use it: for a
-    /// thread's `Env`, which may hold what's kept for the whole program.
+    /// TODO(#1087)
     pub fn release(self) {
         self.0.release();
     }

@@ -1,5 +1,4 @@
-//! `StringPool`: interns strings, handing out compact ids that give each one
-//! back in O(1), ported from Perfetto's.
+//! TODO(#1087)
 
 use crate::algorithms::murmur_hash;
 use crate::allocator::AllocError;
@@ -42,7 +41,7 @@ const METADATA_BYTES: usize = 5;
 /// them, as a core's L2.
 pub(crate) const CACHED_SLOTS: usize = 1 << 15;
 
-/// The number of the null string, which has none.
+/// TODO(#1087)
 pub const NO_NUMBER: u32 = u32::MAX;
 
 /// How many strings a batch is interned in at a time: each step's loads
@@ -52,21 +51,12 @@ const CHUNK_ROWS: usize = 512;
 /// How many slots the index starts with.
 const INDEX_CAPACITY: usize = 4096;
 
-/// A string's id. If its top bit is set, the rest are an index into the
-/// large strings. Otherwise the next 9 bits are the index of the block it's
-/// in, and the last 22 bits where in the block it starts:
-///
-/// ```text
-/// [31] [30:22] [21:0]
-///  |      |       +---- offset in block (or LSB of large string index).
-///  |      +------------ block index (or MSB of large string index).
-///  +------------------- 1: large string, 0: string in a block.
-/// ```
+/// TODO(#1087)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Id(u32);
 
 impl Id {
-    /// The null string's id.
+    /// TODO(#1087)
     pub const NULL: Id = Id(0);
 
     #[inline]
@@ -155,7 +145,7 @@ impl Key for Interned {
 }
 
 impl StringPool {
-    /// A pool holding only the null string. `env` must outlive it.
+    /// TODO(#1087)
     pub fn new(env: &Env) -> Result<StringPool, AllocError> {
         let mut store = Store {
             blocks: SmallVec::new(env, BLOCKS_MAX)?,
@@ -167,26 +157,20 @@ impl StringPool {
         Ok(StringPool { store, string_index: FlatHashMap::new(env, INDEX_CAPACITY)? })
     }
 
-    /// Interns `str` and returns its id: the same each time it's interned.
-    /// After an error, the pool mustn't be used again.
+    /// TODO(#1087)
     #[inline]
     pub fn intern_string(&mut self, env: &Env, str: Option<&[u8]>) -> Result<Id, AllocError> {
         let Some(str) = str else { return Ok(Id::NULL) };
         Ok(self.intern_numbered(env, str)?.0)
     }
 
-    /// As `intern_string`, also returning the string's number: strings are
-    /// numbered from 0 in the order first interned.
+    /// TODO(#1087)
     #[inline]
     pub fn intern_numbered(&mut self, env: &Env, str: &[u8]) -> Result<(Id, u32), AllocError> {
         self.intern_hashed(env, str, murmur_hash::bytes(str))
     }
 
-    /// Interns `count` strings, `string(i)` for each, giving each one's id
-    /// and number to `out(i, id, number)`, the number `NO_NUMBER` for null:
-    /// as `intern_string` for each, but a batch at a time, so the memory each
-    /// needs is loaded for all of them at once rather than waited for one by
-    /// one.
+    /// TODO(#1087)
     pub fn intern_strings<'s>(
         &mut self,
         env: &Env,
@@ -272,7 +256,7 @@ impl StringPool {
         Ok((held.id, held.number))
     }
 
-    /// The string whose id is `id`, or `None` for the null string's.
+    /// TODO(#1087)
     #[inline]
     pub fn get(&self, id: Id) -> Option<&[u8]> {
         self.store.get(id)

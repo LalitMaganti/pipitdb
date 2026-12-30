@@ -1,5 +1,4 @@
-//! `Table`: named columns in row groups, the shape of a Parquet file's
-//! footer, held in memory, which queries can scan.
+//! TODO(#1087)
 
 use alloc::borrow::Cow;
 
@@ -14,8 +13,7 @@ use crate::scannable::{Key, Scannable, Summary};
 use crate::env::Env;
 use crate::names::{Name, Names};
 
-/// Each column has a name, a type, and the forms its row groups store it
-/// in, which, with flat, are the forms a scan can make it in.
+/// TODO(#1087)
 pub struct Table {
     names: Names,
     columns: SmallVec<(Name, DataType, Forms)>,
@@ -42,17 +40,14 @@ const fn orders() -> [[(u32, bool); 1]; ORDERED_MAX] {
     orders
 }
 
-/// Rows stored together, at most a batch's: a column of each of the
-/// table's types. A scan reads each as one batch.
+/// TODO(#1087)
 pub struct RowGroup {
     row_count: u32,
     columns: SmallVec<ColumnView>,
 }
 
 impl Table {
-    /// A table with a column for each of `columns`' names and types, in
-    /// `row_groups` of a column each, with the same number of rows, at most
-    /// `BATCH_ROWS_MAX`. The columns' buffers are shared, not copied.
+    /// TODO(#1087)
     pub fn new(
         env: &Env,
         columns: &[(&str, DataType)],
@@ -88,7 +83,7 @@ impl Table {
         Ok(table)
     }
 
-    /// The column called `name`, if any.
+    /// TODO(#1087)
     #[expect(clippy::cast_possible_truncation, reason = "checked by `new`")]
     pub fn find_column(&self, name: &str) -> Option<u32> {
         let found = self.columns.iter().position(|&(column, ..)| self.names.get(column) == name);
@@ -110,7 +105,7 @@ impl RowGroup {
     }
 }
 
-/// Where a scan of a table is.
+/// TODO(#1087)
 pub struct ScanState {
     /// Whether each column read is stored only in forms allowed, so all are
     /// lent as they are; known when opened.
@@ -119,8 +114,7 @@ pub struct ScanState {
     row_group: usize,
 }
 
-/// Reads each row group as one batch. Nothing is copied, and the batch
-/// borrows the table's views, so nothing is counted.
+/// TODO(#1087)
 impl Scannable for Table {
     type State<'s> = ScanState;
     type Loader<'s>

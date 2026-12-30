@@ -1,19 +1,4 @@
-//! Dates and times in expressions, of integers as Parquet encodes them: a
-//! date as days since 1970-01-01, a timestamp as seconds, milliseconds,
-//! microseconds or nanoseconds since then, in UTC. Each function is told
-//! which, by its last argument, a literal: `'days'`, `'s'` (or SQLite's
-//! `'unixepoch'`), `'ms'`, `'us'` or `'ns'`. An embedder registers them as
-//! the set `DATE_FUNCTIONS`.
-//!
-//! - `date_part(part, t, encoding)`: `t`'s `'year'`, `'month'`, `'day'`,
-//!   `'hour'`, `'minute'`, `'second'`, `'dow'`, from 0 on Sunday, or `'doy'`,
-//!   from 1, as Postgres's and DuckDB's.
-//! - `date_trunc(unit, t, encoding)`: `t`, in its encoding, at the start of
-//!   its `'year'`, `'month'`, `'week'`, which starts on Monday, `'day'`,
-//!   `'hour'`, `'minute'` or `'second'`.
-//! - `add_days(t, n, encoding)`: `t`, `n` days later.
-//! - `date(t, encoding)` and `datetime(t, encoding)`: `t` as
-//!   `YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`, as SQLite's.
+//! TODO(#1087)
 
 use pipit_kernel::column::{ColumnView, DataType, StringsBuilder};
 use pipit_kernel::context::Context;

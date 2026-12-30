@@ -1,17 +1,9 @@
-//! `check!`: an assertion that costs a few bytes in release builds, and
-//! `at!`, indexing that does the same.
-//!
-//! Debug builds use `assert!`. Release builds drop the message and call
-//! `check_failed`, with the check's line only with the `check-lines`
-//! feature. Without it, a function's failing checks can share one call,
-//! which saves a few kilobytes, but a crash names only the function: a build
-//! with the feature, or a debug build, of the same input says which check.
+//! TODO(#1087)
 
-/// Whether failed checks in release builds say their line.
+/// TODO(#1087)
 pub const LINES: bool = cfg!(feature = "check-lines");
 
-/// Fails a check: `check_failed_at` its line if `LINES`, or else
-/// `check_failed`.
+/// TODO(#1087)
 #[macro_export]
 macro_rules! failed {
     () => {
@@ -34,8 +26,7 @@ macro_rules! check {
     };
 }
 
-/// `slice[index]`, for an index or a range, without a panic location in
-/// release builds: the same trade as `check!`.
+/// TODO(#1087)
 #[macro_export]
 macro_rules! at {
     ($slice:expr, $index:expr) => {
@@ -50,7 +41,7 @@ macro_rules! at {
     };
 }
 
-/// `&mut slice[index]`, as `at!`.
+/// TODO(#1087)
 #[macro_export]
 macro_rules! at_mut {
     ($slice:expr, $index:expr) => {
@@ -65,15 +56,14 @@ macro_rules! at_mut {
     };
 }
 
-/// Fails a check. Takes nothing, so a function's failing checks can share
-/// one call.
+/// TODO(#1087)
 #[cold]
 #[inline(never)]
 pub fn check_failed() -> ! {
     panic!("check failed");
 }
 
-/// Fails the check at `line`.
+/// TODO(#1087)
 #[cold]
 #[inline(never)]
 pub fn check_failed_at(line: u32) -> ! {

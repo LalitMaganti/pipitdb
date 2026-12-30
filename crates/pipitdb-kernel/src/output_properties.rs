@@ -46,7 +46,7 @@ pub(crate) const ARRANGEMENT_KEYS_MAX: usize = 8;
 /// The most arrangements rows are known to have at once.
 const ARRANGEMENTS_MAX: usize = 1 << 4;
 
-/// Every layout known to hold, the first `len` of these.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Arrangements {
     list: [Arrangement; ARRANGEMENTS_MAX],
@@ -61,10 +61,7 @@ impl Arrangements {
         at!(self.list, ..self.len)
     }
 
-    /// Adds that rows are grouped by `keys`, and each group sorted by
-    /// `sorted_by`. What there isn't room for is forgotten, which is safe:
-    /// sort keys past the room left are dropped, as rows sorted by keys are
-    /// sorted by their start too.
+    /// TODO(#1087)
     pub fn push(&mut self, keys: &[ColumnId], sorted_by: &[SortKey]) {
         let Some(room) = ARRANGEMENT_KEYS_MAX.checked_sub(keys.len()) else {
             return;
@@ -88,19 +85,18 @@ impl Arrangements {
     }
 }
 
-/// A column of a batch, and what it holds here.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Column {
-    /// Which column it is.
+    /// TODO(#1087)
     pub id: ColumnId,
-    /// What type its values are.
+    /// TODO(#1087)
     pub data_type: DataType,
-    /// Whether it can hold a null.
+    /// TODO(#1087)
     pub nullable: bool,
 }
 
-/// The most recent sort, while nothing has read its order: it can still be
-/// undone. What was known before it is kept in its step.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct OpenSort {
     pub node: PlanNodeId,
@@ -120,34 +116,30 @@ fn is_permutation(a: &[ColumnId], b: &[ColumnId]) -> bool {
     a.len() == b.len() && b.iter().all(|&column| count(a, column) == count(b, column))
 }
 
-/// What is known about the batches a node outputs: their columns and types,
-/// and how the rows are arranged. Planning compares it with what each node
-/// needs.
+/// TODO(#1087)
 pub struct OutputProperties<'p> {
     /// The columns of a batch, in order.
     columns: &'p mut SmallVec<Column>,
     /// Whether `columns` are in order of their ids, as a scan's are, so a
     /// column is found by halving.
     sorted: bool,
-    /// Every layout known to hold.
+    /// TODO(#1087)
     pub arrangements: Arrangements,
-    /// Set while a sort can still be undone.
+    /// TODO(#1087)
     pub open_sort: Option<OpenSort>,
-    /// The scan the rows are of, if each is one of its rows, kept or dropped
-    /// by its own values alone, as a filter does. An op that keeps rows by
-    /// where they are, as LIMIT does, clears it.
+    /// TODO(#1087)
     pub scan: Option<PlanNodeId>,
 }
 
 impl<'p> OutputProperties<'p> {
-    /// No columns, and nothing known.
+    /// TODO(#1087)
     pub fn none(scoped: &'p ScopedAllocator<'_>) -> Result<OutputProperties<'p>, AllocError> {
         let columns = SmallVec::new_in(scoped, SMALL_VEC_MAX)?;
         let (arrangements, sorted) = (Arrangements::NONE, true);
         Ok(OutputProperties { columns, sorted, arrangements, open_sort: None, scan: None })
     }
 
-    /// A copy, its columns in memory from `scoped`.
+    /// TODO(#1087)
     pub fn try_clone<'q>(
         &self,
         scoped: &'q ScopedAllocator<'_>,
@@ -163,7 +155,7 @@ impl<'p> OutputProperties<'p> {
         })
     }
 
-    /// Adds `column` at the next position in batches.
+    /// TODO(#1087)
     pub fn push_column(&mut self, column: Column) -> Result<(), LowerError> {
         self.sorted &= self.columns.last().is_none_or(|last| last.id < column.id);
         Ok(self.columns.push(column)?)
@@ -185,14 +177,14 @@ impl<'p> OutputProperties<'p> {
         self.columns().iter().map(|column| column.data_type)
     }
 
-    /// How many columns a batch has.
+    /// TODO(#1087)
     pub fn column_count(&self) -> u32 {
         #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
         let count = self.columns().len() as u32;
         count
     }
 
-    /// The position of `column` in a batch, if it has one.
+    /// TODO(#1087)
     pub fn position_of(&self, column: ColumnId) -> Option<u32> {
         let columns = self.columns();
         let found = if self.sorted {
@@ -204,22 +196,19 @@ impl<'p> OutputProperties<'p> {
         found.map(|position| position as u32)
     }
 
-    /// The type of `column`, which the batches must have.
+    /// TODO(#1087)
     pub fn type_of(&self, column: ColumnId) -> DataType {
         let Some(position) = self.position_of(column) else { failed!() };
         at!(self.columns(), position as usize).data_type
     }
 
-    /// Whether `column` can hold a null.
+    /// TODO(#1087)
     pub fn nullable_of(&self, column: ColumnId) -> bool {
         let Some(position) = self.position_of(column) else { failed!() };
         at!(self.columns(), position as usize).nullable
     }
 
-    /// Whether the rows are grouped by `keys`, and each group sorted by
-    /// `sorted_by`. Sorting by some keys first also groups by them, and a
-    /// sort key on a grouped column is the same within a group, so means
-    /// nothing.
+    /// TODO(#1087)
     pub fn is_arranged(&self, grouped: usize, all_keys: &[SortKey]) -> bool {
         let grouped_keys = at!(all_keys, ..grouped);
         let sorted_by = at!(all_keys, grouped..);
@@ -279,8 +268,7 @@ impl<'p> OutputProperties<'p> {
         false
     }
 
-    /// The longest start of a known sort of all rows that uses only
-    /// `allowed`.
+    /// TODO(#1087)
     pub fn sorted_by(&self, allowed: &[ColumnId]) -> &[SortKey] {
         let mut longest: &[SortKey] = &[];
         for arrangement in self.arrangements.known().iter().filter(|a| a.grouped == 0) {
@@ -293,70 +281,66 @@ impl<'p> OutputProperties<'p> {
         longest
     }
 
-    /// Some rows were dropped by a step reading their order. Rows kept stay
-    /// in order.
+    /// TODO(#1087)
     pub fn drop_rows(&mut self) {
         self.open_sort = None;
     }
 }
 
-/// Grouped by `keys[..grouped]` and sorted by `keys[grouped..]` within each group.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Arranged<'a> {
     pub grouped: usize,
     pub keys: &'a [SortKey],
-    /// The slot a `TopK` sorting them, if one does, publishes a `Bound` on
-    /// the first key in, for a filter below.
+    /// TODO(#1087)
     pub publish: Option<u32>,
 }
 
-/// What a node needs of the rows of one of its inputs.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct InputNeeds<'a> {
     pub arranged: Option<Arranged<'a>>,
 }
 
 impl InputNeeds<'_> {
-    /// Nothing.
+    /// TODO(#1087)
     pub const NONE: InputNeeds<'static> = InputNeeds { arranged: None };
 }
 
-/// A sort an input's rows go through before a node reads them, to meet its
-/// needs.
+/// TODO(#1087)
 pub struct InputSort<'p> {
-    /// What the rows are sorted by.
+    /// TODO(#1087)
     pub keys: &'p mut SmallVec<SortKey>,
-    /// How many of the first rows in order are read, if not all.
+    /// TODO(#1087)
     pub keep: Option<u32>,
-    /// With `keep`, the slot a `Bound` on the first key is published in, for
-    /// a filter below.
+    /// TODO(#1087)
     pub publish: Option<u32>,
-    /// What was known of the rows' order before the sort, to undo it.
+    /// TODO(#1087)
     pub unsorted: Arrangements,
-    /// What was known of the rows' scan before the sort, to undo it.
+    /// TODO(#1087)
     pub scan: Option<PlanNodeId>,
 }
 
-/// One input of a node, once planned.
+/// TODO(#1087)
 pub struct PlannedInput<'p> {
-    /// What sorts the input before the node reads it, if anything does.
+    /// TODO(#1087)
     pub sort: Option<InputSort<'p>>,
-    /// What is known of the rows after `sort`.
+    /// TODO(#1087)
     pub rows: OutputProperties<'p>,
 }
 
-/// What is decided about a node before it is lowered.
+/// TODO(#1087)
 pub struct PlannedNode<'p> {
-    /// Each input's steps, and what is known of its rows after them.
+    /// TODO(#1087)
     pub inputs: &'p mut SmallVec<PlannedInput<'p>>,
-    /// What is known of the rows it outputs.
+    /// TODO(#1087)
     pub output: OutputProperties<'p>,
 }
 
-/// By node, what's decided about it.
+/// TODO(#1087)
 pub type Planned<'p> = SmallVec<PlannedNode<'p>>;
 
-/// What an op derives its output from.
+/// TODO(#1087)
 pub struct DeriveContext<'p, 'a, 'c> {
     scoped: &'p ScopedAllocator<'p>,
     plan: &'a LogicalPlan<'c>,
@@ -365,17 +349,17 @@ pub struct DeriveContext<'p, 'a, 'c> {
 }
 
 impl<'p> DeriveContext<'p, '_, '_> {
-    /// What deriving allocates from.
+    /// TODO(#1087)
     pub fn scoped(&self) -> &'p ScopedAllocator<'p> {
         self.scoped
     }
 
-    /// The plan's expressions.
+    /// TODO(#1087)
     pub fn exprs(&self) -> &Exprs {
         &self.plan.exprs
     }
 
-    /// The id of the node being derived.
+    /// TODO(#1087)
     pub fn node(&self) -> PlanNodeId {
         self.self_
     }
@@ -385,13 +369,12 @@ impl<'p> DeriveContext<'p, '_, '_> {
         at!(self.planned, self.self_ as usize).inputs.len()
     }
 
-    /// What is known of input `i` once its needs are met.
+    /// TODO(#1087)
     pub fn input(&self, i: u32) -> &OutputProperties<'p> {
         &at!(at!(self.planned, self.self_ as usize).inputs, i as usize).rows
     }
 
-    /// `id` as a column of the output: as it is in an input which has it,
-    /// else as the plan says.
+    /// TODO(#1087)
     pub fn column_of(&self, id: ColumnId) -> Column {
         for input in at!(self.planned, self.self_ as usize).inputs.iter() {
             if input.rows.position_of(id).is_some() {
@@ -403,9 +386,7 @@ impl<'p> DeriveContext<'p, '_, '_> {
         Column { id, data_type: column.data_type, nullable: column.nullable }
     }
 
-    /// Makes the open sort `sort` output only its first `rows` rows, so it
-    /// is lowered as a `TopK`, which publishes a bound in its slot if it has
-    /// one.
+    /// TODO(#1087)
     pub fn limit_sort(&mut self, sort: OpenSort, rows: u32) {
         let Some(InputSort { keep, .. }) = self.open_sort(sort) else { failed!() };
         *keep = Some(rows);
@@ -485,8 +466,7 @@ impl<'p> InputPlanner<'p, '_> {
     }
 }
 
-/// Plans each node of `plan`, by id, as Perfetto's `RunBoundPasses` does.
-/// A node's inputs come before it, so each is planned after them.
+/// TODO(#1087)
 pub fn plan_nodes<'p>(
     scoped: &'p ScopedAllocator<'p>,
     plan: &LogicalPlan<'_>,

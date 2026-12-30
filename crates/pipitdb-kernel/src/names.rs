@@ -1,4 +1,4 @@
-//! `Names`: names copied into memory of their own, each found by a `Name`.
+//! TODO(#1087)
 
 use crate::allocator::AllocError;
 use crate::containers::SmallString;
@@ -8,7 +8,7 @@ pub struct Names {
     text: SmallString,
 }
 
-/// Where a name is in its `Names`.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Name {
     start: u32,
@@ -16,23 +16,22 @@ pub struct Name {
 }
 
 impl Names {
-    /// Room for up to `max_bytes` of names, a power of two.
+    /// TODO(#1087)
     pub fn new(env: &Env, max_bytes: usize) -> Result<Names, AllocError> {
         Ok(Names { text: SmallString::new(env, max_bytes)? })
     }
 
-    /// Room for exactly `bytes` of names, which never grows.
+    /// TODO(#1087)
     pub fn fixed(env: &Env, bytes: usize) -> Result<Names, AllocError> {
         Ok(Names { text: SmallString::fixed(env, bytes)? })
     }
 
-    /// Copies `name` in.
+    /// TODO(#1087)
     pub fn add(&mut self, name: &str) -> Result<Name, AllocError> {
         self.add_parts(&[name])
     }
 
-    /// Copies in the name made of `parts`, one after another. Fails, adding
-    /// none of it, if there isn't room.
+    /// TODO(#1087)
     #[inline]
     pub fn add_parts(&mut self, parts: &[&str]) -> Result<Name, AllocError> {
         let len: usize = parts.iter().map(|part| part.len()).sum();
@@ -43,8 +42,7 @@ impl Names {
         Ok(Name { start, len: len32 })
     }
 
-    /// The name `name` is: checked to start and end where a character
-    /// does, so a `Name` from other `Names` can't cut one in two.
+    /// TODO(#1087)
     pub fn get(&self, name: Name) -> &str {
         let start = name.start as usize;
         let Some(name) = self.text.as_str().get(start..start + name.len as usize) else {

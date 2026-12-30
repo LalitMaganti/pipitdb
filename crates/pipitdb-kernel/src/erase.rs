@@ -55,11 +55,10 @@ pub(crate) unsafe fn drop_state<S>(state: NonNull<u8>) {
     unsafe { state.cast::<S>().drop_in_place() }
 }
 
-/// Stands in for the type of a value whose table is erased: never made.
+/// TODO(#1087)
 pub enum Opaque {}
 
-/// A table's value, lent to one of its functions for `'v`. Only this file
-/// makes one, from the value its table was made for.
+/// TODO(#1087)
 #[repr(transparent)]
 pub struct ValueRef<'v, V>(NonNull<V>, PhantomData<&'v V>);
 
@@ -72,7 +71,7 @@ impl<V> Clone for ValueRef<'_, V> {
 impl<V> Copy for ValueRef<'_, V> {}
 
 impl<'v, V> ValueRef<'v, V> {
-    /// The value, for all of `'v`.
+    /// TODO(#1087)
     pub fn get(this: ValueRef<'v, V>) -> &'v V {
         // SAFETY: made from a live `V`, which `'v` borrows.
         unsafe { this.0.as_ref() }
@@ -88,9 +87,7 @@ impl<V> Deref for ValueRef<'_, V> {
     }
 }
 
-/// A table's value, lent to one of its functions to change, for `'v`. Only
-/// this file makes one, from the value its table was made for, borrowed
-/// mutably.
+/// TODO(#1087)
 #[repr(transparent)]
 pub struct ValueMut<'v, V>(NonNull<V>, PhantomData<&'v mut V>);
 
@@ -110,18 +107,16 @@ impl<V> DerefMut for ValueMut<'_, V> {
     }
 }
 
-/// A table made for values of type `T`.
+/// TODO(#1087)
 ///
 /// # Safety
 ///
-/// `Raw` must be the same `#[repr(C)]` table for `Opaque`, whose functions
-/// take the value only through a `ValueRef`.
+/// TODO(#1087)
 pub unsafe trait TableOf<T> {
     type Raw;
 }
 
-/// A value of a type only its table knows, owned in memory from an `Env`,
-/// and that table, whose functions it's passed to.
+/// TODO(#1087)
 pub struct Erased<'a, Raw: 'a> {
     value: ErasedBox,
     table: &'a Raw,
@@ -136,7 +131,7 @@ impl<'a, Raw: 'a> Erased<'a, Raw> {
         Ok(Erased::from_box(Box::new(env, value)?, table))
     }
 
-    /// As `with_table`, of a value already boxed.
+    /// TODO(#1087)
     pub fn from_box<T: 'a, Of: TableOf<T, Raw = Raw>>(
         value: Box<T>,
         table: &'a Of,
@@ -162,8 +157,7 @@ impl<'a, Raw: 'a> Erased<'a, Raw> {
     }
 }
 
-/// A value of a type only its table knows, as `Erased` holds, but small and
-/// `Copy`, so held in place, and copied with it.
+/// TODO(#1087)
 pub struct Copied<'a, Raw: 'a, const WORDS: usize = 3> {
     value: MaybeUninit<[u64; WORDS]>,
     table: &'a Raw,
@@ -341,8 +335,7 @@ impl<const WORDS: usize> Copied<'_, WindowTable<Opaque>, WORDS> {
 
 // Steps: a step's tables also make, lend and drop its state.
 
-/// A step's state, lent to one of its table's functions for `'v`. Only this
-/// file makes one, from the state its step made.
+/// TODO(#1087)
 #[repr(transparent)]
 pub struct StateRef<'v, S>(NonNull<S>, PhantomData<&'v mut S>);
 
@@ -362,12 +355,11 @@ impl<S> DerefMut for StateRef<'_, S> {
     }
 }
 
-/// Where a step's new state goes, lent to its table's `new_state`, which
-/// must write it. Only this file makes one.
+/// TODO(#1087)
 #[repr(transparent)]
 pub struct Place<'v, S>(NonNull<S>, PhantomData<&'v mut S>);
 
-/// That a `Place` was written: `'v` is the `Place`'s, and no other's.
+/// TODO(#1087)
 pub struct Written<'v>(PhantomData<fn(&'v ()) -> &'v ()>);
 
 impl<'v, S> Place<'v, S> {
@@ -379,7 +371,7 @@ impl<'v, S> Place<'v, S> {
     }
 }
 
-/// A step's state's layout, and how to drop one.
+/// TODO(#1087)
 #[repr(C)]
 pub struct StateInfo<S> {
     layout: Layout,
@@ -394,7 +386,7 @@ impl<S> StateInfo<S> {
     }
 }
 
-/// Makes a step's state, unless it fails.
+/// TODO(#1087)
 pub type NewState<V, S> =
     for<'v> fn(ValueRef<'v, V>, &mut Context, Place<'v, S>) -> Result<Written<'v>, Error>;
 
@@ -439,7 +431,7 @@ pub type SinkServe<V, S> = for<'v> fn(
 pub type SinkFinalize<V, S> =
     for<'v> fn(ValueRef<'v, V>, &mut Context, StateRef<'v, S>) -> Result<(), Error>;
 
-/// A `Source` type's table, whose batches may view the source, for `'a`.
+/// TODO(#1087)
 #[repr(C)]
 pub struct SourceTable<'a, V, S> {
     pub name: Name,
@@ -448,7 +440,7 @@ pub struct SourceTable<'a, V, S> {
     pub next: SourceNext<'a, V, S>,
 }
 
-/// A `Transform` type's table.
+/// TODO(#1087)
 #[repr(C)]
 pub struct TransformTable<V, S> {
     pub name: Name,
@@ -457,7 +449,7 @@ pub struct TransformTable<V, S> {
     pub process: TransformProcess<V, S>,
 }
 
-/// An `Operator` type's table.
+/// TODO(#1087)
 #[repr(C)]
 pub struct OperatorTable<V, S> {
     pub name: Name,
@@ -468,7 +460,7 @@ pub struct OperatorTable<V, S> {
     pub finish: OperatorFinish<V, S>,
 }
 
-/// A `Sink` type's table: its shared state, `S`, and each run's, `L`.
+/// TODO(#1087)
 #[repr(C)]
 pub struct SinkTable<V, S, L> {
     pub name: Name,
@@ -501,7 +493,7 @@ unsafe impl<V, S, L> TableOf<V> for SinkTable<V, S, L> {
     type Raw = SinkTable<Opaque, Opaque, Opaque>;
 }
 
-/// What every step's table has: its name, and its state's.
+/// TODO(#1087)
 pub trait StepTable {
     fn name(&self) -> Name;
     fn state(&self) -> (&StateInfo<Opaque>, NewState<Opaque, Opaque>);
@@ -637,9 +629,7 @@ impl Erased<'_, OperatorTable<Opaque, Opaque>> {
     }
 }
 
-/// A step's value that reads a value an `Erased` holds, `V`, for `'a`, with
-/// what else the step keeps, `X`. Only this file makes one, from a value it
-/// holds, so the step's table, made for `V`, finds it.
+/// TODO(#1087)
 #[repr(C)]
 pub struct Reads<'a, V, X> {
     value: ValueRef<'a, V>,
@@ -656,19 +646,16 @@ impl<'a, V, X> Reads<'a, V, X> {
     }
 }
 
-/// Which of its columns a scan reads, in order, each with the forms it may
-/// be written in.
+/// TODO(#1087)
 pub type Columns = SmallVec<(u32, Forms)>;
 
-/// Which lazy columns a `Materialize` loads: where they are in batches, and
-/// the forms each may be loaded in.
+/// TODO(#1087)
 pub type LazyColumns = (SmallVec<u32>, SmallVec<Forms>);
 
 /// `Scannable::unreadable_column` in a `ScannableTable`.
 type UnreadableColumn<V> = for<'v> fn(ValueRef<'v, V>, u32) -> Option<(&'v str, Unreadable)>;
 
-/// A `Scannable` type's table: what it holds, and the tables of the steps
-/// that read it, which only this file pairs with a `Reads` of it.
+/// TODO(#1087)
 #[repr(C)]
 pub struct ScannableTable<'a, V> {
     pub column_count: for<'v> fn(ValueRef<'v, V>) -> u32,
@@ -685,10 +672,10 @@ pub struct ScannableTable<'a, V> {
     pub materialize: &'a TransformTable<Reads<'a, V, LazyColumns>, Opaque>,
 }
 
-/// The orders a scannable's rows are in, as `Scannable::sorted_by`.
+/// TODO(#1087)
 pub type SortedBy<V> = for<'v> fn(ValueRef<'v, V>) -> &'v [&'v [(u32, bool)]];
 
-/// A scannable's source that may skip rows, as `Scannable::scan_within`.
+/// TODO(#1087)
 pub type ScanWithin<V> = for<'v> fn(
     ValueRef<'v, V>,
     &Env,
@@ -703,8 +690,7 @@ unsafe impl<V> TableOf<V> for ScannableTable<'_, V> {
 }
 
 impl<'a, V, X, S> SourceTable<'a, Reads<'a, V, X>, S> {
-    /// The table, its state's type forgotten, as a `ScannableTable` holds
-    /// it: its functions take only states it made.
+    /// TODO(#1087)
     pub const fn of_reads(&'a self) -> &'a SourceTable<'a, Reads<'a, V, X>, Opaque> {
         // SAFETY: the same struct, for `Opaque` as the state's type.
         unsafe { NonNull::from_ref(self).cast().as_ref() }
@@ -712,7 +698,7 @@ impl<'a, V, X, S> SourceTable<'a, Reads<'a, V, X>, S> {
 }
 
 impl<'a, V, X, S> TransformTable<Reads<'a, V, X>, S> {
-    /// As `SourceTable::of_reads`.
+    /// TODO(#1087)
     pub const fn of_reads(&'a self) -> &'a TransformTable<Reads<'a, V, X>, Opaque> {
         // SAFETY: as in `SourceTable::of_reads`.
         unsafe { NonNull::from_ref(self).cast().as_ref() }

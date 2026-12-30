@@ -1,5 +1,4 @@
-//! The stages PipeSQL comes with, as rules for a registry. They use the same
-//! API as any extension.
+//! TODO(#1087)
 
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::ops::{Aggregate, Compute, JoinKind};
@@ -15,7 +14,7 @@ use crate::lexer::TokenKind;
 use crate::parser::Parser;
 use pipit_syntax::window::compile_windows;
 
-/// Selecting and filtering rows.
+/// TODO(#1087)
 #[expect(clippy::redundant_closure_for_method_calls, reason = "HRTB fn pointer coercion")]
 pub const RELATIONAL: &[Rule] = &[
     Rule::source("from", |p| p.comma_list(parse_source), compile_from),
@@ -45,10 +44,10 @@ pub const RELATIONAL: &[Rule] = &[
     Rule::stage("with", |p| p.with_list(true), |c, n| c.push_ctes(n)),
 ];
 
-/// Aggregating rows, apart, so a registry without it doesn't pay for it.
+/// TODO(#1087)
 pub const AGGREGATION: &[Rule] = &[Rule::stage("aggregate", parse_aggregate, compile_aggregate)];
 
-/// Joining tables, apart, so a registry without it doesn't pay for it.
+/// TODO(#1087)
 pub const JOINS: &[Rule] = &[
     Rule::stage(
         "join",

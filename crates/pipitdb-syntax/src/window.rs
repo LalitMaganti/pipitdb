@@ -1,4 +1,4 @@
-//! Shared window function compilation for SQL and PipeSQL.
+//! TODO(#1087)
 
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::ops::windows::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
@@ -16,8 +16,7 @@ const WINDOW_FUNCS: [&[u8]; 5] = [b"row_number", b"rank", b"dense_rank", b"lag",
 const RANKS: [pipit_kernel::window_builtin::Ranking; 3] =
     [RowNumber::new(), Rank::new(), DenseRank::new()];
 
-/// Compiles every window function expression (`Tag::Over`) inside `roots` and
-/// records `(over_node, output_column)` in `compiler.substitutions`.
+/// TODO(#1087)
 #[inline(never)]
 pub fn compile_windows(compiler: &mut Compiler<'_, '_>, roots: &[Node]) -> Result<(), Error> {
     if !compiler.has_window() {

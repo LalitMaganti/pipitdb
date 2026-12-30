@@ -1,11 +1,4 @@
-//! `Filter`: a condition on a batch's rows, such as `WHERE`'s, which
-//! narrows its selection to the rows the condition is true for.
-//!
-//! A condition is a typed program, as an expression is. Each test in it can
-//! narrow a selection to the rows it's true for, or to those it's false for.
-//! A null row is neither, as in SQL, so `NOT` swaps the two and every test
-//! keeps SQL's three-valued logic without building booleans. What isn't a
-//! test is computed, only once narrowing reaches it.
+//! TODO(#1087)
 
 use crate::algorithms::murmur_hash;
 use crate::allocator::AllocError;
@@ -30,24 +23,20 @@ use crate::selection::Selection;
 use crate::step::Transform;
 use crate::string_pool::{Id, StringPool};
 
-/// The most nodes a predicate can have.
+/// TODO(#1087)
 pub const PREDICATE_NODES_MAX: usize = EXPR_NODES_MAX;
 
-/// An `IN` list of more than `filter::IN_SCAN_MAX` values, kept in a hash
-/// map, as Perfetto keeps one, and made once for each run of a query, as
-/// Perfetto casts a list. Integers and strings share one map type, so its
-/// code is compiled once.
+/// TODO(#1087)
 pub type Set = FlatHashMap<filter::Listed, ()>;
 
-/// Narrows each batch's selection to the rows its condition is true for.
+/// TODO(#1087)
 pub struct Filter {
-    /// The condition, its root the last step, reading columns by their
-    /// position in batches.
+    /// TODO(#1087)
     pub program: ExprProgram,
 }
 
 impl Filter {
-    /// The filter of `conjuncts`, of `exprs`, all true, of rows `rows`.
+    /// TODO(#1087)
     pub fn new(
         env: &Env,
         exprs: &Exprs,
@@ -470,10 +459,7 @@ pub(crate) fn literal(literals: Option<&StringPool>, id: i64) -> &[u8] {
     string
 }
 
-/// The forms a filter of `conjuncts` takes `column` in: dictionaries if it
-/// only compares the column with strings, whose entries it tests once each;
-/// sequences if only with integers, whose rows it keeps by their numbers; and
-/// any form if it only tests it for null, which reads neither.
+/// TODO(#1087)
 pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Forms {
     // `None` before any test but for null, then the kind, if one.
     let mut found = None;

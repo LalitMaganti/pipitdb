@@ -1,11 +1,9 @@
-//! Settings fixed at build time, from environment variables.
+//! TODO(#1087)
 
-/// How deep a query's plan can be: preparing it recurses, taking stack
-/// for each level. Set at build time with `PIPIT_PLAN_DEPTH_MAX`.
+/// TODO(#1087)
 pub const PLAN_DEPTH_MAX: usize = build_setting(option_env!("PIPIT_PLAN_DEPTH_MAX"), 1000);
 
-/// `value`, a decimal number set at build time, or `default` if it isn't set.
-/// Fails the build if it isn't a number.
+/// TODO(#1087)
 pub const fn build_setting(value: Option<&str>, default: usize) -> usize {
     let Some(value) = value else { return default };
     let digits = value.as_bytes();

@@ -1,5 +1,4 @@
-//! Window functions: `WindowFunction`, `DynWindowFunction`, `WindowOp`, and
-//! the partition-streaming `Window` operator.
+//! TODO(#1087)
 
 use core::marker::PhantomData;
 
@@ -22,25 +21,25 @@ use crate::scalar::{BoundCount, CountSpec};
 use crate::selection::{Kept, Selection};
 use crate::step::{DynOperator, Operator, Progress, Step};
 
-/// Facts about a window function that don't depend on the data.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct WindowInfo {
-    /// The type of the results.
+    /// TODO(#1087)
     pub output: DataType,
-    /// Whether a result can be null.
+    /// TODO(#1087)
     pub nullable: bool,
-    /// Whether the function reads peer-group boundaries (`ties`).
+    /// TODO(#1087)
     pub needs_ties: bool,
-    /// How many accumulator words per peer group the function needs (0 if none).
+    /// TODO(#1087)
     pub accumulator_words: usize,
 }
 
-/// A window function evaluated over partitioned, optionally ordered rows.
+/// TODO(#1087)
 pub trait WindowFunction {
-    /// Facts about the function that don't depend on the data.
+    /// TODO(#1087)
     fn info(&self) -> WindowInfo;
 
-    /// Ingests one batch slice of the current partition.
+    /// TODO(#1087)
     fn update(
         &self,
         _context: &mut Context,
@@ -53,7 +52,7 @@ pub trait WindowFunction {
         Ok(())
     }
 
-    /// Emits this function's output column for the current batch of `partition`.
+    /// TODO(#1087)
     fn emit(
         &self,
         context: &mut Context,
@@ -62,7 +61,7 @@ pub trait WindowFunction {
     ) -> Result<ColumnView, Error>;
 }
 
-/// View of the buffered partition and current output batch slice.
+/// TODO(#1087)
 pub struct WindowPartition<'a> {
     rows: &'a mut RowStore,
     ties: &'a [u32],
@@ -92,8 +91,7 @@ impl<'a> WindowPartition<'a> {
         self.ties
     }
 
-    /// Gathers `column` for the current output batch, reading each row from
-    /// `column`, `fallback`, or null as `pick(i)` says.
+    /// TODO(#1087)
     pub fn gather_column(
         &mut self,
         context: &mut Context,
@@ -105,7 +103,7 @@ impl<'a> WindowPartition<'a> {
     }
 }
 
-/// Per-call arguments passed to [`WindowFunction::emit`].
+/// TODO(#1087)
 pub struct WindowArgs<'a> {
     inputs: [Option<u32>; 2],
     scalar: Option<BoundCount>,
@@ -137,7 +135,7 @@ impl WindowArgs<'_> {
     }
 }
 
-/// Any [`WindowFunction`], held by value, with a table of its functions.
+/// TODO(#1087)
 pub type DynWindowFunction = Copied<'static, WindowTable<Opaque>, 3>;
 
 struct Windows<T>(PhantomData<T>);

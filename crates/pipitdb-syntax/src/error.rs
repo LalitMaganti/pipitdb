@@ -1,146 +1,133 @@
-//! Errors a caller can cause, such as a bad query. They carry no text:
-//! The `diagnostics` feature turns them into messages.
+//! TODO(#1087)
 
 use pipit_kernel::allocator::AllocError;
 
-/// The bytes `start..start + len` of the query.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Span {
     pub start: u32,
     pub len: u32,
 }
 
-/// Codes start at 1 and have no gaps.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u16)]
 pub enum ErrorCode {
-    /// A query too large to parse: its text past 4 GiB, or more nodes than
-    /// its tree can hold.
+    /// TODO(#1087)
     QueryTooLarge = 1,
-    /// A character no token starts with.
+    /// TODO(#1087)
     UnexpectedCharacter = 2,
-    /// A string with no closing quote.
+    /// TODO(#1087)
     UnterminatedString = 3,
-    /// A token longer than a leaf can hold, 16 MiB.
+    /// TODO(#1087)
     TokenTooLong = 4,
-    /// An expression isn't next where one is needed.
+    /// TODO(#1087)
     ExpectedExpression = 5,
-    /// A token where none of its kind can go.
+    /// TODO(#1087)
     UnexpectedToken = 6,
-    /// `detail` is the `TokenKind` that was expected.
+    /// TODO(#1087)
     ExpectedToken = 7,
-    /// An expression nested too deeply, or a call with too many arguments,
-    /// for the parser's stack.
+    /// TODO(#1087)
     NestingTooDeep = 8,
-    /// An allocation failed.
+    /// TODO(#1087)
     OutOfMemory = 9,
-    /// A stage's keyword names no rule in the registry.
+    /// TODO(#1087)
     UnknownStage = 10,
-    /// A query must start with a source, like `FROM`.
+    /// TODO(#1087)
     ExpectedSource = 11,
-    /// A source, like `FROM`, can only start a query.
+    /// TODO(#1087)
     UnexpectedSource = 12,
-    /// A list of more than `LIST_MAX` items.
+    /// TODO(#1087)
     ListTooLong = 13,
-    /// `FROM` names a table the catalog doesn't have.
+    /// TODO(#1087)
     UnknownTable = 14,
-    /// A name isn't one of the columns so far.
+    /// TODO(#1087)
     UnknownColumn = 15,
-    /// Parsed, but not compiled yet. `detail` is the `Unsupported` it is.
+    /// TODO(#1087)
     Unsupported = 16,
-    /// An integer doesn't fit in 64 bits.
+    /// TODO(#1087)
     NumberTooLarge = 17,
-    /// A condition has more than `PREDICATE_NODES_MAX` parts.
+    /// TODO(#1087)
     ConditionTooLarge = 18,
-    /// A table has two columns of one name, ignoring case.
+    /// TODO(#1087)
     DuplicateColumn = 19,
-    /// A name names more than one column, ignoring case.
+    /// TODO(#1087)
     AmbiguousColumn = 20,
-    /// `AS` isn't next where a stage needs it, as in `RENAME a AS b`.
+    /// TODO(#1087)
     ExpectedAs = 21,
-    /// A list names a column twice, ignoring case, where it can only once,
-    /// as `DROP a, a`.
+    /// TODO(#1087)
     ListedTwice = 22,
-    /// `DROP` would leave no columns.
+    /// TODO(#1087)
     NoColumnsLeft = 23,
-    /// A word an expression or a stage needs isn't next, as `NULL` after
-    /// `IS`.
+    /// TODO(#1087)
     ExpectedWord = 24,
-    /// A call names no function there is.
+    /// TODO(#1087)
     UnknownFunction = 25,
-    /// An expression has more than `EXPR_NODES_MAX` parts.
+    /// TODO(#1087)
     ExpressionTooLarge = 26,
-    /// Arithmetic on a string.
+    /// TODO(#1087)
     ExpectedNumber = 27,
-    /// A computed column has no name, as `x + 1` without `AS y`.
+    /// TODO(#1087)
     ExpectedName = 28,
-    /// `%` with a float on either side.
+    /// TODO(#1087)
     ExpectedInteger = 29,
-    /// A comparison of a number with a string.
+    /// TODO(#1087)
     ExpectedOneKind = 30,
-    /// `LIKE` of a number.
+    /// TODO(#1087)
     ExpectedString = 31,
-    /// A call has more or fewer arguments than its function takes.
+    /// TODO(#1087)
     ArgumentCount = 32,
-    /// Arguments of `coalesce` or `iif` that mix strings and numbers.
+    /// TODO(#1087)
     ChoicesOfOneType = 33,
-    /// A string as `iif`'s condition.
+    /// TODO(#1087)
     NumberCondition = 34,
-    /// An argument of a type its function doesn't take.
+    /// TODO(#1087)
     ArgumentType = 35,
-    /// An argument a function can't take, such as a pattern that isn't a
-    /// string literal, or isn't valid.
+    /// TODO(#1087)
     InvalidArgument = 36,
-    /// A column the table skipped because its type can't be read yet.
-    /// `detail` is the `Unreadable` kind.
+    /// TODO(#1087)
     UnreadableColumn = 37,
-    /// A set operation's inputs have different numbers of columns.
+    /// TODO(#1087)
     ColumnCount = 38,
 }
 
-/// What an `Unsupported` error is about. Only ever added to, as codes are.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u16)]
 pub enum Unsupported {
-    /// An expression that isn't arithmetic on columns, integers and `NULL`.
+    /// TODO(#1087)
     SelectExpression = 1,
-    /// A condition that isn't comparisons of a column with a number,
-    /// combined with `AND`, `OR` and `NOT`.
+    /// TODO(#1087)
     Where = 2,
-    /// An integer compared with a float column that can't hold it exactly.
+    /// TODO(#1087)
     NumberType = 3,
-    /// A number with a decimal point, which can't be read yet.
+    /// TODO(#1087)
     Decimal = 4,
-    /// A `LIMIT` or `OFFSET` that isn't one integer.
+    /// TODO(#1087)
     Limit = 5,
-    /// An item of `AGGREGATE` that isn't a call of an aggregate function,
-    /// or `COUNT(*)`.
+    /// TODO(#1087)
     Aggregate = 6,
-    /// An aggregate of a column whose type it can't take, such as a string's
-    /// sum.
+    /// TODO(#1087)
     AggregateType = 7,
-    /// An `ORDER BY` key that's a column's position.
+    /// TODO(#1087)
     OrderBy = 9,
-    /// A join, which can't be run yet.
+    /// TODO(#1087)
     Join = 10,
-    /// A query `WITH` named, read a second time: each read would run it
-    /// again, where it should be built once and read by each.
+    /// TODO(#1087)
     ReadTwice = 12,
-    /// A subquery that names a column of the query it's in, or used as a
-    /// value or with `IN` but of more than one column, or in a stage that
-    /// takes none, such as `LIMIT`.
+    /// TODO(#1087)
     Subquery = 13,
-    /// A window frame clause (`ROWS`, `RANGE`, or `GROUPS`) inside `OVER (...)`.
+    /// TODO(#1087)
     WindowFrame = 14,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Error {
-    /// What went wrong.
+    /// TODO(#1087)
     pub code: ErrorCode,
-    /// Depends on `code`.
+    /// TODO(#1087)
     pub detail: u16,
-    /// Where in the query it went wrong.
+    /// TODO(#1087)
     pub span: Span,
 }
 
@@ -148,7 +135,7 @@ pub struct Error {
 /// what's compiling the part of the query it's about.
 const UNPLACED: Span = Span { start: u32::MAX, len: 0 };
 
-/// The kernel's error, not yet placed.
+/// TODO(#1087)
 impl From<pipit_kernel::error::Error> for Error {
     fn from(error: pipit_kernel::error::Error) -> Error {
         use pipit_kernel::error::{Error as Kernel, TypeError};
@@ -177,8 +164,7 @@ impl From<pipit_kernel::error::Error> for Error {
     }
 }
 
-/// Running out of memory, which isn't about any one part of the query, so
-/// points at its start.
+/// TODO(#1087)
 impl From<AllocError> for Error {
     fn from(_: AllocError) -> Error {
         Error::new(ErrorCode::OutOfMemory, Span { start: 0, len: 1 })
@@ -201,7 +187,7 @@ const _: () = {
 const _: () = assert!(size_of::<Option<ErrorCode>>() == size_of::<ErrorCode>());
 
 impl ErrorCode {
-    /// The code whose value is `value`, if any.
+    /// TODO(#1087)
     pub const fn from_u16(value: u16) -> Option<ErrorCode> {
         Some(match value {
             1 => ErrorCode::QueryTooLarge,
@@ -251,12 +237,12 @@ impl Error {
         Error { code, detail: 0, span }
     }
 
-    /// `Unsupported`, for what isn't.
+    /// TODO(#1087)
     pub fn unsupported(what: Unsupported, span: Span) -> Error {
         Error { code: ErrorCode::Unsupported, detail: what as u16, span }
     }
 
-    /// It, at `span` if it isn't placed yet.
+    /// TODO(#1087)
     pub fn at(self, span: Span) -> Error {
         if self.span == UNPLACED { Error { span, ..self } } else { self }
     }

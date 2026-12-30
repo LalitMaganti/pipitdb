@@ -19,21 +19,11 @@ const WINDOW_MAX_BYTES: u64 = 64 << 20;
 /// Ranges this close or closer it reads as one.
 const GAP_BYTES: u64 = 64 << 10;
 
-/// Reads ahead what of a reader's plan suits a source where each read waits
-/// a round trip, and fills reads from it: for such a source's `plan`, `read`
-/// and `done`. It reads what the reader waits on, then twice as many bytes as
-/// it read in a row before, so a scan that goes on takes few reads, and one
-/// that stops early reads at most twice what it used. A read of a planned
-/// range that wasn't read ahead reads ahead the rest of the range likewise.
-///
-/// It reads at most an eighth of the budget left, which the ranges waited on
-/// share if they don't all fit. Ranges close together are read as one, with
-/// `fetch`, into one buffer from the plan's `Env`. Short of memory, it reads
-/// nothing, and the source reads on demand.
+/// TODO(#1087)
 #[derive(Default)]
 pub struct ReadAhead(Cell<Option<Ahead>>);
 
-/// Fills its buffer with each range's bytes in turn.
+/// TODO(#1087)
 pub trait Fetch: Fn(&[ByteRange], &mut [u8]) -> Result<(), ReadError> {}
 
 impl<F: Fn(&[ByteRange], &mut [u8]) -> Result<(), ReadError>> Fetch for F {}
@@ -57,8 +47,7 @@ struct Window {
 }
 
 impl ReadAhead {
-    /// For `ByteSource::plan`: reads ahead what of `plan` suits, keeping what
-    /// was read ahead of the last plan that this one reads too.
+    /// TODO(#1087)
     pub fn plan(&self, env: &Env, plan: Plan<'_>, fetch: impl Fetch) {
         let last = self.0.take();
         let (Ok(ranges), Ok(windows)) =
@@ -83,9 +72,7 @@ impl ReadAhead {
         self.0.set(Some(ahead));
     }
 
-    /// For `ByteSource::read`: fills `into` with the bytes from `offset` if
-    /// they were read ahead, or are planned and can be now, and says whether
-    /// it did. If not, the source reads them itself.
+    /// TODO(#1087)
     pub fn read(&self, offset: u64, into: &mut [u8], fetch: impl Fetch) -> Result<bool, ReadError> {
         let Some(mut ahead) = self.0.take() else { return Ok(false) };
         let read = ahead.read(offset, into, &fetch);
@@ -93,7 +80,7 @@ impl ReadAhead {
         read
     }
 
-    /// For `ByteSource::done`: frees what was read ahead.
+    /// TODO(#1087)
     pub fn done(&self) {
         self.0.set(None);
     }

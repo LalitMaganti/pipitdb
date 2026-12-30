@@ -34,23 +34,18 @@ use crate::scannable::Key;
 use crate::selection::{Kept, Selection};
 use crate::step::{DynOperator, Operator, Progress, Sink, Step, Transform};
 
-/// Which probe rows a join outputs, and with what.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JoinKind {
-    /// Each pair of rows the condition is true for.
+    /// TODO(#1087)
     Inner,
-    /// As `Inner`, and each probe row it's true for with no build row, with
-    /// nulls for the build side's columns.
+    /// TODO(#1087)
     Left,
-    /// Each probe row, once, with its first child's columns and a column of
-    /// whether a row of its second pairs with it, as `x IN (query)` is:
-    /// true if one does; else null if its key is null or a build row's is,
-    /// with any build rows; else false. It outputs none of its second
-    /// child's columns, and its condition is one key, or none.
+    /// TODO(#1087)
     Mark,
 }
 
-/// Outputs the probe side's columns, then the build side's it outputs.
+/// TODO(#1087)
 pub struct JoinOp {
     /// Which rows it outputs.
     kind: JoinKind,
@@ -81,7 +76,7 @@ pub struct JoinOp {
 }
 
 impl JoinOp {
-    /// A join of `kind` on `condition`, outputting `columns` of each child.
+    /// TODO(#1087)
     pub fn new(
         env: &Env,
         kind: JoinKind,

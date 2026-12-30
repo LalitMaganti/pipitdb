@@ -7,8 +7,7 @@
 
 use core::cell::Cell;
 
-/// How to match strings with `pattern`: as `like`, or as `like_characters`
-/// if `pattern` has a `_`, whose matches can be of different lengths.
+/// TODO(#1087)
 pub fn matcher(pattern: &[u8]) -> fn(&[u8], &[u8]) -> bool {
     if pattern.contains(&b'_') { like_characters } else { like }
 }
@@ -78,18 +77,14 @@ fn continues(byte: u8) -> bool {
     byte & 0xc0 == 0x80
 }
 
-/// The middle of a pattern `%middle%`, if the middle has no `%` or `_`: the
-/// strings it matches are those containing the middle.
+/// TODO(#1087)
 pub fn contained(pattern: &[u8]) -> Option<&[u8]> {
     let middle = pattern.strip_prefix(b"%")?.strip_suffix(b"%")?;
     let plain = !middle.is_empty() && !middle.iter().any(|&byte| byte == b'%' || byte == b'_');
     plain.then_some(middle)
 }
 
-/// Which strings of one buffer contain a needle. Each search runs on past
-/// the string it's for, to the needle's next place, which answers every
-/// string between: strings in order, as a page's are, are searched in one
-/// pass, not one each, as Pivot's `NeedleSearcher` does.
+/// TODO(#1087)
 pub struct Contains<'a> {
     /// The strings' bytes.
     bytes: &'a [u8],
@@ -116,7 +111,7 @@ impl<'a> Contains<'a> {
         Contains { bytes, needle, from, until, next }
     }
 
-    /// Whether `text`, a string in the bytes, contains the needle.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn within(&self, text: &[u8]) -> bool {
         let start = text.as_ptr().addr().wrapping_sub(self.bytes.as_ptr().addr());

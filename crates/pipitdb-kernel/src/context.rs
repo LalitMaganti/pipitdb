@@ -1,5 +1,4 @@
-//! `Context`: what a run's steps share, passed to each as it runs, so what
-//! they share can grow without changing every step's functions.
+//! TODO(#1087)
 
 use crate::allocator::AllocError;
 use crate::allocator::SMALL_BYTES;
@@ -16,19 +15,19 @@ use crate::selection::Selection;
 use crate::statement::{PARAMS_MAX, Statement};
 use crate::string_pool::{Id, StringPool};
 
-/// The most scratch selections a run can have.
+/// TODO(#1087)
 pub const SCRATCH_SELECTIONS_MAX: usize = 1 << 10;
 
-/// A scalar value bound to a query parameter for a run.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ParamValue<'a> {
-    /// A SQL `NULL`.
+    /// TODO(#1087)
     Null,
-    /// A 64-bit signed integer.
+    /// TODO(#1087)
     Int64(i64),
-    /// A 64-bit IEEE-754 floating-point number.
+    /// TODO(#1087)
     Float64(f64),
-    /// A UTF-8 or byte string.
+    /// TODO(#1087)
     String(&'a [u8]),
 }
 
@@ -76,7 +75,7 @@ pub struct Context<'a> {
     bitsets: Option<SmallVec<(u32, KeyBitset)>>,
 }
 
-/// An exact bitset of present `Int64` join keys over `[lo, lo + span]`.
+/// TODO(#1087)
 pub struct KeyBitset {
     /// Smallest key in the set.
     lo: i64,
@@ -87,7 +86,7 @@ pub struct KeyBitset {
 }
 
 impl KeyBitset {
-    /// Builds an exact bitset for `keys` spanning `[lo, hi]`.
+    /// TODO(#1087)
     pub fn from_keys(env: &Env, keys: &[i64], lo: i64, hi: i64) -> Result<KeyBitset, AllocError> {
         let span = hi.wrapping_sub(lo).cast_unsigned();
         #[expect(clippy::cast_possible_truncation, reason = "bounded by caller")]
@@ -99,7 +98,7 @@ impl KeyBitset {
         Ok(KeyBitset { lo, span, bits })
     }
 
-    /// Whether `key` is present in the bitset.
+    /// TODO(#1087)
     #[inline]
     pub fn contains(&self, key: i64) -> bool {
         let off = key.wrapping_sub(self.lo).cast_unsigned();
@@ -110,7 +109,7 @@ impl KeyBitset {
 }
 
 impl<'a> Context<'a> {
-    /// A context allocating from `env`, of `statement`, if any.
+    /// TODO(#1087)
     pub fn new(env: &'a Env, statement: Option<&'a Statement>) -> Context<'a> {
         Context {
             env,
@@ -155,10 +154,7 @@ impl<'a> Context<'a> {
         self.need_sink.take()
     }
 
-    /// Requests `len` bytes from `(file, offset)` in a `Buffer` of `len + pad`
-    /// bytes allocated from `self.env()`. Returns `Err(Error::Pending)` until
-    /// the caller fills the buffer via [`NeedBytes::complete`], at which point
-    /// the next call returns that `Buffer` directly without copying.
+    /// TODO(#1087)
     pub fn read_bytes(
         &mut self,
         file: u32,
@@ -170,8 +166,7 @@ impl<'a> Context<'a> {
         self.read_bytes_into(file, offset, len, pad, plan, None)
     }
 
-    /// As [`Context::read_bytes`], reusing `reuse` when it is unique and large
-    /// enough so repeated page reads avoid allocation and zeroing.
+    /// TODO(#1087)
     pub fn read_bytes_into(
         &mut self,
         file: u32,
@@ -204,67 +199,57 @@ impl<'a> Context<'a> {
         Err(Error::Pending)
     }
 
-    /// The in-flight byte read waiting to be filled by the caller, if any.
+    /// TODO(#1087)
     pub fn need_bytes(&mut self) -> Option<NeedBytes<'_>> {
         self.pending_io.as_mut().filter(|p| !p.filled).map(NeedBytes)
     }
 
-    /// The strings the statement's conditions compare with, if it has any.
+    /// TODO(#1087)
     pub fn literals(&self) -> Option<&'a StringPool> {
         self.literals
     }
 
-    /// The function the statement's expressions call as `id`.
+    /// TODO(#1087)
     pub fn function(&self, id: u32) -> &'a DynFunction {
         at!(self.functions, id as usize)
     }
 
-    /// What the run's memory comes from, for states to allocate with.
+    /// TODO(#1087)
     pub fn env(&self) -> &'a Env {
         self.env
     }
 
-    /// Room for a batch's column of `len` 8-byte values, at most a batch's,
-    /// written in order before it's read. Steps get all their columns'
-    /// memory from these functions, by kind, so how it's found can change
-    /// in one place.
+    /// TODO(#1087)
     pub fn values<T: Primitive>(&mut self, len: usize) -> Result<Unwritten<T>, AllocError> {
         Unwritten::new(self.env, kind(MemoryKind::Values, len * size_of::<T>()), len)
     }
 
-    /// As `values`, for 4-byte values, such as dictionary indices, or string
-    /// offsets, of which there's one more than rows.
+    /// TODO(#1087)
     pub fn indices<T: Primitive>(&mut self, len: usize) -> Result<Unwritten<T>, AllocError> {
         Unwritten::new(self.env, kind(MemoryKind::Indices, len * size_of::<T>()), len)
     }
 
-    /// As `values`, for small things a column needs: its header, its
-    /// validity bitmap, a lazy column's handle.
+    /// TODO(#1087)
     pub fn small<T: Primitive>(&mut self, len: usize) -> Result<Unwritten<T>, AllocError> {
         Unwritten::new(self.env, MemoryKind::Small, len)
     }
 
-    /// As `values`, for column data of no fixed size, such as strings'
-    /// bytes.
+    /// TODO(#1087)
     pub fn bytes<T: Primitive>(&mut self, len: usize) -> Result<Unwritten<T>, AllocError> {
         Unwritten::new(self.env, kind(MemoryKind::Base, len * size_of::<T>()), len)
     }
 
-    /// The scratch bytes, if a step made them, for it to work in until it
-    /// gives them back.
+    /// TODO(#1087)
     pub fn take_scratch(&mut self) -> Option<Buffer> {
         self.scratch.take()
     }
 
-    /// Gives back what `take_scratch` took, for the next step to use.
+    /// TODO(#1087)
     pub fn give_scratch(&mut self, scratch: Option<Buffer>) {
         self.scratch = scratch;
     }
 
-    /// Makes sure there are at least `count` scratch selections. Steps call
-    /// this when making their states, so no batch allocates. Steps never
-    /// run at once, so they share them: there are as many as the most any
-    /// step reserved.
+    /// TODO(#1087)
     pub fn reserve_selections(&mut self, count: usize) -> Result<(), AllocError> {
         if count > SCRATCH_SELECTIONS_MAX {
             return Err(AllocError);
@@ -279,25 +264,22 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
-    /// Takes the scratch selections, for a step to use while it runs and
-    /// then give back. They hold whatever the last step left in them.
+    /// TODO(#1087)
     pub fn take_selections(&mut self) -> Option<SmallVec<Selection>> {
         self.selections.take()
     }
 
-    /// Gives back the scratch selections `take_selections` took.
+    /// TODO(#1087)
     pub fn give_selections(&mut self, selections: Option<SmallVec<Selection>>) {
         self.selections = selections;
     }
 
-    /// Makes sure scalar slots `slot` and `slot + 1` exist for publishing a
-    /// dynamic `Bound` (`[lo, hi]` pair). Steps call this when making their
-    /// states, so publishing doesn't allocate.
+    /// TODO(#1087)
     pub fn reserve_bound(&mut self, slot: u32) -> Result<(), AllocError> {
         self.init_params(slot as usize + 2)
     }
 
-    /// The bound a step published in scalar slots `(slot, slot + 1)`, if any.
+    /// TODO(#1087)
     pub fn bound(&self, slot: u32) -> Option<Bound> {
         let params = self.params.as_deref()?;
         let lo = *params.get(slot as usize)?;
@@ -308,8 +290,7 @@ impl<'a> Context<'a> {
         Some(Bound::between(lo.word, hi.word, hi.valid))
     }
 
-    /// Publishes `bound` into scalar slots `(slot, slot + 1)`, which must be
-    /// reserved.
+    /// TODO(#1087)
     pub fn set_bound(&mut self, slot: u32, bound: Option<Bound>) {
         let params = self.params.as_deref_mut().unwrap_or_default();
         match bound {
@@ -322,7 +303,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// Publishes an exact key bitset alongside the bound in `slot`.
+    /// TODO(#1087)
     pub fn set_bitset(&mut self, slot: u32, bitset: KeyBitset) -> Result<(), AllocError> {
         let bitsets = match &mut self.bitsets {
             Some(b) => b,
@@ -331,13 +312,12 @@ impl<'a> Context<'a> {
         bitsets.push((slot, bitset))
     }
 
-    /// The exact key bitset published alongside the bound in `slot`, if any.
+    /// TODO(#1087)
     pub fn bitset(&self, slot: u32) -> Option<&KeyBitset> {
         self.bitsets.as_deref()?.iter().rev().find(|(s, _)| *s == slot).map(|(_, b)| b)
     }
 
-    /// The run's string pool, so the ids of strings interned anywhere in it
-    /// can be compared.
+    /// TODO(#1087)
     pub fn string_pool(&mut self) -> Result<&mut StringPool, AllocError> {
         if self.string_pool.is_none() {
             self.string_pool = Some(StringPool::new(self.env)?);

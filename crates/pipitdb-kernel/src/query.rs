@@ -1,12 +1,4 @@
-//! Building queries.
-//!
-//! A [`Builder`] builds a [`Query`] from tables, a relation at a time: each
-//! operation takes the relation it reads and returns a new one, whose
-//! columns the next operations read.
-//!
-//! An expression is built a node at a time, each a [`Value`] the next ones
-//! can read, and is every node built since an operation last took one:
-//! [`Builder::expr`] takes it, typed.
+//! TODO(#1087)
 
 use crate::algorithms::ordered::float_key;
 #[cfg(feature = "cast")]
@@ -27,12 +19,12 @@ pub use crate::plan::PLAN_NODES_MAX;
 use crate::plan::{CHILDREN_MAX, ColumnId, DynOp, LogicalPlan, PlanNodeId, Scope, has};
 use crate::scalar::BindScalarOp;
 
-/// What a front end asks to compute: a query, built but not yet prepared.
+/// TODO(#1087)
 pub struct Query<'e> {
     pub(crate) plan: LogicalPlan<'e>,
 }
 
-/// Builds a query, a relation at a time.
+/// TODO(#1087)
 pub struct Builder<'e> {
     /// Where the query's memory comes from.
     pub(crate) env: &'e Env,
@@ -68,8 +60,7 @@ fn check_scope<'e>(
     Ok(builder.scopes.push(out)?)
 }
 
-/// An expression, built, and the type of value it computes, which one
-/// operation takes.
+/// TODO(#1087)
 pub struct Expr {
     /// Where its nodes start among the plan's.
     pub(crate) start: u32,
@@ -87,18 +78,18 @@ impl Expr {
 }
 
 impl Expr {
-    /// The type of value it computes.
+    /// TODO(#1087)
     #[must_use]
     pub fn data_type(&self) -> DataType {
         self.data_type
     }
 }
 
-/// A value of the expression being built: one of its nodes.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Value(pub(crate) u32);
 
-/// An operation of two values.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Binary {
     Add,
@@ -133,7 +124,7 @@ static BINARY: [ExprOp; 13] = [
     ExprOp::Or,
 ];
 
-/// An operation of one value.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Unary {
     Not,
@@ -144,8 +135,7 @@ pub enum Unary {
 /// The step computing each `Unary`, by its order.
 static UNARY: [ExprOp; 3] = [ExprOp::Not, ExprOp::IsNull, ExprOp::IsNotNull];
 
-/// A list of integers or of strings being built, which a value is tested
-/// for being in.
+/// TODO(#1087)
 pub struct InList {
     /// The value tested.
     value: Value,
@@ -155,37 +145,36 @@ pub struct InList {
     data_type: Option<DataType>,
 }
 
-/// Rows an operation makes, which one other operation reads.
+/// TODO(#1087)
 #[derive(Debug)]
 pub struct Relation(pub(crate) PlanNodeId);
 
-/// An expression being built, set aside by [`Builder::suspend`].
+/// TODO(#1087)
 pub struct Suspended(usize);
 
-/// A column of a relation.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Column(pub(crate) ColumnId);
 
-/// A bound parameter declared on a query.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Param(pub(crate) u32);
 
-/// A computed scalar bound from an uncorrelated subquery.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Scalar {
     pub(crate) index: u32,
     pub(crate) data_type: DataType,
 }
 
-/// A column, and what it's called: in a front end's scope, or in a query's
-/// output.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Named {
     pub name: Name,
     pub column: Column,
 }
 
-/// Columns made together, as a scan's are.
+/// TODO(#1087)
 #[derive(Clone, Copy, Debug)]
 pub struct Columns {
     pub(crate) first: ColumnId,
@@ -193,31 +182,21 @@ pub struct Columns {
 }
 
 impl Columns {
-    /// Each of them, in order.
+    /// TODO(#1087)
     pub fn iter(self) -> impl Iterator<Item = Column> {
         (self.first..self.first + self.count).map(Column)
     }
 }
 
 impl<'e> Builder<'e> {
-    /// A builder of a query whose memory comes from `env`, which checks each
-    /// operation reads only columns in scope as it's added.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::OutOfMemory`] if `env` has too little left.
+    /// TODO(#1087)
     pub fn new(env: &'e Env) -> Result<Builder<'e>, Error> {
         let (plan, nodes) = (LogicalPlan::new(env)?, ExprBuilder::new(env)?);
         let scopes = SmallVec::new(env, PLAN_NODES_MAX)?;
         Ok(Builder { env, plan, nodes, scopes })
     }
 
-    /// The query whose rows are those of `relation`, and whose columns are
-    /// `output`, each named.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::NotInScope`] if an output column isn't `relation`'s.
+    /// TODO(#1087)
     #[expect(clippy::needless_pass_by_value, reason = "a relation is read once")]
     pub fn finish(
         mut self,
@@ -230,24 +209,18 @@ impl<'e> Builder<'e> {
         Ok(Query { plan: self.plan })
     }
 
-    /// The query's names, which its output's are among, and a front end's,
-    /// such as of the columns in its scope.
+    /// TODO(#1087)
     #[must_use]
     pub fn names(&self) -> &Names {
         &self.plan.names
     }
 
-    /// As [`Builder::names`], to add names to.
+    /// TODO(#1087)
     pub fn names_mut(&mut self) -> &mut Names {
         &mut self.plan.names
     }
 
-    /// Every column `relation`'s rows have: those an operation made or read,
-    /// and passed on, whether or not a front end still names them.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::OutOfMemory`] if `env` has too little left.
+    /// TODO(#1087)
     pub fn columns(&self, relation: &Relation) -> Result<SmallVec<Column>, Error> {
         let scope = at!(self.scopes, relation.0 as usize);
         let mut columns = SmallVec::new(self.env, SMALL_VEC_MAX)?;
@@ -258,7 +231,7 @@ impl<'e> Builder<'e> {
         Ok(columns)
     }
 
-    /// The type of `column`'s values.
+    /// TODO(#1087)
     #[must_use]
     pub fn column_type(&self, column: Column) -> DataType {
         at!(self.plan.columns, column.0 as usize).data_type
@@ -266,13 +239,7 @@ impl<'e> Builder<'e> {
 
     // Expressions.
 
-    /// Takes the expression being built, whose root is the last node built,
-    /// typed.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::WrongType`] if its values aren't of the types they're used
-    /// as.
+    /// TODO(#1087)
     pub fn expr(&mut self) -> Result<Expr, Error> {
         let columns = &self.plan.columns;
         let type_of = |column: ColumnId| at!(columns, column as usize).data_type;
@@ -285,36 +252,23 @@ impl<'e> Builder<'e> {
         Ok(Expr { start: expr.start, root, data_type })
     }
 
-    /// Sets the expression being built aside, so another can be built, such
-    /// as a subquery's, until [`Builder::resume`] puts it back. Both count
-    /// towards the most nodes one expression can have.
+    /// TODO(#1087)
     pub fn suspend(&mut self) -> Suspended {
         Suspended(self.nodes.set_aside())
     }
 
-    /// Goes on building the expression `suspended` set aside, dropping any
-    /// built since, as by one that failed.
+    /// TODO(#1087)
     #[expect(clippy::needless_pass_by_value, reason = "it's resumed once")]
     pub fn resume(&mut self, suspended: Suspended) {
         self.nodes.take_back(suspended.0);
     }
 
-    /// The value of `column` in each row.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    /// TODO(#1087)
     pub fn column_value(&mut self, column: Column) -> Result<Value, Error> {
         self.push_op(ExprOp::Column, column.0, 0, 0)
     }
 
-    /// Declares a bound parameter of `data_type`, whose value is supplied on
-    /// each run of the prepared query.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLarge`] if the query has the most parameters it can, or
-    /// [`Error::OutOfMemory`] if `env` has too little left.
+    /// TODO(#1087)
     pub fn param(&mut self, data_type: DataType) -> Result<Param, Error> {
         let Some(slot) = self.plan.add_param(self.env, data_type)? else {
             return Err(Error::TooLarge);
@@ -322,27 +276,14 @@ impl<'e> Builder<'e> {
         Ok(Param(slot))
     }
 
-    /// The value bound to `param` in each row.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    /// TODO(#1087)
     pub fn param_value(&mut self, param: Param) -> Result<Value, Error> {
         let mut step = ExprStep::new(ExprOp::Bound, param.0, 0, 0);
         step.data_type = *at!(self.plan.params(), param.0 as usize);
         self.push(step)
     }
 
-    /// Binds the single value of `column` from `subquery` (which must output
-    /// at most one row) into a computed scalar slot before `relation` runs,
-    /// returning the updated `relation` and a [`Scalar`] handle to read via
-    /// [`Builder::scalar_value`].
-    ///
-    /// # Errors
-    ///
-    /// [`Error::NotInScope`] if `column` is not in `subquery`,
-    /// [`Error::TooLarge`] if the query has the most scalar slots, or
-    /// [`Error::OutOfMemory`] if `env` has too little left.
+    /// TODO(#1087)
     pub fn bind_scalar(
         &mut self,
         relation: Relation,
@@ -373,31 +314,19 @@ impl<'e> Builder<'e> {
         self.bind_scalar(relation, subquery, Column(output))
     }
 
-    /// The value of a computed `scalar` in each row.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    /// TODO(#1087)
     pub fn scalar_value(&mut self, scalar: Scalar) -> Result<Value, Error> {
         let mut step = ExprStep::new(ExprOp::Bound, scalar.index, 1, 0);
         step.data_type = scalar.data_type;
         self.push(step)
     }
 
-    /// The integer `value`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    /// TODO(#1087)
     pub fn int(&mut self, value: i64) -> Result<Value, Error> {
         self.push_op(ExprOp::Constant, 0, 0, value)
     }
 
-    /// The double `value`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    /// TODO(#1087)
     pub fn double(&mut self, value: f64) -> Result<Value, Error> {
         let mut constant = ExprStep::new(ExprOp::Constant, 0, 0, 0);
         constant.data_type = DataType::Float64;
@@ -405,11 +334,7 @@ impl<'e> Builder<'e> {
         self.push(constant)
     }
 
-    /// The string `value`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    /// TODO(#1087)
     pub fn string(&mut self, value: &[u8]) -> Result<Value, Error> {
         let id = self.plan.add_literal(self.env, value)?;
         let mut constant = ExprStep::new(ExprOp::Constant, id.raw_id(), 0, 0);
@@ -417,46 +342,28 @@ impl<'e> Builder<'e> {
         self.push(constant)
     }
 
-    /// A null, of whatever type it's used as.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    /// TODO(#1087)
     pub fn null(&mut self) -> Result<Value, Error> {
         self.push_op(ExprOp::Null, 0, 0, 0)
     }
 
-    /// `a op b`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    /// TODO(#1087)
     pub fn binary(&mut self, op: Binary, a: Value, b: Value) -> Result<Value, Error> {
         self.push_op(*at!(BINARY, op as usize), a.0, b.0, 0)
     }
 
-    /// `op a`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    /// TODO(#1087)
     pub fn unary(&mut self, op: Unary, a: Value) -> Result<Value, Error> {
         self.push_op(*at!(UNARY, op as usize), a.0, 0, 0)
     }
 
-    /// Whether `a` matches `pattern`, in which `%` is any bytes and `_` any
-    /// one character.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    /// TODO(#1087)
     pub fn like(&mut self, a: Value, pattern: &[u8]) -> Result<Value, Error> {
         let pattern = self.plan.add_literal(self.env, pattern)?;
         self.push_op(ExprOp::Like, a.0, pattern.raw_id(), 0)
     }
 
-    /// A test of whether `value` is in a list, which [`Builder::list_int`]
-    /// and [`Builder::list_string`] add to, and [`Builder::listed`] ends.
+    /// TODO(#1087)
     #[must_use]
     pub fn in_list(&self, value: Value) -> InList {
         #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_EXPR_VALUES_MAX`")]
@@ -464,22 +371,12 @@ impl<'e> Builder<'e> {
         InList { value, start, data_type: None }
     }
 
-    /// Adds `value` to `list`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::WrongType`] if the list has strings, and [`Error::TooLarge`]
-    /// if the plan has the most values it can.
+    /// TODO(#1087)
     pub fn list_int(&mut self, list: &mut InList, value: i64) -> Result<(), Error> {
         self.list(list, value, DataType::Int64)
     }
 
-    /// Adds `value` to `list`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::WrongType`] if the list has integers, and
-    /// [`Error::TooLarge`] if the plan has the most values it can.
+    /// TODO(#1087)
     pub fn list_double(&mut self, list: &mut InList, value: f64) -> Result<(), Error> {
         self.list(list, float_key(value), DataType::Float64)
     }
@@ -520,11 +417,7 @@ impl<'e> Builder<'e> {
         Ok(())
     }
 
-    /// Whether `list`'s value is in it.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    /// TODO(#1087)
     #[expect(clippy::needless_pass_by_value, reason = "a list is ended once")]
     pub fn listed(&mut self, list: InList) -> Result<Value, Error> {
         #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_EXPR_VALUES_MAX`")]
@@ -534,12 +427,7 @@ impl<'e> Builder<'e> {
         self.push(test)
     }
 
-    /// The value of the first of `branches` whose condition is true, or
-    /// without one, whose value isn't null; or else `otherwise`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    /// TODO(#1087)
     pub fn case(
         &mut self,
         branches: &[(Option<Value>, Value)],
@@ -557,13 +445,7 @@ impl<'e> Builder<'e> {
         self.push(case)
     }
 
-    /// A call of `function` with `arguments`, each converted to its type,
-    /// giving a value of type `result`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLarge`] if the expression has the most nodes it can, or
-    /// the plan the most functions.
+    /// TODO(#1087)
     pub fn call(
         &mut self,
         function: DynFunction,
@@ -586,11 +468,7 @@ impl<'e> Builder<'e> {
         self.push(call)
     }
 
-    /// Converts `value` to `target`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TooLarge`] if the expression has the most nodes it can.
+    /// TODO(#1087)
     #[cfg(feature = "cast")]
     pub fn cast(&mut self, value: Value, target: CastTarget) -> Result<Value, Error> {
         self.push_op(ExprOp::Cast, value.0, target as u32, 0)

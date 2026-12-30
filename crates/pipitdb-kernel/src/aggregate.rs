@@ -51,16 +51,12 @@ use crate::string_pool::CACHED_SLOTS;
 // and store the same accumulator a row.
 // =============================================================================
 
-/// An aggregate function, such as `SUM`. Each group has an accumulator of
-/// `info().accumulator_words` words, zeroed to start. `update` adds a batch of
-/// values to their groups' accumulators, and `finalize` turns accumulators
-/// into results. Both take a whole batch at a time, so calling them costs
-/// once a batch rather than once a row.
+/// TODO(#1087)
 pub trait AggregateFunction {
-    /// Facts about the function that don't depend on the data.
+    /// TODO(#1087)
     fn info(&self) -> AggregateInfo;
 
-    /// Adds each of `values` to its group's accumulator.
+    /// TODO(#1087)
     fn update(
         &self,
         context: &mut Context,
@@ -68,7 +64,7 @@ pub trait AggregateFunction {
         accumulators: Accumulators,
     ) -> Result<(), Error>;
 
-    /// The result of each group in `groups`, in order, from its accumulator.
+    /// TODO(#1087)
     fn finalize(
         &self,
         context: &mut Context,
@@ -77,17 +73,16 @@ pub trait AggregateFunction {
     ) -> Result<ColumnView, Error>;
 }
 
-/// Facts about an aggregate function that don't depend on the data.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct AggregateInfo {
-    /// The type of the results.
+    /// TODO(#1087)
     pub output: DataType,
-    /// Whether a result can be null.
+    /// TODO(#1087)
     pub nullable: bool,
-    /// Whether `DISTINCT` never changes the result, so it can be skipped.
+    /// TODO(#1087)
     pub ignores_distinct: bool,
-    /// Which value of a table's summary equals the result over the whole
-    /// table, if any, so it can be answered without reading rows.
+    /// TODO(#1087)
     pub from_summary: Option<SummaryValue>,
     /// How many words each group's accumulator takes.
     pub(crate) accumulator_words: usize,
@@ -98,14 +93,14 @@ pub struct AggregateInfo {
     pub(crate) non_null_word: Option<usize>,
 }
 
-/// A value a table's summary holds.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SummaryValue {
-    /// How many rows there are.
+    /// TODO(#1087)
     Rows,
-    /// The least value of a column.
+    /// TODO(#1087)
     Min,
-    /// The greatest value of a column.
+    /// TODO(#1087)
     Max,
 }
 
@@ -122,8 +117,7 @@ pub(crate) enum ColumnRead {
     Strings,
 }
 
-/// A batch of values for `AggregateFunction::update`: each row's group, and
-/// what the function reads from its column, as `ColumnRead` says.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct GroupedValues<'a> {
     /// How many rows there are.
@@ -207,8 +201,7 @@ impl<'a> GroupedValues<'a> {
 /// accumulator's words, or `None` for null.
 pub(crate) type ResultOf = fn(u64, &[i64]) -> Option<i64>;
 
-/// One aggregate function's accumulators, one per group, each a few words of
-/// the group's record.
+/// TODO(#1087)
 pub struct Accumulators<'a> {
     pub(crate) words: Records<'a, i64>,
     /// Whether a null has arrived, so the function must record which groups
@@ -312,7 +305,7 @@ impl Accumulators<'_> {
 // A function of any type: DynAggregate
 // =============================================================================
 
-/// Any `AggregateFunction`, held by value, with a table of its functions.
+/// TODO(#1087)
 pub type DynAggregate = Copied<'static, AggregateTable<Opaque>, 2>;
 
 /// Holds `T`'s table of functions.
@@ -345,10 +338,7 @@ impl<T: AggregateFunction + Copy + 'static> From<T> for DynAggregate {
 // reading any rows. Lowering makes it a `HashAggregate`.
 // =============================================================================
 
-/// One aggregate: a function, the column it reads (`None` only for
-/// `COUNT(*)`), whether only distinct values count, and the column its
-/// results go to. In a plan, `input` is a plan column. Once lowered, it's that
-/// column's position in batches.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct AggregateCall {
     pub function: DynAggregate,
@@ -357,18 +347,13 @@ pub struct AggregateCall {
     pub binding: ColumnId,
 }
 
-/// Groups its child's rows by `keys`, and outputs a row for each group: its
-/// keys, then each aggregate's result, in the order groups first appeared.
-/// With no keys, all rows are one group, and there's an output row even if
-/// there are no input rows.
+/// TODO(#1087)
 pub struct AggregateOp {
-    /// The columns to group by: integers or strings.
+    /// TODO(#1087)
     pub keys: SmallVec<ColumnId>,
-    /// The aggregates to compute for each group.
+    /// TODO(#1087)
     pub aggregates: SmallVec<AggregateCall>,
-    /// The aggregates' results, if the child's summary gives them without
-    /// reading any rows. Then the op has no child, and outputs one row of
-    /// these.
+    /// TODO(#1087)
     pub from_summary: Option<SmallVec<i64>>,
 }
 
@@ -556,12 +541,7 @@ impl<'c> Op<'c> for AggregateOp {
 // each aggregate's results.
 // =============================================================================
 
-/// Groups rows by their keys and outputs a row for each group: its keys,
-/// then one column for each aggregate, in the order groups were first seen.
-///
-/// Input rows are not stored. Each row is added to its group's accumulator
-/// for each aggregate, which is stored next to the group's keys, so memory
-/// grows with the groups, not the rows.
+/// TODO(#1087)
 pub struct HashAggregate {
     /// Where the keys are in batches. With none, all rows are one group,
     /// output even if there are no rows.
@@ -580,7 +560,7 @@ pub struct HashAggregate {
     accumulator_words: usize,
 }
 
-/// What a `HashAggregate` keeps as it runs.
+/// TODO(#1087)
 pub struct HashAggregateState {
     /// The groups, by their keys.
     groups: GroupTable,
@@ -831,7 +811,7 @@ pub(crate) struct DistinctValues {
     interned: Option<Interned>,
 }
 
-/// A `DistinctValues` key: a group, and one of its values.
+/// TODO(#1087)
 impl Key for (u32, i64) {
     fn hash(&self) -> u64 {
         murmur_hash::mix(self.1.cast_unsigned() ^ murmur_hash::mix(u64::from(self.0)))

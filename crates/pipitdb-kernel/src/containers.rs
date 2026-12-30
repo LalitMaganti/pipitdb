@@ -1,14 +1,4 @@
-//! Containers: what holds values in memory from an `Env`, other than a
-//! column's `Buffer`s, which batches share.
-//!
-//! - `Array`: a fixed number of values, allocated exactly.
-//! - `Box` and `ErasedBox`: one value.
-//! - `SmallVec`: a growable list, as long as the query, not its data, says.
-//! - `InlineVec`: a short list held in place.
-//! - `SpillVec`: a list held in place while it's short, and allocated once
-//!   it isn't.
-//! - `Blocks`: data that grows with the rows, in blocks that never move.
-//! - `BitSlice`, `Bitmap` and `RankBitmap`: bits packed in words.
+//! TODO(#1087)
 
 #![allow(unsafe_code)]
 
@@ -20,9 +10,7 @@ use core::ptr::NonNull;
 use crate::allocator::{AllocError, DeferredDrop, ScopedAllocator, drop_value, layout};
 use crate::buffer::{BUFFER_ALIGNMENT_BYTES, Primitive};
 use crate::env::{Env, MemoryKind};
-/// `len` values, zeroed when made, in one allocation of exactly their size,
-/// for data that must be contiguous, such as what a sort splits into slices.
-/// It never grows: data that grows goes in `Blocks`.
+/// TODO(#1087)
 pub struct Array<T: Primitive> {
     /// Where the values start.
     values: NonNull<T>,
@@ -35,13 +23,12 @@ pub struct Array<T: Primitive> {
 }
 
 impl<T: Primitive> Array<T> {
-    /// `len` zeroes: fresh memory from the system is zero already, so a big
-    /// one costs nothing to make.
+    /// TODO(#1087)
     pub fn zeroed(env: &Env, len: usize) -> Result<Array<T>, AllocError> {
         Array::allocate(env, len, true)
     }
 
-    /// `len` values, value `i` being `value(i)`, each written once.
+    /// TODO(#1087)
     pub fn from_fn(
         env: &Env,
         len: usize,
@@ -55,17 +42,17 @@ impl<T: Primitive> Array<T> {
         Ok(array)
     }
 
-    /// No values, which allocates nothing.
+    /// TODO(#1087)
     pub fn empty(env: &Env) -> Array<T> {
         let values = NonNull::<Aligned>::dangling().cast();
         Array { values, len: 0, env: NonNull::from(env), owns: PhantomData }
     }
 
-    /// Room for `len` values, not written.
+    /// TODO(#1087)
     ///
     /// # Safety
     ///
-    /// No value may be read before it's written.
+    /// TODO(#1087)
     pub unsafe fn uninit(env: &Env, len: usize) -> Result<Array<T>, AllocError> {
         Array::allocate(env, len, false)
     }
@@ -77,8 +64,7 @@ impl<T: Primitive> Array<T> {
         unsafe { self.env.as_ref() }
     }
 
-    /// Where the values start, for writing values that aren't `T`, such as
-    /// a `SmallVec`'s.
+    /// TODO(#1087)
     pub fn as_non_null(&self) -> NonNull<T> {
         self.values
     }
@@ -161,9 +147,7 @@ pub(crate) unsafe fn free_bytes(env: &Env, values: NonNull<u8>, bytes: usize) {
     unsafe { env.allocator(MemoryKind::Base).deallocate(values, layout) };
 }
 
-/// The value lives in memory taken as an `Array`'s is, and remembers its
-/// `Env`, so a `Box` isn't generic over it. It holds no length, as an
-/// `Array` would: a `Box<T>`'s is a `T`'s.
+/// TODO(#1087)
 pub struct Box<T> {
     value: NonNull<T>,
     env: NonNull<Env>,
@@ -181,7 +165,7 @@ impl<T> Box<T> {
         Ok(Box { value: value_ptr, env: NonNull::from(env) })
     }
 
-    /// Forgets the value's type, keeping what's needed to drop it.
+    /// TODO(#1087)
     pub fn erase(self) -> ErasedBox {
         let this = ManuallyDrop::new(self);
         ErasedBox { value: this.value.cast(), env: this.env, drop: drop_and_free::<T> }
@@ -228,7 +212,7 @@ impl<T> Drop for Box<T> {
     }
 }
 
-/// A value of a type only its maker knows, which it drops.
+/// TODO(#1087)
 pub struct ErasedBox {
     /// The value, of the type `drop` was made for.
     value: NonNull<()>,
@@ -239,7 +223,7 @@ pub struct ErasedBox {
 }
 
 impl ErasedBox {
-    /// The value, for code that knows its type to cast back.
+    /// TODO(#1087)
     pub fn as_ptr(&self) -> NonNull<()> {
         self.value
     }
@@ -253,19 +237,10 @@ impl Drop for ErasedBox {
     }
 }
 
-/// The most values a `SmallVec` can hold: for lists only the budget bounds.
+/// TODO(#1087)
 pub const SMALL_VEC_MAX: usize = 1 << 31;
 
-/// A list of things a query has as many of as its text or its constants
-/// say, such as plan nodes, a footer's columns or a pipeline's steps: never
-/// as many as its rows. Data that grows with the rows goes in an `Array`,
-/// if its size is known, or in `Blocks`. It stays small rather than fast:
-/// what doesn't depend on its values' type is shared by every `SmallVec`,
-/// not copied for each type.
-///
-/// Every `SmallVec` has a most values it can hold, `max`, a power of two. One
-/// made by `new` grows towards it as needed, doubling; one made by `fixed`
-/// has room for `max` from the start, and never grows.
+/// TODO(#1087)
 #[repr(transparent)]
 pub struct SmallVec<T> {
     raw: RawVec,
@@ -286,9 +261,7 @@ pub(crate) struct RawVec {
 }
 
 impl<T> SmallVec<T> {
-    /// An empty `SmallVec` that can grow to `max` values. It allocates
-    /// nothing until a value is added, so never fails: a `Result` only so
-    /// callers can treat every constructor alike.
+    /// TODO(#1087)
     #[inline]
     pub fn new(env: &Env, max: usize) -> Result<SmallVec<T>, AllocError> {
         const { assert!(size_of::<T>() > 0 && align_of::<T>() <= BUFFER_ALIGNMENT_BYTES) };
@@ -298,14 +271,13 @@ impl<T> SmallVec<T> {
         Ok(SmallVec { raw, values: PhantomData })
     }
 
-    /// An empty `SmallVec` with room for `len` values, rounded up, that never
-    /// grows: for lists whose length is known.
+    /// TODO(#1087)
     #[inline]
     pub fn fixed(env: &Env, len: usize) -> Result<SmallVec<T>, AllocError> {
         SmallVec::empty(env, len, len)
     }
 
-    /// An empty `SmallVec` owned by `scoped`, growing up to `max` values.
+    /// TODO(#1087)
     #[inline]
     #[expect(clippy::mut_from_ref, reason = "allocates fresh non-aliasing storage")]
     pub fn new_in<'p>(
@@ -319,8 +291,7 @@ impl<T> SmallVec<T> {
         Ok(unsafe { &mut *raw.cast::<SmallVec<T>>().as_ptr() })
     }
 
-    /// An empty `SmallVec` owned by `scoped`, with room for `len` values,
-    /// rounded up, that never grows.
+    /// TODO(#1087)
     #[inline]
     #[expect(clippy::mut_from_ref, reason = "allocates fresh non-aliasing storage")]
     pub fn fixed_in<'p>(
@@ -334,18 +305,18 @@ impl<T> SmallVec<T> {
         Ok(unsafe { &mut *raw.cast::<SmallVec<T>>().as_ptr() })
     }
 
-    /// The `Env` its values come from.
+    /// TODO(#1087)
     pub fn env(&self) -> &Env {
         self.raw.memory.env()
     }
 
-    /// An empty `SmallVec` that allocates nothing and never grows.
+    /// TODO(#1087)
     pub fn none(env: &Env) -> SmallVec<T> {
         let raw = RawVec { memory: ManuallyDrop::new(Array::empty(env)), len: 0, max: 0 };
         SmallVec { raw, values: PhantomData }
     }
 
-    /// `values`, in a `SmallVec` that never grows.
+    /// TODO(#1087)
     #[inline]
     pub fn fixed_from(
         env: &Env,
@@ -356,8 +327,7 @@ impl<T> SmallVec<T> {
         Ok(vec)
     }
 
-    /// Adds `values` at the end, as many as there's room for without
-    /// growing: an iterator can claim a wrong length, so it can't overrun.
+    /// TODO(#1087)
     #[inline]
     pub fn extend_within(&mut self, values: impl Iterator<Item = T>) {
         for value in values.take(self.capacity() - self.raw.len()) {
@@ -385,8 +355,7 @@ impl<T> SmallVec<T> {
         unsafe { self.raw.memory.as_non_null().cast::<T>().add(i) }
     }
 
-    /// Adds `value` at the end, growing if full. Fails, dropping `value`, if
-    /// the `SmallVec` holds `max` values or can't grow.
+    /// TODO(#1087)
     pub fn push(&mut self, value: T) -> Result<(), AllocError> {
         let slot = self.raw.next_slot(size_of::<T>())?;
         // SAFETY: `next_slot` made room for a value there, and counted it.
@@ -394,9 +363,7 @@ impl<T> SmallVec<T> {
         Ok(())
     }
 
-    /// Adds copies of `values` at the end, in one go, growing if there isn't
-    /// room. Fails, adding none, if that would take it past `max` or it
-    /// can't grow.
+    /// TODO(#1087)
     #[inline]
     pub fn extend_from_slice(&mut self, values: &[T]) -> Result<(), AllocError>
     where
@@ -406,8 +373,7 @@ impl<T> SmallVec<T> {
         unsafe { self.raw.extend_bytes(size_of::<T>(), NonNull::from(values).cast(), values.len()) }
     }
 
-    /// Adds `count` zeros at the end, growing if there isn't room. Fails,
-    /// adding none, if that would take it past `max` or it can't grow.
+    /// TODO(#1087)
     #[inline]
     pub fn extend_zeroed(&mut self, count: usize) -> Result<(), AllocError>
     where
@@ -416,8 +382,7 @@ impl<T> SmallVec<T> {
         self.raw.extend_zeroed_bytes(size_of::<T>(), count)
     }
 
-    /// Empties it and frees its memory, so it holds no more than one made by
-    /// `new`.
+    /// TODO(#1087)
     #[inline]
     pub fn free(&mut self)
     where
@@ -426,14 +391,13 @@ impl<T> SmallVec<T> {
         self.raw.free();
     }
 
-    /// Makes room for `additional` more values, growing if there isn't
-    /// any. Fails if that would take it past `max` or it can't grow.
+    /// TODO(#1087)
     #[inline]
     pub fn reserve(&mut self, additional: usize) -> Result<(), AllocError> {
         self.raw.reserve(size_of::<T>(), additional)
     }
 
-    /// Empties it, dropping its values and keeping its memory.
+    /// TODO(#1087)
     pub fn clear(&mut self) {
         let values = core::ptr::slice_from_raw_parts_mut(self.slot(0).as_ptr(), self.raw.len());
         self.raw.len = 0;
@@ -442,7 +406,7 @@ impl<T> SmallVec<T> {
         unsafe { values.drop_in_place() };
     }
 
-    /// A fixed `SmallVec` copied from `values` via `memcpy`.
+    /// TODO(#1087)
     #[inline]
     pub fn from_slice(env: &Env, values: &[T]) -> Result<SmallVec<T>, AllocError>
     where
@@ -453,7 +417,7 @@ impl<T> SmallVec<T> {
         Ok(vec)
     }
 
-    /// Keeps the first `len` values, forgetting the rest.
+    /// TODO(#1087)
     #[inline]
     pub fn truncate(&mut self, len: usize)
     where
@@ -469,7 +433,7 @@ impl<T> SmallVec<T> {
         Some(unsafe { self.slot(self.raw.len()).read() })
     }
 
-    /// Keeps the values `keep` says to, in order, dropping the rest.
+    /// TODO(#1087)
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         let len = self.raw.len();
         // Counted as empty while values move, so a panic in `keep` leaks
@@ -689,20 +653,19 @@ impl RawVec {
     }
 }
 
-/// Text in a `SmallVec`, appended a `str` at a time, so it's always whole
-/// `str`s and read as one without checking.
+/// TODO(#1087)
 pub struct SmallString {
     /// The bytes of the `str`s appended.
     bytes: SmallVec<u8>,
 }
 
 impl SmallString {
-    /// Room for up to `max` bytes, a power of two.
+    /// TODO(#1087)
     pub fn new(env: &Env, max: usize) -> Result<SmallString, AllocError> {
         Ok(SmallString { bytes: SmallVec::new(env, max)? })
     }
 
-    /// Room for exactly `len` bytes, which never grows.
+    /// TODO(#1087)
     pub fn fixed(env: &Env, len: usize) -> Result<SmallString, AllocError> {
         Ok(SmallString { bytes: SmallVec::fixed(env, len)? })
     }
@@ -715,7 +678,7 @@ impl SmallString {
         self.bytes.is_empty()
     }
 
-    /// Appends `parts`, one after another, or fails, appending none of them.
+    /// TODO(#1087)
     #[inline]
     pub fn push_strs(&mut self, parts: &[&str]) -> Result<(), AllocError> {
         let len = parts.iter().map(|part| part.len()).sum();
@@ -779,13 +742,7 @@ impl<T> Drop for SmallVec<T> {
     }
 }
 
-/// A list that only grows, a value at a time, such as a tree's nodes, in
-/// blocks of `N` values, a power of two, that never move: adding a value is
-/// a write, and nothing is copied as it grows. A block is added only once
-/// every one before it is full, so each value below `len` in a block is
-/// written. A value pushed with no room, as when the next block couldn't be
-/// had, overwrites one of the last block's, all written before it was full,
-/// and reading past the room fails a check.
+/// TODO(#1087)
 pub struct BlockList<T: Copy, const N: usize> {
     /// The first block, held directly, so reading it is the fast path.
     first: Array<u8>,
@@ -802,7 +759,7 @@ pub struct BlockList<T: Copy, const N: usize> {
 }
 
 impl<T: Copy, const N: usize> BlockList<T, N> {
-    /// An empty list of up to `blocks` blocks.
+    /// TODO(#1087)
     pub fn new(env: &Env, blocks: usize) -> Result<BlockList<T, N>, AllocError> {
         const {
             assert!(N.is_power_of_two() && N >= 2 && size_of::<T>() > 0);
@@ -835,7 +792,7 @@ impl<T: Copy, const N: usize> BlockList<T, N> {
         1 + self.rest.len()
     }
 
-    /// Adds `value` to the last block, at its place masked to within it.
+    /// TODO(#1087)
     #[inline]
     pub fn push(&mut self, value: T) {
         // SAFETY: the offset is masked to within the last block.
@@ -843,16 +800,13 @@ impl<T: Copy, const N: usize> BlockList<T, N> {
         self.len += 1;
     }
 
-    /// Whether the block being filled just became full, so `grow` must come
-    /// before the next `push`.
+    /// TODO(#1087)
     #[inline]
     pub fn needs_block(&self) -> bool {
         self.len as usize & (N - 1) == 0
     }
 
-    /// Adds a block to fill, from `env`, which the first came from, once
-    /// every block is exactly full: else values below `len` in it would
-    /// never have been written.
+    /// TODO(#1087)
     #[cold]
     pub fn grow(&mut self, env: &Env) -> Result<(), AllocError> {
         if self.len != self.room {
@@ -869,7 +823,7 @@ impl<T: Copy, const N: usize> BlockList<T, N> {
         Ok(())
     }
 
-    /// Value `index`.
+    /// TODO(#1087)
     #[inline]
     pub fn get(&self, index: u32) -> T {
         check!(index < self.len && index < self.room);
@@ -884,8 +838,7 @@ impl<T: Copy, const N: usize> BlockList<T, N> {
     }
 }
 
-/// A short list with a known most, such as a node's children or a sort's
-/// keys: held in place, so there's no memory to allocate or free.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct InlineVec<T: Copy + Default, const N: usize> {
     values: [T; N],
@@ -897,8 +850,7 @@ impl<T: Copy + Default, const N: usize> InlineVec<T, N> {
         InlineVec { values: [T::default(); N], len: 0 }
     }
 
-    /// `values`, failing as running out of memory if there are more than
-    /// `N`, as a full `SmallVec` does.
+    /// TODO(#1087)
     pub fn from_slice(values: &[T]) -> Result<InlineVec<T, N>, AllocError> {
         let mut list = InlineVec::new();
         let Some(room) = list.values.get_mut(..values.len()) else { return Err(AllocError) };
@@ -930,8 +882,7 @@ impl<T: Copy + Default, const N: usize> DerefMut for InlineVec<T, N> {
     }
 }
 
-/// A list most queries keep short but none bound: its first `N` values are
-/// held in place, then all of them move to memory from its `Env`.
+/// TODO(#1087)
 pub struct SpillVec<'e, T: Copy, const N: usize> {
     /// The values, until it has more than `N`: the first `len` are written.
     inline: [MaybeUninit<T>; N],
@@ -999,8 +950,7 @@ impl Drop for Spilled {
 }
 
 impl<'e, T: Copy, const N: usize> SpillVec<'e, T, N> {
-    /// An empty list that can hold `max` values, rounded up to a power of
-    /// two, spilling into `env`.
+    /// TODO(#1087)
     pub fn new(env: &'e Env, max: usize) -> SpillVec<'e, T, N> {
         const { assert!(size_of::<T>() > 0 && align_of::<T>() <= BUFFER_ALIGNMENT_BYTES) };
         let max = max.next_power_of_two();
@@ -1008,7 +958,7 @@ impl<'e, T: Copy, const N: usize> SpillVec<'e, T, N> {
         SpillVec { inline, len: 0, spilled: None, env, max, values: PhantomData }
     }
 
-    /// `len` copies of `value`, as a `SpillVec` that can hold `max` values.
+    /// TODO(#1087)
     pub fn filled(
         env: &'e Env,
         max: usize,
@@ -1033,8 +983,7 @@ impl<'e, T: Copy, const N: usize> SpillVec<'e, T, N> {
         Ok(list)
     }
 
-    /// Adds `value` at the end, spilling if it has `N`. Fails, dropping
-    /// `value`, if it holds `max` values or can't grow.
+    /// TODO(#1087)
     #[inline]
     pub fn push(&mut self, value: T) -> Result<(), AllocError> {
         if self.spilled.is_none() {
@@ -1069,14 +1018,14 @@ impl<'e, T: Copy, const N: usize> SpillVec<'e, T, N> {
         unsafe { &*(core::ptr::from_ref(written) as *const [T]) }
     }
 
-    /// Removes the last value and returns it, if any.
+    /// TODO(#1087)
     pub fn pop(&mut self) -> Option<T> {
         let last = *self.last()?;
         self.truncate(self.len() - 1);
         Some(last)
     }
 
-    /// Keeps the first `len` values.
+    /// TODO(#1087)
     pub fn truncate(&mut self, len: usize) {
         check!(len <= self.len());
         match &mut self.spilled {
@@ -1550,18 +1499,18 @@ impl<'a, T: Primitive> Records<'a, T> {
 // Bitmaps: bits packed in words, the lowest first, as a column's validity
 // is, a byte at a time, and a join's matches are, a `u64` at a time.
 
-/// A word bits are packed in.
+/// TODO(#1087)
 pub trait Word: Copy {
-    /// How many bits it holds.
+    /// TODO(#1087)
     const BITS: usize;
 
-    /// Whether bit `bit` is set.
+    /// TODO(#1087)
     fn bit(self, bit: usize) -> bool;
 
-    /// With bit `bit` set too if `value`.
+    /// TODO(#1087)
     fn or(self, bit: usize, value: bool) -> Self;
 
-    /// With bit `bit` cleared.
+    /// TODO(#1087)
     fn without(self, bit: usize) -> Self;
 
     fn count_ones(self) -> u32;
@@ -1597,7 +1546,7 @@ macro_rules! word {
 
 word!(u8, u64);
 
-/// Bits in words of `W`, borrowed, as a slice is a `Vec`'s.
+/// TODO(#1087)
 #[repr(transparent)]
 pub struct BitSlice<W: Word = u64>([W]);
 
@@ -1811,9 +1760,7 @@ pub(crate) fn as_signed(words: &[u64]) -> &[i64] {
     unsafe { core::slice::from_raw_parts(words.as_ptr().cast(), words.len()) }
 }
 
-/// The first `len` bits of a `BitSlice`, checked once to be there, so
-/// reading one checks only that it's below `len`, which a loop to `len`
-/// makes free.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Prefix<'a, W: Word> {
     /// The words the bits are in, at least `len` bits of them.
@@ -1823,7 +1770,7 @@ pub struct Prefix<'a, W: Word> {
 }
 
 impl<W: Word> Prefix<'_, W> {
-    /// Whether bit `at` is set.
+    /// TODO(#1087)
     #[inline]
     pub fn get(self, at: usize) -> bool {
         check!(at < self.len);
@@ -1833,44 +1780,44 @@ impl<W: Word> Prefix<'_, W> {
 }
 
 impl<W: Word> BitSlice<W> {
-    /// `words`, as bits.
+    /// TODO(#1087)
     #[inline]
     pub fn of(words: &[W]) -> &BitSlice<W> {
         // SAFETY: `BitSlice` is `[W]`, by `repr(transparent)`.
         unsafe { &*(core::ptr::from_ref(words) as *const BitSlice<W>) }
     }
 
-    /// As `of`, to change them.
+    /// TODO(#1087)
     #[inline]
     pub fn of_mut(words: &mut [W]) -> &mut BitSlice<W> {
         // SAFETY: as in `of`, and the borrow is unique.
         unsafe { &mut *(core::ptr::from_mut(words) as *mut BitSlice<W>) }
     }
 
-    /// How many words hold `bits` bits.
+    /// TODO(#1087)
     #[inline]
     pub fn words_for(bits: usize) -> usize {
         bits.div_ceil(W::BITS)
     }
 
-    /// Whether bit `at` is set.
+    /// TODO(#1087)
     #[inline]
     pub fn get(&self, at: usize) -> bool {
         at!(self.0, at / W::BITS).bit(at % W::BITS)
     }
 
-    /// The first `len` bits, checked once to be there.
+    /// TODO(#1087)
     #[inline]
     pub fn prefix(&self, len: usize) -> Prefix<'_, W> {
         check!(len <= self.0.len() * W::BITS);
         Prefix { words: &self.0, len }
     }
 
-    /// As `get`, without checking `at` is within the bits.
+    /// TODO(#1087)
     ///
     /// # Safety
     ///
-    /// `at` must be within the bits.
+    /// TODO(#1087)
     #[inline]
     pub unsafe fn get_unchecked(&self, at: usize) -> bool {
         // SAFETY: guaranteed by the caller.
@@ -1882,7 +1829,7 @@ impl<W: Word> BitSlice<W> {
         self.set_if(at, true);
     }
 
-    /// Sets bit `at` if `value`, so a clear bit comes to hold it.
+    /// TODO(#1087)
     #[inline]
     pub fn set_if(&mut self, at: usize, value: bool) {
         let word = at_mut!(self.0, at / W::BITS);
@@ -1906,7 +1853,7 @@ impl<W: Word> BitSlice<W> {
 }
 
 impl BitSlice<u8> {
-    /// Sets bits `start..start + count`.
+    /// TODO(#1087)
     pub fn set_run(&mut self, start: usize, count: usize) {
         let end = start + count;
         let mut bit = start;
@@ -1926,7 +1873,7 @@ impl BitSlice<u8> {
 }
 
 impl BitSlice {
-    /// Sets each bit `other` sets.
+    /// TODO(#1087)
     pub fn or_with(&mut self, other: &BitSlice) {
         for (word, &other) in self.0.iter_mut().zip(other.words()) {
             *word |= other;
@@ -1934,13 +1881,13 @@ impl BitSlice {
     }
 }
 
-/// Bits of its own, a `u64` at a time.
+/// TODO(#1087)
 pub struct Bitmap {
     words: Array<u64>,
 }
 
 impl Bitmap {
-    /// `len` bits, all clear.
+    /// TODO(#1087)
     pub fn new(env: &Env, len: usize) -> Result<Bitmap, AllocError> {
         Ok(Bitmap { words: Array::zeroed(env, BitSlice::<u64>::words_for(len))? })
     }
@@ -1963,14 +1910,14 @@ impl DerefMut for Bitmap {
 // A bitmap that also says how many bits are set before any bit: its rank,
 // which numbers whatever the set bits stand for, in order, without gaps.
 
-/// Bits, with how many are set before each word of them.
+/// TODO(#1087)
 pub struct RankBitmap {
     bits: Bitmap,
     before: Array<u32>,
 }
 
 impl RankBitmap {
-    /// `len` bits, of which those in `set` are set.
+    /// TODO(#1087)
     pub fn new(
         env: &Env,
         len: usize,
@@ -1989,25 +1936,25 @@ impl RankBitmap {
         Ok(RankBitmap { bits, before })
     }
 
-    /// Whether bit `at` is set.
+    /// TODO(#1087)
     #[inline]
     pub fn get(&self, at: usize) -> bool {
         self.bits.get(at)
     }
 
-    /// The underlying bitmap words.
+    /// TODO(#1087)
     #[inline]
     pub fn words(&self) -> &[u64] {
         self.bits.words()
     }
 
-    /// How many bits are set.
+    /// TODO(#1087)
     pub fn count(&self) -> u32 {
         let last = self.before.len().checked_sub(1);
         last.map_or(0, |last| *at!(self.before, last) + at!(self.bits.words(), last).count_ones())
     }
 
-    /// How many bits are set before bit `at`.
+    /// TODO(#1087)
     #[inline]
     pub fn rank(&self, at: usize) -> u32 {
         let word = *at!(self.bits.words(), at / 64);

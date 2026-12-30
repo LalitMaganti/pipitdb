@@ -1,8 +1,4 @@
-//! `CsvTable`: CSV files with the same columns, scanned as one table.
-//!
-//! A scan finds a batch's rows in a buffer of the file, then reads the
-//! values of only the columns asked for, a column at a time. Every row's
-//! fields are found, but no other column's values are read.
+//! TODO(#1087)
 
 use core::cell::Cell;
 
@@ -22,13 +18,12 @@ use crate::sniff::Sniffed;
 use crate::types::{self, Kind};
 use crate::{Error, Options};
 
-/// A CSV file whose bytes are supplied by the caller via
-/// [`NeedBytes`](pipit_kernel::bytes::NeedBytes).
+/// TODO(#1087)
 #[derive(Clone, Copy, Debug)]
 pub struct CsvFile {
-    /// Opaque file identifier reported in `NeedBytes::file`.
+    /// TODO(#1087)
     pub id: u32,
-    /// Total file size in bytes.
+    /// TODO(#1087)
     pub len: u64,
 }
 
@@ -50,16 +45,15 @@ pub struct CsvTable<'a> {
     skipped: Cell<u64>,
 }
 
-/// Where a row couldn't be read, and why.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RowError {
-    /// Which file, from 0.
+    /// TODO(#1087)
     pub file: u32,
-    /// The line the row starts on, and which row of the file it is, both
-    /// from 1, counting a preamble and header.
+    /// TODO(#1087)
     pub line: u64,
     pub row: u64,
-    /// Which column, from 0, if it's one column's fault.
+    /// TODO(#1087)
     pub column: Option<u32>,
     pub kind: RowErrorKind,
     /// The value at fault, cut short, if it's one column's.
@@ -75,22 +69,20 @@ impl RowError {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RowErrorKind {
-    /// Fewer fields than there are columns, unless `null_padding` is set.
+    /// TODO(#1087)
     TooFewFields { expected: u32, found: u32 },
-    /// More fields than there are columns, and not empty ones.
+    /// TODO(#1087)
     TooManyFields { expected: u32, found: u32 },
-    /// A value that isn't of its column's kind.
+    /// TODO(#1087)
     NotOfType,
-    /// A value that isn't UTF-8.
+    /// TODO(#1087)
     NotUtf8,
-    /// A quoted field the file ends in.
+    /// TODO(#1087)
     Unterminated,
 }
 
 impl<'a> CsvTable<'a> {
-    /// Starts opening a sans-I/O CSV table from `(id, len)` files.
-    /// Drive the returned [`CsvOpen`] with [`CsvOpen::step`] until
-    /// [`OpenStep::Done`].
+    /// TODO(#1087)
     pub fn open<'e>(
         env: &'e Env,
         files: &[CsvFile],
@@ -104,7 +96,7 @@ impl<'a> CsvTable<'a> {
         Ok(CsvOpen { env, specs, options, samples, index: 0, filled: false })
     }
 
-    /// A sans-I/O CSV table from pre-sniffed metadata and `(id, len)` files.
+    /// TODO(#1087)
     pub fn from_sniffed(
         env: &Env,
         files: impl IntoIterator<Item = CsvFile>,
@@ -128,17 +120,17 @@ impl<'a> CsvTable<'a> {
         })
     }
 
-    /// What was sniffed, and why.
+    /// TODO(#1087)
     pub fn describe(&self) -> &Sniffed {
         &self.sniffed
     }
 
-    /// Where the row that failed the last scan is, if one did.
+    /// TODO(#1087)
     pub fn error(&self) -> Option<RowError> {
         self.error.get()
     }
 
-    /// How many rows scans left out, as `ignore_errors` says to.
+    /// TODO(#1087)
     pub fn skipped(&self) -> u64 {
         self.skipped.get()
     }
@@ -171,19 +163,19 @@ impl<'a> CsvTable<'a> {
 /// Maximum prefix bytes read per CSV file for sniffing.
 const SNIFF_BYTES: u64 = 1 << 20;
 
-/// Result of one [`CsvOpen::step`] call.
+/// TODO(#1087)
 #[cfg_attr(
     target_pointer_width = "64",
     expect(clippy::large_enum_variant, reason = "no_std open result returned once")
 )]
 pub enum OpenStep<'r, 'o> {
-    /// Fill `dst()` with bytes from `(file(), offset())` and call `complete()`.
+    /// TODO(#1087)
     NeedBytes(ReadRequest<'r>),
-    /// Sniffing finished and the [`CsvTable`] is ready.
+    /// TODO(#1087)
     Done(CsvTable<'o>),
 }
 
-/// Sans-I/O state machine for sniffing CSV files and opening a [`CsvTable`].
+/// TODO(#1087)
 pub struct CsvOpen<'e, 'o> {
     env: &'e Env,
     specs: SmallVec<CsvFile>,
@@ -194,8 +186,7 @@ pub struct CsvOpen<'e, 'o> {
 }
 
 impl<'o> CsvOpen<'_, 'o> {
-    /// Advances opening the table, returning the next byte range to fill or
-    /// [`OpenStep::Done`].
+    /// TODO(#1087)
     pub fn step(&mut self) -> Result<OpenStep<'_, 'o>, Error> {
         if self.filled {
             self.filled = false;
@@ -234,7 +225,7 @@ fn data_type(kind: Kind) -> DataType {
     }
 }
 
-/// Where a scan is: the file, its rows, and the batch's.
+/// TODO(#1087)
 pub struct ScanState {
     /// How many columns are read.
     slots: usize,
@@ -389,8 +380,7 @@ impl Scannable for CsvTable<'_> {
     }
 }
 
-/// A table scanned by reference, so its caller can still ask where a scan
-/// failed.
+/// TODO(#1087)
 impl Scannable for &CsvTable<'_> {
     type State<'s>
         = ScanState

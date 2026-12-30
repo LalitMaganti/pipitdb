@@ -1,4 +1,4 @@
-//! `ColumnView`: a range of rows over a column's buffers.
+//! TODO(#1087)
 
 use crate::containers::BitSlice;
 use alloc::borrow::Cow;
@@ -16,32 +16,28 @@ use crate::context::Context;
 use crate::env::MemoryKind;
 use crate::row_batch::BATCH_ROWS_MAX;
 
-/// A set of the forms a column may come in: what a plan lets a producer
-/// make a column in, and what a consumer takes it in. Every producer can
-/// make flat columns and every consumer takes them, so every set a plan
-/// gives holds `FLAT`.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Forms(u8);
 
 impl Forms {
-    /// Row `i` is value `i`.
+    /// TODO(#1087)
     pub const FLAT: Forms = Forms(1);
-    /// Not read yet: read when loaded, for the rows still kept.
+    /// TODO(#1087)
     pub const LAZY: Forms = Forms(2);
-    /// Every row the same value.
+    /// TODO(#1087)
     pub const CONSTANT: Forms = Forms(4);
-    /// Each row an index into a column of values.
+    /// TODO(#1087)
     pub const DICTIONARY: Forms = Forms(8);
-    /// Each row's value its own number, from a first: an id column, stored
-    /// as nothing.
+    /// TODO(#1087)
     pub const SEQUENCE: Forms = Forms(16);
 
-    /// Whether every form in `other` is in this.
+    /// TODO(#1087)
     pub fn contains(self, other: Forms) -> bool {
         self.0 & other.0 == other.0
     }
 
-    /// The forms in this or `other`, as `|` gives, for constants.
+    /// TODO(#1087)
     pub const fn union(self, other: Forms) -> Forms {
         Forms(self.0 | other.0)
     }
@@ -63,10 +59,7 @@ impl core::ops::BitAnd for Forms {
     }
 }
 
-/// A column's type. Strings are bytes, as stored: usually UTF-8 text, but
-/// not checked to be, as nothing reads them as text. They're compared,
-/// hashed and grouped byte by byte; what shows them to people decides what
-/// to do with bytes that aren't UTF-8.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DataType {
     Int64,
@@ -75,22 +68,20 @@ pub enum DataType {
 }
 
 impl DataType {
-    /// How many bytes a value takes: a word, or for a string, a view: where
-    /// its bytes start, and how many there are.
+    /// TODO(#1087)
     pub fn width_bytes(self) -> usize {
         match self {
             DataType::Int64 | DataType::Float64 | DataType::String => 8,
         }
     }
 
-    /// Whether a column's values are views into a buffer of bytes.
+    /// TODO(#1087)
     pub fn has_bytes(self) -> bool {
         matches!(self, DataType::String)
     }
 }
 
-/// The least and greatest values of a column of integers, so operators can
-/// pick narrower arithmetic.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Bounds {
     pub min: i64,
@@ -98,24 +89,13 @@ pub struct Bounds {
 }
 
 impl Bounds {
-    /// How many integers lie within them.
+    /// TODO(#1087)
     pub fn count(self) -> u64 {
         self.max.abs_diff(self.min).saturating_add(1)
     }
 }
 
-/// Rows of values in Arrow's layout: values, and an optional validity bitmap
-/// with one bit per value, set if it isn't null. As DuckDB's vectors, rows
-/// map to values in one of three forms: each to its own (flat), all to one
-/// (constant), or each through an index (dictionary). Or the values aren't
-/// read yet (lazy): a handle says where they are, for whoever wrote it to
-/// load them.
-///
-/// It's a handle, small to move: the buffers and what they hold are in a
-/// header it shares with its clones and slices.
-///
-/// A view in a batch has the batch's rows, at most `BATCH_ROWS_MAX`. One an
-/// integration keeps for itself, such as a chunk's dictionary, may have more.
+/// TODO(#1087)
 #[derive(Clone)]
 pub struct ColumnView {
     /// The column's shared buffers and metadata.
@@ -210,20 +190,20 @@ enum Kind {
 /// Bounds no value is within, for when they aren't known.
 const UNKNOWN: Bounds = Bounds { min: 1, max: 0 };
 
-/// How a column's rows map to its `values`.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub enum Form<'a> {
-    /// Row `i` is value `i`.
+    /// TODO(#1087)
     Flat,
-    /// Every row is value 0.
+    /// TODO(#1087)
     Constant,
-    /// Row `i` is value `indices[i]`.
+    /// TODO(#1087)
     Dictionary(&'a [u32]),
-    /// Row `i` is the integer `first + i`, with no values.
+    /// TODO(#1087)
     Sequence(i64),
 }
 
-/// The values a column's rows map to.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Values<'a> {
     header: &'a Header,
@@ -232,7 +212,7 @@ pub struct Values<'a> {
 }
 
 impl ColumnView {
-    /// A flat view of every value in `values`.
+    /// TODO(#1087)
     pub fn new(
         context: &mut Context,
         data_type: DataType,
@@ -247,8 +227,7 @@ impl ColumnView {
         ColumnView::flat(context, data_type, ColumnStorage::from_values(values), validity, len)
     }
 
-    /// `Int64` values, each null if `None`, in buffers of their own: for
-    /// tests and tools, which make columns from values they hold.
+    /// TODO(#1087)
     pub fn from_int64s(
         context: &mut Context,
         values: impl ExactSizeIterator<Item = Option<i64>>,
@@ -266,12 +245,7 @@ impl ColumnView {
         ColumnView::new(context, DataType::Int64, words, nulls.then_some(bits))
     }
 
-    /// Strings as words: value `i` is the string at `words[i]` of `bytes`, a
-    /// 4-byte little-endian length and then that many bytes, as a Parquet
-    /// page holds them. The strings needn't be in order or next to each
-    /// other, so they can stay where they were read, between other bytes. A
-    /// null's word is that of a string too, such as an empty one. Each word
-    /// is checked, so strings are read without checks.
+    /// TODO(#1087)
     pub fn strings(
         context: &mut Context,
         words: Buffer,
@@ -281,8 +255,7 @@ impl ColumnView {
         ColumnView::built_strings(context, Built::validate(words, bytes), validity)
     }
 
-    /// `count` strings, string `i` being `string(i)`, null if `None`, in
-    /// buffers of their own from `context`.
+    /// TODO(#1087)
     pub fn from_strings<'s>(
         context: &mut Context,
         count: usize,
@@ -300,7 +273,7 @@ impl ColumnView {
         ColumnView::built_strings(context, built, nulls.then(|| bits.finish()))
     }
 
-    /// The strings `string_buffers` or `PlainStrings` built.
+    /// TODO(#1087)
     pub fn built_strings(
         context: &mut Context,
         built: Built,
@@ -348,7 +321,7 @@ impl ColumnView {
         ColumnView::with_header(context, header, len)
     }
 
-    /// `row_count` rows of the one value of `value`, a flat view.
+    /// TODO(#1087)
     pub fn constant(
         context: &mut Context,
         value: &ColumnView,
@@ -359,8 +332,7 @@ impl ColumnView {
         ColumnView::with_header(context, header, row_count)
     }
 
-    /// A row for each of `indices`, a `u32` each, into the values of
-    /// `dictionary`, a flat view.
+    /// TODO(#1087)
     pub fn dictionary(
         context: &mut Context,
         dictionary: &ColumnView,
@@ -375,8 +347,7 @@ impl ColumnView {
         ColumnView::with_header(context, header, row_count)
     }
 
-    /// `row_count` integers from `first`, one more each row, such as ids:
-    /// with no values, so they cost nothing to read, and their bounds known.
+    /// TODO(#1087)
     pub fn sequence(
         context: &mut Context,
         first: i64,
@@ -403,9 +374,7 @@ impl ColumnView {
         ColumnView::with_header(context, header, row_count)
     }
 
-    /// `row_count` rows of `data_type` whose values aren't read yet: a copy
-    /// of `handle`, which says where they are, for whoever wrote it to load
-    /// them.
+    /// TODO(#1087)
     pub fn lazy(
         context: &mut Context,
         data_type: DataType,
@@ -429,13 +398,12 @@ impl ColumnView {
         ColumnView::with_header(context, header, row_count)
     }
 
-    /// Whether the view's values aren't read yet. Nothing but loading them
-    /// reads a lazy view.
+    /// TODO(#1087)
     pub fn is_lazy(&self) -> bool {
         self.header().kind == Kind::Lazy
     }
 
-    /// A lazy view's handle, and where its rows start among the handle's.
+    /// TODO(#1087)
     pub fn handle(&self) -> (&[u8], u32) {
         let header = self.header();
         check!(header.kind == Kind::Lazy);
@@ -474,8 +442,7 @@ impl ColumnView {
         &self.header
     }
 
-    /// This view, said to have every value that isn't null within `bounds`,
-    /// which whoever says so must be sure of. Views made from it keep them.
+    /// TODO(#1087)
     pub fn with_bounds(self, bounds: Bounds) -> ColumnView {
         check!(self.data_type() == DataType::Int64 && bounds.min <= bounds.max);
         check!(!self.is_lazy());
@@ -483,13 +450,13 @@ impl ColumnView {
         self
     }
 
-    /// Bounds every value that isn't null is within, if known.
+    /// TODO(#1087)
     pub fn bounds(&self) -> Option<Bounds> {
         let bounds = self.header().bounds.get();
         (bounds.min <= bounds.max).then_some(bounds)
     }
 
-    /// How rows map to `values`.
+    /// TODO(#1087)
     pub fn form(&self) -> Form<'_> {
         let header = self.header();
         match header.kind {
@@ -511,8 +478,7 @@ impl ColumnView {
         }
     }
 
-    /// The values rows map to: for a flat view, its rows' own. A sequence
-    /// has none.
+    /// TODO(#1087)
     pub fn values(&self) -> Values<'_> {
         let header = self.header();
         match header.kind {
@@ -526,9 +492,7 @@ impl ColumnView {
         }
     }
 
-    /// Makes this view one of `forms`, which holds `FLAT`: as it is if its
-    /// form is one, or else flat, copying values. A lazy view can't be made
-    /// flat without loading, so `forms` must hold `LAZY` for it.
+    /// TODO(#1087)
     #[inline]
     pub fn make_in(&mut self, context: &mut Context, forms: Forms) -> Result<(), AllocError> {
         if !self.is_in(forms) {
@@ -543,9 +507,7 @@ impl ColumnView {
         Ok(())
     }
 
-    /// This view in one of `forms`, which holds `FLAT`: itself if its form is
-    /// one, or else a flat copy. For a reader that must take a form the core
-    /// couldn't rule out ahead.
+    /// TODO(#1087)
     #[inline]
     pub fn in_forms(
         &self,
@@ -558,21 +520,20 @@ impl ColumnView {
         Ok(Cow::Owned(self.flatten(context)?))
     }
 
-    /// Whether this view's values are `other`'s: the same values of the same
-    /// buffer, as two batches of a dictionary column from one chunk share.
+    /// TODO(#1087)
     pub fn shares_values(&self, other: &ColumnView) -> bool {
         let (mine, theirs) = (self.header(), other.header());
         core::ptr::eq(mine.storage.values().as_ptr::<u8>(), theirs.storage.values().as_ptr::<u8>())
             && (mine.value_start, mine.len) == (theirs.value_start, theirs.len)
     }
 
-    /// Whether this view's form is one of `forms`.
+    /// TODO(#1087)
     #[inline]
     pub fn is_in(&self, forms: Forms) -> bool {
         forms.contains(self.forms())
     }
 
-    /// The form this view is in, as a set of one.
+    /// TODO(#1087)
     pub fn forms(&self) -> Forms {
         Forms(self.header().kind as u8)
     }
@@ -627,7 +588,7 @@ impl ColumnView {
         Ok(flat)
     }
 
-    /// The strings of a flat view.
+    /// TODO(#1087)
     pub fn string_values(&self) -> Strings<'_> {
         self.check_flat();
         self.values().strings()
@@ -641,32 +602,31 @@ impl ColumnView {
         self.row_count
     }
 
-    /// Rows `start..start + row_count` of this view.
+    /// TODO(#1087)
     pub fn slice(&self, start: u32, row_count: u32) -> ColumnView {
         check!(start.checked_add(row_count).is_some_and(|end| end <= self.row_count));
         ColumnView { header: self.header.clone(), start: self.start + start, row_count }
     }
 
-    /// The integers of a flat view.
+    /// TODO(#1087)
     pub fn int64s(&self) -> &[i64] {
         self.check_flat();
         self.values().int64s()
     }
 
-    /// The floats of a flat view.
+    /// TODO(#1087)
     pub fn float64s(&self) -> &[f64] {
         self.check_flat();
         self.values().float64s()
     }
 
-    /// Whether any row may be null.
+    /// TODO(#1087)
     pub fn has_nulls(&self) -> bool {
         check!(!self.is_lazy());
         self.header().validity.is_some()
     }
 
-    /// Which rows of a flat view aren't null, or `None` if none are, for
-    /// reading in a loop.
+    /// TODO(#1087)
     pub fn validity(&self) -> Option<Validity<'_>> {
         self.check_flat();
         self.values().validity()
@@ -753,7 +713,7 @@ impl<'a> Values<'a> {
         self.header.storage.strings(self.start as usize, self.len as usize)
     }
 
-    /// Which values aren't null, or `None` if none are, for reading in a loop.
+    /// TODO(#1087)
     pub fn validity(self) -> Option<Validity<'a>> {
         let bits = self.header.validity.as_ref()?.as_slice::<u8>();
         Some(Validity { bits, start: self.start, row_count: self.len })
@@ -893,15 +853,11 @@ pub(crate) fn zeroed(context: &mut Context, len: usize) -> Result<Buffer, AllocE
     Ok(values.finish())
 }
 
-/// Builds a string column a string at a time, each written as its length
-/// then its bytes, after an empty string at 0 that empty strings and nulls
-/// point to: its words are valid by how they're written, so it's read
-/// without checks, and no caller need promise it.
+/// TODO(#1087)
 pub struct StringsBuilder(StringWriter);
 
 impl StringsBuilder {
-    /// Room for `count` strings and `bytes` bytes of them, counting 4 for
-    /// each string's length, and 4 for the empty string.
+    /// TODO(#1087)
     pub fn new(context: &mut Context, count: usize, bytes: usize) -> Result<Self, AllocError> {
         let words = if count > BATCH_ROWS_MAX as usize {
             context.bytes::<u64>(count)?
@@ -912,26 +868,25 @@ impl StringsBuilder {
         Ok(StringsBuilder(StringWriter::new(words, bytes)))
     }
 
-    /// Adds the empty string, as a null's is.
+    /// TODO(#1087)
     #[inline]
     pub fn push_empty(&mut self) {
         self.0.push_empty();
     }
 
-    /// Adds `string`.
+    /// TODO(#1087)
     #[inline]
     pub fn push(&mut self, string: &[u8]) {
         self.0.push(string);
     }
 
-    /// Adds the string of `bytes`, written as they come.
+    /// TODO(#1087)
     #[inline]
     pub fn push_iter(&mut self, bytes: impl Iterator<Item = u8>) {
         self.0.push_iter(bytes);
     }
 
-    /// Adds the string `write` writes in place, in the room after the
-    /// strings so far, as `Unwritten::write_in_place` lets it.
+    /// TODO(#1087)
     #[inline]
     pub fn push_with(
         &mut self,
@@ -940,8 +895,7 @@ impl StringsBuilder {
         self.0.push_with(write);
     }
 
-    /// The column, with `validity`, once every string is added. Bytes room
-    /// was made for and not used are zeroed, so every byte is written.
+    /// TODO(#1087)
     pub fn finish(
         self,
         context: &mut Context,
@@ -985,7 +939,7 @@ pub(crate) fn string_buffers<'s>(
     Ok(writer.finish())
 }
 
-/// A view's bitmap of the rows that aren't null.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Validity<'a> {
     bits: &'a [u8],
@@ -998,7 +952,7 @@ impl<'a> Validity<'a> {
         self.row_count
     }
 
-    /// Whether row `row` isn't null.
+    /// TODO(#1087)
     pub fn is_valid(self, row: usize) -> bool {
         check!(row < self.row_count as usize);
         BitSlice::of(self.bits).get(self.start as usize + row)

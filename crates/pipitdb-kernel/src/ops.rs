@@ -1,17 +1,10 @@
-//! The core operations, each an extension of the
-//! [builder](crate::query::Builder) as an operation outside the kernel is,
-//! built on its `add`: scanning, filtering, joining, computing, aggregating,
-//! sorting and limiting rows.
-//!
-//! A builder made by [`Builder::new`](crate::query::Builder::new) checks
-//! each operation as it's added: one that reads a column the rows it reads
-//! don't have fails with [`Error::NotInScope`].
+//! TODO(#1087)
 
-/// The built-in aggregate functions, each bound to the type it reads.
+/// TODO(#1087)
 pub mod aggregates {
     pub use crate::aggregate_builtin::{Avg, Count, Max, Min, Sum};
 }
-/// The built-in window functions.
+/// TODO(#1087)
 pub mod windows {
     pub use crate::window_builtin::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
 }

@@ -28,17 +28,17 @@ use crate::statement::Statement;
 use crate::step::{DynTransform, Step};
 use crate::string_pool::Id;
 
-/// The most nodes a plan can have.
+/// TODO(#1087)
 pub const PLAN_NODES_MAX: usize = 1 << 16;
-/// The most bytes a plan's names take.
+/// TODO(#1087)
 pub const PLAN_NAME_BYTES_MAX: usize = SMALL_VEC_MAX;
 
-/// Stable within a plan. Lowering gives each a position in batches.
+/// TODO(#1087)
 pub type ColumnId = u32;
 
 pub type PlanNodeId = u32;
 
-/// A key rows are sorted by.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SortKey {
     pub column: ColumnId,
@@ -47,30 +47,26 @@ pub struct SortKey {
 }
 
 pub struct ColumnSchema {
-    /// What type its values are.
+    /// TODO(#1087)
     pub data_type: DataType,
-    /// Whether it can hold a null.
+    /// TODO(#1087)
     pub nullable: bool,
 }
 
-/// An operation in a plan that reads what it borrows for `'c`, and knows how
-/// to lower itself.
+/// TODO(#1087)
 pub trait Op<'c> {
-    /// Drops the columns this makes that aren't in `needed`, and marks the
-    /// ones it reads. By default, it drops none, and marks what `reads` does.
+    /// TODO(#1087)
     fn prune(&mut self, needed: &mut Needed) -> Pruned {
         self.reads(needed);
         Pruned::Keep
     }
 
-    /// Marks the columns whose values this reads. By default, all of them.
+    /// TODO(#1087)
     fn reads(&self, reads: &mut Needed) {
         reads.need_all();
     }
 
-    /// Checks each column this reads is among its inputs', in `scope`, and
-    /// adds the columns its rows have to it. By default, it reads none, and
-    /// its rows have all of its inputs' columns.
+    /// TODO(#1087)
     fn scope(&self, scope: &mut Scope<'_>) -> Result<(), Error> {
         for input in 0..scope.inputs.len() {
             scope.pass(input);
@@ -78,38 +74,25 @@ pub trait Op<'c> {
         Ok(())
     }
 
-    /// Of the columns this reads, the forms it takes `column` in. By default,
-    /// flat only. Accept a form only where it gains, not just where it can be
-    /// read: a dictionary pays where testing an entry costs much more than
-    /// looking a row's entry up, as comparing strings, hashing into a group
-    /// or adding to a set do, and not where it costs about as much, as
-    /// comparing an integer does (ClickBench's integer filters were 11-63%
-    /// slower through dictionaries). `data_type` is `column`'s type.
+    /// TODO(#1087)
     fn accepts(&self, exprs: &Exprs, column: ColumnId, data_type: DataType) -> Forms {
         let _ = (exprs, column, data_type);
         Forms::FLAT
     }
 
-    /// Whether this op hands `column` on to the ops above it, as a filter
-    /// does. False for an aggregate's keys, which come out one row per
-    /// group. When false, ops above don't affect which forms, such as
-    /// dictionary, the column can be loaded in. True by default.
+    /// TODO(#1087)
     fn passes_through(&self, column: ColumnId) -> bool {
         let _ = column;
         true
     }
 
-    /// Tells this, if it makes `column`, the forms the plan allows it in,
-    /// and returns those of them it will make it in. By default, flat only.
+    /// TODO(#1087)
     fn allow(&mut self, column: ColumnId, allowed: Forms) -> Forms {
         let _ = (column, allowed);
         Forms::FLAT
     }
 
-    /// If this passes on its child's rows as they are but for leaving some
-    /// out, as a filter does: a copy of the part of its condition that reads
-    /// only `column`, for what makes the rows to skip by. By default, it
-    /// passes on other rows, so nothing below can use its condition.
+    /// TODO(#1087)
     fn give_condition(
         &mut self,
         exprs: &Exprs,
@@ -120,20 +103,13 @@ pub trait Op<'c> {
         Ok(Given::Stop)
     }
 
-    /// Which input, if any, a condition from above on `column` can be
-    /// applied to instead, with the same result. For example, a condition on
-    /// a column one side of a join makes can be applied to that side. By
-    /// default, none.
+    /// TODO(#1087)
     fn moves_condition(&self, column: ColumnId) -> Option<u32> {
         let _ = column;
         None
     }
 
-    /// For an op that drops rows by a condition, as a filter does: splits off
-    /// the parts of the condition that `below`, its child, can apply to one
-    /// of its inputs instead (see `moves_condition`), returning them as new
-    /// filters, one per input, and keeping the rest. By default, nothing is
-    /// split off.
+    /// TODO(#1087)
     fn split_below(
         &mut self,
         exprs: &Exprs,
@@ -144,15 +120,13 @@ pub trait Op<'c> {
         Ok(Moved::none())
     }
 
-    /// Whether this makes `column` and takes conditions on it. By default,
-    /// no.
+    /// TODO(#1087)
     fn takes_condition(&self, column: ColumnId) -> bool {
         let _ = column;
         false
     }
 
-    /// Takes `condition`, from an op above, on the rows it makes of
-    /// `column`: pushdown. Only called if `takes_condition` says so.
+    /// TODO(#1087)
     fn take_condition(
         &mut self,
         exprs: &Exprs,
@@ -165,9 +139,7 @@ pub trait Op<'c> {
         failed!()
     }
 
-    /// The op that loads `columns`, which this makes lazy, each in one of
-    /// the forms given with it, to put above it. Only called for columns
-    /// `allow` said it would make lazy.
+    /// TODO(#1087)
     fn materialize(
         &self,
         env: &Env,
@@ -177,36 +149,25 @@ pub trait Op<'c> {
         failed!()
     }
 
-    /// What's known of the rows this makes without reading them, and of
-    /// `column`'s values if given, as `Scannable::summary`. By default,
-    /// nothing.
+    /// TODO(#1087)
     fn summary(&self, column: Option<ColumnId>) -> Option<Summary> {
         let _ = column;
         None
     }
 
-    /// Whether this now makes its rows from what `child`, its one child,
-    /// says of its own in `summary`, without reading them. By default, it
-    /// can't.
+    /// TODO(#1087)
     fn use_summary(&mut self, env: &Env, child: &DynOp<'c>) -> Result<bool, AllocError> {
         let _ = (env, child);
         Ok(false)
     }
 
-    /// The estimate of the rows this will make, worked out from its inputs'
-    /// estimates, or `None` for the default. The default is at most as many
-    /// rows as the first input, with that input's keys that this passes
-    /// through, none of them a sequence any more, since this may drop rows.
+    /// TODO(#1087)
     fn estimate(&self, exprs: &Exprs, inputs: &[Estimate]) -> Option<Estimate> {
         let _ = (exprs, inputs);
         None
     }
 
-    /// Takes `slot` to publish a `Bound` in, as it runs, on a column of one
-    /// of its inputs that its rows outside of can't change what it outputs,
-    /// if it has one that `bounded` says can be: as a sort a `LIMIT` reads
-    /// the first rows of does on its first key, once it holds enough rows.
-    /// Returns which input, and the column. By default, it has none.
+    /// TODO(#1087)
     fn give_bound(
         &mut self,
         exprs: &Exprs,
@@ -217,50 +178,44 @@ pub trait Op<'c> {
         None
     }
 
-    /// This, if it's a join: what the join planner reorders. By default,
-    /// it isn't.
+    /// TODO(#1087)
     fn as_join(&self) -> Option<&JoinOp> {
         None
     }
 
-    /// This, if it's a shared CTE reader.
+    /// TODO(#1087)
     fn as_read_cte(&self) -> Option<&crate::ops::ReadCteOp> {
         None
     }
 
-    /// Whether it can leave columns it makes unread until rows are kept, as
-    /// a scan of Parquet does: then dropping rows early saves reading them.
-    /// By default, it can't.
+    /// TODO(#1087)
     fn defers(&self) -> bool {
         false
     }
 
-    /// This, if it's a filter. By default, it isn't.
+    /// TODO(#1087)
     fn as_filter(&self) -> Option<&FilterOp> {
         None
     }
 
-    /// Makes the choices that depend on its inputs' estimates, such as which
-    /// side of a join to build. By default, there are none.
+    /// TODO(#1087)
     fn choose(&mut self, exprs: &Exprs, inputs: &[Estimate]) {
         let _ = (exprs, inputs);
     }
 
-    /// What this needs of the rows of input `input`. By default, nothing.
+    /// TODO(#1087)
     fn needs(&self, input: u32) -> InputNeeds<'_> {
         let _ = input;
         InputNeeds::NONE
     }
 
-    /// What is known of this node's output, given its inputs' needs are met.
+    /// TODO(#1087)
     fn derive<'p>(
         &self,
         derive: &mut DeriveContext<'p, '_, 'c>,
     ) -> Result<OutputProperties<'p>, LowerError>;
 
-    /// Adds what runs `node`, which holds this, to `lowering`: first its
-    /// inputs, through `Lowering::lower_input`, then the source or steps that
-    /// make what `derive` said. It decides nothing about row order.
+    /// TODO(#1087)
     fn lower(
         &self,
         node: &PlanNode<'c>,
@@ -268,37 +223,31 @@ pub trait Op<'c> {
     ) -> Result<(), LowerError>;
 }
 
-/// The filters split off an op's condition, one for each input of the op
-/// below, and whether nothing of the condition is left.
+/// TODO(#1087)
 pub struct Moved<'c> {
     pub filters: [Option<DynOp<'c>>; 2],
     pub emptied: bool,
 }
 
 impl<'c> Moved<'c> {
-    /// Nothing split off.
+    /// TODO(#1087)
     pub fn none() -> Moved<'c> {
         Moved { filters: [None, None], emptied: false }
     }
 }
 
-/// What an op gives up of its condition on a column.
+/// TODO(#1087)
 pub enum Given {
-    /// It passes on other rows than its child's: nothing below can apply a
-    /// condition of it, or of anything above it.
+    /// TODO(#1087)
     Stop,
-    /// It passes on its child's rows: a copy of the part of its condition
-    /// that reads only the column, if any, and any above may give theirs
-    /// too.
+    /// TODO(#1087)
     Passed(Option<Conjuncts>),
 }
 
-/// The parts of a condition, all of which must be true: the top-level
-/// conjuncts of an expression, or of several.
+/// TODO(#1087)
 pub type Conjuncts = SmallVec<Expr>;
 
-/// An `Op` of any type that lives for `'c`, owned in memory from an
-/// `Env`, and the functions that know its type.
+/// TODO(#1087)
 pub type DynOp<'c> = Erased<'c, OpTable<'c, Opaque>>;
 
 /// Whether a column can be bounded, as `Op::give_bound` asks.
@@ -359,20 +308,19 @@ impl<'c> DynOp<'c> {
     }
 }
 
-/// An operation, and the nodes whose rows it reads.
+/// TODO(#1087)
 pub struct PlanNode<'c> {
     pub op: DynOp<'c>,
     pub children: Children,
 }
 
-/// The most nodes a node reads, as a join does.
+/// TODO(#1087)
 pub const CHILDREN_MAX: usize = 2;
 
-/// The nodes a node reads, in order.
+/// TODO(#1087)
 pub type Children = InlineVec<PlanNodeId, CHILDREN_MAX>;
 
-/// The columns of a node's inputs' rows, and of its own, as its op says
-/// while a plan's scopes are checked.
+/// TODO(#1087)
 pub struct Scope<'s> {
     /// The plan's expressions, whose columns ops read.
     exprs: &'s Exprs,
@@ -391,13 +339,13 @@ impl<'s> Scope<'s> {
         Scope { exprs, inputs, out }
     }
 
-    /// Checks `column` is among input `input`'s columns.
+    /// TODO(#1087)
     pub fn read(&self, input: usize, column: ColumnId) -> Result<(), Error> {
         let has = self.inputs.get(input).is_some_and(|columns| has(columns, column));
         if has { Ok(()) } else { Err(Error::NotInScope) }
     }
 
-    /// Checks each column `expr` reads is among any input's columns.
+    /// TODO(#1087)
     pub fn read_expr(&self, expr: Expr) -> Result<(), Error> {
         for step in self.exprs.nodes(expr).iter().filter(|step| step.op == ExprOp::Column) {
             if !self.inputs.iter().any(|columns| has(columns, step.a)) {
@@ -407,12 +355,12 @@ impl<'s> Scope<'s> {
         Ok(())
     }
 
-    /// Gives the node's rows each of input `input`'s columns.
+    /// TODO(#1087)
     pub fn pass(&mut self, input: usize) {
         self.out.or_with(at!(self.inputs, input));
     }
 
-    /// Gives the node's rows `column`.
+    /// TODO(#1087)
     pub fn make(&mut self, column: ColumnId) {
         self.out.set(column as usize);
     }
@@ -425,31 +373,31 @@ pub(crate) fn has(columns: &BitSlice, column: ColumnId) -> bool {
     columns.words().get(column / 64).is_some_and(|word| word >> (column % 64) & 1 != 0)
 }
 
-/// A shared CTE subplan materialized once and read by one or more `ReadCteOp`s.
+/// TODO(#1087)
 pub struct SharedCte {
-    /// Root node of the CTE subplan.
+    /// TODO(#1087)
     pub root: PlanNodeId,
-    /// Output columns of the CTE, `None` once pruned because no reader uses them.
+    /// TODO(#1087)
     pub columns: SmallVec<Option<ColumnId>>,
-    /// Whether any `ReadCteOp` references this CTE (updated by `prune_columns`).
+    /// TODO(#1087)
     pub used: bool,
 }
 
-/// Borrows what it reads, such as a catalog's tables, for `'c`.
+/// TODO(#1087)
 pub struct LogicalPlan<'c> {
-    /// The columns' names.
+    /// TODO(#1087)
     pub names: Names,
-    /// Indexed by `ColumnId`.
+    /// TODO(#1087)
     pub columns: SmallVec<ColumnSchema>,
-    /// Indexed by `PlanNodeId`.
+    /// TODO(#1087)
     pub nodes: SmallVec<PlanNode<'c>>,
-    /// The node whose rows are the plan's rows.
+    /// TODO(#1087)
     pub root: PlanNodeId,
-    /// Shared CTE subplans materialized once and read by `ReadCteOp` leaves.
+    /// TODO(#1087)
     pub ctes: SmallVec<SharedCte>,
-    /// The columns of the result, in order.
+    /// TODO(#1087)
     pub output: SmallVec<Named>,
-    /// The nodes of its expressions.
+    /// TODO(#1087)
     pub exprs: Exprs,
     /// What its runs read through their context, such as its literals.
     pub(crate) statement: Statement,
@@ -481,15 +429,12 @@ impl<'c> LogicalPlan<'c> {
         }
     }
 
-    /// Adds `literal` to its literals, allocating from `env`, which
-    /// must outlive the plan, and returns its id there.
+    /// TODO(#1087)
     pub fn add_literal(&mut self, env: &Env, literal: &[u8]) -> Result<Id, AllocError> {
         self.statement.add_literal(env, literal)
     }
 
-    /// Binds `function` to it, allocating from `env`, which must
-    /// outlive the plan, and returns its id, or `None` if it has the most it
-    /// can.
+    /// TODO(#1087)
     pub fn add_function(
         &mut self,
         env: &Env,
@@ -498,13 +443,12 @@ impl<'c> LogicalPlan<'c> {
         self.statement.add_function(env, function)
     }
 
-    /// Declares a parameter of `data_type`, allocating from `env`, and
-    /// returns its slot, or `None` if it has the most it can.
+    /// TODO(#1087)
     pub fn add_param(&mut self, env: &Env, data_type: DataType) -> Result<Option<u32>, AllocError> {
         self.statement.add_param(env, data_type)
     }
 
-    /// The declared parameters' types, by slot.
+    /// TODO(#1087)
     pub fn params(&self) -> &[DataType] {
         self.statement.params()
     }
@@ -542,7 +486,7 @@ impl<'c> LogicalPlan<'c> {
         Ok(Named { name, column })
     }
 
-    /// A new column, which has a name only if it's output.
+    /// TODO(#1087)
     #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
     pub fn add_unnamed_column(
         &mut self,
@@ -554,8 +498,7 @@ impl<'c> LogicalPlan<'c> {
         Ok(id)
     }
 
-    /// Adds a node and makes it the root, which holds while a plan is built
-    /// bottom up: each node added is the topmost so far.
+    /// TODO(#1087)
     #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
     pub fn add_node(
         &mut self,
@@ -568,7 +511,7 @@ impl<'c> LogicalPlan<'c> {
         Ok(id)
     }
 
-    /// The id of `node`, one of this plan's nodes.
+    /// TODO(#1087)
     pub fn id_of(&self, node: &PlanNode<'c>) -> PlanNodeId {
         let offset = core::ptr::from_ref(node).addr() - self.nodes.as_ptr().addr();
         let id = offset / size_of::<PlanNode<'c>>();
@@ -579,8 +522,7 @@ impl<'c> LogicalPlan<'c> {
     }
 }
 
-/// Reads the rows of a scannable, binding the columns in `columns`, maybe
-/// skipping some failing `conditions`.
+/// TODO(#1087)
 pub struct ScanOp<'c> {
     /// What it reads.
     scannable: &'c DynScannable<'c>,
@@ -611,14 +553,14 @@ impl<'c> ScanOp<'c> {
     }
 }
 
-/// A column a scan reads, and what it's bound to in the plan.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct ScanColumn {
-    /// Which of the scannable's columns.
+    /// TODO(#1087)
     pub column: u32,
-    /// What it's bound to.
+    /// TODO(#1087)
     pub binding: ColumnId,
-    /// The forms it's read in, which the plan chooses.
+    /// TODO(#1087)
     pub forms: Forms,
 }
 
@@ -772,8 +714,7 @@ impl<'c> Op<'c> for ScanOp<'c> {
     }
 }
 
-/// Loads `columns` of its one child's batches, which a scan of `scannable`
-/// made lazy, for the rows each keeps, each in one of the forms with it.
+/// TODO(#1087)
 pub struct MaterializeOp<'c> {
     scannable: &'c DynScannable<'c>,
     columns: SmallVec<(ColumnId, Forms)>,
@@ -813,8 +754,7 @@ impl<'c> Op<'c> for MaterializeOp<'c> {
     }
 }
 
-/// Keeps the rows of its one child that each of `conjuncts` is true for, as
-/// `WHERE` does: neither false nor null. Their columns are `ColumnId`s.
+/// TODO(#1087)
 pub struct FilterOp {
     pub conjuncts: Conjuncts,
 }
@@ -827,13 +767,13 @@ impl FilterOp {
         self.conjuncts.iter().all(|&c| bounded(c))
     }
 
-    /// The filter of `condition`, of `exprs`: its top-level conjuncts.
+    /// TODO(#1087)
     pub fn new(env: &Env, exprs: &Exprs, condition: Expr) -> Result<FilterOp, AllocError> {
         Ok(FilterOp { conjuncts: conjuncts_of(env, exprs, condition)? })
     }
 }
 
-/// The top-level conjuncts of `condition`, of `exprs`: what its `AND`s join.
+/// TODO(#1087)
 pub fn conjuncts_of(env: &Env, exprs: &Exprs, condition: Expr) -> Result<Conjuncts, AllocError> {
     let mut count = 0;
     conjuncts(exprs.nodes(condition), condition.root, &mut |_| count += 1);

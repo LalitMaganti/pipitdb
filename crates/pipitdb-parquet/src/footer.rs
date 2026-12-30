@@ -1,5 +1,4 @@
-//! `ParquetFile`: a file's footer, read once: its columns, and each row
-//! group's size and column chunks.
+//! TODO(#1087)
 
 use pipit_kernel::column::DataType;
 use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
@@ -11,7 +10,7 @@ use pipit_kernel::scannable::Unreadable;
 use crate::Error;
 use crate::thrift::{Cursor, LIST, STRUCT, Value};
 
-/// How values are stored, as Parquet names them.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Physical {
     Boolean,
@@ -24,36 +23,35 @@ pub enum Physical {
     FixedLenByteArray,
 }
 
-/// What a column's values mean, beyond how they're stored, where that
-/// changes how they're read.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Logical {
-    /// As stored: integers are signed.
+    /// TODO(#1087)
     Plain,
-    /// Unsigned integers.
+    /// TODO(#1087)
     Unsigned,
-    /// Something reading as stored would get wrong, such as decimals.
+    /// TODO(#1087)
     Other,
-    /// A nested column (struct, list, or map), skipped by this reader.
+    /// TODO(#1087)
     Nested,
-    /// A repeated column, skipped by this reader.
+    /// TODO(#1087)
     Repeated,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Column {
-    /// Its name, in the file's names.
+    /// TODO(#1087)
     pub name: Name,
-    /// How its values are stored.
+    /// TODO(#1087)
     pub physical: Physical,
-    /// What its stored values mean, as far as this reader cares.
+    /// TODO(#1087)
     pub logical: Logical,
-    /// Whether rows can be null.
+    /// TODO(#1087)
     pub optional: bool,
 }
 
 impl Column {
-    /// What the column reads as, or why this reader can't read it yet.
+    /// TODO(#1087)
     pub fn kind(&self) -> Result<DataType, Unreadable> {
         match (self.physical, self.logical) {
             (_, Logical::Nested) => Err(Unreadable::Nested),
@@ -70,33 +68,30 @@ impl Column {
         }
     }
 
-    /// What the column reads as, if this reader can read it. Unsigned 64-bit
-    /// integers can't all be held.
+    /// TODO(#1087)
     pub fn data_type(&self) -> Option<DataType> {
         self.kind().ok()
     }
 }
 
-/// A column's values in a row group.
+/// TODO(#1087)
 #[derive(Clone, Copy, Debug)]
 pub struct Chunk {
-    /// Where its first page starts, a dictionary page if it has one.
+    /// TODO(#1087)
     pub start: u64,
-    /// How many bytes its pages take.
+    /// TODO(#1087)
     pub len: u64,
-    /// Parquet's number for how its pages are compressed: 0 for none.
+    /// TODO(#1087)
     pub codec: u8,
-    /// How many values it has, nulls included.
+    /// TODO(#1087)
     pub values: u64,
-    /// The smallest value, for integer columns that record it, or for a
-    /// double column, the smallest `float_key`.
+    /// TODO(#1087)
     pub min: Option<i64>,
-    /// The largest value, likewise, or for a double column that may hold
-    /// NaN, which statistics leave out, `i64::MAX`.
+    /// TODO(#1087)
     pub max: Option<i64>,
-    /// How many of its values are null, if recorded.
+    /// TODO(#1087)
     pub nulls: Option<u64>,
-    /// Whether `min` and `max` are values it holds, not only bounds of them.
+    /// TODO(#1087)
     pub exact: bool,
 }
 
@@ -119,7 +114,7 @@ pub struct ParquetFile {
 const CODECS: [&str; 8] =
     ["UNCOMPRESSED", "SNAPPY", "GZIP", "LZO", "BROTLI", "LZ4", "ZSTD", "LZ4_RAW"];
 
-/// The name of Parquet's codec `codec`.
+/// TODO(#1087)
 pub fn codec_name(codec: u8) -> &'static str {
     CODECS.get(usize::from(codec)).copied().unwrap_or("unknown")
 }
@@ -128,8 +123,7 @@ pub fn codec_name(codec: u8) -> &'static str {
 const MAGIC: &[u8; 4] = b"PAR1";
 
 impl ParquetFile {
-    /// Parses the 8-byte Parquet file trailer (`footer_len` + `PAR1`) for a
-    /// file of `len` bytes, returning the footer length in bytes.
+    /// TODO(#1087)
     pub fn parse_tail(tail: &[u8; 8], len: u64) -> Result<usize, Error> {
         let footer_len = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
         if &tail[4..] != MAGIC || footer_len + 12 > len {
@@ -138,13 +132,12 @@ impl ParquetFile {
         usize::try_from(footer_len).map_err(|_| Error::Corrupt)
     }
 
-    /// Parses a Parquet file's Thrift footer bytes directly, with memory from
-    /// `env`.
+    /// TODO(#1087)
     pub fn from_footer(env: &Env, footer: &[u8]) -> Result<ParquetFile, Error> {
         parse(env, footer).ok_or(Error::Corrupt)?
     }
 
-    /// Parses a Parquet file's footer from an in-memory byte slice.
+    /// TODO(#1087)
     pub fn from_slice(env: &Env, bytes: &[u8]) -> Result<ParquetFile, Error> {
         let len = bytes.len() as u64;
         let tail_at = bytes.len().checked_sub(8).ok_or(Error::Corrupt)?;
@@ -157,7 +150,7 @@ impl ParquetFile {
         &self.columns
     }
 
-    /// The `index`-th column left out of this file, with why, or `None`.
+    /// TODO(#1087)
     #[cold]
     pub fn unreadable_column(&self, index: u32) -> Option<(&str, Unreadable)> {
         let column = self.skipped.get(index as usize)?;

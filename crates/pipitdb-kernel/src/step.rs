@@ -1,12 +1,4 @@
-//! The steps of a pipeline: `Source`, `Transform` and `Operator`, and
-//! `DynSource`, `DynTransform` and `DynOperator`, the forms a pipeline stores.
-//!
-//! A step is a plan node: read-only while it runs. What changes lives in its
-//! `State`, which each run creates. What a run's steps share is its
-//! `Context`, passed to each.
-//!
-//! A step fails, with an `Error`, if it can't allocate what it needs or
-//! read its data, which ends the run.
+//! TODO(#1087)
 
 use core::marker::PhantomData;
 
@@ -21,18 +13,16 @@ use crate::erase::{
 use crate::error::Error;
 use crate::row_batch::RowBatch;
 
-/// Produces the batches a pipeline runs over.
+/// TODO(#1087)
 pub trait Source {
-    /// What a query's explanation calls it, such as `Filter`.
+    /// TODO(#1087)
     const NAME: &'static str;
 
     type State;
 
     fn new_state(&self, context: &mut Context) -> Result<Self::State, Error>;
 
-    /// Resets `batch`, which holds the last batch, and fills it, or returns
-    /// false when no batches are left. Its columns may view what the source
-    /// holds.
+    /// TODO(#1087)
     fn next<'s>(
         &'s self,
         context: &mut Context,
@@ -41,9 +31,9 @@ pub trait Source {
     ) -> Result<bool, Error>;
 }
 
-/// Changes each batch in place, such as by keeping some of its columns.
+/// TODO(#1087)
 pub trait Transform {
-    /// What a query's explanation calls it, such as `Filter`.
+    /// TODO(#1087)
     const NAME: &'static str;
 
     type State;
@@ -58,25 +48,21 @@ pub trait Transform {
     ) -> Result<(), Error>;
 }
 
-/// Turns input batches into output batches, for steps that hold rows back or
-/// output more than one batch for an input.
+/// TODO(#1087)
 pub trait Operator {
-    /// What a query's explanation calls it, such as `Filter`.
+    /// TODO(#1087)
     const NAME: &'static str;
 
     type State;
 
     fn new_state(&self, context: &mut Context) -> Result<Self::State, Error>;
 
-    /// Called once a run's states are made, from its first operator, until
-    /// one returns `Done`: it will output nothing, whatever its input, so
-    /// nothing before it runs. Those after it aren't called, and finish
-    /// with no input. By default, it may output rows.
+    /// TODO(#1087)
     fn start(&self, _: &mut Context, _: &mut Self::State) -> Result<Progress, Error> {
         Ok(Progress::NeedInput)
     }
 
-    /// `output` is empty when called.
+    /// TODO(#1087)
     fn execute(
         &self,
         context: &mut Context,
@@ -85,8 +71,7 @@ pub trait Operator {
         output: &mut RowBatch,
     ) -> Result<Progress, Error>;
 
-    /// Called after the last input, to output the rows held back, if any.
-    /// Required, so an operator that holds rows can't drop them by default.
+    /// TODO(#1087)
     fn finish(
         &self,
         context: &mut Context,
@@ -95,11 +80,9 @@ pub trait Operator {
     ) -> Result<Progress, Error>;
 }
 
-/// Holds back every row of its input, then outputs rows made from them, such
-/// as a sort or an aggregation: the sink of the pipeline it consumes, which
-/// it finalizes once that ends, and served by the source of the next.
+/// TODO(#1087)
 pub trait Breaker {
-    /// What a query's explanation calls it, such as `Filter`.
+    /// TODO(#1087)
     const NAME: &'static str;
 
     type State;
@@ -113,11 +96,10 @@ pub trait Breaker {
         input: &RowBatch,
     ) -> Result<(), Error>;
 
-    /// Called once, after every input is consumed.
+    /// TODO(#1087)
     fn finalize(&self, context: &mut Context, state: &mut Self::State) -> Result<(), Error>;
 
-    /// Fills `output`, which is empty when called, with the next rows,
-    /// returning whether any are left after them.
+    /// TODO(#1087)
     fn serve(
         &self,
         context: &mut Context,
@@ -126,8 +108,7 @@ pub trait Breaker {
     ) -> Result<bool, Error>;
 }
 
-/// A breaker is the sink of the pipeline it consumes: one run's state. A
-/// `Served` source serves it, as the next pipeline's.
+/// TODO(#1087)
 impl<B: Breaker> Sink for B {
     const NAME: &'static str = B::NAME;
     type State = Option<B::State>;
@@ -178,17 +159,14 @@ impl<B: Breaker> Sink for B {
     }
 }
 
-/// Consumes every batch of the pipeline it ends, building what a step of
-/// another pipeline reads once it's finalized, such as a join's hash table
-/// of its build side. Each run of the pipeline consumes into a local state
-/// of its own, combined into the shared one when that run ends.
+/// TODO(#1087)
 pub trait Sink {
-    /// What a query's explanation calls it, such as `Filter`.
+    /// TODO(#1087)
     const NAME: &'static str;
 
-    /// What it builds, which what reads it gets once it's finalized.
+    /// TODO(#1087)
     type State;
-    /// What a run of its pipeline builds, until it's combined.
+    /// TODO(#1087)
     type Local;
 
     fn new_state(&self, context: &mut Context) -> Result<Self::State, Error>;
@@ -202,8 +180,7 @@ pub trait Sink {
         input: &RowBatch,
     ) -> Result<(), Error>;
 
-    /// Moves what `local` holds into `state`, once its run ends. `local` is
-    /// dropped after.
+    /// TODO(#1087)
     fn combine(
         &self,
         context: &mut Context,
@@ -211,10 +188,10 @@ pub trait Sink {
         local: &mut Self::Local,
     ) -> Result<(), Error>;
 
-    /// Called once, after every run is combined.
+    /// TODO(#1087)
     fn finalize(&self, context: &mut Context, state: &mut Self::State) -> Result<(), Error>;
 
-    /// As `Breaker::serve`, for a sink that's a breaker.
+    /// TODO(#1087)
     fn serve(
         &self,
         context: &mut Context,
@@ -226,26 +203,25 @@ pub trait Sink {
     }
 }
 
-/// What an operator did with its input.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Progress {
-    /// The output holds everything left for this input, maybe nothing.
+    /// TODO(#1087)
     NeedInput,
-    /// The output holds some of it. Call again with the same input.
+    /// TODO(#1087)
     MoreOutput,
-    /// The output holds the last rows it will make, maybe none: it needs no
-    /// more input, nor to finish, so nothing before it runs again.
+    /// TODO(#1087)
     Done,
 }
 
-/// A step after a pipeline's source.
+/// TODO(#1087)
 pub enum Step<'a> {
     Transform(DynTransform<'a>),
     Operator(DynOperator<'a>),
 }
 
-/// A step type's name, which only builds that explain queries keep.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Name(#[cfg(any(test, feature = "explain"))] pub(crate) &'static str);
 
@@ -344,8 +320,7 @@ impl<'a> DynSink<'a> {
     }
 }
 
-/// Outputs one row: each column's `Int64`, such as an aggregate known without
-/// reading any rows.
+/// TODO(#1087)
 pub struct Values {
     pub values: SmallVec<i64>,
 }

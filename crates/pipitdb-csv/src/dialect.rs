@@ -1,17 +1,15 @@
-//! `Dialect`: how a file separates and quotes its fields, and `Machine`,
-//! which finds a row's fields in a dialect.
+//! TODO(#1087)
 
-/// How fields are separated and quoted.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Dialect {
-    /// Between fields.
+    /// TODO(#1087)
     pub delimiter: u8,
-    /// Around a field that holds delimiters, newlines or quotes, if any.
+    /// TODO(#1087)
     pub quote: Option<u8>,
-    /// Before a quote inside a quoted field: the quote itself, doubled, or
-    /// another byte, such as a backslash.
+    /// TODO(#1087)
     pub escape: Option<u8>,
-    /// Starts a comment, which runs to the end of its line, if any.
+    /// TODO(#1087)
     pub comment: Option<u8>,
 }
 
@@ -20,34 +18,34 @@ impl Dialect {
         Dialect { delimiter: b',', quote: Some(b'"'), escape: Some(b'"'), comment: None };
 }
 
-/// Where a field is in a buffer, and how it was written.
+/// TODO(#1087)
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Field {
-    /// Its first byte, inside quotes if it's quoted.
+    /// TODO(#1087)
     pub start: u32,
-    /// One past its last byte, before a closing quote.
+    /// TODO(#1087)
     pub end: u32,
-    /// `QUOTED`, `ESCAPED` and `DIRTY`.
+    /// TODO(#1087)
     pub flags: u8,
 }
 
-/// The field was quoted.
+/// TODO(#1087)
 pub const QUOTED: u8 = 1;
-/// The field holds escapes, which reading its value removes.
+/// TODO(#1087)
 pub const ESCAPED: u8 = 2;
-/// The field had bytes after its closing quote: it's read as written.
+/// TODO(#1087)
 pub const DIRTY: u8 = 4;
 
-/// What `Machine::row` found from where it started.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Row {
-    /// A row of `fields` fields, ending before `end`.
+    /// TODO(#1087)
     Fields { end: usize, fields: u32 },
-    /// A line with nothing on it, or only a comment.
+    /// TODO(#1087)
     Empty { end: usize },
-    /// The row goes past the bytes there are, which aren't the last.
+    /// TODO(#1087)
     More,
-    /// The file ends in a quoted field.
+    /// TODO(#1087)
     Unterminated,
 }
 
@@ -58,7 +56,7 @@ const CR: u8 = 2;
 const LF: u8 = 3;
 const COMMENT: u8 = 4;
 
-/// Finds fields in a dialect.
+/// TODO(#1087)
 pub struct Machine {
     /// What each byte is, outside quotes.
     class: [u8; 256],
@@ -84,8 +82,7 @@ impl Machine {
         Machine { class, quote: dialect.quote, escape, doubled }
     }
 
-    /// Finds the row from `start` of `bytes`, giving each field to `field`
-    /// with its index. `last` says whether the file ends where `bytes` do.
+    /// TODO(#1087)
     #[inline]
     pub fn row(
         &self,
@@ -237,8 +234,7 @@ impl Machine {
         last.then_some(at)
     }
 
-    /// The value of `field`, in `bytes`, with escapes removed, written to
-    /// `out`, which has room for `field`'s bytes.
+    /// TODO(#1087)
     pub fn unescape(&self, bytes: &[u8], field: Field, out: &mut [u8]) -> usize {
         let mut n = 0;
         for b in self.unescaped(bytes, field) {
@@ -248,8 +244,7 @@ impl Machine {
         n
     }
 
-    /// The bytes of `field` of `bytes`, with escapes removed, as `unescape`
-    /// writes them.
+    /// TODO(#1087)
     pub fn unescaped<'a>(&self, bytes: &'a [u8], field: Field) -> impl Iterator<Item = u8> + 'a {
         let value = at!(bytes, field.start as usize..field.end as usize);
         let (doubled, quote, escape) = (self.doubled, self.quote, self.escape);

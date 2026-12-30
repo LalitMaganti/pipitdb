@@ -11,8 +11,7 @@ pub(crate) use order_by::OrderByOp;
 pub use sorted_rows::SortKey;
 use sorted_rows::SortedRows;
 
-/// The breaker that sorts rows by `keys`, the first first, which must be
-/// columns of numbers.
+/// TODO(#1087)
 pub struct Sort {
     keys: SmallVec<SortKey>,
 }

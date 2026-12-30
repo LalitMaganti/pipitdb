@@ -1,7 +1,4 @@
-//! PipeSQL frontend: `Rule`, `PipeSql`, and `|>` stage parsing and compilation.
-//!
-//! `PipeSql` implements `pipit_syntax::registry::Frontend` so it composes with
-//! any other query frontend in a `Registry` at query/subquery/`WITH` boundaries.
+//! TODO(#1087)
 
 use pipit_kernel::settings::build_setting;
 use pipit_syntax::ast::{Node, Tag};
@@ -12,35 +9,33 @@ use pipit_syntax::lexer::TokenKind;
 use pipit_syntax::parser::Parser;
 use pipit_syntax::registry::Frontend;
 
-/// How many stage keywords a `PipeSql` frontend has room for. Set at build
-/// time with `PIPIT_STAGE_SLOTS`.
+/// TODO(#1087)
 pub const STAGE_SLOTS: usize = build_setting(option_env!("PIPIT_STAGE_SLOTS"), 32);
 
-/// Where a PipeSQL stage can go: first in a query, or after `|>`.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Point {
-    /// First in a query, as `FROM`.
+    /// TODO(#1087)
     Source,
-    /// After `|>`.
+    /// TODO(#1087)
     Stage,
 }
 
-/// A PipeSQL stage rule: its keyword, where it can appear, and its parse and
-/// compile functions.
+/// TODO(#1087)
 #[derive(Clone, Copy, Debug)]
 pub struct Rule {
-    /// The word a stage starts with, matched ignoring ASCII case.
+    /// TODO(#1087)
     pub keyword: &'static str,
-    /// Where the stage can go.
+    /// TODO(#1087)
     pub point: Point,
-    /// Parses what comes after the keyword, returning the stage's payload node.
+    /// TODO(#1087)
     pub parse: fn(&mut Parser<'_>) -> Result<Node, Error>,
-    /// Adds the stage, whose payload node is passed, to the plan being compiled.
+    /// TODO(#1087)
     pub compile: fn(&mut Compiler<'_, '_>, Node) -> Result<(), Error>,
 }
 
 impl Rule {
-    /// A source rule that starts a query (such as `FROM`).
+    /// TODO(#1087)
     pub const fn source(
         keyword: &'static str,
         parse: fn(&mut Parser<'_>) -> Result<Node, Error>,
@@ -49,7 +44,7 @@ impl Rule {
         Rule { keyword, point: Point::Source, parse, compile }
     }
 
-    /// A pipe stage rule that follows `|>`.
+    /// TODO(#1087)
     pub const fn stage(
         keyword: &'static str,
         parse: fn(&mut Parser<'_>) -> Result<Node, Error>,
@@ -59,8 +54,7 @@ impl Rule {
     }
 }
 
-/// The PipeSQL query frontend, parameterized by its stage rule sets.
-/// A rule's id is `set << 8 | index in set`.
+/// TODO(#1087)
 pub struct PipeSql {
     /// The rules, in sets.
     sets: &'static [&'static [Rule]],
@@ -89,7 +83,7 @@ impl PipeSql {
         PipeSql { sets, keywords }
     }
 
-    /// The id of the rule whose keyword is `word`, ignoring ASCII case.
+    /// TODO(#1087)
     pub fn find(&self, word: &[u8]) -> Option<u16> {
         self.keywords.get(word, |id| same_word(self.rule(id).keyword.as_bytes(), word))
     }

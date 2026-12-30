@@ -4,8 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::vec::Vec;
 
-/// The files `pattern` names: itself, or if its file name has `*` or `?`,
-/// each in its directory whose name matches, in order of their names.
+/// TODO(#1087)
 pub fn paths(pattern: &str) -> io::Result<Vec<PathBuf>> {
     let path = Path::new(pattern);
     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");

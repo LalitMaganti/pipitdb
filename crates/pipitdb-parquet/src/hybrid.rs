@@ -2,8 +2,7 @@
 //! dictionary indices: runs of one value, and groups of 8 values packed in
 //! `width` bits each.
 
-/// Values decoded together: `n` copies of one value, or `n` values unpacked
-/// into the caller's memory.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Run {
     Repeat(u32, usize),
@@ -11,7 +10,7 @@ pub enum Run {
 }
 
 impl Run {
-    /// How many values it has.
+    /// TODO(#1087)
     pub fn len(self) -> usize {
         match self {
             Run::Repeat(_, n) | Run::Packed(n) => n,
@@ -19,8 +18,7 @@ impl Run {
     }
 }
 
-/// Where decoding is: its bytes are passed to `next_run`, so it can be kept
-/// between calls without borrowing them.
+/// TODO(#1087)
 #[derive(Clone, Copy, Default)]
 pub struct Hybrid {
     /// Where the next run's header is.
@@ -43,9 +41,7 @@ impl Hybrid {
         Hybrid { pos: 0, width, left: 0, rle: None, bit: 0, packed: 0 }
     }
 
-    /// The next values of `bytes`, at most `out.len()` of them: a run of one
-    /// value, or values unpacked into `out`. `None` if there are no more or
-    /// they're damaged.
+    /// TODO(#1087)
     pub fn next_run(&mut self, bytes: &[u8], out: &mut [u32]) -> Option<Run> {
         if self.left == 0 {
             self.start_run(bytes)?;
@@ -59,8 +55,7 @@ impl Hybrid {
         Some(Run::Packed(n))
     }
 
-    /// Fills `out` with the next values of `bytes`, or returns `None` if
-    /// there aren't that many or they're damaged.
+    /// TODO(#1087)
     pub fn take(&mut self, bytes: &[u8], out: &mut [u32]) -> Option<()> {
         let mut at = 0;
         while at < out.len() {
@@ -105,8 +100,7 @@ impl Hybrid {
         self.bit += values.len() * width as usize;
     }
 
-    /// Passes over the next `count` values of `bytes` without decoding them,
-    /// or returns `None` if there aren't that many or they're damaged.
+    /// TODO(#1087)
     pub fn skip(&mut self, bytes: &[u8], mut count: usize) -> Option<()> {
         while count > 0 {
             if self.left == 0 {

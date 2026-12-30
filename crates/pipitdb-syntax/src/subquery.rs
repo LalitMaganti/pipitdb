@@ -1,8 +1,4 @@
-//! Subqueries used as values: a scalar subquery's value, `EXISTS`'s or
-//! `IN`'s truth. Each is compiled where an expression reads it, as a join of
-//! the rows so far with its rows that adds a column of its value, before the
-//! stage reading it takes the rows. Only uncorrelated subqueries: one names
-//! none of the query it's in.
+//! TODO(#1087)
 
 use pipit_kernel::ops::{Compute, Join, JoinKind, Limit};
 use pipit_kernel::query::{Binary, Column, Scalar, Value};
@@ -12,23 +8,21 @@ use crate::compile::Compiler;
 use crate::error::{Error, ErrorCode, Unsupported};
 use crate::expression::{compile_expr, finish_expr};
 
-/// Whether `node`, a `Binary`, is `x IN (query)`.
+/// TODO(#1087)
 pub fn is_in_subquery(compiler: &Compiler<'_, '_>, node: Node) -> bool {
     node.operator() == Operator::In && compiler.child(node, 1).tag() == Tag::Query
 }
 
-/// What a subquery adds to the plan: a mark column or a computed scalar.
+/// TODO(#1087)
 pub enum Added {
     Column(Column),
     Scalar(Scalar),
 }
 
-/// Adds a subquery, `EXISTS`, or `IN` to the plan.
+/// TODO(#1087)
 pub type Add = fn(&mut Compiler<'_, '_>, Node) -> Result<Added, Error>;
 
-/// The value of `node`, a subquery, `EXISTS` or `IN`, in an expression
-/// `depth` deep. The expression being built is set aside meanwhile. Out of
-/// line, so as not to add to the stack each level of nesting takes.
+/// TODO(#1087)
 #[inline(never)]
 pub fn value(
     compiler: &mut Compiler<'_, '_>,
@@ -67,8 +61,7 @@ fn correlated(compiler: &Compiler<'_, '_>, error: Error) -> Error {
     if named { Error::unsupported(Unsupported::Subquery, error.span) } else { error }
 }
 
-/// A scalar subquery: runs as a side pipeline populating a computed scalar
-/// slot before the outer relation runs.
+/// TODO(#1087)
 pub fn add_scalar(compiler: &mut Compiler<'_, '_>, query: Node) -> Result<Added, Error> {
     let subquery = compiler.compile_subquery(query)?;
     let &[value] = &subquery.columns[..] else {
@@ -80,10 +73,7 @@ pub fn add_scalar(compiler: &mut Compiler<'_, '_>, query: Node) -> Result<Added,
     Ok(Added::Scalar(scalar))
 }
 
-/// `EXISTS (query)` or `x IN (query)`: a mark join of the rows so far
-/// with the query's, whose column says whether one pairs with each. For
-/// `EXISTS`, its first row, on no condition; for `IN`, on `x` equal to its
-/// one column, `x` computed first, so the join hashes by it.
+/// TODO(#1087)
 pub fn add_mark(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Added, Error> {
     let is_in = node.tag() == Tag::Binary;
     let query = compiler.child(node, u32::from(is_in));

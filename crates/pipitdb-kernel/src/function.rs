@@ -1,6 +1,4 @@
-//! `Function`: a function expressions call, which any crate can add. A
-//! frontend binds one to a statement, with what it needs computed once, such
-//! as a compiled pattern, and fixes the types it takes and gives.
+//! TODO(#1087)
 
 use core::marker::PhantomData;
 
@@ -13,15 +11,11 @@ use crate::error::Error;
 pub use crate::expression::validity_of;
 
 pub trait Function {
-    /// Computes it at every row of a batch from its arguments' columns, of
-    /// the types it was bound with: null where any argument is, and only
-    /// there, as most of SQLite's functions are. It runs for rows the batch
-    /// doesn't keep, so it fails only for memory.
+    /// TODO(#1087)
     fn run(&self, context: &mut Context, arguments: &[&ColumnView]) -> Result<ColumnView, Error>;
 }
 
-/// A `Function` of any type, owned in memory from an `Env`, and its type's
-/// functions.
+/// TODO(#1087)
 pub struct DynFunction(Erased<'static, FunctionTable<Opaque>>);
 
 /// Holds `T`'s table.

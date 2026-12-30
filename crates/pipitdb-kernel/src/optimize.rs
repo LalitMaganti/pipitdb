@@ -16,7 +16,7 @@ use crate::plan::{Children, ColumnId, Given, LogicalPlan, PLAN_NODES_MAX, PlanNo
 use crate::plan::{DynOp, FilterOp};
 use crate::statement::PARAMS_MAX;
 
-/// Runs every pass over `plan`, with scratch memory from `scoped`.
+/// TODO(#1087)
 pub fn optimize(
     scoped: &ScopedAllocator<'_>,
     env: &Env,
@@ -42,7 +42,7 @@ pub fn optimize(
     choose_forms(scoped, env, plan)
 }
 
-/// The columns something later in a plan uses, by id.
+/// TODO(#1087)
 pub struct Needed<'e> {
     /// Whether each column, by id, is used.
     columns: &'e mut [bool],
@@ -61,7 +61,7 @@ impl<'e> Needed<'e> {
         Ok(Needed { columns, exprs })
     }
 
-    /// The plan's expressions.
+    /// TODO(#1087)
     pub fn exprs(&self) -> &'e Exprs {
         self.exprs
     }
@@ -70,29 +70,27 @@ impl<'e> Needed<'e> {
         *at!(self.columns, column as usize)
     }
 
-    /// Marks `column` as used, such as by an op that reads it.
+    /// TODO(#1087)
     pub fn need(&mut self, column: ColumnId) {
         *at_mut!(self.columns, column as usize) = true;
     }
 
-    /// Marks every column as used, for an op that can't say what it reads.
+    /// TODO(#1087)
     pub fn need_all(&mut self) {
         self.columns.fill(true);
     }
 }
 
-/// What a node becomes once pruned.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pruned {
-    /// It stays.
+    /// TODO(#1087)
     Keep,
-    /// Its work isn't needed: its `n`th child takes its place.
+    /// TODO(#1087)
     Child(u32),
 }
 
-/// Drops columns that nothing in the plan uses, so sources read less and ops
-/// skip work nobody reads, as Perfetto's `PruneColumns`. From the output down,
-/// each op drops what it makes that isn't needed, and marks what it reads.
+/// TODO(#1087)
 #[inline(never)]
 pub fn prune_columns(
     scoped: &ScopedAllocator<'_>,
@@ -260,9 +258,7 @@ const DONE: PlanNodeId = 1 << 31;
 
 const _: () = assert!(PLAN_NODES_MAX < DONE as usize);
 
-/// Has each op that can make its rows from what its one child knows of its
-/// own without reading them, such as an aggregate from a file's statistics,
-/// do so. The child is then left unread, and removed.
+/// TODO(#1087)
 pub fn answer_from_summaries(
     scoped: &ScopedAllocator<'_>,
     env: &Env,
@@ -281,12 +277,7 @@ pub fn answer_from_summaries(
     Ok(())
 }
 
-/// Moves each filter's conditions as far down the plan as possible, so rows
-/// are dropped before work is done on them. For each condition, the op below
-/// the filter says which of its inputs, if any, it can go to
-/// (`Op::moves_condition`), and the condition becomes a filter on that input.
-/// This repeats until nothing moves. A filter left with no conditions is
-/// removed.
+/// TODO(#1087)
 #[inline(never)]
 pub fn place_filters(
     scoped: &ScopedAllocator<'_>,
@@ -431,9 +422,7 @@ fn bypass(plan: &mut LogicalPlan<'_>, id: PlanNodeId, child: PlanNodeId) {
     plan.replace_root(id, child);
 }
 
-/// Works out each node's estimate from its children's, from the scans up,
-/// and lets each op make the choices that depend on them, such as which
-/// side of a join to build. Returns the estimates.
+/// TODO(#1087)
 pub fn choose_by_estimates<'p>(
     scoped: &'p ScopedAllocator<'_>,
     plan: &mut LogicalPlan<'_>,
@@ -475,10 +464,7 @@ fn parents<'p>(
     Ok(parents)
 }
 
-/// Pushes conditions down: for each column a node makes and takes
-/// conditions on, copies of the parts of filters' predicates above it that
-/// read only that column, up to the first op that passes on other rows, so
-/// it can skip rows failing them. The filters still test every row.
+/// TODO(#1087)
 pub fn push_down_conditions(
     scoped: &ScopedAllocator<'_>,
     env: &Env,
@@ -567,10 +553,7 @@ const OUTPUT_FORMS: Forms = Forms::FLAT.union(Forms::CONSTANT).union(Forms::DICT
 /// Every form, which what reads a column narrows.
 const ANY_FORM: Forms = OUTPUT_FORMS.union(Forms::LAZY).union(Forms::SEQUENCE);
 
-/// Chooses the forms each column is made in: any form every op that reads it
-/// accepts. A column read later than it's made may be lazy, loaded just below
-/// the first op that reads it unless that op accepts it lazy, so its values
-/// are read only for the rows left then. Each op takes part through `Op`.
+/// TODO(#1087)
 pub fn choose_forms(
     scoped: &ScopedAllocator<'_>,
     env: &Env,

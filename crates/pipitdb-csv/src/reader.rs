@@ -32,23 +32,22 @@ pub struct Rows {
     bom_checked: bool,
     /// How many bytes rows, empty lines and the byte order mark took.
     accounted: u64,
-    /// How many rows were read, from 1.
+    /// TODO(#1087)
     pub row: u64,
-    /// Whether a blank line is a row with no fields, as DuckDB reads one in
-    /// a file of one column.
+    /// TODO(#1087)
     pub blank_is_null_row: bool,
 }
 
-/// What `Rows::next` found.
+/// TODO(#1087)
 pub enum Step {
-    /// A row of `fields` fields, starting at `start` of `bytes`.
+    /// TODO(#1087)
     Row {
         start: usize,
         fields: u32,
     },
-    /// A row that doesn't fit with those held: `next` again, holding none.
+    /// TODO(#1087)
     Full,
-    /// The file ends inside the quoted field of the row starting at `start`.
+    /// TODO(#1087)
     Unterminated {
         start: usize,
     },
@@ -56,9 +55,7 @@ pub enum Step {
 }
 
 impl Rows {
-    /// The rows of sans-I/O file `(file, file_len)` in `dialect`, read `size`
-    /// bytes at a time at least, after its byte order mark. Does no I/O until
-    /// `next` is called.
+    /// TODO(#1087)
     pub fn new(
         env: &Env,
         file: u32,
@@ -96,14 +93,13 @@ impl Rows {
         at!(self.buffer.as_slice::<u8>(), ..self.len)
     }
 
-    /// 1-based line number of byte `at` in `bytes`.
+    /// TODO(#1087)
     pub fn line_of(&self, at: usize) -> u64 {
         let (lines, _) = count_lines_in(at!(self.bytes(), ..at), self.last_cr);
         self.lines_before + lines + 1
     }
 
-    /// Moves what's left to the start of the buffer, if more than half is
-    /// used, so a batch's rows have room: only while no rows are held.
+    /// TODO(#1087)
     pub fn compact(&mut self, context: &mut Context) -> Result<(), Error> {
         if self.filling || (!self.last && self.at > self.buffer.size_bytes() / 2) {
             self.fill(context)?;
@@ -155,10 +151,7 @@ impl Rows {
         Ok(())
     }
 
-    /// Finds the next row, giving each field to `field` with its index.
-    /// If `holding`, the rows found since the last `Full` or `End` must
-    /// stay where they are in `bytes`, so a row that isn't all there is
-    /// `Full` rather than read after moving them.
+    /// TODO(#1087)
     pub fn next(
         &mut self,
         context: &mut Context,

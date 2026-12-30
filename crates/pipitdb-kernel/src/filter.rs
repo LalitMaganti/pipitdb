@@ -1,8 +1,4 @@
-//! Filters on one column, such as `x > 5` or `x IS NULL`.
-//!
-//! Each narrows a `Selection` to the rows its condition is true for. It
-//! drops the rest: those it's false for, and for a comparison the null rows,
-//! for which SQL's condition is neither true nor false.
+//! TODO(#1087)
 
 use crate::containers::{Array, BitSlice};
 use core::cmp::Ordering;
@@ -49,7 +45,7 @@ impl Comparison {
         }
     }
 
-    /// The comparison with its sides swapped.
+    /// TODO(#1087)
     pub fn flipped(self) -> Comparison {
         match self {
             Comparison::Less => Comparison::Greater,
@@ -60,8 +56,7 @@ impl Comparison {
         }
     }
 
-    /// The least and greatest of the integers this holds for against
-    /// `value`; none for `NotEqual`, which holds for two ranges.
+    /// TODO(#1087)
     pub fn range(self, value: i64) -> Option<(i64, i64)> {
         Some(match self {
             Comparison::Equal => (value, value),
@@ -73,8 +68,7 @@ impl Comparison {
         })
     }
 
-    /// The comparison true for exactly the non-null rows this is false for.
-    /// Floats are ordered totally, so this holds for them too.
+    /// TODO(#1087)
     pub fn negated(self) -> Comparison {
         match self {
             Comparison::Equal => Comparison::NotEqual,
@@ -87,8 +81,7 @@ impl Comparison {
     }
 }
 
-/// Narrows `selection` to the rows where `column <comparison> key`: an
-/// integer column's value, or a double column's `float_key`.
+/// TODO(#1087)
 pub fn compare(column: &ColumnView, comparison: Comparison, key: i64, selection: &mut Selection) {
     let Some(range) = Range::of(comparison, key) else {
         check_covers(column, selection);
@@ -145,14 +138,10 @@ pub(crate) fn keep_within(column: &ColumnView, range: Range, selection: &mut Sel
     compare_form(column, cells, |cell| cell, range, selection);
 }
 
-/// The most values an `IN` list can have for each row to be compared with
-/// each: Perfetto's `kFilterInKeyScanThreshold`. Longer lists are kept in a
-/// hash map, as Perfetto's are.
+/// TODO(#1087)
 pub const IN_SCAN_MAX: usize = 16;
 
-/// A value of a longer `IN` list, in its set: its hash, and the value, an
-/// integer, or a string's place in the predicate's strings. It's found by
-/// what it stands for, with `FlatHashMap::find_by`.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Listed {
     pub hash: u64,
@@ -165,10 +154,7 @@ impl Key for Listed {
     }
 }
 
-/// Narrows `selection` to the rows where `column`, an integer column, is one
-/// of `values` if `want`, or none of them if not. Null rows are dropped
-/// either way. A list of more than `IN_SCAN_MAX` values is looked up in
-/// `set`, which holds them.
+/// TODO(#1087)
 pub fn is_in(
     column: &ColumnView,
     values: &[i64],
@@ -271,8 +257,7 @@ fn sequence_in(
     selection.keep_marked(&marked);
 }
 
-/// Narrows `selection` to the rows where `column <comparison> string`, a
-/// string column compared byte by byte.
+/// TODO(#1087)
 pub fn compare_string(
     column: &ColumnView,
     comparison: Comparison,
@@ -298,9 +283,7 @@ pub fn compare_string(
     retain_strings(selection, strings, |cell| (cell == string) == equal);
 }
 
-/// Narrows `selection` to the rows of `column`, a string column that isn't a
-/// dictionary, whose string `holds` is true for. One loop for every such
-/// test, so it isn't copied.
+/// TODO(#1087)
 #[inline(never)]
 pub fn keep_strings(column: &ColumnView, holds: &dyn Fn(&[u8]) -> bool, selection: &mut Selection) {
     check_covers(column, selection);
@@ -321,22 +304,18 @@ pub fn keep_strings(column: &ColumnView, holds: &dyn Fn(&[u8]) -> bool, selectio
     retain_strings(selection, strings, holds);
 }
 
-/// What `Entries::find` sets an entry's bit for.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub enum EntryTest<'a> {
-    /// Being null if wanted, or else not.
+    /// TODO(#1087)
     Null,
-    /// Not being null, and the function being true for its string.
+    /// TODO(#1087)
     String(&'a dyn Fn(&[u8]) -> bool),
-    /// Not being null, and its string comparing so with this one: the
-    /// commonest test, made without a call.
+    /// TODO(#1087)
     Compare(Comparison, &'a [u8]),
 }
 
-/// Which entries of a dictionary a condition is `want` for, a bit for each:
-/// found once for each dictionary, and kept while batches share it, as a
-/// chunk's do, so a dictionary of a few strings over many rows costs a few
-/// tests.
+/// TODO(#1087)
 #[derive(Default)]
 pub struct Entries {
     /// A column of the dictionary they're for, kept so its values aren't
@@ -353,8 +332,7 @@ pub struct Entries {
 }
 
 impl Entries {
-    /// Finds the bits for `column`'s dictionary and `want`, set by `test`,
-    /// unless found already.
+    /// TODO(#1087)
     pub fn find(
         &mut self,
         env: &Env,
@@ -396,9 +374,7 @@ impl Entries {
     }
 }
 
-/// Narrows `selection` to the rows of `column`, a dictionary, whose entry's
-/// bit is set in `entries`. One test for every condition, so the loops it
-/// runs aren't copied for each.
+/// TODO(#1087)
 pub fn keep_entries(column: &ColumnView, entries: &Entries, selection: &mut Selection) {
     check_covers(column, selection);
     let Form::Dictionary(indices) = column.form() else { failed!() };
@@ -467,7 +443,7 @@ fn keep_sequence(column: &ColumnView, range: Range, selection: &mut Selection) {
     keep(selection, move |row| range.contains(first.wrapping_add(i64::from(row))));
 }
 
-/// Narrows `selection` to the null rows if `nulls`, or else to the others.
+/// TODO(#1087)
 pub fn is_null(column: &ColumnView, nulls: bool, selection: &mut Selection) {
     check_covers(column, selection);
     match column.form() {

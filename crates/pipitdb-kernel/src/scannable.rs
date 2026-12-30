@@ -1,9 +1,4 @@
-//! `Scannable`: data a pipeline can read, such as a table, and `DynScannable`,
-//! the form a `Catalog` hands out.
-//!
-//! A scannable can write some columns lazily, with a handle saying where
-//! their values are, and load them later, for the rows still kept, when
-//! something reads them. The optimizer says which, and where they're loaded.
+//! TODO(#1087)
 
 use core::marker::PhantomData;
 
@@ -22,63 +17,50 @@ use crate::row_batch::RowBatch;
 use crate::selection::Selection;
 use crate::step::{DynSource, DynTransform, Name};
 
-/// Named, typed columns, read into batches. Where a read is lives in
-/// `State`, which each run opens, as for a step.
+/// TODO(#1087)
 pub trait Scannable {
-    /// Where a read is, such as a row group and a row in it. It borrows the
-    /// scannable and the columns it was opened with, for `'s`.
+    /// TODO(#1087)
     type State<'s>
     where
         Self: 's;
 
-    /// What loading lazy columns keeps between batches, such as a reader for
-    /// each column and what it has read. It borrows the scannable, for `'s`.
-    /// A scannable none of whose columns can be lazy has `()`.
+    /// TODO(#1087)
     type Loader<'s>
     where
         Self: 's;
 
-    /// How many columns there are, numbered from 0.
+    /// TODO(#1087)
     fn column_count(&self) -> u32;
 
-    /// What frontends call `column`, such as in `SELECT`.
+    /// TODO(#1087)
     fn column_name(&self, column: u32) -> &str;
 
-    /// What `column` holds. Every batch's `column` has this type.
+    /// TODO(#1087)
     fn column_type(&self, column: u32) -> DataType;
 
-    /// Whether `column` can hold a null. A scannable that can't tell says it
-    /// can.
+    /// TODO(#1087)
     fn column_nullable(&self, _column: u32) -> bool {
         true
     }
 
-    /// What kind of key `column` is known to be, if any. By default, none.
+    /// TODO(#1087)
     fn column_key(&self, _column: u32) -> Key {
         Key::None
     }
 
-    /// The `index`-th column left out of this scannable because its type
-    /// can't be read yet, or `None` once past the last.
+    /// TODO(#1087)
     fn unreadable_column(&self, _index: u32) -> Option<(&str, Unreadable)> {
         None
     }
 
-    /// A read of `columns`, in that order, from the first row, each with
-    /// the forms it may be written in, some of those `forms` says it can
-    /// write it in. What depends only on which columns are read
-    /// is worked out here, once, not for each batch. The caller keeps
-    /// `columns`, and passes them to each `next`.
+    /// TODO(#1087)
     fn open<'s>(
         &'s self,
         context: &mut Context,
         columns: &[(u32, Forms)],
     ) -> Result<Self::State<'s>, Error>;
 
-    /// Resets `batch`, which holds the last batch, and fills it with the
-    /// next rows of `columns`, which `state` was opened with, or returns
-    /// false when no rows are left. Its columns may view what the scannable
-    /// holds.
+    /// TODO(#1087)
     fn next<'s>(
         &'s self,
         context: &mut Context,
@@ -87,13 +69,7 @@ pub trait Scannable {
         batch: &mut RowBatch<'s>,
     ) -> Result<bool, Error>;
 
-    /// A source of `columns`, read as `open` would, that may leave out rows
-    /// failing `conditions`, which the plan pushed down from filters, some
-    /// of them `Bound`s steps publish as the run goes on: the filters still
-    /// test every row. It's of whatever type suits, such as
-    /// one that skips what statistics rule out, or `None` to read with
-    /// `open`. Its lazy columns are loaded by this, as `open`'s are. By
-    /// default, `None`.
+    /// TODO(#1087)
     fn scan_within<'s>(
         &'s self,
         env: &Env,
@@ -104,38 +80,30 @@ pub trait Scannable {
         Ok(None)
     }
 
-    /// How many rows it has, and with `column`, the least and greatest of
-    /// that column's values, if they're known exactly without reading them,
-    /// as from a file's statistics. By default, `None`.
+    /// TODO(#1087)
     fn summary(&self, column: Option<u32>) -> Option<Summary> {
         let _ = column;
         None
     }
 
-    /// The forms `column` can be written in. By default, flat only.
+    /// TODO(#1087)
     fn forms(&self, column: u32) -> Forms {
         let _ = column;
         Forms::FLAT
     }
 
-    /// The orders its rows are known to be in, as a scan of it reads them:
-    /// each the columns they're sorted by, in order, each with whether it
-    /// descends. By default, none.
+    /// TODO(#1087)
     fn sorted_by(&self) -> &[&[(u32, bool)]] {
         &[]
     }
 
-    /// A loader, made for each run that loads columns. Only called if
-    /// `forms` says a column can be lazy.
+    /// TODO(#1087)
     fn new_loader<'s>(&'s self, context: &mut Context) -> Result<Self::Loader<'s>, Error> {
         let _ = context;
         failed!()
     }
 
-    /// The values of `lazy`, which this wrote, for the rows `selection`
-    /// keeps: a column of as many rows, in one of `forms`. The rows
-    /// it doesn't keep hold any values. Only called if `forms` says a column
-    /// can be lazy.
+    /// TODO(#1087)
     fn load<'s>(
         &'s self,
         context: &mut Context,
@@ -149,35 +117,33 @@ pub trait Scannable {
     }
 }
 
-/// What's known of a scannable's rows without reading them: how many there
-/// are, and the least and greatest of a column's values, `None` if it has
-/// none that aren't null.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Summary {
     pub rows: i64,
     pub bounds: Option<Bounds>,
 }
 
-/// Why a column a table skipped can't be read yet.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u16)]
 pub enum Unreadable {
-    /// A Parquet `INT96` column.
+    /// TODO(#1087)
     Int96 = 1,
-    /// A Parquet `FIXED_LEN_BYTE_ARRAY` column.
+    /// TODO(#1087)
     FixedLenByteArray = 2,
-    /// A Parquet unsigned 64-bit integer column.
+    /// TODO(#1087)
     Uint64 = 3,
-    /// A Parquet `DECIMAL` column.
+    /// TODO(#1087)
     Decimal = 4,
-    /// A Parquet nested column (struct, list, or map).
+    /// TODO(#1087)
     Nested = 5,
-    /// A Parquet repeated column.
+    /// TODO(#1087)
     Repeated = 6,
 }
 
 impl Unreadable {
-    /// The kind whose value is `value`, if any.
+    /// TODO(#1087)
     pub const fn from_u16(value: u16) -> Option<Unreadable> {
         Some(match value {
             1 => Unreadable::Int96,
@@ -191,29 +157,24 @@ impl Unreadable {
     }
 }
 
-/// What kind of key a column is known to be, from least to most known, as
-/// Perfetto's dataframe columns record. Each kind implies the ones before
-/// it.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Key {
-    /// Not known to be a key.
+    /// TODO(#1087)
     None,
-    /// No two rows have the same value: Perfetto's `kNoDuplicates`.
+    /// TODO(#1087)
     Unique,
-    /// Each row's value is one more than the previous row's, as a table's
-    /// id is: Perfetto's `Id` storage. Finding a value's row is then simple
-    /// arithmetic.
+    /// TODO(#1087)
     Id,
 }
 
-/// The tables a frontend can read, provided by the embedder.
+/// TODO(#1087)
 pub trait Catalog {
-    /// What's registered as `name`, if anything.
+    /// TODO(#1087)
     fn find(&self, name: &str) -> Option<&DynScannable<'_>>;
 }
 
-/// A `Scannable` of any type that lives for `'a`, owned in memory from an
-/// `Env`, and its type's functions.
+/// TODO(#1087)
 pub struct DynScannable<'a>(Erased<'a, ScannableTable<'static, Opaque>>);
 
 /// Holds `T`'s tables: its own, and those of the steps that scan it and
@@ -303,7 +264,7 @@ impl<'a> DynScannable<'a> {
         self.0.unreadable_column(index)
     }
 
-    /// The forms `column` can be written in.
+    /// TODO(#1087)
     pub fn summary(&self, column: Option<u32>) -> Option<Summary> {
         self.0.summary(column)
     }
@@ -312,14 +273,12 @@ impl<'a> DynScannable<'a> {
         self.0.forms(column)
     }
 
-    /// The orders its rows are known to be in.
+    /// TODO(#1087)
     pub fn sorted_by(&self) -> &[&[(u32, bool)]] {
         self.0.sorted_by()
     }
 
-    /// A source of `columns` of this, in that order, each written in one of
-    /// the forms with it, maybe skipping rows failing `conditions`, on those
-    /// columns.
+    /// TODO(#1087)
     pub fn scan(
         &self,
         env: &Env,
@@ -345,9 +304,7 @@ impl<'a> DynScannable<'a> {
         self.0.scan(env, columns)
     }
 
-    /// A transform that loads the lazy columns at `positions` in batches,
-    /// which this wrote, for the rows each batch keeps, each in one of its
-    /// `forms`.
+    /// TODO(#1087)
     pub fn materialize(
         &self,
         env: &Env,

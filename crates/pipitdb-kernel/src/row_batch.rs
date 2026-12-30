@@ -1,4 +1,4 @@
-//! `RowBatch`: up to `BATCH_ROWS_MAX` rows, as columns of the same length.
+//! TODO(#1087)
 
 use core::marker::PhantomData;
 
@@ -17,11 +17,7 @@ const COLUMNS_MAX: usize = 1 << 31;
 /// grow.
 const COLUMNS_FIRST: usize = 16;
 
-/// The row count is set separately from the columns, so a batch can have
-/// rows but no columns, e.g. for `COUNT(*)`. Its selection says which of the
-/// rows are kept: whoever reads a batch reads only those. Its columns are in
-/// memory from the first `Env` it's given, kept when it's reset, so it's as
-/// wide as the widest it has held.
+/// TODO(#1087)
 pub struct RowBatch<'a> {
     /// How many rows each column has.
     row_count: u32,
@@ -39,8 +35,7 @@ pub struct RowBatch<'a> {
 }
 
 impl<'a> RowBatch<'a> {
-    /// An empty batch, which allocates room for its columns once it has
-    /// any.
+    /// TODO(#1087)
     pub fn new() -> RowBatch<'a> {
         RowBatch {
             row_count: 0,
@@ -51,8 +46,7 @@ impl<'a> RowBatch<'a> {
         }
     }
 
-    /// Empties the batch so it can be refilled with `row_count` rows, all
-    /// kept. Inlined, as every source and operator calls it for each batch.
+    /// TODO(#1087)
     #[inline]
     pub fn reset(&mut self, row_count: u32) {
         check!(row_count <= BATCH_ROWS_MAX);
@@ -61,7 +55,7 @@ impl<'a> RowBatch<'a> {
         self.selection.reset(row_count);
     }
 
-    /// Which rows are kept.
+    /// TODO(#1087)
     pub fn selection(&self) -> &Selection {
         &self.selection
     }
@@ -70,14 +64,13 @@ impl<'a> RowBatch<'a> {
         &mut self.selection
     }
 
-    /// The columns, to read, and the selection, to narrow, at once.
+    /// TODO(#1087)
     pub fn columns_and_selection(&mut self) -> (&[ColumnView], &mut Selection) {
         let columns = self.columns.as_deref().unwrap_or_default();
         (columns, &mut self.selection)
     }
 
-    /// Makes this a copy of `other`, sharing its columns' buffers, as
-    /// Perfetto's `CopyFrom` does.
+    /// TODO(#1087)
     pub fn copy_from(&mut self, env: &Env, other: &RowBatch) -> Result<(), AllocError> {
         self.reset(other.row_count());
         for i in 0..other.column_count() {
@@ -93,7 +86,7 @@ impl<'a> RowBatch<'a> {
         self.lent = 0;
     }
 
-    /// Adds `column`. Fails, dropping it, if the batch can't grow.
+    /// TODO(#1087)
     pub fn push_column(&mut self, env: &Env, column: ColumnView) -> Result<(), AllocError> {
         check!(column.row_count() == self.row_count);
         self.room(env, 1)?.push(column)
@@ -105,8 +98,7 @@ impl<'a> RowBatch<'a> {
         self.lent = if n >= 64 { u64::MAX } else { (1 << n) - 1 };
     }
 
-    /// Adds a copy of each of `columns`, which outlive the batch, lent to it.
-    /// Fails, adding none, if the batch can't grow.
+    /// TODO(#1087)
     #[inline]
     pub fn push_borrowed<I>(&mut self, env: &Env, columns: I) -> Result<(), AllocError>
     where
@@ -164,7 +156,7 @@ impl<'a> RowBatch<'a> {
         at!(views, index as usize)
     }
 
-    /// Drops the last column.
+    /// TODO(#1087)
     pub fn pop_column(&mut self) {
         let Some(views) = &mut self.columns else { failed!() };
         let Some(_) = views.pop() else { failed!() };
@@ -172,7 +164,7 @@ impl<'a> RowBatch<'a> {
         self.forget(last);
     }
 
-    /// Replaces column `index` with `column`, of as many rows.
+    /// TODO(#1087)
     pub fn set_column(&mut self, index: u32, column: ColumnView) {
         check!(column.row_count() == self.row_count);
         let Some(views) = &mut self.columns else { failed!() };

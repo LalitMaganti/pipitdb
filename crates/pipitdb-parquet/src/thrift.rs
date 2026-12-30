@@ -9,16 +9,16 @@ pub const STRUCT: u8 = 12;
 /// file can't exhaust the stack.
 const DEPTH_MAX: u32 = 32;
 
-/// A field `Cursor::fields` read.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Value<'a> {
-    /// The field isn't there.
+    /// TODO(#1087)
     Missing,
-    /// An integer, or a boolean as 0 or 1.
+    /// TODO(#1087)
     Int(i64),
-    /// A string or binary field's bytes.
+    /// TODO(#1087)
     Bytes(&'a [u8]),
-    /// A struct or list, to read from here.
+    /// TODO(#1087)
     At(usize),
 }
 
@@ -64,7 +64,7 @@ impl<'a> Cursor<'a> {
         None
     }
 
-    /// An `i16`, `i32` or `i64`, which are all zigzag varints.
+    /// TODO(#1087)
     pub fn int(&mut self) -> Option<i64> {
         let value = self.varint()?;
         Some((value >> 1).cast_signed() ^ -(value & 1).cast_signed())
@@ -77,7 +77,7 @@ impl<'a> Cursor<'a> {
         Some(bytes)
     }
 
-    /// A list's elements' type, and how many there are.
+    /// TODO(#1087)
     pub fn list(&mut self) -> Option<(u8, usize)> {
         let header = self.byte()?;
         let len = match header >> 4 {
@@ -87,8 +87,7 @@ impl<'a> Cursor<'a> {
         Some((header & 0xf, len))
     }
 
-    /// The next field of a struct: its id and type, or `None` at its end.
-    /// `last` is the id before, which ids are written relative to.
+    /// TODO(#1087)
     #[expect(clippy::option_option, reason = "damaged, or at a struct's end")]
     pub fn field(&mut self, last: &mut i16) -> Option<Option<(i16, u8)>> {
         let header = self.byte()?;
@@ -103,15 +102,12 @@ impl<'a> Cursor<'a> {
         Some(Some((id, header & 0xf)))
     }
 
-    /// A cursor at `pos` of the same bytes, such as at a nested value
-    /// `fields` found.
+    /// TODO(#1087)
     pub fn at(&self, pos: usize) -> Cursor<'a> {
         Cursor { bytes: self.bytes, pos }
     }
 
-    /// Reads a struct, putting each field whose id is in `ids` in the same
-    /// place in `out`, and skipping the rest: so a struct is read by a list
-    /// of ids, not code of its own.
+    /// TODO(#1087)
     pub fn fields(&mut self, ids: &[i16], out: &mut [Value<'a>]) -> Option<()> {
         out.fill(Value::Missing);
         let mut last = 0;
@@ -138,9 +134,7 @@ impl<'a> Cursor<'a> {
         Some(())
     }
 
-    /// Skips a value of type `kind`. Scalars are skipped here, without the
-    /// call to `skip_nested` that most of a footer's skipped values would
-    /// otherwise each cost.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn skip(&mut self, kind: u8) -> Option<()> {
         match self.skip_scalar(kind) {

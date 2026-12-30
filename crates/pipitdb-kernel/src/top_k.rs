@@ -15,16 +15,7 @@ use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::sort::sorted_rows::{KeyColumn, SortKey, SortedRows, lay_out_keys_from};
 use crate::step::Breaker;
 
-/// The breaker that outputs the first `count` rows sorted by `keys`. If it
-/// has a slot to `publish` in, whenever it prunes it publishes the first key
-/// of its cutoff, an `Int64`, there in the run's `Context`, for its scan to
-/// skip by.
-///
-/// Once it holds `count` rows plus `count` or a batch's worth more,
-/// whichever is larger, it sorts them and keeps only the first `count`, by
-/// appending them in order to rows held afresh. The last of those becomes
-/// the cutoff: from then on, rows which don't come before it are dropped as
-/// they arrive, so on most inputs pruning soon becomes rare.
+/// TODO(#1087)
 pub struct TopK {
     keys: SmallVec<SortKey>,
     count: u32,
@@ -37,8 +28,7 @@ impl TopK {
     }
 }
 
-/// The rows held, the cutoff once there is one, the keys of a batch's rows
-/// laid out, and those of its rows before the cutoff.
+/// TODO(#1087)
 pub struct Kept {
     rows: SortedRows,
     cutoff: Option<Cutoff>,

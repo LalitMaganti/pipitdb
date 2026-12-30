@@ -1,16 +1,16 @@
-//! What a field's text can be read as, and reading it.
+//! TODO(#1087)
 
-/// What a column holds, as sniffed.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    /// Only nulls were seen: read as strings.
+    /// TODO(#1087)
     Null,
-    /// `true`, `false`, `t` or `f`, read as 1 or 0.
+    /// TODO(#1087)
     Bool,
     Int,
-    /// With `Options::decimal_separator` as its decimal mark.
+    /// TODO(#1087)
     Float,
-    /// A date with its parts in this order, read as `YYYY-MM-DD` text.
+    /// TODO(#1087)
     Date(Order),
     String,
 }
@@ -28,7 +28,7 @@ impl Kind {
     }
 }
 
-/// Which part of a date comes first, then second.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Order {
     YearMonthDay,
@@ -41,7 +41,7 @@ pub enum Order {
 pub const BOOL: u8 = 1;
 pub const INT: u8 = 2;
 pub const FLOAT: u8 = 4;
-/// A date in `ORDERS[i]`, by bit `DATE << i`.
+/// TODO(#1087)
 pub const DATE: u8 = 8;
 pub const ANY: u8 = 63;
 
@@ -49,13 +49,12 @@ pub const ANY: u8 = 63;
 /// first and month first, such as 01/02/2024, is day first.
 const ORDERS: [Order; 3] = [Order::YearMonthDay, Order::DayMonthYear, Order::MonthDayYear];
 
-/// Whether `value` is null: empty, or one of `nullstr`.
+/// TODO(#1087)
 pub fn is_null(value: &[u8], nullstr: &[&[u8]]) -> bool {
     value.trim_ascii().is_empty() || nullstr.contains(&value)
 }
 
-/// Which of `can` `value`, not null, can be read as, with `mark` as the
-/// decimal mark.
+/// TODO(#1087)
 pub fn classify(value: &[u8], can: u8, mark: u8) -> u8 {
     let v = value.trim_ascii();
     let mut out = 0;
@@ -75,8 +74,7 @@ pub fn classify(value: &[u8], can: u8, mark: u8) -> u8 {
     out & can
 }
 
-/// The kind a column whose values can all be `can` is read as, if `seen`
-/// any.
+/// TODO(#1087)
 pub fn kind_of(can: u8, seen: bool) -> Kind {
     match can.trailing_zeros() {
         _ if !seen => Kind::Null,
@@ -88,8 +86,7 @@ pub fn kind_of(can: u8, seen: bool) -> Kind {
     }
 }
 
-/// An integer, with an optional minus. A leading zero or plus makes it a
-/// code, such as a postal code or a phone number, not a number.
+/// TODO(#1087)
 pub fn parse_int(v: &[u8]) -> Option<i64> {
     let digits = v.strip_prefix(b"-").unwrap_or(v);
     if digits.is_empty() || (digits.len() > 1 && digits[0] == b'0') {
@@ -105,8 +102,7 @@ pub fn parse_int(v: &[u8]) -> Option<i64> {
     if digits.len() == v.len() { n.checked_neg() } else { Some(n) }
 }
 
-/// A decimal number with `mark` as its decimal mark, and an optional
-/// exponent. A leading zero before more digits makes it a code.
+/// TODO(#1087)
 pub fn parse_float(v: &[u8], mark: u8) -> Option<f64> {
     let mut text = [0u8; 64];
     let digits = v.strip_prefix(b"-").or_else(|| v.strip_prefix(b"+")).unwrap_or(v);
@@ -124,8 +120,7 @@ pub fn parse_float(v: &[u8], mark: u8) -> Option<f64> {
     core::str::from_utf8(at!(text, ..v.len())).ok()?.parse::<f64>().ok()
 }
 
-/// A date's year, month and day, in `order`, separated by `-` or `/`, or
-/// by `.` if the year is first, as DuckDB reads them.
+/// TODO(#1087)
 pub fn date(v: &[u8], order: Order) -> Option<(u32, u32, u32)> {
     let separator = *v.iter().find(|b| !b.is_ascii_digit())?;
     if !matches!(separator, b'-' | b'/' | b'.') {
@@ -159,7 +154,7 @@ pub fn date(v: &[u8], order: Order) -> Option<(u32, u32, u32)> {
     (1..=last).contains(&day.0).then_some((year, month.0, day.0))
 }
 
-/// A date's `YYYY-MM-DD` text.
+/// TODO(#1087)
 pub fn iso_date((year, month, day): (u32, u32, u32)) -> [u8; 10] {
     let mut out = *b"0000-00-00";
     for (at, n, width) in [(0, year, 4), (5, month, 2), (8, day, 2)] {

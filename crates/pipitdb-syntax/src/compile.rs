@@ -1,6 +1,4 @@
-//! `compile`: PipeSQL text to a `LogicalPlan`, finding tables in a `Catalog`.
-//! Each stage's rule compiles it, so a stage an extension adds compiles
-//! the same way.
+//! TODO(#1087)
 
 use pipit_kernel::allocator::AllocError;
 use pipit_kernel::allocator::ScopedAllocator;
@@ -26,19 +24,18 @@ use crate::keywords::{hash, same_word};
 use crate::parser::{QUERIES_NESTED_MAX, parse_query};
 use crate::registry::Registry;
 
-/// Which set operation combines two relations.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SetOp {
-    /// Concatenates rows from both sides without deduplication.
+    /// TODO(#1087)
     UnionAll,
-    /// Keeps distinct rows present on both sides.
+    /// TODO(#1087)
     Intersect,
-    /// Keeps distinct rows present only on the left side.
+    /// TODO(#1087)
     Except,
 }
 
-/// What a query reads rows from, compiled: its rows, and its columns, by
-/// name.
+/// TODO(#1087)
 pub struct Scanned<'q, 'c> {
     pub rows: Relation,
     pub columns: &'q mut SmallVec<Named>,
@@ -165,7 +162,7 @@ impl<'q> CteStack<'q> {
     }
 }
 
-/// A plan being compiled from a query, which each stage's rule adds to.
+/// TODO(#1087)
 pub struct Compiler<'q, 'c> {
     /// The query's text, which the tree's spans are into.
     source: &'q [u8],
@@ -179,11 +176,11 @@ pub struct Compiler<'q, 'c> {
     env: &'q Env,
     /// Temporary planning allocations, freed when compilation finishes.
     scoped: &'q ScopedAllocator<'q>,
-    /// What builds the query.
+    /// TODO(#1087)
     pub builder: Builder<'c>,
     /// The rows the stages so far make, once `FROM` has made some.
     rows: Option<Relation>,
-    /// The columns the stages so far make, by name.
+    /// TODO(#1087)
     pub scope: &'q mut SmallVec<Named>,
     /// The aliases `t.x` can name columns by.
     aliases: SpillVec<'q, TableAlias<'c>, ALIASES_INLINE>,
@@ -203,29 +200,28 @@ pub struct Compiler<'q, 'c> {
     /// own expressions nest from there, so all of them take no more stack
     /// than one expression can.
     pub(crate) expr_depth: usize,
-    /// AST nodes mapped directly to pre-computed columns (such as aggregates
-    /// and group keys during post-aggregate compilation).
+    /// TODO(#1087)
     pub substitutions: &'q mut SmallVec<(Node, Column)>,
 }
 
 impl<'q, 'c> Compiler<'q, 'c> {
-    /// Whether the parsed AST contains any `OVER (...)` window expression.
+    /// TODO(#1087)
     pub fn has_window(&self) -> bool {
         self.ast.has_window()
     }
 
-    /// The rows the stages so far make, which the next stage reads.
+    /// TODO(#1087)
     pub fn rows(&mut self) -> Relation {
         let Some(rows) = self.rows.take() else { failed!() };
         rows
     }
 
-    /// Whether the stages so far make rows the next stage hasn't taken.
+    /// TODO(#1087)
     pub fn has_rows(&self) -> bool {
         self.rows.is_some()
     }
 
-    /// Makes `rows` those the stages so far make.
+    /// TODO(#1087)
     pub fn set_rows(&mut self, rows: Relation) {
         self.rows = Some(rows);
     }
@@ -234,31 +230,30 @@ impl<'q, 'c> Compiler<'q, 'c> {
         self.ast.node(index)
     }
 
-    /// How many nodes the query's tree has.
+    /// TODO(#1087)
     pub fn node_count(&self) -> u32 {
         self.ast.node_count()
     }
 
-    /// Child `i` of `node`.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn child(&self, node: Node, i: u32) -> Node {
         self.ast.node(node.first_child() + i)
     }
 
-    /// The text of a name, such as a table's or a column's: ASCII, or UTF-8
-    /// in double quotes or written as an item, as the parser checks.
+    /// TODO(#1087)
     pub fn text(&self, span: Span) -> &'q str {
         let Ok(text) = core::str::from_utf8(self.bytes(span)) else { failed!() };
         text
     }
 
-    /// The bytes of `span`, such as a string literal's, which can hold any.
+    /// TODO(#1087)
     pub fn bytes(&self, span: Span) -> &'q [u8] {
         let start = span.start as usize;
         at!(self.source, start..start + span.len as usize)
     }
 
-    /// Adds the name `span` to the query's names.
+    /// TODO(#1087)
     pub fn add_name(&mut self, span: Span) -> Result<Name, Error> {
         let text = self.text(span);
         Ok(self.builder.names_mut().add(text)?)
@@ -268,8 +263,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         self.catalog
     }
 
-    /// The bytes of `node`, if it's a string literal: as a function's
-    /// binding reads a pattern.
+    /// TODO(#1087)
     pub fn string_literal(&self, node: Node) -> Result<Option<&'q [u8]>, Error> {
         if node.tag() != Tag::String {
             return Ok(None);
@@ -277,23 +271,22 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(Some(crate::expression::unquoted(self, node)?))
     }
 
-    /// The stages and functions queries can use.
+    /// TODO(#1087)
     pub fn registry(&self) -> &'q Registry {
         self.registry
     }
 
-    /// Allocates a function instance that lives with the compiled query.
+    /// TODO(#1087)
     pub fn function<F: Function + 'static>(&self, function: F) -> Result<DynFunction, AllocError> {
         DynFunction::new(self.env, function)
     }
 
-    /// Copies `bytes` into an owned buffer that lives with the compiled query
-    /// (for function bindings such as regex replacements).
+    /// TODO(#1087)
     pub fn copy_bytes(&self, bytes: &[u8]) -> Result<SmallVec<u8>, AllocError> {
         SmallVec::from_slice(self.env, bytes)
     }
 
-    /// Temporary planning allocations, freed when compilation finishes.
+    /// TODO(#1087)
     pub fn scoped(&self) -> &'q ScopedAllocator<'q> {
         self.scoped
     }
@@ -325,9 +318,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(false)
     }
 
-    /// Runs `f` with the current columns and table aliases hidden, so any
-    /// column reference fails with `UnknownColumn` while uncorrelated scalar
-    /// subqueries can still join onto the current rows.
+    /// TODO(#1087)
     pub fn without_columns<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, Error>,
@@ -338,7 +329,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         result
     }
 
-    /// The columns of table alias `name`, ignoring case, for `t.x` and `t.*`.
+    /// TODO(#1087)
     pub fn alias_columns(&self, name: Node, span: Span) -> Result<&[Named], Error> {
         let wanted = name.span();
         let mut found = at!(self.aliases, self.aliases_start..)
@@ -353,9 +344,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(at!(self.alias_columns, alias.start as usize..alias.end as usize))
     }
 
-    /// The column in scope that `name`, a `Name` node, names, ignoring ASCII
-    /// case, as SQL does. Two columns may share a name, as after `SELECT a,
-    /// a`, but then the name can't be used, as in Perfetto.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn find_column(&self, name: Node) -> Result<Named, Error> {
         if self.scope_hidden {
@@ -373,12 +362,12 @@ impl<'q, 'c> Compiler<'q, 'c> {
         self.find_named(columns, self.bytes(column.span()), span)
     }
 
-    /// The pre-computed column substituted for `node`, if any.
+    /// TODO(#1087)
     pub fn substitute(&self, node: Node) -> Option<Column> {
         self.substitutions.iter().find(|&&(n, _)| n == node).map(|&(_, col)| col)
     }
 
-    /// Deduplicates the current rows by grouping on `columns`.
+    /// TODO(#1087)
     pub fn apply_distinct(&mut self, columns: &[Named]) -> Result<(), Error> {
         let rows = self.rows();
         let rows = Self::distinct_on(&mut self.builder, rows, columns)?;
@@ -386,7 +375,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(())
     }
 
-    /// Deduplicates the current rows by grouping on every column in scope.
+    /// TODO(#1087)
     pub fn apply_distinct_scope(&mut self) -> Result<(), Error> {
         let rows = self.rows();
         let rows = Self::distinct_on(&mut self.builder, rows, self.scope)?;
@@ -407,9 +396,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(builder.grouped(rows, grouping)?)
     }
 
-    /// Combines the current rows and `right` with `kind` (`UNION ALL`,
-    /// `UNION DISTINCT`, `INTERSECT`, or `EXCEPT`), keeping the left side's
-    /// column names.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn apply_set_op(
         &mut self,
@@ -513,9 +500,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(self.builder.filter(rows, cond)?)
     }
 
-    /// Compiles `ORDER BY` over `list` of `Tag::SortKey` nodes. When
-    /// `output_scope` is `Some`, 1-based ordinals and bare output aliases
-    /// resolve against it before falling back to `self.scope`.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn apply_order_by(
         &mut self,
@@ -558,7 +543,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(())
     }
 
-    /// Compiles `LIMIT count [OFFSET offset]` with outer columns hidden.
+    /// TODO(#1087)
     pub fn apply_limit(
         &mut self,
         count_node: Node,
@@ -575,8 +560,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(())
     }
 
-    /// Compiles `source` as the initial `FROM` relation, setting `scope`,
-    /// `rows`, and its table alias (if any).
+    /// TODO(#1087)
     pub fn apply_from(&mut self, source: Node) -> Result<(), Error> {
         let (table, alias) = self.source_of(source);
         let relation = self.compile_relation(table)?;
@@ -588,9 +572,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(())
     }
 
-    /// Compiles a projected item (`expr [AS name]` or column) into a `Named`
-    /// column, reusing an existing column when `value` is a bare/qualified
-    /// name or computing it into `extension`.
+    /// TODO(#1087)
     pub fn compile_named(&mut self, item: Node, extension: &mut Extension) -> Result<Named, Error> {
         let (value, alias) = self.unalias(item);
         let name = alias.map(|a| self.add_name(a.span())).transpose()?;
@@ -606,7 +588,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(Named { name, column })
     }
 
-    /// Filters the current rows by condition `node`.
+    /// TODO(#1087)
     pub fn apply_filter(&mut self, node: Node) -> Result<(), Error> {
         let condition = compile_expr(self, node)?;
         let rows = self.rows();
@@ -615,7 +597,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(())
     }
 
-    /// Applies `extension` to the current rows.
+    /// TODO(#1087)
     pub fn apply_extension(&mut self, extension: Extension) -> Result<(), Error> {
         let rows = self.rows();
         let rows = self.builder.extended(rows, extension)?;
@@ -623,9 +605,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(())
     }
 
-    /// Joins the current rows to `source` with `kind` (swapping probe and build
-    /// for `RIGHT OUTER` when `right_outer` is true) and optional `on`
-    /// expression or `using` column list.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn apply_join(
         &mut self,
@@ -662,9 +642,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(())
     }
 
-    /// Unpacks a table/subquery source node into `(source, alias)`: the `AS`
-    /// name if `Named`, the table name itself if `Name`, or `None` for an
-    /// unaliased subquery.
+    /// TODO(#1087)
     pub fn source_of(&self, node: Node) -> (Node, Option<Node>) {
         match node.tag() {
             Tag::Named => (self.child(node, 0), Some(self.child(node, 1))),
@@ -673,8 +651,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         }
     }
 
-    /// Unwraps `Named(expr, alias)` into `(expr, Some(alias))`, or
-    /// `(node, None)`.
+    /// TODO(#1087)
     pub fn unalias(&self, node: Node) -> (Node, Option<Node>) {
         if node.tag() == Tag::Named {
             (self.child(node, 0), Some(self.child(node, 1)))
@@ -683,8 +660,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         }
     }
 
-    /// Resolves `node` to an existing column (via `substitutions` or scope)
-    /// or computes it into `extension`.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn compile_column(
         &mut self,
@@ -701,7 +677,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(self.builder.compute(extension, expr)?)
     }
 
-    /// Compiles an `Int64` count/offset expression with outer columns hidden.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn compile_count_expr(&mut self, node: Node) -> Result<Expr, Error> {
         let hidden = core::mem::replace(&mut self.scope_hidden, true);
@@ -714,8 +690,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(expr)
     }
 
-    /// Compiles `JOIN ... USING (k1, ...)` against `build`, updating
-    /// `self.scope` to put joined keys first (from `build` when `right_outer`).
+    /// TODO(#1087)
     #[inline(never)]
     pub fn compile_using(
         &mut self,
@@ -760,8 +735,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(expr)
     }
 
-    /// Where `name`, a `Name` or a `Qualified`, is written, from its alias
-    /// to its column.
+    /// TODO(#1087)
     pub fn name_span(&self, name: Node) -> Span {
         if name.tag() != Tag::Qualified {
             return name.span();
@@ -770,7 +744,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Span { start: alias.start, len: column.start + column.len - alias.start }
     }
 
-    /// The one column of `columns` that `name` names, ignoring case.
+    /// TODO(#1087)
     pub fn find_in(&self, columns: &[Named], name: Node) -> Result<Named, Error> {
         self.find_named(columns, self.bytes(name.span()), name.span())
     }
@@ -789,8 +763,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(column)
     }
 
-    /// `UnreadableColumn` if a table in scope skipped a column named `text`,
-    /// or `UnknownColumn` otherwise.
+    /// TODO(#1087)
     #[cold]
     #[inline(never)]
     pub fn unknown_column(&self, text: &[u8], span: Span) -> Error {
@@ -807,8 +780,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Error::new(ErrorCode::UnknownColumn, span)
     }
 
-    /// Adds the `Named` `(query, name)` entries of `list` to the current
-    /// lexical CTE scope, in order, so each sees those before it.
+    /// TODO(#1087)
     pub fn push_ctes(&mut self, list: Node) -> Result<(), Error> {
         let n = list.child_count();
         if self.ctes.len() + n as usize > CTES_MAX {
@@ -832,10 +804,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(())
     }
 
-    /// The relation `source` reads: a query in parentheses, compiled; or a
-    /// name, of a query `WITH` named, compiled where it's read, or else of a
-    /// table in the catalog, scanned. Every source of rows is compiled
-    /// through this, as Perfetto's pipe sources are.
+    /// TODO(#1087)
     pub fn compile_relation(&mut self, source: Node) -> Result<Scanned<'q, 'c>, Error> {
         if source.tag() == Tag::Query {
             return self.compile_subquery(source);
@@ -891,8 +860,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(Scanned { rows: relation, columns, table: Some(table) })
     }
 
-    /// The query `query`, a `Query`, compiled into the plan in a scope of its
-    /// own, as Perfetto's `CompileSubpipeline` does: its root and its columns.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn compile_subquery(&mut self, query: Node) -> Result<Scanned<'q, 'c>, Error> {
         if self.depth == QUERIES_NESTED_MAX {
@@ -944,9 +912,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         self.registry.frontend(query.frontend()).compile(self, self.child(query, 0))
     }
 
-    /// Starts a join by `kind` of the rows so far, of every column they
-    /// have, named or not, such as a subquery's value or a sort key, with
-    /// `rows`, whose columns are `columns`.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn join_rows(
         &mut self,
@@ -960,7 +926,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(self.builder.join(kind, (so_far, carried.iter().copied()), build)?)
     }
 
-    /// Adds the alias `name`, a name, for `columns` (and `table`, if scanned).
+    /// TODO(#1087)
     pub fn add_alias(
         &mut self,
         name: Node,
@@ -976,8 +942,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(self.aliases.push(TableAlias { name, start, end, table })?)
     }
 
-    /// Drops every alias of the query being compiled, as a stage that makes a
-    /// new scope does.
+    /// TODO(#1087)
     pub fn clear_aliases(&mut self) {
         let columns = self
             .aliases
@@ -987,7 +952,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         self.alias_columns.truncate(columns);
     }
 
-    /// The value of `node`, an `Integer`.
+    /// TODO(#1087)
     pub fn integer(&self, node: Node) -> Result<u64, Error> {
         check!(node.tag() == Tag::Integer);
         // The lexer's integers are digits, so the only error is size.
@@ -1002,14 +967,13 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(value)
     }
 
-    /// The kernel's `error`, about `node`.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn at(&self, error: pipit_kernel::error::Error, node: Node) -> Error {
         Error::from(error).at(self.span(node))
     }
 
-    /// Where `node` starts, for errors about it: its leftmost leaf, past an
-    /// empty one, as a `CASE` without a subject has.
+    /// TODO(#1087)
     pub fn span(&self, mut node: Node) -> Span {
         while !node.is_leaf() {
             let empty = self.child(node, 0).is_empty();
@@ -1064,9 +1028,7 @@ fn shared_ctes(ast: &Ast, source: &[u8], list: Node) -> u64 {
     mask
 }
 
-/// Parses `source` with the stages in `registry`, and compiles it into a
-/// query with memory from `env`, finding tables in `catalog`. The query's
-/// result is the last stage's columns.
+/// TODO(#1087)
 pub fn compile<'e>(
     env: &'e Env,
     registry: &Registry,

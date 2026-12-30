@@ -3,13 +3,12 @@
 
 pub use libm::{ceil, exp, floor, log as ln, log2, log10, pow, round, sqrt, trunc};
 
-/// `round(x, digits)`: `x` rounded to `digits` decimal places, or to tens,
-/// hundreds and so on if `digits` is negative.
+/// TODO(#1087)
 pub fn round_to(x: f64, digits: f64) -> f64 {
     to_digits(x, digits, round)
 }
 
-/// `trunc(x, digits)`, as `round_to`, towards 0.
+/// TODO(#1087)
 pub fn trunc_to(x: f64, digits: f64) -> f64 {
     to_digits(x, digits, trunc)
 }

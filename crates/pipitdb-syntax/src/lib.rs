@@ -1,5 +1,4 @@
-//! Shared query syntax primitives for pipitdb: lexing, expressions, AST,
-//! registry, aggregates, and compiler.
+//! TODO(#1087)
 
 #![no_std]
 

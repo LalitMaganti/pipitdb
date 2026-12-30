@@ -1,4 +1,4 @@
-//! Codecs the small reader leaves out, plugged into it as its `Codec`.
+//! TODO(#1087)
 
 #[cfg(all(feature = "snappy-cpp", not(target_family = "wasm")))]
 use pipit_kernel::buffer::Unwritten;
@@ -11,7 +11,7 @@ const SNAPPY: u8 = 1;
 #[cfg(feature = "zstd")]
 const ZSTD: u8 = 6;
 
-/// The codecs enabled by this crate's features.
+/// TODO(#1087)
 pub struct Codecs;
 
 impl Codec for Codecs {

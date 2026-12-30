@@ -1,6 +1,4 @@
-//! Blocking I/O sources and read-ahead for driving pipitdb's sans-I/O
-//! [`NeedBytes`](pipit_kernel::bytes::NeedBytes) requests from local files or
-//! HTTP(S). Without features this is `no_std`; `file` and `http` use `std`.
+//! TODO(#1087)
 
 #[cfg(feature = "file")]
 pub mod file;
@@ -12,47 +10,43 @@ mod read_ahead;
 use pipit_kernel::bytes::{ByteRange, NeedBytes};
 use pipit_kernel::env::Env;
 
-/// A blocking byte read failed.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ReadError;
 
-/// What a reader will read next, used for read-ahead.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Plan<'p> {
-    /// The ranges, in the order it reads them.
+    /// TODO(#1087)
     pub ranges: &'p [ByteRange],
-    /// How many of the first ranges it waits on now.
+    /// TODO(#1087)
     pub now: usize,
-    /// How many bytes it read in a row before them.
+    /// TODO(#1087)
     pub before: u64,
 }
 
-/// A blocking source of byte ranges used by synchronous drivers to fulfill
-/// [`NeedBytes`] requests.
+/// TODO(#1087)
 pub trait Source {
-    /// How many bytes there are.
+    /// TODO(#1087)
     fn len(&self) -> u64;
 
-    /// Whether the source has zero bytes.
+    /// TODO(#1087)
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Fills `into` with the bytes from `offset`, or fails if there aren't
-    /// that many.
+    /// TODO(#1087)
     fn read(&self, offset: u64, into: &mut [u8]) -> Result<(), ReadError>;
 
-    /// Hears what a reader will read next so a remote source can prefetch into
-    /// `env`. Local sources ignore this.
+    /// TODO(#1087)
     fn plan(&self, env: &Env, plan: Plan<'_>) {
         let _ = (env, plan);
     }
 
-    /// Frees any prefetched buffers held in `env`.
+    /// TODO(#1087)
     fn done(&self) {}
 
-    /// Fulfills a sans-I/O [`NeedBytes`] request (forwarding its prefetch plan
-    /// if present).
+    /// TODO(#1087)
     fn fill(&self, env: &Env, req: &mut NeedBytes<'_>) -> Result<(), ReadError> {
         let plan = req.plan();
         if !plan.is_empty() {

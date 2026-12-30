@@ -1,10 +1,4 @@
-//! Sans-I/O byte range requests yielded by sources and transforms.
-//!
-//! When a step needs bytes from a file, it calls
-//! [`Context::read_bytes`](crate::context::Context::read_bytes), which allocates
-//! a [`Buffer`] from the query's [`Env`](crate::env::Env) and yields
-//! [`NeedBytes`] to the caller. The caller fills [`NeedBytes::dst`], calls
-//! [`NeedBytes::complete`], and resumes stepping.
+//! TODO(#1087)
 
 use crate::buffer::Buffer;
 use crate::containers::SmallVec;
@@ -31,37 +25,37 @@ pub(crate) struct PendingIo {
     pub(crate) filled: bool,
 }
 
-/// A byte range a step needs filled before a sans-I/O run can continue.
+/// TODO(#1087)
 pub struct NeedBytes<'a>(pub(crate) &'a mut PendingIo);
 
 impl NeedBytes<'_> {
-    /// Opaque file identifier chosen by the table or caller.
+    /// TODO(#1087)
     pub fn file(&self) -> u32 {
         self.0.file
     }
 
-    /// Byte offset in the file to read from.
+    /// TODO(#1087)
     pub fn offset(&self) -> u64 {
         self.0.offset
     }
 
-    /// Destination slice inside the engine's `Env`-budgeted `Buffer`.
+    /// TODO(#1087)
     pub fn dst(&mut self) -> &mut [u8] {
         at_mut!(self.0.buffer.as_mut_slice::<u8>(), ..self.0.len)
     }
 
-    /// Upcoming ranges the reader expects to read next (prefetch hint).
+    /// TODO(#1087)
     pub fn plan(&self) -> &[ByteRange] {
         &self.0.plan
     }
 
-    /// Marks the request as filled so the next `step()` resumes with it.
+    /// TODO(#1087)
     pub fn complete(self) {
         self.0.filled = true;
     }
 }
 
-/// A byte range an open state machine needs filled before continuing.
+/// TODO(#1087)
 pub struct ReadRequest<'a> {
     file: u32,
     offset: u64,
@@ -70,28 +64,27 @@ pub struct ReadRequest<'a> {
 }
 
 impl<'a> ReadRequest<'a> {
-    /// Creates a request for `(file, offset)` into `dst`, marking `filled` on
-    /// [`ReadRequest::complete`].
+    /// TODO(#1087)
     pub fn new(file: u32, offset: u64, dst: &'a mut [u8], filled: &'a mut bool) -> ReadRequest<'a> {
         ReadRequest { file, offset, dst, filled }
     }
 
-    /// Opaque file identifier chosen by the caller.
+    /// TODO(#1087)
     pub fn file(&self) -> u32 {
         self.file
     }
 
-    /// Byte offset in the file to read from.
+    /// TODO(#1087)
     pub fn offset(&self) -> u64 {
         self.offset
     }
 
-    /// Destination slice inside an `Env`-budgeted buffer.
+    /// TODO(#1087)
     pub fn dst(&mut self) -> &mut [u8] {
         self.dst
     }
 
-    /// Marks the request as filled so the next `step()` consumes it.
+    /// TODO(#1087)
     pub fn complete(self) {
         *self.filled = true;
     }

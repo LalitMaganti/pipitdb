@@ -26,91 +26,74 @@ use crate::selection::Selection;
 use crate::step::{DynSource, DynTransform, Step, Transform, Values};
 use crate::string_pool::Id;
 
-/// What a step of an `ExprProgram` computes.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExprOp {
-    /// Reads batch column `a`.
+    /// TODO(#1087)
     Column,
-    /// A constant: `int_value` or `double_value` by type, or for a string,
-    /// the string whose id in the statement's literals is `a`.
+    /// TODO(#1087)
     Constant,
-    /// A null of its type.
+    /// TODO(#1087)
     Null,
-    /// A bound scalar: reads parameter slot `a` from the run's `Context`.
+    /// TODO(#1087)
     Bound,
-    /// Int64 to Float64.
+    /// TODO(#1087)
     ToDouble,
-    /// Float64 to the Int64 `float_key` gives it, which doubles are
-    /// compared and tested by.
+    /// TODO(#1087)
     Key,
-    /// `a + b`.
+    /// TODO(#1087)
     Add,
-    /// `a - b`.
+    /// TODO(#1087)
     Sub,
-    /// `a * b`.
+    /// TODO(#1087)
     Mul,
-    /// `a / b`.
+    /// TODO(#1087)
     Div,
-    /// `a % b`. Of Int64s only.
+    /// TODO(#1087)
     Mod,
-    /// `a = b`, of one type, as an Int64 0 or 1: null if either is null, as
-    /// are the other comparisons.
+    /// TODO(#1087)
     Eq,
-    /// `a != b`.
+    /// TODO(#1087)
     Ne,
-    /// `a < b`. Strings are ordered by their bytes.
+    /// TODO(#1087)
     Lt,
-    /// `a <= b`.
+    /// TODO(#1087)
     Le,
-    /// `a > b`.
+    /// TODO(#1087)
     Gt,
-    /// `a >= b`.
+    /// TODO(#1087)
     Ge,
-    /// Whether the string `a` matches the `LIKE` pattern whose id in the
-    /// statement's literals is `b`, as 0 or 1: null if `a` is.
+    /// TODO(#1087)
     Like,
-    /// Whether `a` is null, as 0 or 1, never null.
+    /// TODO(#1087)
     IsNull,
-    /// Whether `a` isn't null, as 0 or 1, never null.
+    /// TODO(#1087)
     IsNotNull,
-    /// Whether `a` is one of the `c` values from value `b` of the
-    /// expression's values, as 0 or 1: null if `a` is. They're integers,
-    /// the keys `float_key` gives doubles, or for a string `a`, ids of
-    /// strings in the statement's literals; in an `Expr`, its type says
-    /// which. In a program, a double `a` is its `Key`, and `int_value` is 1
-    /// if integers are listed, to be taken as doubles' keys.
+    /// TODO(#1087)
     In,
-    /// `a AND b`, of integers true where they aren't 0, as 0 or 1: null
-    /// only where it's unknown, as SQL's is: `NULL AND 0` is 0.
+    /// TODO(#1087)
     And,
-    /// `a OR b`: `NULL OR 1` is 1.
+    /// TODO(#1087)
     Or,
-    /// `NOT a`.
+    /// TODO(#1087)
     Not,
-    /// A branch of the `Case` after it: its condition `a`, or `PRESENT` to
-    /// take the rows where its value isn't null, as `coalesce`'s do, and its
-    /// value `b`. Computes nothing itself.
+    /// TODO(#1087)
     When,
-    /// For each row, the value of the first of the `b` `When`s from step `a`
-    /// whose condition isn't null or zero, else `c`.
+    /// TODO(#1087)
     Case,
-    /// An argument of the `Call` after it: its value `a`, of the type the
-    /// function takes. Computes nothing itself.
+    /// TODO(#1087)
     Argument,
-    /// The statement's function `c`, called with the `b` `Argument`s from
-    /// step `a`.
+    /// TODO(#1087)
     Call,
-    /// Whether `a`, a number, is within the `Bound` a step publishes in the
-    /// run's `Context`, in slot `b`, as 0 or 1: 1 until one is published.
-    /// Only a filter tests it.
+    /// TODO(#1087)
     Bounded,
-    /// Converts `a` to the `CastTarget` encoded in `b`.
+    /// TODO(#1087)
     #[cfg(feature = "cast")]
     Cast,
 }
 
 impl ExprOp {
-    /// The comparison it makes, if it's one.
+    /// TODO(#1087)
     pub fn comparison(self) -> Option<Comparison> {
         Some(match self {
             ExprOp::Eq => Comparison::Equal,
@@ -137,58 +120,42 @@ impl From<Comparison> for ExprOp {
     }
 }
 
-/// A `When`'s condition for the rows where its value isn't null.
+/// TODO(#1087)
 pub const PRESENT: u32 = u32::MAX;
 
-/// One step of an `ExprProgram`. Step `i` computes register `i` from the
-/// batch or from earlier registers.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct ExprStep {
-    /// What it computes.
+    /// TODO(#1087)
     pub op: ExprOp,
-    /// The type of the value it computes.
+    /// TODO(#1087)
     pub data_type: DataType,
-    /// The first register it reads, or for `Column` the batch column.
+    /// TODO(#1087)
     pub a: u32,
-    /// The second register it reads.
+    /// TODO(#1087)
     pub b: u32,
-    /// The third register it reads, for `Case`, or a `Call`'s function.
+    /// TODO(#1087)
     pub c: u32,
-    /// A `Constant`'s value, if it's an Int64.
+    /// TODO(#1087)
     pub int_value: i64,
-    /// A `Constant`'s value, if it's a Float64.
+    /// TODO(#1087)
     pub double_value: f64,
 }
 
-/// A typed expression, flattened so that each step reads only steps before
-/// it. The last step is the result.
-///
-/// Every step is typed when the plan is built, so evaluating one dispatches
-/// on its op and type once per batch, then runs one loop over every row of
-/// the batch. A row the batch no longer keeps costs no more to compute than
-/// to skip, and computing it keeps the loop free of branches. Only the rows
-/// kept count for failures.
-///
-/// Any null operand gives null. Division or remainder by zero gives null, as
-/// in SQLite. An integer overflow, which SQLite would answer with a double,
-/// fails the run, at a row the batch keeps. Which steps run for which rows
-/// is unspecified, so one in a branch of a `Case` may fail for a row that
-/// doesn't take it.
+/// TODO(#1087)
 pub struct ExprProgram {
-    /// Its steps, each reading only steps before it.
+    /// TODO(#1087)
     pub steps: SmallVec<ExprStep>,
-    /// Its `In` lists' values, if it has any.
+    /// TODO(#1087)
     pub values: Option<Buffer>,
 }
 
-/// Adds one column to each batch for each program. Programs read only the
-/// columns the batch came with, which mustn't be lazy, and the batch must
-/// have room for a column more for each.
+/// TODO(#1087)
 pub struct Compute {
     pub programs: SmallVec<ExprProgram>,
 }
 
-/// What a run of a `Compute`, or of a `Filter`, keeps between batches.
+/// TODO(#1087)
 pub struct ComputeState {
     /// By program, then step, what's made for the step once per run, all
     /// in one list.
@@ -939,8 +906,7 @@ fn validity(
     Ok(Some(buffer.finish()))
 }
 
-/// Which rows of `columns`, of one batch, are null in none of them, or
-/// `None` if none can be: a function's result's, null where an argument is.
+/// TODO(#1087)
 pub fn validity_of(
     context: &mut Context,
     columns: &[&ColumnView],
@@ -996,42 +962,23 @@ fn nonzero(divisor: Option<(&[i64], bool)>, at: usize, count: usize) -> u64 {
         .fold(0, |nonzero, (k, &word)| nonzero | u64::from(word << u32::from(doubles) != 0) << k)
 }
 
-/// The most nodes an `Expr` has: more than other engines' default limits on
-/// a whole query, such as 50,000.
+/// TODO(#1087)
 pub const EXPR_NODES_MAX: usize = 1 << 16;
 
-/// A scalar expression over the columns of a row, as a plan holds it: column
-/// references, literals, NULL and arithmetic. Its nodes are in its plan's
-/// `Exprs`, from `start`, its root `root` further on, so a part of it, such
-/// as a conjunct, is the same `start` with another root.
-///
-/// It has the shape of an `ExprProgram`: nodes in post-order, each reading
-/// only nodes before it, the last being the result. A `Column` node's `a` is
-/// a `ColumnId` rather than a batch position, and only a `Constant`'s
-/// `data_type` means anything, and an `Argument`'s or a `Call`'s, which are
-/// the types its function was bound with: the rest are typed when the plan
-/// is lowered. A string `Constant`'s `a` is its id in the statement's
-/// literals.
-///
-/// Only expressions whose meaning is the same as SQLite's are accepted.
-/// Arithmetic on strings is an error, and an integer overflow fails the query
-/// where SQLite would answer with a double.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Expr {
     pub start: u32,
     pub root: u32,
 }
 
-/// The most nodes of all of a plan's expressions.
+/// TODO(#1087)
 pub const PLAN_EXPR_NODES_MAX: usize = 1 << 20;
 
-/// The most values of all of a plan's `IN` lists.
+/// TODO(#1087)
 pub const PLAN_EXPR_VALUES_MAX: usize = 1 << 20;
 
-/// An expression's nodes, added one at a time, each reading only those
-/// before it: the last is its root. Each method that adds a node returns
-/// where it is, and is out of line, as building runs once a query. Ones
-/// set aside, to build another meanwhile, are kept below it.
+/// TODO(#1087)
 pub struct ExprBuilder {
     nodes: SmallVec<ExprStep>,
     start: usize,
@@ -1042,19 +989,18 @@ impl ExprBuilder {
         Ok(ExprBuilder { nodes: SmallVec::new(env, EXPR_NODES_MAX)?, start: 0 })
     }
 
-    /// Sets the expression being built aside, returning where it starts.
+    /// TODO(#1087)
     pub fn set_aside(&mut self) -> usize {
         core::mem::replace(&mut self.start, self.nodes.len())
     }
 
-    /// Goes on building the expression set aside that starts at `start`,
-    /// dropping any built since, as by one that failed.
+    /// TODO(#1087)
     pub fn take_back(&mut self, start: usize) {
         self.nodes.truncate(self.start);
         self.start = start;
     }
 
-    /// Adds `node`. Fails if there are `EXPR_NODES_MAX` already.
+    /// TODO(#1087)
     pub fn push(&mut self, node: ExprStep) -> Result<u32, AllocError> {
         self.nodes.push(node)?;
         Ok(self.last())
@@ -1066,12 +1012,12 @@ impl ExprBuilder {
         last
     }
 
-    /// Whether another node would be one too many.
+    /// TODO(#1087)
     pub fn is_full(&self) -> bool {
         self.nodes.len() == EXPR_NODES_MAX
     }
 
-    /// Takes every node of the expression being built off.
+    /// TODO(#1087)
     pub fn clear(&mut self) {
         self.nodes.truncate(self.start);
     }
@@ -1081,8 +1027,7 @@ impl ExprBuilder {
     }
 }
 
-/// The nodes of a plan's expressions, each one's together, and the values
-/// of their `IN` lists, which an `In` node's `b` counts from the first of.
+/// TODO(#1087)
 pub struct Exprs {
     nodes: SmallVec<ExprStep>,
     values: SmallVec<i64>,
@@ -1094,8 +1039,7 @@ impl Exprs {
         Ok(Exprs { nodes: SmallVec::new(env, PLAN_EXPR_NODES_MAX)?, values })
     }
 
-    /// Adds the expression of `nodes`, which read only each other, the last
-    /// its root.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn add(&mut self, nodes: &[ExprStep]) -> Result<Expr, AllocError> {
         check!(!nodes.is_empty() && nodes.len() <= EXPR_NODES_MAX);
@@ -1120,12 +1064,12 @@ impl Exprs {
         Ok(at)
     }
 
-    /// `expr`'s nodes, from its start to its root, the last.
+    /// TODO(#1087)
     pub fn nodes(&self, expr: Expr) -> &[ExprStep] {
         at!(self.nodes, expr.start as usize..=(expr.start + expr.root) as usize)
     }
 
-    /// The values of the `IN` lists.
+    /// TODO(#1087)
     pub fn values(&self) -> &[i64] {
         &self.values
     }
@@ -1542,11 +1486,7 @@ fn one_type(types: impl Iterator<Item = Option<DataType>>) -> Result<Option<Data
     Ok(one)
 }
 
-/// The type `expr` computes, given each column's type, as compiling checks
-/// it.
-/// Whether `expr` can compute a null, given whether each column it reads
-/// can hold one: it can if one can, or if it divides by what may be zero,
-/// anything but a constant that isn't, or has a `NULL`.
+/// TODO(#1087)
 pub fn expr_can_be_null(nodes: &[ExprStep], nullable_of: &dyn Fn(ColumnId) -> bool) -> bool {
     // A null test never is, whatever it tests.
     if nodes.last().is_some_and(|node| matches!(node.op, ExprOp::IsNull | ExprOp::IsNotNull)) {
@@ -1599,8 +1539,7 @@ pub fn check_expr_type(
 }
 
 impl ExprStep {
-    /// A node of `op`, an `Int64`, reading nodes `a` and `b`, or of value
-    /// `int_value`.
+    /// TODO(#1087)
     pub const fn new(op: ExprOp, a: u32, b: u32, int_value: i64) -> ExprStep {
         ExprStep { op, data_type: DataType::Int64, a, b, c: 0, int_value, double_value: 0.0 }
     }
@@ -1671,8 +1610,7 @@ fn mark_reached(nodes: &[ExprStep], found: &mut [Typed]) {
     }
 }
 
-/// Node `node`'s top-level conjuncts, the parts of its `AND`s, of `nodes`:
-/// each passed to `each`.
+/// TODO(#1087)
 pub fn conjuncts(nodes: &[ExprStep], node: u32, each: &mut dyn FnMut(u32)) {
     let step = at!(nodes, node as usize);
     if step.op == ExprOp::And {
@@ -1683,8 +1621,7 @@ pub fn conjuncts(nodes: &[ExprStep], node: u32, each: &mut dyn FnMut(u32)) {
     }
 }
 
-/// Passes each column node `node` of `nodes` reads to `each`, maybe more
-/// than once.
+/// TODO(#1087)
 pub fn columns_of(nodes: &[ExprStep], node: u32, each: &mut dyn FnMut(ColumnId)) {
     let step = at!(nodes, node as usize);
     if step.op == ExprOp::Column {
@@ -1697,15 +1634,13 @@ pub fn columns_of(nodes: &[ExprStep], node: u32, each: &mut dyn FnMut(ColumnId))
     }
 }
 
-/// Marks the columns `expr` reads.
+/// TODO(#1087)
 pub fn mark_expr_columns(expr: Expr, needed: &mut Needed<'_>) {
     let nodes = needed.exprs().nodes(expr);
     columns_of(nodes, expr.root, &mut |column| needed.need(column));
 }
 
-/// The program computing the expression of `nodes`, the last its root, with
-/// columns at their positions in `rows`, and its `IN` lists of `values`. As a
-/// `condition`, its result is an integer: a double is true unless it's 0.
+/// TODO(#1087)
 pub fn type_expr(
     env: &Env,
     rows: &OutputProperties<'_>,
@@ -1723,10 +1658,7 @@ pub fn type_expr(
     Ok(ExprProgram { steps, values })
 }
 
-/// The program testing `conjuncts`, of `exprs`, all true, with columns at
-/// their positions in `rows`, and its `IN` lists of `values`: each as a
-/// condition, in order, then `And`s joining them from the right, so a filter
-/// narrows by them in order.
+/// TODO(#1087)
 pub fn type_conjuncts(
     env: &Env,
     rows: &OutputProperties<'_>,
@@ -1752,17 +1684,15 @@ pub fn type_conjuncts(
     Ok(ExprProgram { steps, values })
 }
 
-/// A column a `ComputeOp` adds.
+/// TODO(#1087)
 pub struct ComputeItem {
-    /// The column.
+    /// TODO(#1087)
     pub output: ColumnId,
-    /// What computes its values.
+    /// TODO(#1087)
     pub expr: Expr,
 }
 
-/// Adds columns computed from the rows of its one child: what `SELECT`,
-/// `EXTEND` and `SET` add for an item which is more than a column. Those
-/// stages add it, so it has no syntax of its own.
+/// TODO(#1087)
 pub struct ComputeOp {
     pub items: SmallVec<ComputeItem>,
 }

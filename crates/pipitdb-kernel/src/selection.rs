@@ -1,10 +1,9 @@
-//! `Selection`: which rows of a batch are kept.
+//! TODO(#1087)
 
 use crate::containers::RowIndices;
 use crate::simd::Halves;
 
-/// The rows a batch keeps: the first of them, or a selection of them by
-/// index. Filters narrow it in place, so a batch's columns are never copied.
+/// TODO(#1087)
 pub struct Selection {
     /// How many rows are kept.
     len: u32,
@@ -16,19 +15,19 @@ pub struct Selection {
     indices: RowIndices,
 }
 
-/// What a `Selection` keeps.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kept<'a> {
-    /// The first `len()` rows.
+    /// TODO(#1087)
     Prefix,
-    /// No rows.
+    /// TODO(#1087)
     None,
-    /// These rows, in increasing order.
+    /// TODO(#1087)
     Select(&'a [u16]),
 }
 
 impl Kept<'_> {
-    /// The `i`th row kept.
+    /// TODO(#1087)
     pub fn row(self, i: u32) -> u32 {
         match self {
             Kept::Select(rows) => u32::from(*at!(rows, i as usize)),
@@ -38,7 +37,7 @@ impl Kept<'_> {
 }
 
 impl Selection {
-    /// All of `rows` rows.
+    /// TODO(#1087)
     pub fn all(rows: u32) -> Selection {
         Selection { len: rows, prefix: true, indices: RowIndices::new(rows) }
     }
@@ -51,8 +50,7 @@ impl Selection {
         }
     }
 
-    /// The kept rows by index, or none if they're a prefix, as
-    /// `GroupTable::find_or_create` takes them.
+    /// TODO(#1087)
     pub fn indices(&self) -> &[u16] {
         match self.kept() {
             Kept::Select(rows) => rows,
@@ -60,8 +58,7 @@ impl Selection {
         }
     }
 
-    /// How many rows the batch has. Every kept row is below it, so a filter
-    /// can check its column covers them once, rather than each row.
+    /// TODO(#1087)
     pub fn rows(&self) -> u32 {
         self.indices.bound()
     }
@@ -77,7 +74,7 @@ impl Selection {
         }
     }
 
-    /// How many rows are kept.
+    /// TODO(#1087)
     pub fn len(&self) -> u32 {
         self.len
     }
@@ -86,48 +83,39 @@ impl Selection {
         self.len() == 0
     }
 
-    /// Keeps the rows `keep` says to, in order, writing over the indices as it
-    /// goes: it never writes past where it has read.
+    /// TODO(#1087)
     pub fn retain(&mut self, keep: impl FnMut(u16) -> bool) {
         let kept = self.indices.retain(self.prefix, self.len, keep);
         self.narrowed(kept);
     }
 
-    /// As `retain`, giving `keep` each row's value of `cells`: checked once
-    /// to cover every row, so each row's read needn't be.
+    /// TODO(#1087)
     #[inline]
     pub fn retain_cells<T: Copy>(&mut self, cells: &[T], keep: impl FnMut(T) -> bool) {
         let kept = self.indices.retain_cells(self.prefix, self.len, cells, keep);
         self.narrowed(kept);
     }
 
-    /// As `retain`, giving `keep` each row's bit of `bits` from bit
-    /// `start`: checked once to cover every row, so each row's read
-    /// needn't be.
+    /// TODO(#1087)
     #[inline]
     pub fn retain_bits(&mut self, bits: &[u8], start: u32, keep: impl FnMut(bool) -> bool) {
         let kept = self.indices.retain_bits(self.prefix, self.len, (bits, start), keep);
         self.narrowed(kept);
     }
 
-    /// Keeps the rows whose bit of `bits` is set at their value of
-    /// `cells`: checked once that `cells` covers every row and that `bits`
-    /// covers every value, so each row's reads needn't be.
+    /// TODO(#1087)
     #[inline]
     pub fn retain_bits_at(&mut self, cells: &[u32], bits: &[u64]) {
         let kept = self.indices.retain_bits_at(self.prefix, self.len, cells, bits);
         self.narrowed(kept);
     }
 
-    /// Whether the rows kept are the first `len()`, as before any filter.
+    /// TODO(#1087)
     pub fn is_prefix(&self) -> bool {
         self.prefix
     }
 
-    /// As `retain`, for a prefix: `eights` says which rows of each eight to
-    /// keep, as `Halves`, for every whole eight, and `one(row)` whether to
-    /// keep each row after the last eight. Each eight's kept rows are written
-    /// together, at a cost that doesn't depend on how many are kept.
+    /// TODO(#1087)
     #[expect(clippy::inline_always, reason = "its loop compiles 12% better in its caller")]
     #[inline(always)]
     pub fn keep_prefix(
@@ -140,16 +128,14 @@ impl Selection {
         self.narrowed(kept);
     }
 
-    /// As `retain`, for a prefix: keeps the rows whose bits in `marked` are
-    /// set, finding each from the last, so at a cost of the words and the
-    /// rows kept.
+    /// TODO(#1087)
     pub fn keep_marked(&mut self, marked: &[u8]) {
         check!(self.prefix && marked.len() / 8 * 64 >= self.len as usize);
         let kept = self.indices.keep_marked(self.len, marked);
         self.narrowed(kept);
     }
 
-    /// Drops the rows `removed` keeps, which must be among these.
+    /// TODO(#1087)
     pub fn subtract(&mut self, removed: &Selection) {
         check!(removed.rows() == self.rows());
         match removed.kept() {
@@ -172,7 +158,7 @@ impl Selection {
         }
     }
 
-    /// Keeps `count` of the rows kept, from the `first`.
+    /// TODO(#1087)
     pub fn keep_range(&mut self, first: u32, count: u32) {
         check!(first + count <= self.len);
         if first != 0 {
@@ -184,7 +170,7 @@ impl Selection {
         self.len = count;
     }
 
-    /// Adds the rows `added` keeps, which may be among these too.
+    /// TODO(#1087)
     pub fn union(&mut self, added: &Selection) {
         check!(added.rows() == self.rows());
         if self.len == 0 {

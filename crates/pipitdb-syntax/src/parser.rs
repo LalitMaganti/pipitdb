@@ -1,7 +1,4 @@
-//! Parses query text into an `Ast`.
-//!
-//! `Parser` is the cursor over tokens that every part of the grammar uses, and
-//! writes the tree.
+//! TODO(#1087)
 
 use crate::ast::{Ast, DATA_MAX, Node, Nodes, Operator, Tag};
 use crate::error::{Error, ErrorCode, Span};
@@ -12,29 +9,22 @@ use pipit_kernel::containers::SpillVec;
 use pipit_kernel::env::Env;
 use pipit_kernel::settings::build_setting;
 
-/// How deeply operators, parentheses and calls can nest: by default as
-/// deeply as DuckDB's parser allows. Each waiting argument counts as a
-/// level. Compiling takes up to about 500 bytes of stack a level. Set at
-/// build time with `PIPIT_NESTING_MAX`.
+/// TODO(#1087)
 pub const NESTING_MAX: usize = build_setting(option_env!("PIPIT_NESTING_MAX"), 1000);
 
 const _: () = assert!(NESTING_MAX >= 2, "PIPIT_NESTING_MAX must be at least 2");
 
-/// How many stages a query, or items a list, can have: as many as a node
-/// can count.
+/// TODO(#1087)
 pub const LIST_MAX: usize = DATA_MAX as usize;
 
 /// How many items of a list are gathered in place, as most lists have no
 /// more. A longer list's are gathered in memory from the `Env`.
 const LIST_INLINE: usize = 64;
 
-/// The most queries nested in one another, by parentheses or by `WITH`
-/// queries reading those before them. Parsing and compiling each takes a few
-/// kilobytes of stack.
+/// TODO(#1087)
 pub const QUERIES_NESTED_MAX: usize = 64;
 
-/// Parses `source` as a query, with the stages in `registry`: maybe after
-/// `WITH`, which names queries it can read.
+/// TODO(#1087)
 pub fn parse_query<'a>(
     env: &'a Env,
     registry: &'a Registry,
@@ -46,7 +36,7 @@ pub fn parse_query<'a>(
     parser.finish(root)
 }
 
-/// Parses `source` as a single expression.
+/// TODO(#1087)
 pub fn parse_expression(env: &Env, source: &[u8]) -> Result<Ast, Error> {
     let mut parser = Parser::new(env, source)?;
     let root = parser.expression().and_then(|root| parser.end(root));
@@ -93,19 +83,19 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// The token the parser is on.
+    /// TODO(#1087)
     pub fn current(&self) -> Token {
         self.current
     }
 
-    /// Moves to the next token and returns the one it was on.
+    /// TODO(#1087)
     pub fn advance(&mut self) -> Result<Token, Error> {
         let token = self.current;
         self.current = self.lexer.next_token()?;
         Ok(token)
     }
 
-    /// Moves past the current token if it is `kind`, and fails otherwise.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn expect(&mut self, kind: TokenKind) -> Result<Token, Error> {
         if self.current.kind != kind {
@@ -123,20 +113,18 @@ impl<'a> Parser<'a> {
         self.bytes(token.span)
     }
 
-    /// Where the token before `current` ended in `source`.
+    /// TODO(#1087)
     pub fn previous_end(&self) -> u32 {
         self.lexer.previous_end()
     }
 
-    /// Writes `children` to the tree, next to each other, and returns their
-    /// parent, which is not in the tree yet.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn operation(&mut self, tag: Tag, operator: Operator, children: &[Node]) -> Node {
         Node::operation(tag, operator, self.write(children))
     }
 
-    /// Writes `nodes` to the tree, next to each other, and returns the index
-    /// of the first.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn write(&mut self, nodes: &[Node]) -> u32 {
         let first = self.nodes.len();
@@ -341,8 +329,7 @@ impl<'e> Stack<'e> {
 }
 
 impl Parser<'_> {
-    /// Parses an expression, stopping at the first token that can't continue
-    /// it. Returns its root, which is not in the tree yet.
+    /// TODO(#1087)
     pub fn expression(&mut self) -> Result<Node, Error> {
         let mut stack = Stack::new(self.env);
         let mut min_power = 0;
@@ -812,9 +799,7 @@ impl Parser<'_> {
         self.end(root)
     }
 
-    /// Parses a query (with optional leading `WITH`) using whichever registered
-    /// `Frontend` claims its body, returning a `Tag::Query` node (not yet in
-    /// the tree).
+    /// TODO(#1087)
     pub fn query(&mut self) -> Result<Node, Error> {
         if self.queries == QUERIES_NESTED_MAX {
             return Err(Error::new(ErrorCode::NestingTooDeep, self.current().span));
@@ -835,14 +820,12 @@ impl Parser<'_> {
         Ok(Node::query(id, self.write(&[body, with])))
     }
 
-    /// A query in parentheses.
+    /// TODO(#1087)
     pub fn subquery(&mut self) -> Result<Node, Error> {
         self.parens(Self::query)
     }
 
-    /// `a AS (query), b AS (query)` as a `List` of `Named`s. When
-    /// `trailing_comma` is true, a trailing comma before a non-name token
-    /// (such as `|>` or `)`) is allowed.
+    /// TODO(#1087)
     pub fn with_list(&mut self, trailing_comma: bool) -> Result<Node, Error> {
         self.items_separated(Tag::List, TokenKind::Comma, trailing_comma, &mut |parser, _| {
             let name = parser.name_node()?;
@@ -883,8 +866,7 @@ impl Parser<'_> {
         Ok(Node::list(Tag::Over, 3, self.write(&[call, clauses[0], clauses[1]])))
     }
 
-    /// Parses an `ORDER BY` key: `expr [ASC|DESC] [NULLS FIRST|LAST]`, as a
-    /// `SortKey`.
+    /// TODO(#1087)
     pub fn ordered(&mut self) -> Result<Node, Error> {
         let expression = self.expression()?;
         let descending = self.eat_word("desc")?;
@@ -905,13 +887,13 @@ impl Parser<'_> {
         Ok(Node::sort_key(descending, nulls_first, self.write(&[expression])))
     }
 
-    /// Whether the current token is `word`, ignoring ASCII case.
+    /// TODO(#1087)
     pub fn at_word(&self, word: &str) -> bool {
         let current = self.current();
         current.kind == TokenKind::Identifier && same_word(self.text(current), word.as_bytes())
     }
 
-    /// Consumes `word` (ignoring ASCII case) if it is the current token.
+    /// TODO(#1087)
     pub fn eat_word(&mut self, word: &str) -> Result<bool, Error> {
         if !self.at_word(word) {
             return Ok(false);
@@ -920,7 +902,7 @@ impl Parser<'_> {
         Ok(true)
     }
 
-    /// Consumes `word` (ignoring ASCII case) or fails with `ExpectedWord`.
+    /// TODO(#1087)
     pub fn expect_word(&mut self, word: &str) -> Result<(), Error> {
         if !self.eat_word(word)? {
             return Err(Error::new(ErrorCode::ExpectedWord, self.current().span));
@@ -928,7 +910,7 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// Parses `(` `f` `)`.
+    /// TODO(#1087)
     pub fn parens<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
         self.expect(TokenKind::LeftParen)?;
         let value = f(self)?;
@@ -936,7 +918,7 @@ impl Parser<'_> {
         Ok(value)
     }
 
-    /// Comma-separated items as a `List` node.
+    /// TODO(#1087)
     pub fn comma_list(
         &mut self,
         mut item: impl FnMut(&mut Self) -> Result<Node, Error>,
@@ -944,13 +926,12 @@ impl Parser<'_> {
         self.items(Tag::List, TokenKind::Comma, &mut |parser, _| item(parser))
     }
 
-    /// Byte offset where the current token starts, including an opening quote.
+    /// TODO(#1087)
     pub fn token_start(&self) -> u32 {
         self.current.span.start - u32::from(self.current.kind == TokenKind::Quoted)
     }
 
-    /// Wraps a non-column `expr` starting at byte offset `start` in `Named`
-    /// using its source text as the name (when valid UTF-8).
+    /// TODO(#1087)
     pub fn written_name(&mut self, expr: Node, start: u32) -> Result<Node, Error> {
         if matches!(expr.tag(), Tag::Name | Tag::Qualified) {
             return Ok(expr);
@@ -964,8 +945,7 @@ impl Parser<'_> {
         Ok(expr)
     }
 
-    /// The name `first`, or `first.x` (or `first.*`), column `x` of alias
-    /// `first`, as a `Qualified`.
+    /// TODO(#1087)
     pub fn qualified(&mut self, first: Token) -> Result<Node, Error> {
         let name = leaf(first)?;
         if self.current().kind != TokenKind::Dot {
@@ -980,7 +960,7 @@ impl Parser<'_> {
         Ok(Node::list(Tag::Qualified, 2, self.write(&[name, column])))
     }
 
-    /// A name, written plainly or in double quotes.
+    /// TODO(#1087)
     pub fn name(&mut self) -> Result<Token, Error> {
         if self.current().kind == TokenKind::Quoted {
             return self.advance();
@@ -988,19 +968,18 @@ impl Parser<'_> {
         self.expect(TokenKind::Identifier)
     }
 
-    /// A name as a `Tag::Name` leaf node.
+    /// TODO(#1087)
     pub fn name_node(&mut self) -> Result<Node, Error> {
         Ok(Node::leaf(Tag::Name, self.name()?.span))
     }
 
-    /// A column name, optionally qualified (`a` or `t.a`).
+    /// TODO(#1087)
     pub fn column_node(&mut self) -> Result<Node, Error> {
         let token = self.name()?;
         self.qualified(token)
     }
 
-    /// Items `item` parses, whether each is the first, separated by
-    /// `separator`, as a `tag` node.
+    /// TODO(#1087)
     pub fn items(
         &mut self,
         tag: Tag,
@@ -1036,7 +1015,7 @@ impl Parser<'_> {
         }
     }
 
-    /// Writes `children` to the tree, and returns a `tag` node holding them.
+    /// TODO(#1087)
     pub fn list(&mut self, tag: Tag, children: &[Node]) -> Node {
         let first_child = self.write(children);
         Node::list(tag, self.node_count() - first_child, first_child)

@@ -1,12 +1,4 @@
-//! Math functions in expressions, under each name `DuckDB`, Postgres,
-//! `BigQuery` and SQLite give them, and as they do, or as most do where they
-//! differ. An embedder registers them as the set `MATH_FUNCTIONS`.
-//!
-//! Doubles' functions are IEEE 754's, as `DuckDB`'s: `ln(0)` is -inf and
-//! `sqrt(-1)` NaN, where Postgres and `BigQuery` fail and SQLite gives null.
-//!
-//! Those of doubles take integers as doubles. `abs`, `sign`, `greatest` and
-//! `least` are built of `CASE`, so they keep their arguments' type.
+//! TODO(#1087)
 
 mod float;
 

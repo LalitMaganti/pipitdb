@@ -1,8 +1,4 @@
-//! The syntax tree: every node is 8 bytes, in one array.
-//!
-//! A node's children sit next to each other, so a node only stores the
-//! index of its first child. Leaves store their token's span instead. See
-//! <https://jhwlr.io/super-flat-ast/>.
+//! TODO(#1087)
 
 use crate::error::{ErrorCode, Span};
 use pipit_kernel::settings::build_setting;
@@ -11,59 +7,48 @@ use pipit_kernel::allocator::AllocError;
 use pipit_kernel::containers::BlockList;
 use pipit_kernel::env::Env;
 
-/// Leaves come first, so `tag < Unary` tells them apart.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(u8)]
 pub enum Tag {
-    /// A column or function name. A leaf.
+    /// TODO(#1087)
     Name,
-    /// An integer literal. A leaf.
+    /// TODO(#1087)
     Integer,
-    /// A float literal. A leaf.
+    /// TODO(#1087)
     Float,
-    /// A string literal. A leaf.
+    /// TODO(#1087)
     String,
-    /// `*`, as in `count(*)`. A leaf.
+    /// TODO(#1087)
     Star,
-    /// `NULL`, `TRUE` or `FALSE`, a literal written as a word. A leaf.
+    /// TODO(#1087)
     Word,
-    /// `operator` applied to the child at `first_child`.
+    /// TODO(#1087)
     Unary,
-    /// `operator` applied to the children at `first_child` and `first_child + 1`.
+    /// TODO(#1087)
     Binary,
-    /// A function call: `child_count` children from `first_child`, the name and
-    /// then the arguments.
+    /// TODO(#1087)
     Call,
-    /// `CASE`: `child_count` children from `first_child`: its subject, then
-    /// each `WHEN`'s condition and `THEN`'s value, then its `ELSE`'s value.
-    /// A subject or `ELSE` it hasn't is a name of no letters.
+    /// TODO(#1087)
     Case,
-    /// `child_count` items from `first_child`, as in `SELECT a, b`.
+    /// TODO(#1087)
     List,
-    /// An expression and a name for it, a `Name`, from `first_child`: `a AS
-    /// b` in `SELECT` and `RENAME`, and `b = a` in `SET`.
+    /// TODO(#1087)
     Named,
-    /// What rows are sorted by: the expression at `first_child`, and whether
-    /// it descends.
+    /// TODO(#1087)
     SortKey,
-    /// A frontend-defined node: a 16-bit `custom_kind()` and children from
-    /// `first_child`.
+    /// TODO(#1087)
     Custom,
-    /// A query parsed by a registered `Frontend`: its `frontend()` index, its
-    /// root node at `first_child`, and optional `WITH` CTE list (`Node::empty()`
-    /// if none) at `first_child + 1`.
+    /// TODO(#1087)
     Query,
-    /// `t.x`, a column of alias `t`: two `Name`s from `first_child`, the
-    /// alias's and the column's, either of which can be quoted.
+    /// TODO(#1087)
     Qualified,
-    /// `f(...) OVER ([PARTITION BY ...] [ORDER BY ...])`: three children from
-    /// `first_child`, the `Call`, a `List` of partition keys, and a `List` of
-    /// `SortKey`s.
+    /// TODO(#1087)
     Over,
 }
 
 impl Tag {
-    /// The tag whose value is `value`, if any.
+    /// TODO(#1087)
     pub const fn from_u8(value: u8) -> Option<Tag> {
         Some(match value {
             0 => Tag::Name,
@@ -103,58 +88,56 @@ const _: () = {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Operator {
-    /// `-a`.
+    /// TODO(#1087)
     Negate,
-    /// `NOT a`.
+    /// TODO(#1087)
     Not,
-    /// `a OR b`.
+    /// TODO(#1087)
     Or,
-    /// `a AND b`.
+    /// TODO(#1087)
     And,
-    /// `a = b`.
+    /// TODO(#1087)
     Equal,
-    /// `a != b` or `a <> b`.
+    /// TODO(#1087)
     NotEqual,
-    /// `a < b`.
+    /// TODO(#1087)
     Less,
-    /// `a <= b`.
+    /// TODO(#1087)
     LessEqual,
-    /// `a > b`.
+    /// TODO(#1087)
     Greater,
-    /// `a >= b`.
+    /// TODO(#1087)
     GreaterEqual,
-    /// `a + b`.
+    /// TODO(#1087)
     Add,
-    /// `a - b`.
+    /// TODO(#1087)
     Subtract,
-    /// `a * b`.
+    /// TODO(#1087)
     Multiply,
-    /// `a / b`.
+    /// TODO(#1087)
     Divide,
-    /// `a % b`.
+    /// TODO(#1087)
     Modulo,
-    /// `a LIKE b`.
+    /// TODO(#1087)
     Like,
-    /// `a IS NULL`.
+    /// TODO(#1087)
     IsNull,
-    /// `a IS NOT NULL`.
+    /// TODO(#1087)
     IsNotNull,
-    /// `a IN (1, 2)`: its second child is a `List` of literals, or a
-    /// `Query`.
+    /// TODO(#1087)
     In,
-    /// `DISTINCT a`, as an aggregate's argument.
+    /// TODO(#1087)
     Distinct,
-    /// `a BETWEEN b AND c`, only while parsing: it's written to the tree as
-    /// `a >= b AND a <= c`.
+    /// TODO(#1087)
     Between,
-    /// `EXISTS (query)`: its child is the `Query`.
+    /// TODO(#1087)
     Exists,
-    /// `a || b`, only while parsing: written to the tree as a call of `||`.
+    /// TODO(#1087)
     Concat,
 }
 
 impl Operator {
-    /// The operator whose value is `value`, if any.
+    /// TODO(#1087)
     pub const fn from_u8(value: u8) -> Option<Operator> {
         Some(match value {
             0 => Operator::Negate,
@@ -197,9 +180,7 @@ const _: () = {
     }
 };
 
-/// `data` is the operator for `Unary` and `Binary`, the child count for `Call`,
-/// and the span's length for leaves. `payload` is the first child's index, or
-/// the span's start.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct Node {
@@ -210,15 +191,13 @@ pub struct Node {
 
 const _: () = assert!(size_of::<Node>() == 8);
 
-/// The size of each block of memory holding the tree's nodes. Set at build
-/// time with `PIPIT_AST_BLOCK_BYTES`.
+/// TODO(#1087)
 pub const BLOCK_BYTES: usize = build_setting(option_env!("PIPIT_AST_BLOCK_BYTES"), 64 * 1024);
 
-/// How many nodes a block holds.
+/// TODO(#1087)
 pub const BLOCK_NODES: usize = BLOCK_BYTES / size_of::<Node>();
 
-/// How many blocks a tree can use. Set at build time with
-/// `PIPIT_AST_BLOCK_SLOTS`.
+/// TODO(#1087)
 pub const BLOCK_SLOTS: usize = build_setting(option_env!("PIPIT_AST_BLOCK_SLOTS"), 256);
 
 const _: () =
@@ -230,8 +209,7 @@ const _: () = assert!(
     "a tree can't have more than u32::MAX nodes"
 );
 
-/// The longest token a leaf can hold, and the most children a `Call` can
-/// have, as both are stored in 24 bits.
+/// TODO(#1087)
 pub const DATA_MAX: u32 = (1 << 24) - 1;
 
 impl Node {
@@ -241,13 +219,12 @@ impl Node {
         Node { tag: tag as u8, data: [a, b, c], payload: span.start }
     }
 
-    /// A placeholder, for array slots not yet filled, and what a `Case` has
-    /// for an `ELSE` it hasn't: a name of no letters.
+    /// TODO(#1087)
     pub const fn empty() -> Node {
         Node { tag: 0, data: [0; 3], payload: 0 }
     }
 
-    /// Whether this is `empty()`'s.
+    /// TODO(#1087)
     pub fn is_empty(self) -> bool {
         self.tag() == Tag::Name && self.span().len == 0
     }
@@ -300,32 +277,32 @@ impl Node {
         self.payload
     }
 
-    /// For `Call`, `Case`, and `List`.
+    /// TODO(#1087)
     pub fn child_count(self) -> u32 {
         check!(matches!(self.tag(), Tag::Call | Tag::Case | Tag::List));
         self.data_u24()
     }
 
-    /// For `SortKey`: whether it sorts descending.
+    /// TODO(#1087)
     pub fn descending(self) -> bool {
         check!(self.tag() == Tag::SortKey);
         self.data[0] != 0
     }
 
-    /// For `SortKey`: whether nulls sort first.
+    /// TODO(#1087)
     pub fn nulls_first(self) -> bool {
         check!(self.tag() == Tag::SortKey);
         self.data[1] != 0
     }
 
-    /// For `Custom`: its frontend-defined 16-bit kind.
+    /// TODO(#1087)
     pub fn custom_kind(self) -> u16 {
         check!(self.tag() == Tag::Custom);
         let [a, b, _] = self.data;
         u16::from_le_bytes([a, b])
     }
 
-    /// For `Query`: the index of the `Frontend` in the registry that parsed it.
+    /// TODO(#1087)
     pub fn frontend(self) -> u16 {
         check!(self.tag() == Tag::Query);
         let [a, b, _] = self.data;
@@ -343,7 +320,7 @@ impl Node {
     }
 }
 
-/// A parsed tree. The root is the last node.
+/// TODO(#1087)
 pub struct Ast {
     nodes: Nodes,
     has_window: bool,

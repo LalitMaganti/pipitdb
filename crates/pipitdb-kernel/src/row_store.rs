@@ -96,14 +96,14 @@ pub(crate) struct RowStore {
     found: Option<Array<u32>>,
 }
 
-/// Where one gathered cell comes from when gathering a single column.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub enum GatheredRow {
-    /// Row `row` of the primary column.
+    /// TODO(#1087)
     Primary(u32),
-    /// Row `row` of the fallback column.
+    /// TODO(#1087)
     Fallback(u32),
-    /// Null.
+    /// TODO(#1087)
     Null,
 }
 

@@ -1,68 +1,64 @@
-//! `Error`: why a query couldn't be prepared, or a run failed.
+//! TODO(#1087)
 
 use crate::allocator::AllocError;
 use crate::lower::LowerError;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
-    /// The run's memory budget was used up.
+    /// TODO(#1087)
     OutOfMemory,
-    /// Data couldn't be read or written, such as from a disk or network
-    /// failure.
+    /// TODO(#1087)
     Io,
-    /// Data is damaged, cut short, or not what it claims to be.
+    /// TODO(#1087)
     Corrupt,
-    /// Data uses something that isn't supported.
+    /// TODO(#1087)
     Unsupported,
-    /// An integer result didn't fit in its type.
+    /// TODO(#1087)
     Overflow,
-    /// A query was run in a session other than the one it was prepared in.
+    /// TODO(#1087)
     WrongSession,
-    /// A query's values aren't of the types they're used as.
+    /// TODO(#1087)
     WrongType(TypeError),
-    /// A query nests deeper than a plan can.
+    /// TODO(#1087)
     TooDeep,
-    /// A query, or one of its expressions, is bigger than a plan can hold.
+    /// TODO(#1087)
     TooLarge,
-    /// A query reads a column where it isn't: not among the columns of the
-    /// rows an operation reads.
+    /// TODO(#1087)
     NotInScope,
-    /// A subquery used as a value made more than one row.
+    /// TODO(#1087)
     TooManyRows,
-    /// The number of bound parameters didn't match what the query declared.
+    /// TODO(#1087)
     ParameterCount,
-    /// A `LIMIT` or `OFFSET` evaluated to a negative number.
+    /// TODO(#1087)
     NegativeLimit,
-    /// A step needs bytes filled before it can continue.
+    /// TODO(#1087)
     Pending,
 }
 
-/// How a query's values aren't of the types they're used as.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TypeError {
-    /// Numbers, not strings, in arithmetic.
+    /// TODO(#1087)
     Numbers,
-    /// Integers on both sides of `%`.
+    /// TODO(#1087)
     Integers,
-    /// Values of one kind, numbers or strings, on both sides of a comparison.
+    /// TODO(#1087)
     Kinds,
-    /// An integer literal compared with a double which can hold it exactly.
+    /// TODO(#1087)
     Inexact,
-    /// A string, not a number, on the left of `LIKE`.
+    /// TODO(#1087)
     Strings,
-    /// A number, not a string, as a condition of `CASE`, or an integer as
-    /// an operand of `AND`, `OR` or `NOT`.
+    /// TODO(#1087)
     Condition,
-    /// Arguments of `coalesce`, or values of `CASE`, that mix strings and
-    /// numbers.
+    /// TODO(#1087)
     Choices,
-    /// An argument of the type its function takes.
+    /// TODO(#1087)
     Arguments,
-    /// A bound parameter value of a type other than what the query declared.
+    /// TODO(#1087)
     Parameter,
-    /// A column of a type the operation reading it doesn't take.
+    /// TODO(#1087)
     Read,
-    /// A column of a type an aggregate doesn't read.
+    /// TODO(#1087)
     Aggregated,
 }
 

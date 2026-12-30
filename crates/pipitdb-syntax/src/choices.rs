@@ -1,6 +1,4 @@
-//! `iif`, `ifnull` and `coalesce`: functions that choose between their
-//! arguments, so compile to `CASE`, as SQL's does. An embedder registers
-//! them as the set `CHOICES`.
+//! TODO(#1087)
 
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::query::Value;

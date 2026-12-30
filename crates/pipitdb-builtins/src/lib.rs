@@ -1,5 +1,4 @@
-//! Built-in functions and extensions for pipitdb, each family gated behind a
-//! Cargo feature so minimal builds pay only for what they register.
+//! TODO(#1087)
 
 #![no_std]
 

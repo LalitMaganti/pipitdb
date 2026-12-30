@@ -1,8 +1,4 @@
-//! `HttpSource`: a file read over HTTP(S) with range requests. It reads
-//! ahead as `ReadAhead` does, in parts a `Transport` fetches. How requests
-//! are sent, and how many at once, is the transport's business: on threads,
-//! with a host's own concurrency such as `fetch` on Wasm, or one after
-//! another where there's neither.
+//! TODO(#1087)
 
 #[cfg(all(feature = "https", not(target_family = "wasm")))]
 mod client;
@@ -22,34 +18,30 @@ use pipit_kernel::env::Env;
 use super::read_ahead::ReadAhead;
 use super::{Plan, ReadError, Source};
 
-/// Ranges read ahead are fetched in parts of at most this many bytes.
+/// TODO(#1087)
 pub const PART_BYTES: usize = 8 << 20;
 
-/// `into.len()` bytes of a URL, from `offset`.
+/// TODO(#1087)
 pub struct Part<'a> {
     pub offset: u64,
     pub into: &'a mut [u8],
 }
 
-/// Sends requests for a URL's bytes, from any thread.
+/// TODO(#1087)
 pub trait Transport: Send + Sync {
-    /// How many bytes `url` has.
+    /// TODO(#1087)
     fn len(&self, url: &str) -> io::Result<u64>;
 
-    /// Fills `into` with `url`'s bytes from `offset`.
+    /// TODO(#1087)
     fn get(&self, url: &str, offset: u64, into: &mut [u8]) -> io::Result<()>;
 
-    /// Fills each of `parts` with `url`'s bytes, as many at once as the
-    /// transport can: one after another unless it says otherwise, such as
-    /// with `get_on_threads`.
+    /// TODO(#1087)
     fn get_parts(&self, url: &str, parts: &mut [Part<'_>]) -> io::Result<()> {
         parts.iter_mut().try_for_each(|part| self.get(url, part.offset, part.into))
     }
 }
 
-/// Fills `parts` with `transport`'s `get`, on this thread and up to
-/// `threads - 1` more, started for this call: a `get_parts` for hosts with
-/// threads. If threads can't be started, this thread fetches every part.
+/// TODO(#1087)
 pub fn get_on_threads<T: Transport + ?Sized>(
     transport: &T,
     url: &str,
@@ -83,7 +75,7 @@ pub fn get_on_threads<T: Transport + ?Sized>(
     })
 }
 
-/// A file at a URL, how to ask for its bytes, and what was read ahead.
+/// TODO(#1087)
 pub struct HttpSource {
     transport: Arc<dyn Transport>,
     url: String,
@@ -92,7 +84,7 @@ pub struct HttpSource {
 }
 
 impl HttpSource {
-    /// The file at `url`, sent for with `transport`.
+    /// TODO(#1087)
     pub fn open(transport: Arc<dyn Transport>, url: &str) -> io::Result<HttpSource> {
         let len = transport.len(url)?;
         Ok(HttpSource { transport, url: url.to_string(), len, ahead: ReadAhead::default() })

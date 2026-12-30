@@ -1,4 +1,4 @@
-//! `Buffer`: a refcounted block of bytes, aligned to 64 bytes or more.
+//! TODO(#1087)
 
 #![allow(unsafe_code)]
 
@@ -17,11 +17,11 @@ use crate::selection::Selection;
 
 pub const BUFFER_ALIGNMENT_BYTES: usize = 64;
 
-/// A number type where any bit pattern is a valid value.
+/// TODO(#1087)
 ///
 /// # Safety
 ///
-/// Only implement this for such types.
+/// TODO(#1087)
 pub unsafe trait Primitive: Copy {}
 
 // SAFETY: any bit pattern is a valid value of each of these.
@@ -37,11 +37,7 @@ unsafe impl Primitive for i64 {}
 // SAFETY: as above.
 unsafe impl Primitive for f64 {}
 
-/// Cloning shares the bytes; the last drop frees them, through the `Env`
-/// they came from, which outlives them.
-///
-/// It's one pointer, to the bytes: what else it needs is in a header right
-/// in front of them, so columns, which hold a few, stay small.
+/// TODO(#1087)
 pub struct Buffer {
     data: NonNull<u8>,
 }
@@ -62,13 +58,13 @@ struct Header {
 pub(crate) const HEADER_BYTES: usize = size_of::<Header>();
 
 impl Buffer {
-    /// Allocates `size_bytes` zeroed bytes from `env`'s base allocator.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn allocate(env: &Env, size_bytes: usize) -> Result<Buffer, AllocError> {
         Buffer::allocate_in(env, MemoryKind::Base, size_bytes)
     }
 
-    /// As `allocate`, from `env`'s allocator of `kind`.
+    /// TODO(#1087)
     pub fn allocate_in(
         env: &Env,
         kind: MemoryKind,
@@ -78,13 +74,11 @@ impl Buffer {
         unsafe { Buffer::allocate_with((env, kind), size_bytes, true) }
     }
 
-    /// Allocates `size_bytes` bytes from `env`'s allocator of `kind`, without
-    /// zeroing them.
+    /// TODO(#1087)
     ///
     /// # Safety
     ///
-    /// No byte may be read, through `as_slice` or otherwise, before it is
-    /// written.
+    /// TODO(#1087)
     #[inline(never)]
     pub unsafe fn allocate_uninit(
         env: &Env,
@@ -132,7 +126,7 @@ impl Buffer {
         unsafe { core::slice::from_raw_parts(self.data.as_ptr().cast(), self.len::<T>()) }
     }
 
-    /// Buffers are written before they are shared.
+    /// TODO(#1087)
     pub fn as_mut_slice<T: Primitive>(&mut self) -> &mut [T] {
         check!(self.size_bytes().is_multiple_of(size_of::<T>()));
         check!(self.header().references.get() == 1);
@@ -140,21 +134,19 @@ impl Buffer {
         unsafe { core::slice::from_raw_parts_mut(self.data.as_ptr().cast(), self.len::<T>()) }
     }
 
-    /// The first byte, for buffers whose bytes are tracked as written by the
-    /// caller, which `as_slice` can't read.
+    /// TODO(#1087)
     pub fn as_ptr<T: Primitive>(&self) -> *const T {
         check!(self.size_bytes().is_multiple_of(size_of::<T>()));
         self.data.as_ptr().cast()
     }
 
-    /// The first byte, for writing values that aren't `Primitive`, such as a
-    /// `SmallVec`'s or a `Box`'s.
+    /// TODO(#1087)
     pub fn as_mut_non_null(&mut self) -> NonNull<u8> {
         check!(self.header().references.get() == 1);
         self.data
     }
 
-    /// As `as_ptr`, for writing.
+    /// TODO(#1087)
     pub fn as_mut_ptr<T: Primitive>(&mut self) -> *mut T {
         check!(self.size_bytes().is_multiple_of(size_of::<T>()));
         check!(self.header().references.get() == 1);
@@ -171,7 +163,7 @@ impl Buffer {
         unsafe { header(self.data) }
     }
 
-    /// Whether this is the only reference to the bytes.
+    /// TODO(#1087)
     pub fn is_unique(&self) -> bool {
         self.header().references.get() == 1
     }
@@ -213,9 +205,7 @@ fn layout(size_bytes: usize) -> Result<Layout, AllocError> {
     crate::allocator::layout(HEADER_BYTES.checked_add(size_bytes).ok_or(AllocError)?)
 }
 
-/// `len` values of `T` in a buffer not yet written, written in order. Only
-/// those written can be read, and it's a `Buffer` once all of them are, so
-/// no value is read before it's written.
+/// TODO(#1087)
 pub struct Unwritten<T: Primitive> {
     /// The bytes, of which the first `written` values are written.
     bytes: Buffer,
@@ -229,7 +219,7 @@ pub struct Unwritten<T: Primitive> {
 }
 
 impl<T: Primitive> Unwritten<T> {
-    /// Room for `len` values from `env`'s allocator of `kind`.
+    /// TODO(#1087)
     pub fn new(env: &Env, kind: MemoryKind, len: usize) -> Result<Unwritten<T>, AllocError> {
         let size_bytes = len.checked_mul(size_of::<T>()).ok_or(AllocError)?;
         // SAFETY: only values written are read, through `written`.
@@ -237,27 +227,25 @@ impl<T: Primitive> Unwritten<T> {
         Ok(Unwritten { bytes, written: 0, capacity: len, values: PhantomData })
     }
 
-    /// Room for `len` values in `bytes`, from the first, to write again:
-    /// every byte of a `Buffer` is written, so reusing one reads none that
-    /// aren't. Nothing else may hold it.
+    /// TODO(#1087)
     pub fn reuse(bytes: Buffer, len: usize) -> Unwritten<T> {
         check!(bytes.is_unique() && len <= bytes.size_bytes() / size_of::<T>());
         Unwritten { bytes, written: 0, capacity: len, values: PhantomData }
     }
 
-    /// How many values it has room for.
+    /// TODO(#1087)
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
-    /// The values written.
+    /// TODO(#1087)
     pub fn written(&self) -> &[T] {
         // SAFETY: the first `written` values are written, and any bit
         // pattern is a valid `T`.
         unsafe { core::slice::from_raw_parts(self.bytes.data.as_ptr().cast(), self.written) }
     }
 
-    /// As `written`, to change them.
+    /// TODO(#1087)
     pub fn written_mut(&mut self) -> &mut [T] {
         // SAFETY: as in `written`, and this is the only reference.
         unsafe { core::slice::from_raw_parts_mut(self.bytes.data.as_ptr().cast(), self.written) }
@@ -273,14 +261,14 @@ impl<T: Primitive> Unwritten<T> {
         }
     }
 
-    /// Writes `value` next.
+    /// TODO(#1087)
     #[inline]
     pub fn push(&mut self, value: T) {
         at_mut!(self.rest(), 0).write(value);
         self.written += 1;
     }
 
-    /// Writes `values` next, as many as there's room for.
+    /// TODO(#1087)
     #[inline]
     pub fn extend(&mut self, values: impl IntoIterator<Item = T>) {
         let mut count = 0;
@@ -291,8 +279,7 @@ impl<T: Primitive> Unwritten<T> {
         self.written += count;
     }
 
-    /// Writes `f` of each pair of values of `a` and `b` next, as many as the
-    /// shorter has: one loop over slices, which needs no count of its own.
+    /// TODO(#1087)
     #[inline]
     pub fn extend_zip<A: Copy, B: Copy>(&mut self, a: &[A], b: &[B], mut f: impl FnMut(A, B) -> T) {
         let len = a.len().min(b.len());
@@ -302,10 +289,7 @@ impl<T: Primitive> Unwritten<T> {
         self.written += len;
     }
 
-    /// Lets `write` write values after those written, in place, then counts
-    /// as written those it returns. Safe code can only make that slice by
-    /// writing them, as `MaybeUninit::write_copy_of_slice` does, so it must
-    /// start where `write` was given room: as a host fills memory given it.
+    /// TODO(#1087)
     pub fn write_in_place(
         &mut self,
         write: impl for<'a> FnOnce(&'a mut [MaybeUninit<T>]) -> &'a mut [T],
@@ -317,22 +301,20 @@ impl<T: Primitive> Unwritten<T> {
         self.written += written.len();
     }
 
-    /// Writes copies of `values` next.
+    /// TODO(#1087)
     #[inline]
     pub fn extend_from_slice(&mut self, values: &[T]) {
         at_mut!(self.rest(), ..values.len()).write_copy_of_slice(values);
         self.written += values.len();
     }
 
-    /// Writes the values at `indices` of `values` next: checked together, so
-    /// each one needn't be.
+    /// TODO(#1087)
     #[inline]
     pub fn extend_gathered(&mut self, values: &[T], indices: &[u32]) {
         check!(self.try_extend_gathered(values, indices));
     }
 
-    /// As `extend_gathered`, writing nothing and returning false if an index
-    /// is past `values`.
+    /// TODO(#1087)
     #[inline]
     pub fn try_extend_gathered(&mut self, values: &[T], indices: &[u32]) -> bool {
         let max = indices.iter().fold(0, |max, &i| max.max(i));
@@ -348,14 +330,14 @@ impl<T: Primitive> Unwritten<T> {
         true
     }
 
-    /// Writes `count` copies of `value` next.
+    /// TODO(#1087)
     #[inline]
     pub fn extend_repeat(&mut self, value: T, count: usize) {
         at_mut!(self.rest(), ..count).fill(MaybeUninit::new(value));
         self.written += count;
     }
 
-    /// Writes `value` to every value not yet written.
+    /// TODO(#1087)
     #[inline]
     pub fn fill(&mut self, value: T) {
         let rest = self.rest();
@@ -364,8 +346,7 @@ impl<T: Primitive> Unwritten<T> {
         self.written += count;
     }
 
-    /// Writes zero to every value not yet written, 2 KiB at a time, below
-    /// where memset switches to `rep stosb`.
+    /// TODO(#1087)
     #[inline]
     pub fn fill_zeroed(&mut self) {
         let rest = self.rest();
@@ -378,7 +359,7 @@ impl<T: Primitive> Unwritten<T> {
         self.written += count;
     }
 
-    /// The buffer, once every value is written.
+    /// TODO(#1087)
     pub fn finish(self) -> Buffer {
         check!(self.written == self.capacity());
         self.bytes
@@ -517,9 +498,7 @@ impl ColumnStorage {
     }
 }
 
-/// Validated `(words, bytes)` for a string column: every word's low half is a
-/// byte offset in `bytes` where a 4-byte little-endian length and that many
-/// bytes live, so strings can be read without per-row bounds checks.
+/// TODO(#1087)
 #[derive(Clone)]
 pub struct Built {
     words: Buffer,
@@ -652,10 +631,7 @@ impl StringWriter {
     }
 }
 
-/// Finds the words of strings already in bytes one after another, each its
-/// length and then its bytes, as Parquet's plain encoding lays them out:
-/// each word is checked as it's found, so they're valid by how they're
-/// found, and the strings are read where they are.
+/// TODO(#1087)
 pub struct PlainStrings<'b> {
     /// A word for each string so far.
     words: Unwritten<u64>,
@@ -668,8 +644,7 @@ impl<'b> PlainStrings<'b> {
         PlainStrings { words, bytes }
     }
 
-    /// Adds the string at `at`, and returns where the next one starts, or
-    /// `None` if it isn't all in the bytes.
+    /// TODO(#1087)
     #[inline]
     pub fn push(&mut self, at: usize) -> Option<usize> {
         let (length, rest) = self.bytes.get(at..)?.split_first_chunk::<4>()?;
@@ -681,8 +656,7 @@ impl<'b> PlainStrings<'b> {
         Some(at + 4 + len)
     }
 
-    /// The words, into `bytes`, which must be the bytes the strings were
-    /// found in, once every word is added.
+    /// TODO(#1087)
     pub fn finish(self, bytes: Buffer) -> Built {
         let found = bytes.as_slice::<u8>();
         check!(found.as_ptr() == self.bytes.as_ptr() && found.len() >= self.bytes.len());
@@ -690,8 +664,7 @@ impl<'b> PlainStrings<'b> {
     }
 }
 
-/// A string column's values: words into bytes, each where a string's length
-/// is, its bytes after it.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Strings<'a> {
     /// Where each value's length is in `bytes`, in its low half.
@@ -709,14 +682,14 @@ impl<'a> Strings<'a> {
         self.words.is_empty()
     }
 
-    /// The length of string `row`.
+    /// TODO(#1087)
     #[inline]
     pub fn len_of(self, row: usize) -> usize {
         // SAFETY: `Strings` is only made from a validated `Built`.
         unsafe { length_at(self.bytes, *at!(self.words, row)) }
     }
 
-    /// Narrows `selection` to the rows whose string `keep` is true for.
+    /// TODO(#1087)
     #[inline]
     pub fn retain(self, selection: &mut Selection, mut keep: impl FnMut(&[u8]) -> bool) {
         // SAFETY: `Strings` is only made from a validated `Built`.
@@ -729,15 +702,13 @@ impl<'a> Strings<'a> {
         unsafe { string_at(self.bytes, *at!(self.words, row)) }
     }
 
-    /// What the strings are in.
+    /// TODO(#1087)
     pub fn bytes(self) -> &'a [u8] {
         self.bytes
     }
 }
 
-/// Whether each of `words` is where a string is in `bytes`, its length and
-/// then its bytes, with nothing in its high half, as strings are read
-/// without checks.
+/// TODO(#1087)
 pub fn strings_valid(words: &[u64], bytes: &[u8]) -> bool {
     words.iter().all(|&word| {
         let Ok(at) = u32::try_from(word) else { return false };

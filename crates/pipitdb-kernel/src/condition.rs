@@ -1,5 +1,4 @@
-//! `Condition`: what a plan's filters keep of one column, pushed down to
-//! the scan that makes it, which may apply it as it reads.
+//! TODO(#1087)
 
 use crate::algorithms::ordered::string_key_padded;
 use crate::column::ColumnView;
@@ -11,12 +10,10 @@ use crate::filter::{self, Range};
 use crate::selection::Selection;
 use crate::string_pool::{Id, StringPool};
 
-/// The most conditions a scan has.
+/// TODO(#1087)
 pub const CONDITIONS_MAX: usize = 1 << 16;
 
-/// What the rows of one of a scannable's columns must meet: the filters'
-/// conjuncts that read only it. Scannables use it to skip what can't meet
-/// it; the filters still test every row.
+/// TODO(#1087)
 pub struct Condition {
     /// Which of the scannable's columns.
     column: u32,
@@ -58,7 +55,7 @@ impl Condition {
         Some(Condition { column, values, nulls: dom.keeps_null, slot: None })
     }
 
-    /// The condition `min <= column <= max` sets on `column`.
+    /// TODO(#1087)
     pub fn between(column: u32, min: i64, max: i64) -> Condition {
         let values = Values::Range(Range::between(min, max), true);
         Condition { column, values, nulls: false, slot: None }
@@ -68,20 +65,18 @@ impl Condition {
         self.column
     }
 
-    /// The `Bound` a step publishes in `slot`, on `column`.
+    /// TODO(#1087)
     pub fn bounded(column: u32, slot: u32) -> Condition {
         let every = Values::Range(Range::between(i64::MIN, i64::MAX), true);
         Condition { column, values: every, nulls: true, slot: Some(slot) }
     }
 
-    /// Where a step publishes its `Bound`, if it's one.
+    /// TODO(#1087)
     pub fn dynamic(&self) -> Option<Dynamic> {
         self.slot.map(|slot| Dynamic { slot, column: self.column })
     }
 
-    /// Whether one of `rows` rows, whose values, or doubles' `float_key`s,
-    /// are within `bounds` and of which `nulls` are null, each if known,
-    /// could be kept.
+    /// TODO(#1087)
     pub fn may_keep(&self, bounds: Option<Bounds>, nulls: Option<u64>, rows: u64) -> bool {
         let some_values = nulls.is_none_or(|nulls| nulls < rows);
         let some_nulls = nulls != Some(0);
@@ -158,11 +153,7 @@ fn string_values(
     Some(Values::Range(Range::between(lo, hi), false))
 }
 
-/// What a step publishes, as a run goes on, that the rows of a column of a
-/// scan below it must meet: as a `TopK` that holds enough rows publishes
-/// that later rows must come before its last. Its values, or doubles'
-/// `float_key`s, and whether it keeps nulls. A step only narrows it, so a
-/// scan may read it at any time.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Bound {
     range: Range,
@@ -170,7 +161,7 @@ pub struct Bound {
 }
 
 impl Bound {
-    /// Values from `lo` to `hi`, and nulls if `nulls`.
+    /// TODO(#1087)
     pub fn between(lo: i64, hi: i64, nulls: bool) -> Bound {
         Bound { range: Range::between(lo, hi), nulls }
     }
@@ -180,11 +171,7 @@ impl Bound {
         (self.range.lo, self.range.lo.wrapping_add_unsigned(self.range.span), self.nulls)
     }
 
-    /// Whether testing rows whose values that aren't null are within
-    /// `bounds`, if known, against it is worth it: whether more than a tenth
-    /// of `bounds` is outside it. Testing costs the rows it keeps too, and
-    /// rows it drops leave the rest sparse for every step after. Nulls are
-    /// left to what reads the bound's rows to drop.
+    /// TODO(#1087)
     pub fn worth_testing(self, bounds: Option<Bounds>) -> bool {
         let Some(bounds) = bounds else { return true };
         let hi = self.range.lo.wrapping_add_unsigned(self.range.span);
@@ -197,7 +184,7 @@ impl Bound {
         (bounds.count() - kept).saturating_mul(10) > bounds.count()
     }
 
-    /// Narrows `selection` to the rows of `column`, read flat, it keeps.
+    /// TODO(#1087)
     pub fn keep(self, column: &ColumnView, selection: &mut Selection) {
         // `within` drops nulls, so rows are dropped only where none are kept
         // or there are none.
@@ -207,8 +194,7 @@ impl Bound {
     }
 }
 
-/// A column of a scan whose rows must meet the `Bound` a step above it
-/// publishes in the run's `Context`, in `slot`, once it has.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Dynamic {
     pub slot: u32,
@@ -216,13 +202,12 @@ pub struct Dynamic {
 }
 
 impl Dynamic {
-    /// The bound published, if any.
+    /// TODO(#1087)
     pub fn bound(self, context: &Context) -> Option<Bound> {
         context.bound(self.slot)
     }
 
-    /// Whether one of `rows` rows, within `bounds` and of which `nulls` are
-    /// null, each if known, could meet the bound published, if any.
+    /// TODO(#1087)
     pub fn may_keep(
         self,
         context: &Context,

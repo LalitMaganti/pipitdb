@@ -1,6 +1,4 @@
-//! A small sans-I/O Parquet reader yielding
-//! [`NeedBytes`](pipit_kernel::bytes::NeedBytes) requests, so files can be in
-//! memory, on local disk or in object storage. Flat schemas only.
+//! TODO(#1087)
 
 #![no_std]
 
@@ -24,16 +22,12 @@ mod thrift;
 
 pub use pipit_kernel::error::Error;
 
-/// Decompresses pages. The codecs are behind features, so the reader stays
-/// small without them: `snappy` has `codecs::Codecs`.
+/// TODO(#1087)
 pub trait Codec {
-    /// Decompresses `input`, compressed with Parquet's codec `codec`, into all
-    /// of `output`.
+    /// TODO(#1087)
     fn decompress(&self, codec: u8, input: &[u8], output: &mut [u8]) -> Result<(), Error>;
 
-    /// As `decompress`, writing `len` bytes next in `into`. By default the
-    /// room is zeroed and then `decompress` fills it; a codec that can write
-    /// into memory not yet written does so directly.
+    /// TODO(#1087)
     fn decompress_into(
         &self,
         codec: u8,
@@ -46,11 +40,11 @@ pub trait Codec {
         self.decompress(codec, input, at_mut!(into.written_mut(), at..))
     }
 
-    /// Whether it decompresses Parquet's codec `codec`.
+    /// TODO(#1087)
     fn has(&self, codec: u8) -> bool;
 }
 
-/// No codecs, so only uncompressed files can be read.
+/// TODO(#1087)
 pub struct Uncompressed;
 
 impl Codec for Uncompressed {

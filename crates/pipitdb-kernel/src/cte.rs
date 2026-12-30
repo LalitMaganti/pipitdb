@@ -16,26 +16,16 @@ use crate::query::{Builder, Column, Columns, Relation};
 use crate::row_batch::RowBatch;
 use crate::step::{DynSource, Sink, Source};
 
-/// Identifies a shared CTE registered in a [`Builder`]'s plan.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CteId(pub(crate) u32);
 
-/// Defining and reading shared CTEs in a query plan.
+/// TODO(#1087)
 pub trait Cte {
-    /// Registers `relation` and its `columns` as a shared CTE materialized once
-    /// and readable any number of times via [`Cte::read_cte`].
-    ///
-    /// # Errors
-    ///
-    /// [`Error::OutOfMemory`] if `env` has too little left.
+    /// TODO(#1087)
     fn define_cte(&mut self, relation: Relation, columns: &[Column]) -> Result<CteId, Error>;
 
-    /// Reads the shared CTE `cte`, producing a fresh relation with its own
-    /// column ids.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::OutOfMemory`] if `env` has too little left.
+    /// TODO(#1087)
     fn read_cte(&mut self, cte: CteId) -> Result<(Relation, Columns), Error>;
 }
 
@@ -74,7 +64,7 @@ impl Cte for Builder<'_> {
     }
 }
 
-/// Logical plan leaf that reads a shared CTE materialized once by [`SpoolSink`].
+/// TODO(#1087)
 pub struct ReadCteOp {
     /// Index into `LogicalPlan::ctes`.
     pub(crate) cte: u32,

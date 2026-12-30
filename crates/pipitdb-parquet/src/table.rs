@@ -1,4 +1,4 @@
-//! `ParquetTable`: Parquet files with the same columns, scanned as one table.
+//! TODO(#1087)
 
 use pipit_kernel::allocator::AllocError;
 use pipit_kernel::buffer::Buffer;
@@ -30,7 +30,7 @@ const ROW_GROUPS_MAX: usize = 1 << 24;
 /// The most chunks a scan's plan lists: more than a source reads ahead.
 const PLAN_RANGES_MAX: usize = 1 << 12;
 
-/// Parquet files with the same columns, scanned as one sans-I/O table.
+/// TODO(#1087)
 pub struct ParquetTable<'a> {
     files: SmallVec<File>,
     codecs: &'a dyn Codec,
@@ -58,8 +58,7 @@ impl File {
     }
 }
 
-/// Where a scan is: the columns read, the next file and row group in it,
-/// and the rows of the one started.
+/// TODO(#1087)
 pub struct ScanState<'a> {
     file: usize,
     group: usize,
@@ -289,8 +288,7 @@ impl<'a> ParquetTable<'a> {
         Ok(Some(make(Pruned { table: self, columns, groups, dynamic })?))
     }
 
-    /// The first of its files, by index, with a chunk compressed by a codec
-    /// its codecs don't have, and that codec: reading that chunk would fail.
+    /// TODO(#1087)
     pub fn missing_codec(&self) -> Option<(usize, u8)> {
         self.files.iter().enumerate().find_map(|(index, file)| {
             let footer = &file.footer;
@@ -305,9 +303,7 @@ impl<'a> ParquetTable<'a> {
     fn first(&self) -> &ParquetFile {
         &at!(self.files, 0).footer
     }
-    /// Starts opening a sans-I/O table from `(file_id, file_len)` pairs.
-    /// Drive the returned [`ParquetOpen`] with [`ParquetOpen::step`] until
-    /// [`OpenStep::Done`].
+    /// TODO(#1087)
     pub fn open<'e>(
         env: &'e Env,
         codecs: &'a dyn Codec,
@@ -332,7 +328,7 @@ impl<'a> ParquetTable<'a> {
         })
     }
 
-    /// A sans-I/O table from pre-parsed `(file_id, ParquetFile)` footers.
+    /// TODO(#1087)
     pub fn from_footers(
         env: &Env,
         codecs: &'a dyn Codec,
@@ -358,16 +354,15 @@ enum OpenPhase {
     Footer,
 }
 
-/// Result of one [`ParquetOpen::step`] call.
+/// TODO(#1087)
 pub enum OpenStep<'r, 'a> {
-    /// Fill `dst()` with bytes from `(file(), offset())` and call `complete()`.
+    /// TODO(#1087)
     NeedBytes(ReadRequest<'r>),
-    /// All footers are parsed and validated.
+    /// TODO(#1087)
     Done(ParquetTable<'a>),
 }
 
-/// Sans-I/O state machine for reading Parquet file footers and opening a
-/// [`ParquetTable`].
+/// TODO(#1087)
 pub struct ParquetOpen<'e, 'a> {
     env: &'e Env,
     codecs: &'a dyn Codec,
@@ -382,8 +377,7 @@ pub struct ParquetOpen<'e, 'a> {
 }
 
 impl<'a> ParquetOpen<'_, 'a> {
-    /// Advances opening the table, returning the next byte range to fill or
-    /// [`OpenStep::Done`].
+    /// TODO(#1087)
     pub fn step(&mut self) -> Result<OpenStep<'_, 'a>, Error> {
         loop {
             if self.index == self.specs.len() {
@@ -480,9 +474,7 @@ impl Handle {
     }
 }
 
-/// What loading lazy columns keeps between batches: a reader for each
-/// column loaded, with the file and row group it reads, and by column, one
-/// more than where its reader is, or 0 if it has none.
+/// TODO(#1087)
 pub struct Loader<'a> {
     readers: SmallVec<((u32, u32, u32), ChunkReader<'a>, bool)>,
     reader_of: SmallVec<u32>,

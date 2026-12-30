@@ -8,10 +8,10 @@ use crate::env::Env;
 use crate::function::DynFunction;
 use crate::string_pool::{Id, StringPool};
 
-/// The most functions a statement binds.
+/// TODO(#1087)
 pub const FUNCTIONS_MAX: usize = 1 << 16;
 
-/// The most parameters a statement declares.
+/// TODO(#1087)
 pub const PARAMS_MAX: usize = 1 << 10;
 
 #[derive(Default)]
@@ -32,8 +32,7 @@ pub struct Statement {
 }
 
 impl Statement {
-    /// Adds `literal` to its literals, allocating from `env`, which
-    /// must outlive it, and returns its id there.
+    /// TODO(#1087)
     pub fn add_literal(&mut self, env: &Env, literal: &[u8]) -> Result<Id, AllocError> {
         let literals = match &mut self.literals {
             Some(literals) => literals,
@@ -42,13 +41,12 @@ impl Statement {
         literals.intern_string(env, Some(literal))
     }
 
-    /// The strings it compares with, if it has any.
+    /// TODO(#1087)
     pub fn literals(&self) -> Option<&StringPool> {
         self.literals.as_ref()
     }
 
-    /// Adds `function`, allocating from `env`, which must outlive it,
-    /// and returns its id, or `None` if it has `FUNCTIONS_MAX`.
+    /// TODO(#1087)
     pub fn add_function(
         &mut self,
         env: &Env,
@@ -66,13 +64,12 @@ impl Statement {
         Ok(Some(functions.len() as u32 - 1))
     }
 
-    /// The functions its expressions call, by id.
+    /// TODO(#1087)
     pub fn functions(&self) -> &[DynFunction] {
         self.functions.as_deref().unwrap_or_default()
     }
 
-    /// Declares a parameter of `data_type`, allocating from `env`, and
-    /// returns its slot, or `None` if it has `PARAMS_MAX`.
+    /// TODO(#1087)
     pub fn add_param(&mut self, env: &Env, data_type: DataType) -> Result<Option<u32>, AllocError> {
         let params = match &mut self.params {
             Some(params) => params,
@@ -88,8 +85,7 @@ impl Statement {
         Ok(Some(slot))
     }
 
-    /// Allocates a computed scalar slot index (`0..scalars`), or `None` if the
-    /// total scalar slots would exceed `PARAMS_MAX`.
+    /// TODO(#1087)
     pub fn add_scalar(&mut self) -> Option<u32> {
         let used = self.params().len() + self.scalars as usize;
         if used >= PARAMS_MAX {
@@ -103,12 +99,12 @@ impl Statement {
         Some(index)
     }
 
-    /// The declared parameters' types, by slot.
+    /// TODO(#1087)
     pub fn params(&self) -> &[DataType] {
         self.params.as_deref().unwrap_or_default()
     }
 
-    /// Total bound parameter slots a run of this statement needs.
+    /// TODO(#1087)
     pub fn param_slots(&self) -> usize {
         self.param_slots as usize
     }

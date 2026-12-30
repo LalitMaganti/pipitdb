@@ -1,19 +1,12 @@
-//! `KeywordTable`: a case-insensitive table from keywords to small values,
-//! built by `const fn`s so it can be a `static` computed at compile time.
-//!
-//! It is a hash table with linear probing. Slots hold a keyword's hash, not
-//! the keyword, so `get` takes a check that the value found is for the word.
-//! Building fails if two keywords hash the same (including the same keyword
-//! twice), or if finding a keyword would take more than `PROBES_MAX` probes.
+//! TODO(#1087)
 
-/// Whether `a` and `b` are the same word, ignoring ASCII case: one copy, out
-/// of line, for every name and keyword compared.
+/// TODO(#1087)
 #[inline(never)]
 pub fn same_word(a: &[u8], b: &[u8]) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// The most slots a lookup checks.
+/// TODO(#1087)
 pub const PROBES_MAX: usize = 4;
 
 const EMPTY: u16 = u16::MAX;
@@ -53,8 +46,7 @@ impl<const SLOTS: usize> KeywordTable<SLOTS> {
         panic!("keyword table too full: use more slots");
     }
 
-    /// The value for `word`. `is_word` checks that a value found is for
-    /// `word`, as different words can share a hash.
+    /// TODO(#1087)
     pub fn get(&self, word: &[u8], is_word: impl Fn(u16) -> bool) -> Option<u16> {
         lookup_slot(&self.slots, word).filter(|&value| is_word(value))
     }
@@ -84,7 +76,7 @@ impl<const SLOTS: usize> Default for KeywordTable<SLOTS> {
     }
 }
 
-/// FNV-1a over `word`, lowercased.
+/// TODO(#1087)
 pub const fn hash(word: &[u8]) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
     let mut i = 0;

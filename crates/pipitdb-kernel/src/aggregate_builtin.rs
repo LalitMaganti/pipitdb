@@ -19,8 +19,7 @@ use crate::string_pool::Id;
 // COUNT
 // =============================================================================
 
-/// `COUNT(x)`: how many of a group's values aren't null. Or `COUNT(*)`: how
-/// many rows the group has.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Count {
     /// Whether it counts rows, as `COUNT(*)` does, rather than values.
@@ -28,8 +27,7 @@ pub struct Count {
 }
 
 impl Count {
-    /// `COUNT(x)` of a column of type `input`, or `COUNT(*)` if `input` is
-    /// `None`.
+    /// TODO(#1087)
     pub fn new(input: Option<DataType>) -> Count {
         Count { rows: input.is_none() }
     }
@@ -89,8 +87,7 @@ impl AggregateFunction for Count {
 // SUM
 // =============================================================================
 
-/// `SUM(x)`: the total of a group's values that aren't null, or null if it has
-/// none.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Sum {
     /// Whether its values are doubles, rather than integers.
@@ -98,8 +95,7 @@ pub struct Sum {
 }
 
 impl Sum {
-    /// `SUM(x)` of a column of type `input`, or `None` for strings, which
-    /// can't be summed.
+    /// TODO(#1087)
     pub fn new(input: DataType) -> Option<Sum> {
         match input {
             DataType::Int64 => Some(Sum { double: false }),
@@ -183,8 +179,7 @@ impl AggregateFunction for Sum {
 // AVG
 // =============================================================================
 
-/// `AVG(x)`: the mean of a group's values that aren't null, as a double, or
-/// null if it has none.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Avg {
     /// Whether its values are doubles, rather than integers.
@@ -192,8 +187,7 @@ pub struct Avg {
 }
 
 impl Avg {
-    /// `AVG(x)` of a column of type `input`, or `None` for strings, which
-    /// can't be averaged.
+    /// TODO(#1087)
     pub fn new(input: DataType) -> Option<Avg> {
         match input {
             DataType::Int64 => Some(Avg { double: false }),
@@ -324,24 +318,24 @@ impl AggregateFunction for Avg {
 // MIN and MAX
 // =============================================================================
 
-/// `MIN(x)`: a group's least value that isn't null, or null if it has none.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Min;
 
 impl Min {
-    /// `MIN(x)` of a column of type `input`.
+    /// TODO(#1087)
     #[expect(clippy::new_ret_no_self, reason = "Min and Max share one Extreme vtable")]
     pub fn new(input: DataType) -> Extreme {
         Extreme { input, max: false }
     }
 }
 
-/// `MAX(x)`: a group's greatest value that isn't null, or null if it has none.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Max;
 
 impl Max {
-    /// `MAX(x)` of a column of type `input`.
+    /// TODO(#1087)
     #[expect(clippy::new_ret_no_self, reason = "Min and Max share one Extreme vtable")]
     pub fn new(input: DataType) -> Extreme {
         Extreme { input, max: true }
@@ -372,19 +366,7 @@ impl AggregateFunction for Extreme {
     }
 }
 
-/// `MIN` or `MAX`, of any type.
-///
-/// For numbers, the accumulator is the value with its bits flipped by
-/// `mask`, chosen so that, compared as unsigned words, the larger accumulator
-/// holds the wanted value, so updating takes the larger of two; then whether
-/// the group has had a value. Doubles' bits are first made to order as
-/// integers' do, with `key_if`.
-///
-/// For strings, the accumulator is the string's id in the run's string pool,
-/// 0 for none. While a batch is read, it may hold
-/// `BATCH_ROW` plus the row of the batch's best string so far instead. Only
-/// each group's best of the batch is interned, at the end of the batch, so
-/// strings beaten within it never are.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct Extreme {
     /// The type of its values.

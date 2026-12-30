@@ -1,5 +1,4 @@
-//! Shared aggregate function lookup and post-aggregate expression helpers,
-//! used by both PipeSQL's `AGGREGATE` stage and plain SQL's `GROUP BY`.
+//! TODO(#1087)
 
 use pipit_kernel::column::DataType;
 use pipit_kernel::containers::SmallVec;
@@ -14,8 +13,7 @@ use crate::error::{Error, Unsupported};
 use crate::expression::compile_expr;
 use crate::keywords::same_word;
 
-/// Binds an aggregate function to the type of what it reads, or to rows for
-/// `*`, or says it can't read them.
+/// TODO(#1087)
 pub type BindAggregate = fn(Option<DataType>) -> Option<DynAggregate>;
 
 /// The aggregate functions, by name.
@@ -27,25 +25,23 @@ const AGGREGATES: [(&str, BindAggregate); 5] = [
     ("avg", |input| Some(Avg::new(input?)?.into())),
 ];
 
-/// The aggregate function called `name`, ignoring case, and its canonical name.
+/// TODO(#1087)
 pub fn aggregate(name: &[u8]) -> Option<(&'static str, BindAggregate)> {
     AGGREGATES.iter().find(|(f, _)| same_word(f.as_bytes(), name)).copied()
 }
 
-/// One `GROUP BY` key: its AST node (for structural matching), its pre-group
-/// column (for `Name`/`Qualified` resolution), and its post-group column.
+/// TODO(#1087)
 #[derive(Clone, Copy)]
 pub struct GroupKey {
-    /// The key's AST node.
+    /// TODO(#1087)
     pub node: Node,
-    /// The input column if the key was a direct column reference.
+    /// TODO(#1087)
     pub input_column: Option<Column>,
-    /// The column produced by `GROUP BY`.
+    /// TODO(#1087)
     pub column: Column,
 }
 
-/// Computes a `GROUP BY` key, returning `(Some(col), col)` if it is a direct
-/// column reference or `(None, computed_col)` if computed.
+/// TODO(#1087)
 pub fn compute_group_key(
     compiler: &mut Compiler<'_, '_>,
     node: Node,
@@ -60,8 +56,7 @@ pub fn compute_group_key(
     Ok((None, col))
 }
 
-/// Walks `node` before `GROUP BY` runs, recording every aggregate call (adding
-/// it to `grouping`) and every `GROUP BY` key reference into `subs`.
+/// TODO(#1087)
 pub fn collect_post_agg(
     compiler: &mut Compiler<'_, '_>,
     node: Node,
@@ -122,8 +117,7 @@ pub fn collect_post_agg(
     Ok(())
 }
 
-/// Binds an aggregate call (`count(*)`, `sum(DISTINCT x + 1)`, etc.), computing
-/// its argument into `pre_ext` if needed.
+/// TODO(#1087)
 #[inline(never)]
 pub fn bind_aggregate_call(
     compiler: &mut Compiler<'_, '_>,
@@ -158,8 +152,7 @@ pub fn bind_aggregate_call(
     Ok((function, input, distinct))
 }
 
-/// Compiles a single aggregate call (`count(*)`, `sum(DISTINCT x + 1)`, etc.)
-/// into `pre_ext` and `grouping`.
+/// TODO(#1087)
 #[inline(never)]
 pub fn compile_aggregate_call(
     compiler: &mut Compiler<'_, '_>,
@@ -177,12 +170,12 @@ pub fn compile_aggregate_call(
         .map_err(|e| compiler.at(e, call))
 }
 
-/// Whether `node` contains any aggregate function call outside subqueries.
+/// TODO(#1087)
 pub fn has_aggregate(compiler: &Compiler<'_, '_>, node: Node) -> bool {
     count_aggregates(compiler, node) > 0
 }
 
-/// Counts aggregate function calls in `node`, not descending into subqueries.
+/// TODO(#1087)
 pub fn count_aggregates(compiler: &Compiler<'_, '_>, node: Node) -> usize {
     if node.is_empty() || node.tag() == Tag::Query {
         return 0;
@@ -209,7 +202,7 @@ pub fn count_aggregates(compiler: &Compiler<'_, '_>, node: Node) -> usize {
     total
 }
 
-/// Structural equality of two AST expressions (ignoring ASCII case on names).
+/// TODO(#1087)
 pub fn nodes_equal(compiler: &Compiler<'_, '_>, a: Node, b: Node) -> bool {
     if a.tag() != b.tag() {
         return false;
@@ -228,7 +221,7 @@ pub fn nodes_equal(compiler: &Compiler<'_, '_>, a: Node, b: Node) -> bool {
     (0..count).all(|i| nodes_equal(compiler, compiler.child(a, i), compiler.child(b, i)))
 }
 
-/// Number of children of `node` (0 for leaves and opaque frontend/query nodes).
+/// TODO(#1087)
 #[inline(never)]
 pub fn child_count_of(node: Node) -> u32 {
     match node.tag() {

@@ -1,34 +1,4 @@
-//! pipitdb to embed: name tables by where their files are, run PipeSQL over
-//! them, and read the rows.
-//!
-//! **Not audited, and not stable.** Its shape, its errors and what it
-//! promises haven't been reviewed or verified, and will change: don't rely
-//! on it yet.
-//!
-//! ```no_run
-//! # #[cfg(feature = "std")] {
-//! let mut db = pipitdb::Database::new();
-//! db.add("hits", "https://host/hits.parquet")?;
-//! let mut statement = db.prepare("FROM hits |> AGGREGATE count(*) AS n")?;
-//! let mut rows = statement.query()?;
-//! while let Some(row) = rows.next()? {
-//!     println!("{:?}", row.get_i64(0)?);
-//! }
-//! # }
-//! # Ok::<(), pipitdb::Error>(())
-//! ```
-//!
-//! A table's files are found by its location's scheme: a local path, which
-//! may have `*` and `?` in its file name, `file://`, `http://` or
-//! `https://`. Their format is found by their extension or their first
-//! bytes. Remote files need the `https` feature's client, or a `Transport`
-//! given to `Database::builder`.
-//!
-//! Tables and queries take their memory from an `Env`. `Database::new`
-//! uses one per thread, from the heap, without a limit. `Database::with_env`
-//! takes the caller's, whose budget then bounds them. Without the `std`
-//! feature, which `file` and `http` need, this crate is `no_std`, and
-//! `with_env` is the way in.
+//! TODO(#1087)
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -88,36 +58,35 @@ static REGISTRY: Registry = Registry::new(&[
     pipit_builtins::MATH_FUNCTIONS,
 ]);
 
-/// Why something failed, which it says in words when displayed.
+/// TODO(#1087)
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Error {
-    /// A table couldn't be added: where its files are, and why.
+    /// TODO(#1087)
     Open(String),
-    /// The query isn't one PipeSQL takes: why, and where in it.
+    /// TODO(#1087)
     Query(String),
-    /// Running the query failed.
+    /// TODO(#1087)
     Run(RunError),
-    /// A row's value was read from a column it doesn't have, or as a type
-    /// it isn't.
+    /// TODO(#1087)
     Column(String),
 }
 
-/// Why running a query failed.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RunError {
-    /// Memory ran out.
+    /// TODO(#1087)
     OutOfMemory,
-    /// A file couldn't be read.
+    /// TODO(#1087)
     Io,
-    /// A file is damaged, cut short, or not what it claims to be.
+    /// TODO(#1087)
     Corrupt,
-    /// The query or its data uses something pipitdb doesn't support yet.
+    /// TODO(#1087)
     Unsupported,
-    /// An integer result didn't fit in 64 bits.
+    /// TODO(#1087)
     Overflow,
-    /// A subquery used as a value made more than one row.
+    /// TODO(#1087)
     TooManyRows,
-    /// A `LIMIT` or `OFFSET` evaluated to a negative number.
+    /// TODO(#1087)
     NegativeLimit,
 }
 
@@ -142,8 +111,7 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-/// Errors that say what's wrong with a query are `Query`'s, as PipeSQL's
-/// own are.
+/// TODO(#1087)
 impl From<KernelError> for Error {
     fn from(error: KernelError) -> Error {
         Error::Run(match error {
@@ -190,7 +158,7 @@ fn describe(error: KernelError) -> &'static str {
     }
 }
 
-/// A value of a result.
+/// TODO(#1087)
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Null,
@@ -199,8 +167,7 @@ pub enum Value {
     String(Vec<u8>),
 }
 
-/// As SQL shells show it: `NULL`, a number, or a string's text, with
-/// what isn't UTF-8 replaced.
+/// TODO(#1087)
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -212,7 +179,7 @@ impl fmt::Display for Value {
     }
 }
 
-/// A query's whole result: its columns' names, and its rows.
+/// TODO(#1087)
 #[derive(Clone, Debug, Default)]
 pub struct Output {
     pub columns: Vec<String>,
@@ -222,7 +189,7 @@ pub struct Output {
 /// Opens a location's files, for a scheme of the builder's.
 type Opener = dyn Fn(&str) -> Result<Vec<Box<dyn Source>>, Error>;
 
-/// Tables by name, opened once, which queries read.
+/// TODO(#1087)
 pub struct Database<'e> {
     /// Sans-I/O database holding the registered tables and `Env`.
     inner: sansio::Database<'e>,
@@ -235,7 +202,7 @@ pub struct Database<'e> {
     transport: Option<Arc<dyn Transport>>,
 }
 
-/// What `Database::new` and `Database::with_env` leave to defaults.
+/// TODO(#1087)
 pub struct Builder<'e> {
     /// What the database's tables and queries take memory from.
     env: &'e Env,
@@ -247,7 +214,7 @@ pub struct Builder<'e> {
 }
 
 impl<'e> Builder<'e> {
-    /// A database's defaults, with memory from `env`.
+    /// TODO(#1087)
     pub fn with_env(env: &'e Env) -> Builder<'e> {
         Builder {
             env,
@@ -259,7 +226,7 @@ impl<'e> Builder<'e> {
         }
     }
 
-    /// Opens locations `scheme://...` with `opener`, before pipitdb's own.
+    /// TODO(#1087)
     pub fn source(
         mut self,
         scheme: &str,
@@ -269,9 +236,7 @@ impl<'e> Builder<'e> {
         self
     }
 
-    /// Fetches `http://` and `https://` files with `transport`,
-    /// such as a host's own, where pipitdb's `https` feature is off or
-    /// can't be built, as on Wasm.
+    /// TODO(#1087)
     #[cfg(feature = "http")]
     pub fn transport(mut self, transport: impl Transport + 'static) -> Builder<'e> {
         self.transport = Some(Arc::new(transport));
@@ -298,8 +263,7 @@ impl Default for Database<'static> {
 
 #[cfg(feature = "std")]
 impl Database<'static> {
-    /// A database whose tables and queries take memory from this thread's
-    /// heap, without a limit.
+    /// TODO(#1087)
     pub fn new() -> Database<'static> {
         Database::builder().build()
     }
@@ -325,14 +289,12 @@ fn thread_env() -> &'static Env {
 }
 
 impl<'e> Database<'e> {
-    /// A database whose tables and queries take memory from `env`, within
-    /// its budget.
+    /// TODO(#1087)
     pub fn with_env(env: &'e Env) -> Database<'e> {
         Builder::with_env(env).build()
     }
 
-    /// Names the table at `location`: a path, which may have `*` and `?` in
-    /// its file name to name many files, or a URL.
+    /// TODO(#1087)
     pub fn add(&mut self, name: &str, location: &str) -> Result<(), Error> {
         let files = self.open(location)?;
         let Some(first) = files.first() else {
@@ -369,19 +331,18 @@ impl<'e> Database<'e> {
         Ok(())
     }
 
-    /// Names `table`, of any `Scannable`, such as a table in memory.
+    /// TODO(#1087)
     pub fn add_table(&mut self, name: &str, table: impl Scannable + 'e) -> Result<(), Error> {
         self.inner.add_table(name, table)
     }
 
-    /// Compiles `pipesql` and chooses how to run it, once, to run it any
-    /// number of times.
+    /// TODO(#1087)
     pub fn prepare(&self, pipesql: &str) -> Result<Statement<'_>, Error> {
         let inner = self.inner.prepare(pipesql)?;
         Ok(Statement { inner, env: self.inner.env(), files: &self.files })
     }
 
-    /// Runs `pipesql` and collects its whole result.
+    /// TODO(#1087)
     pub fn query(&self, pipesql: &str) -> Result<Output, Error> {
         let mut statement = self.prepare(pipesql)?;
         let columns: Vec<String> = statement.columns().map(|c| String::from(c.name)).collect();
@@ -468,7 +429,7 @@ fn format(location: &str, first: &dyn Source) -> Result<sansio::Format, Error> {
     Err(Error::Open(format!("{location}: not a format pipitdb reads")))
 }
 
-/// The type of a column's values.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Type {
     Int64,
@@ -486,18 +447,18 @@ impl From<DataType> for Type {
     }
 }
 
-/// A column of a statement's result: its name, type and nullability.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Column<'a> {
-    /// Its name.
+    /// TODO(#1087)
     pub name: &'a str,
-    /// What type its values are.
+    /// TODO(#1087)
     pub data_type: Type,
-    /// Whether it can hold `NULL`.
+    /// TODO(#1087)
     pub nullable: bool,
 }
 
-/// A query, prepared to run any number of times over a database's tables.
+/// TODO(#1087)
 pub struct Statement<'db> {
     /// Sans-I/O statement.
     inner: sansio::Statement<'db>,
@@ -508,20 +469,19 @@ pub struct Statement<'db> {
 }
 
 impl Statement<'_> {
-    /// The result's columns, in order: each column's name, type and
-    /// nullability, known before the statement runs.
+    /// TODO(#1087)
     pub fn columns(&self) -> impl ExactSizeIterator<Item = Column<'_>> {
         self.inner.columns()
     }
 
-    /// Starts a run, whose rows are read one at a time.
+    /// TODO(#1087)
     pub fn query(&mut self) -> Result<Rows<'_>, Error> {
         let run = self.inner.run()?;
         Ok(Rows { run, env: self.env, files: self.files })
     }
 }
 
-/// A run's rows, read one at a time, from batches as the run makes them.
+/// TODO(#1087)
 pub struct Rows<'s> {
     /// Sans-I/O run driven synchronously.
     run: sansio::Run<'s>,
@@ -532,8 +492,7 @@ pub struct Rows<'s> {
 }
 
 impl Rows<'_> {
-    /// The next row, lent until the next call, or `None` once there are no
-    /// more.
+    /// TODO(#1087)
     #[expect(clippy::should_implement_trait, reason = "it lends a row, which `Iterator` can't")]
     pub fn next(&mut self) -> Result<Option<Row<'_>>, Error> {
         let (env, files) = (self.env, self.files);
@@ -544,7 +503,7 @@ impl Rows<'_> {
     }
 }
 
-/// A row of a result, read where its batch holds it.
+/// TODO(#1087)
 pub struct Row<'r> {
     /// Its batch.
     batch: &'r RowBatch<'r>,
@@ -563,7 +522,7 @@ enum Cell<'r> {
 }
 
 impl<'r> Row<'r> {
-    /// Its value of column `column`.
+    /// TODO(#1087)
     pub fn get(&self, column: usize) -> Result<Value, Error> {
         Ok(match self.cell(column)? {
             Cell::Null => Value::Null,
@@ -573,8 +532,7 @@ impl<'r> Row<'r> {
         })
     }
 
-    /// Its value of column `column`, which must be an integer, or `None`
-    /// if it's NULL.
+    /// TODO(#1087)
     pub fn get_i64(&self, column: usize) -> Result<Option<i64>, Error> {
         match self.cell(column)? {
             Cell::Null => Ok(None),
@@ -583,8 +541,7 @@ impl<'r> Row<'r> {
         }
     }
 
-    /// Its value of column `column`, which must be a double, or `None` if
-    /// it's NULL.
+    /// TODO(#1087)
     pub fn get_f64(&self, column: usize) -> Result<Option<f64>, Error> {
         match self.cell(column)? {
             Cell::Null => Ok(None),
@@ -593,8 +550,7 @@ impl<'r> Row<'r> {
         }
     }
 
-    /// Its value of column `column`, which must be a string, of UTF-8, or
-    /// `None` if it's NULL.
+    /// TODO(#1087)
     pub fn get_str(&self, column: usize) -> Result<Option<&'r str>, Error> {
         match self.cell(column)? {
             Cell::Null => Ok(None),

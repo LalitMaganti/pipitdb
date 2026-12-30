@@ -1,4 +1,4 @@
-//! `FileSource`: a [`Source`] reading a file on local disk.
+//! TODO(#1087)
 
 use std::fs::File;
 use std::path::Path;

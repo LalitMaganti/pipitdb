@@ -1,5 +1,4 @@
-//! `ChunkReader`: a column chunk's values, a page at a time, decoded into
-//! columns a batch at a time.
+//! TODO(#1087)
 
 use pipit_kernel::buffer::{Buffer, Unwritten};
 use pipit_kernel::bytes::ByteRange;
@@ -58,8 +57,7 @@ pub struct ChunkReader<'s> {
 /// A batch's worth of `u32`s, for levels or indices.
 const SCRATCH_BYTES: usize = BATCH_ROWS_MAX as usize * 4;
 
-/// Where reading is in a chunk. It's small and copied, so a lazy column can
-/// keep one and read its rows from it later, with `seek`.
+/// TODO(#1087)
 #[derive(Clone, Copy, Default)]
 pub struct Position {
     /// Where the next page's header starts.
@@ -117,8 +115,7 @@ struct Dictionary {
 }
 
 impl<'s> ChunkReader<'s> {
-    /// A reader of `chunk`, of `column`, in sans-I/O file `file`, which
-    /// decompresses pages with `codecs`.
+    /// TODO(#1087)
     #[inline(never)]
     pub fn new(
         file: u32,
@@ -149,7 +146,7 @@ impl<'s> ChunkReader<'s> {
         })
     }
 
-    /// As `new`, keeping this reader's buffers for the new chunk's pages.
+    /// TODO(#1087)
     pub fn restart(
         &mut self,
         file: u32,
@@ -162,9 +159,7 @@ impl<'s> ChunkReader<'s> {
         Ok(())
     }
 
-    /// How many rows are left in the page being read, moving to the next
-    /// page if that one's done: 0 once the chunk is. Only reads the next
-    /// page's header, not its body.
+    /// TODO(#1087)
     pub fn page_left(&mut self, context: &mut Context) -> Result<usize, Error> {
         while self.position.left == 0 && self.position.next < self.end {
             self.next_page(context)?;
@@ -172,8 +167,7 @@ impl<'s> ChunkReader<'s> {
         Ok(self.position.left)
     }
 
-    /// As `page_left`, attaching `plan` as a prefetch hint on the first
-    /// sans-I/O read.
+    /// TODO(#1087)
     pub fn page_left_with_plan(
         &mut self,
         context: &mut Context,
@@ -187,31 +181,28 @@ impl<'s> ChunkReader<'s> {
         Ok(self.position.left)
     }
 
-    /// What the column reads as.
+    /// TODO(#1087)
     pub fn data_type(&self) -> DataType {
         self.data_type
     }
 
-    /// Where reading is now.
+    /// TODO(#1087)
     pub fn position(&self) -> Position {
         self.position
     }
 
-    /// Goes back, or on, to `position`, which this reader gave.
+    /// TODO(#1087)
     pub fn seek(&mut self, position: Position) {
         self.position = position;
         self.header_window = HEADER_BYTES as u64;
     }
 
-    /// Where reading is, to come back to with `go_to`: where the page being
-    /// read's header starts, and how many of its rows are read or passed.
+    /// TODO(#1087)
     pub fn place(&self) -> (u64, usize) {
         (self.position.header, self.position.rows - self.position.left)
     }
 
-    /// Goes to row `row` of the page whose header starts at `header`, which
-    /// `place` gave, on from where reading is if that's in the same page and
-    /// not past it. Reads the page's header again otherwise.
+    /// TODO(#1087)
     pub fn go_to(&mut self, context: &mut Context, header: u64, row: usize) -> Result<(), Error> {
         let (at, read) = self.place();
         if self.position.left == 0 || at != header || read > row {
@@ -231,10 +222,7 @@ impl<'s> ChunkReader<'s> {
         self.skip(context, row - read)
     }
 
-    /// Passes over the next `rows` rows, which must be in the page being
-    /// read, without decoding their values. A page that hasn't been read from
-    /// isn't read until one of its rows is, so skipping all its rows doesn't
-    /// read it at all.
+    /// TODO(#1087)
     pub fn skip(&mut self, context: &mut Context, rows: usize) -> Result<(), Error> {
         let mut slot = context.take_scratch();
         let skipped = self.skip_with(context, &mut slot, rows);
@@ -262,10 +250,7 @@ impl<'s> ChunkReader<'s> {
         position.advance(context, column, data_type, slot, page, rows)
     }
 
-    /// The next `rows` rows, as `read` gives them, but with values only for
-    /// the rows `kept` lists, in increasing order: the others hold any value.
-    /// The indices or values of the rows between are passed over, not
-    /// decoded. Strings are read whole.
+    /// TODO(#1087)
     pub fn read_kept(
         &mut self,
         context: &mut Context,
@@ -361,8 +346,7 @@ impl<'s> ChunkReader<'s> {
         Ok(bounds::bounded(column, bounds))
     }
 
-    /// The next `rows` rows, which must be in the page being read and are at
-    /// most `BATCH_ROWS_MAX`: a column in one of `forms`.
+    /// TODO(#1087)
     pub fn read(
         &mut self,
         context: &mut Context,

@@ -1,12 +1,4 @@
-//! A sans-I/O CSV reader for pipitdb: it sniffs a file's dialect, preamble,
-//! header and column types from a fixed sample, then reads it a batch at a
-//! time by yielding [`NeedBytes`](pipit_kernel::bytes::NeedBytes) requests, in
-//! memory charged to the query's budget.
-//!
-//! It fails rather than guess: a value that isn't of its column's type or
-//! isn't UTF-8, or a file that ends inside a quoted field, is an error that
-//! says where, unless `ignore_errors` is set. What it sniffs doesn't
-//! depend on the budget or on how much it reads at a time.
+//! TODO(#1087)
 
 #![no_std]
 
@@ -26,33 +18,28 @@ pub use sniff::Sniffed;
 pub use table::{CsvFile, CsvOpen, CsvTable, OpenStep, RowError, RowErrorKind};
 pub use types::Kind;
 
-/// How to sniff and read files, as DuckDB's `read_csv` names its options.
-/// Each `Some` overrides what's sniffed.
+/// TODO(#1087)
 #[derive(Clone, Copy, Debug)]
 pub struct Options<'a> {
     pub delim: Option<u8>,
-    /// The quote, or `Some(None)` for none.
+    /// TODO(#1087)
     pub quote: Option<Option<u8>>,
-    /// The escape: the quote itself if it's doubled, or `Some(None)` for
-    /// none.
+    /// TODO(#1087)
     pub escape: Option<Option<u8>>,
-    /// Whether the first row after `skip` is a header.
+    /// TODO(#1087)
     pub header: Option<bool>,
-    /// How many rows come before the header, or the data.
+    /// TODO(#1087)
     pub skip: Option<u32>,
-    /// The kinds of the columns, by position: a `None`, or a column past
-    /// the end, is sniffed.
+    /// TODO(#1087)
     pub types: &'a [Option<Kind>],
-    /// Values that are null, as well as empty ones.
+    /// TODO(#1087)
     pub nullstr: &'a [&'a [u8]],
     pub decimal_separator: u8,
-    /// Whether a row with too few fields is padded with nulls, rather than
-    /// failing.
+    /// TODO(#1087)
     pub null_padding: bool,
-    /// Whether to leave out the rows that can't be read, rather than fail.
+    /// TODO(#1087)
     pub ignore_errors: bool,
-    /// How many bytes are read from a file at once, at least. It changes
-    /// how fast a file is read, never what's read.
+    /// TODO(#1087)
     pub buffer_size: usize,
 }
 
@@ -74,27 +61,26 @@ impl Default for Options<'_> {
     }
 }
 
-/// Why CSV files couldn't be opened.
+/// TODO(#1087)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
     OutOfMemory,
-    /// The budget can't hold the sample that sniffing reads, which is the
-    /// same for every budget.
+    /// TODO(#1087)
     BudgetTooSmallToSniff,
     Io,
-    /// No file had any rows.
+    /// TODO(#1087)
     Empty,
-    /// The file is UTF-16, which isn't read yet.
+    /// TODO(#1087)
     Utf16,
-    /// Column `column`'s name isn't UTF-8.
+    /// TODO(#1087)
     NotUtf8 {
         column: u32,
     },
-    /// The sample ends inside a quoted field that never closes.
+    /// TODO(#1087)
     Unterminated,
-    /// A read didn't account for every byte of a file: a bug, not bad data.
+    /// TODO(#1087)
     Unaccounted,
-    /// A sans-I/O scan needs bytes filled before continuing.
+    /// TODO(#1087)
     Pending,
 }
 

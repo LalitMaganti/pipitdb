@@ -1,5 +1,4 @@
-//! `Allocator`, `Heap`, `SlabAllocator`, and `ScopedAllocator`: all memory
-//! allocation primitives in one module.
+//! TODO(#1087)
 
 #![allow(unsafe_code)]
 
@@ -46,15 +45,15 @@ pub(crate) fn layout(bytes: usize) -> Result<Layout, AllocError> {
     Layout::from_size_align(bytes, align).map_err(|_| AllocError)
 }
 
+/// TODO(#1087)
+///
 /// # Safety
 ///
-/// `allocate` must return memory valid for `layout` until it is passed to
-/// `deallocate`, and `allocate_zeroed` such memory with every byte zero.
+/// TODO(#1087)
 pub unsafe trait Allocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<u8>, AllocError>;
 
-    /// As `allocate`, with the bytes zeroed. An allocator whose fresh memory
-    /// is zero already, such as pages from the system, can skip writing.
+    /// TODO(#1087)
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
         let ptr = self.allocate(layout)?;
         // SAFETY: the allocation holds `layout.size()` bytes.
@@ -62,19 +61,18 @@ pub unsafe trait Allocator {
         Ok(ptr)
     }
 
+    /// TODO(#1087)
+    ///
     /// # Safety
     ///
-    /// `ptr` and `layout` must come from a matching call to `allocate` or
-    /// `allocate_zeroed`.
+    /// TODO(#1087)
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout);
 
-    /// Says the `len` bytes at `ptr` won't be read before they're written
-    /// again, so the whole pages among them can go back to the system.
+    /// TODO(#1087)
     ///
     /// # Safety
     ///
-    /// They must be within an allocation from this allocator, not yet
-    /// deallocated.
+    /// TODO(#1087)
     unsafe fn discard(&self, _ptr: NonNull<u8>, _len: usize) {}
 }
 
@@ -440,13 +438,9 @@ impl<T> Drop for ThreadPinned<T> {
     }
 }
 
-/// A value whose destruction can be deferred to a `ScopedAllocator`.
+/// TODO(#1087)
 pub trait DeferredDrop: Sized {
-    /// Drops a value of `Self` in place.
-    ///
-    /// # Safety
-    ///
-    /// `this` must point to an initialized `Self` and must not be used after.
+    /// TODO(#1087)
     const DROP: unsafe fn(NonNull<()>) = drop_value::<Self>;
 }
 
@@ -475,9 +469,7 @@ struct ScopedHeader {
 
 const _: () = assert!(size_of::<ScopedHeader>() == BUFFER_ALIGNMENT_BYTES);
 
-/// Scoped environment for query planning. Owns temporary allocations and
-/// objects, hands out plain `&mut` references, and frees everything in one
-/// pass when dropped.
+/// TODO(#1087)
 pub struct ScopedAllocator<'e> {
     /// The `Env` every allocation comes from and returns to.
     env: &'e Env,
@@ -486,13 +478,12 @@ pub struct ScopedAllocator<'e> {
 }
 
 impl<'e> ScopedAllocator<'e> {
-    /// An empty `ScopedAllocator` backed by `env`. Allocates nothing until used.
+    /// TODO(#1087)
     pub fn new(env: &'e Env) -> ScopedAllocator<'e> {
         ScopedAllocator { env, head: Cell::new(None) }
     }
 
-    /// Moves `value` into this `ScopedAllocator` and returns a mutable reference
-    /// to it. Its destructor runs when this `ScopedAllocator` drops.
+    /// TODO(#1087)
     #[inline]
     #[expect(clippy::mut_from_ref, reason = "allocates fresh non-aliasing storage")]
     pub fn own<T: DeferredDrop>(&self, value: T) -> Result<&mut T, AllocError> {
@@ -507,8 +498,7 @@ impl<'e> ScopedAllocator<'e> {
         }
     }
 
-    /// A zero-initialized slice of `len` `T`s, freed when this `ScopedAllocator`
-    /// drops.
+    /// TODO(#1087)
     #[inline]
     #[expect(clippy::mut_from_ref, reason = "allocates fresh non-aliasing storage")]
     pub fn slice_zeroed<T: Primitive>(&self, len: usize) -> Result<&mut [T], AllocError> {
@@ -518,8 +508,7 @@ impl<'e> ScopedAllocator<'e> {
         Ok(unsafe { core::slice::from_raw_parts_mut(ptr.cast::<T>().as_ptr(), len) })
     }
 
-    /// A slice of `len` copies of `value`, freed when this `ScopedAllocator`
-    /// drops.
+    /// TODO(#1087)
     #[inline]
     #[expect(clippy::mut_from_ref, reason = "allocates fresh non-aliasing storage")]
     pub fn slice_fill<T: Copy>(&self, len: usize, value: T) -> Result<&mut [T], AllocError> {

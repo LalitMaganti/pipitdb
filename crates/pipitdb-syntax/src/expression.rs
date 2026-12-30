@@ -1,5 +1,4 @@
-//! Expressions over the columns in scope, built into the query, as
-//! Perfetto's `CompileExpr`.
+//! TODO(#1087)
 
 use pipit_kernel::column::DataType;
 use pipit_kernel::containers::SmallVec;
@@ -13,18 +12,18 @@ use crate::error::{Error, ErrorCode, Unsupported};
 use crate::parser::NESTING_MAX;
 use crate::subquery::{self, is_in_subquery};
 
-/// Compiles the expression `node` against the columns in scope.
+/// TODO(#1087)
 pub fn compile_expr(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Expr, Error> {
     compile(compiler, node, compiler.expr_depth)?;
     finish_expr(compiler, node)
 }
 
-/// Takes the expression built, compiled from `node`.
+/// TODO(#1087)
 pub fn finish_expr(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Expr, Error> {
     compiler.builder.expr().map_err(|e| compiler.at(e, node))
 }
 
-/// Whether `node` is the literal `NULL`.
+/// TODO(#1087)
 pub fn is_null(compiler: &Compiler<'_, '_>, node: Node) -> bool {
     node.tag() == Tag::Word && *at!(compiler.bytes(node.span()), 0) | 0x20 == b'n'
 }
@@ -298,8 +297,7 @@ pub(crate) fn call_function(
     (rule.compile)(compiler, node, depth)
 }
 
-/// Builds each argument of the call `node`, `depth` deep, if it has from
-/// `fewest` to `most`, and returns their values.
+/// TODO(#1087)
 pub fn compile_arguments<'q>(
     compiler: &mut Compiler<'q, '_>,
     (node, depth): (Node, usize),
@@ -317,14 +315,10 @@ pub fn compile_arguments<'q>(
     Ok(values)
 }
 
-/// Binds a function to the statement being compiled for the call node
-/// passed, whose children after the name are its arguments: what needs only
-/// doing once, such as compiling a pattern, is done here.
+/// TODO(#1087)
 pub type Bind = fn(&mut Compiler<'_, '_>, Node) -> Result<DynFunction, Error>;
 
-/// Builds a call of the function `bind` binds for the call `node`, `depth`
-/// deep, which takes `arguments`, of those types, and gives a `result`. A
-/// `NULL` is an argument of any type, and an integer widens to a double.
+/// TODO(#1087)
 pub fn call_bound(
     compiler: &mut Compiler<'_, '_>,
     (node, depth): (Node, usize),
@@ -404,7 +398,7 @@ fn double(compiler: &Compiler<'_, '_>, node: Node, negative: bool) -> Result<f64
     Ok(if negative { -value } else { value })
 }
 
-/// The bytes of `node`, a string literal, a quote for each `''`.
+/// TODO(#1087)
 pub fn unquoted<'q>(compiler: &Compiler<'q, '_>, node: Node) -> Result<&'q [u8], Error> {
     let quoted = compiler.bytes(node.span());
     // Between its quotes, which the lexer checked are there.
