@@ -6,7 +6,8 @@
 pub mod file;
 #[cfg(feature = "http")]
 pub mod http;
-pub mod read_ahead;
+#[cfg(feature = "http")]
+mod read_ahead;
 
 use pipit_kernel::bytes::{ByteRange, NeedBytes};
 use pipit_kernel::env::Env;
@@ -15,7 +16,7 @@ use pipit_kernel::env::Env;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ReadError;
 
-/// What a reader will read next, used by [`read_ahead::ReadAhead`].
+/// What a reader will read next, used for read-ahead.
 #[derive(Clone, Copy)]
 pub struct Plan<'p> {
     /// The ranges, in the order it reads them.
