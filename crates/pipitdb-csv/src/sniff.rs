@@ -164,7 +164,7 @@ fn choose_dialect(
                 for comment in [Some(b'#'), None].into_iter().skip(usize::from(!comment)) {
                     let dialect = Dialect { delimiter, quote, escape, comment };
                     widths.clear();
-                    let machine = Machine::new(&dialect);
+                    let machine = Machine::new(dialect);
                     let mut at = 0;
                     while widths.len() < DIALECT_ROWS {
                         let mut filled = 0;
@@ -317,7 +317,7 @@ fn sniff_columns(
     options: &Options,
 ) -> Result<Sniffed, Error> {
     let consistent = (rows, of);
-    let machine = Machine::new(&dialect);
+    let machine = Machine::new(dialect);
     let (first_bytes, first_whole) = *at!(samples, 0);
     let mut rows = SliceRows::new(first_bytes, first_whole);
     let mut fields = SmallVec::new(env, 1 << 24)?;

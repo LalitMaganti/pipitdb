@@ -105,7 +105,7 @@ impl<'a> CsvTable<'a> {
     }
 
     /// A sans-I/O CSV table from pre-sniffed metadata and `(id, len)` files.
-    pub fn from_sniffed(
+    pub(crate) fn from_sniffed(
         env: &Env,
         files: impl IntoIterator<Item = CsvFile>,
         sniffed: Sniffed,
@@ -206,7 +206,8 @@ impl<'o> CsvOpen<'_, 'o> {
         let len = file.len.min(SNIFF_BYTES);
         let size = usize::try_from(len).unwrap_or(usize::MAX);
         if self.samples.len() == self.index {
-            self.samples.push(Buffer::allocate(self.env, size)?)?;
+            let buf = Buffer::allocate(self.env, size).map_err(|_| Error::BudgetTooSmallToSniff)?;
+            self.samples.push(buf)?;
         }
         let dst = at_mut!(self.samples, self.index).as_mut_slice::<u8>();
         Ok(ReadStep::NeedBytes(NeedBytes::new(file.id, 0, dst, &mut self.filled)))

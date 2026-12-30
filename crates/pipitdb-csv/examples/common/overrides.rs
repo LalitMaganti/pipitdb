@@ -5,8 +5,7 @@
 //! `--nullstr TEXT` (again for more), `--decimal_separator C`,
 //! `--null_padding`, `--ignore_errors` and `--buffer_size BYTES`.
 
-use pipit_csv::table::{CsvTable, RowError, RowErrorKind};
-use pipit_csv::{Kind, Options};
+use pipit_csv::{CsvTable, Kind, Options, RowError, RowErrorKind};
 
 #[derive(Default)]
 #[expect(clippy::option_option, reason = "as `Options` has: sniffed, none, or a byte")]
@@ -98,16 +97,11 @@ pub fn explain(table: &CsvTable, row: &RowError) -> String {
     let value = String::from_utf8_lossy(row.value());
     let what = match (row.kind, row.column) {
         (RowErrorKind::NotOfType, Some(c)) => {
-            let fits = if pipit_csv::types::parse_float(value.trim().as_bytes(), b'.').is_some() {
-                "float"
-            } else {
-                "string"
-            };
+            let fits = if value.trim().parse::<f64>().is_ok() { "float" } else { "string" };
             format!(
-                "{value:?} isn't of type {}, which the first {} rows were sniffed as; \
+                "{value:?} isn't of type {}, which the sampled rows were sniffed as; \
                  set it with --types {}={fits}, or Options::types",
                 s.columns[c as usize].kind.name(),
-                pipit_csv::sniff::SAMPLE_ROWS,
                 c + 1
             )
         }

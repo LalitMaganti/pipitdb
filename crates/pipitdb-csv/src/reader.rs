@@ -68,7 +68,7 @@ impl Rows {
     ) -> Result<Rows, Error> {
         let size = usize::try_from(file_len).unwrap_or(usize::MAX).clamp(1, size.max(1));
         let buffer = Buffer::allocate(env, size)?;
-        let machine = Machine::new(&dialect);
+        let machine = Machine::new(dialect);
         Ok(Rows {
             file,
             file_len,

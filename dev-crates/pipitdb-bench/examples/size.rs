@@ -93,9 +93,12 @@ fn open_table<'e>(env: &'e Env, id: u32, source: &[u8]) -> Option<DynScannable<'
     #[cfg(feature = "csv")]
     if !source.starts_with(b"PAR1") {
         let options = pipit_csv::Options::default();
-        let sniffed = pipit_csv::sniff::sniff(env, &[(source, true)], &options).ok()?;
         let file = pipit_csv::CsvFile { id, len: source.len() as u64 };
-        let table = pipit_csv::CsvTable::from_sniffed(env, [file], sniffed, &options).ok()?;
+        let open = pipit_csv::CsvTable::open(env, &[file], options).ok()?;
+        let table = pipit_kernel::bytes::drive(open, pipit_csv::CsvOpen::step, |req| {
+            if req.copy_from(source) { Ok(()) } else { Err(pipit_csv::Error::Io) }
+        })
+        .ok()?;
         return DynScannable::new(env, table).ok();
     }
     let footer = ParquetFile::from_slice(env, source).ok()?;

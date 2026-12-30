@@ -3,8 +3,9 @@
 
 use std::fmt::Write as _;
 
-use pipit_csv::{CsvFile, CsvTable, Error, Options, sniff};
+use pipit_csv::{CsvFile, CsvOpen, CsvTable, Error, Options};
 use pipit_kernel::allocator::Heap;
+use pipit_kernel::bytes::drive;
 use pipit_kernel::column::{DataType, Forms};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::{Env, Memory};
@@ -34,13 +35,15 @@ pub fn summary(table: &CsvTable) -> String {
 /// the error it fails with; and the summary and row count alone.
 pub fn read(bytes: &[u8], options: &Options, budget: usize) -> Result<(String, String), Error> {
     let env = Env::new(Memory::new(Heap, budget)).map_err(|_| Error::OutOfMemory)?;
-    let sniffed = sniff::sniff(&env, &[(bytes, true)], options)?;
-    let table = CsvTable::from_sniffed(
-        &env,
-        [CsvFile { id: 0, len: bytes.len() as u64 }],
-        sniffed,
-        options,
-    )?;
+    let open = CsvTable::open(&env, &[CsvFile { id: 0, len: bytes.len() as u64 }], *options)?;
+    let table =
+        drive(
+            open,
+            CsvOpen::step,
+            |req| {
+                if req.copy_from(bytes) { Ok(()) } else { Err(Error::Io) }
+            },
+        )?;
     let mut out = summary(&table);
     let names: Vec<&str> = (0..table.column_count()).map(|c| table.column_name(c)).collect();
     let _ = writeln!(out, "\nnames={}", names.join("|"));
