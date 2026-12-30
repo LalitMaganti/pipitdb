@@ -362,7 +362,7 @@ impl<'c> DynOp<'c> {
 /// An operation, and the nodes whose rows it reads.
 pub struct PlanNode<'c> {
     pub op: DynOp<'c>,
-    pub children: Children,
+    pub(crate) children: Children,
 }
 
 /// The most nodes a node reads, as a join does.

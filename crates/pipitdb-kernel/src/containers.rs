@@ -23,7 +23,7 @@ use crate::env::{Env, MemoryKind};
 /// `len` values, zeroed when made, in one allocation of exactly their size,
 /// for data that must be contiguous, such as what a sort splits into slices.
 /// It never grows: data that grows goes in `Blocks`.
-pub struct Array<T: Primitive> {
+pub(crate) struct Array<T: Primitive> {
     /// Where the values start.
     values: NonNull<T>,
     /// How many values there are.
@@ -164,7 +164,7 @@ pub(crate) unsafe fn free_bytes(env: &Env, values: NonNull<u8>, bytes: usize) {
 /// The value lives in memory taken as an `Array`'s is, and remembers its
 /// `Env`, so a `Box` isn't generic over it. It holds no length, as an
 /// `Array` would: a `Box<T>`'s is a `T`'s.
-pub struct Box<T> {
+pub(crate) struct Box<T> {
     value: NonNull<T>,
     env: NonNull<Env>,
 }
@@ -229,7 +229,7 @@ impl<T> Drop for Box<T> {
 }
 
 /// A value of a type only its maker knows, which it drops.
-pub struct ErasedBox {
+pub(crate) struct ErasedBox {
     /// The value, of the type `drop` was made for.
     value: NonNull<()>,
     /// What the value's memory came from.
@@ -691,7 +691,7 @@ impl RawVec {
 
 /// Text in a `SmallVec`, appended a `str` at a time, so it's always whole
 /// `str`s and read as one without checking.
-pub struct SmallString {
+pub(crate) struct SmallString {
     /// The bytes of the `str`s appended.
     bytes: SmallVec<u8>,
 }
@@ -709,10 +709,6 @@ impl SmallString {
 
     pub fn len(&self) -> usize {
         self.bytes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
     }
 
     /// Appends `parts`, one after another, or fails, appending none of them.
@@ -887,7 +883,7 @@ impl<T: Copy, const N: usize> BlockList<T, N> {
 /// A short list with a known most, such as a node's children or a sort's
 /// keys: held in place, so there's no memory to allocate or free.
 #[derive(Clone, Copy)]
-pub struct InlineVec<T: Copy + Default, const N: usize> {
+pub(crate) struct InlineVec<T: Copy + Default, const N: usize> {
     values: [T; N],
     len: u32,
 }
@@ -1815,7 +1811,7 @@ pub(crate) fn as_signed(words: &[u64]) -> &[i64] {
 /// reading one checks only that it's below `len`, which a loop to `len`
 /// makes free.
 #[derive(Clone, Copy)]
-pub struct Prefix<'a, W: Word> {
+pub(crate) struct Prefix<'a, W: Word> {
     /// The words the bits are in, at least `len` bits of them.
     words: &'a [W],
     /// How many bits there are.
@@ -1861,7 +1857,7 @@ impl<W: Word> BitSlice<W> {
 
     /// The first `len` bits, checked once to be there.
     #[inline]
-    pub fn prefix(&self, len: usize) -> Prefix<'_, W> {
+    pub(crate) fn prefix(&self, len: usize) -> Prefix<'_, W> {
         check!(len <= self.0.len() * W::BITS);
         Prefix { words: &self.0, len }
     }
@@ -1935,7 +1931,7 @@ impl BitSlice {
 }
 
 /// Bits of its own, a `u64` at a time.
-pub struct Bitmap {
+pub(crate) struct Bitmap {
     words: Array<u64>,
 }
 
@@ -1964,7 +1960,7 @@ impl DerefMut for Bitmap {
 // which numbers whatever the set bits stand for, in order, without gaps.
 
 /// Bits, with how many are set before each word of them.
-pub struct RankBitmap {
+pub(crate) struct RankBitmap {
     bits: Bitmap,
     before: Array<u32>,
 }
@@ -1987,12 +1983,6 @@ impl RankBitmap {
             count += word.count_ones();
         }
         Ok(RankBitmap { bits, before })
-    }
-
-    /// Whether bit `at` is set.
-    #[inline]
-    pub fn get(&self, at: usize) -> bool {
-        self.bits.get(at)
     }
 
     /// The underlying bitmap words.
@@ -2434,10 +2424,8 @@ mod tests {
             let set = [3, 64, 65, 200];
             let bitmap = RankBitmap::new(Env::current(), 201, set.into_iter()).unwrap();
             for (rank, &at) in set.iter().enumerate() {
-                assert!(bitmap.get(at));
                 assert_eq!(bitmap.rank(at) as usize, rank);
             }
-            assert!(!bitmap.get(4));
             assert_eq!(bitmap.rank(100), 3);
         }
     }
@@ -2803,21 +2791,9 @@ mod flat_hash_map {
             self.base.len
         }
 
-        pub fn is_empty(&self) -> bool {
-            self.base.len == 0
-        }
-
         /// How many slots it has.
         pub fn capacity(&self) -> usize {
             self.base.capacity
-        }
-
-        /// The value of `key`, if it has it. Out of line, as Perfetto's is, so
-        /// each call site is a call: it's compiled once for each map type.
-        #[inline(never)]
-        pub fn find(&self, key: K) -> Option<&V> {
-            let at = self.find_slot::<false>(key.hash(), |&held| held == key).ok()?;
-            Some(&self.slot(at).1)
         }
 
         /// The value of the key hashed as `hash` that `equal` is true for, if it
@@ -2887,29 +2863,6 @@ mod flat_hash_map {
             // SAFETY: the slot holds a key and value, and the map is borrowed
             // mutably for as long as they are.
             Ok((unsafe { &mut *slot }, added))
-        }
-
-        /// Removes `key`, returning whether it had it.
-        #[inline(never)]
-        pub fn erase(&mut self, key: K) -> bool {
-            let Ok(at) = self.find_slot::<false>(key.hash(), |&held| held == key) else {
-                return false;
-            };
-            self.base.set_ctrl(at, TOMBSTONE);
-            self.base.len -= 1;
-            self.base.has_tombstones = true;
-            true
-        }
-
-        /// Removes every key, keeping the memory.
-        pub fn clear(&mut self) {
-            self.base.reset();
-        }
-
-        /// Its keys and values, in no order.
-        pub fn iter(&self) -> impl Iterator<Item = &(K, V)> {
-            let used = (0..self.capacity()).filter(|&at| is_used(*at!(self.base.ctrl(), at)));
-            used.map(|at| self.slot(at))
         }
 
         /// Slot `at`, which holds a key.
@@ -3020,8 +2973,6 @@ mod flat_hash_map {
 
     #[cfg(test)]
     mod tests {
-        use alloc::vec::Vec;
-
         use super::*;
         use crate::allocator::Heap;
 
@@ -3059,32 +3010,13 @@ mod flat_hash_map {
             }
             assert_eq!(map.insert(env, 0, 7).unwrap(), (&mut 1, false));
             assert_eq!(map.len(), 1000);
-            assert!((-500..500).all(|i| map.find(i * 1024) == Some(&(i * 1024 + 1))));
-            assert!((1..1000).all(|i| map.find(i).is_none()));
+            assert!((-500..500).all(|i| {
+                let k = i * 1024;
+                map.find_by(Key::hash(&k), |&key| key == k) == Some(&(k + 1))
+            }));
+            assert!((1..1000).all(|i| map.find_by(Key::hash(&i), |&key| key == i).is_none()));
             assert_eq!(map.find_by(Key::hash(&1024), |&key| key == 1024), Some(&1025));
             assert!(map.find_by(Key::hash(&1024), |&key| key == 2048).is_none());
-            assert_eq!(map.iter().map(|&(key, _)| key).sum::<i64>(), -500 * 1024);
-        }
-
-        #[test]
-        fn reuses_the_slots_of_erased_keys() {
-            let env = Env::current();
-            let mut map = FlatHashMap::<i64, ()>::new(env, 128).unwrap();
-            // Many times what fits, but never more than a few at once. As in
-            // Perfetto's, erasing doesn't give back room to grow into: tombstones
-            // are filled again only where a probe reaches them first.
-            for key in 0..10_000 {
-                map.insert(env, key, ()).unwrap();
-                if key >= 8 {
-                    assert!(map.erase(key - 8));
-                }
-            }
-            assert!(!map.erase(0));
-            assert_eq!(map.len(), 8);
-            assert!((9992..10_000).all(|key| map.find(key).is_some()));
-            assert!(map.find(9991).is_none());
-            map.clear();
-            assert!(map.is_empty() && map.find(9999).is_none());
         }
 
         #[test]
@@ -3096,8 +3028,9 @@ mod flat_hash_map {
                 map.insert(env, key, ()).unwrap();
             }
             assert_eq!(map.len(), 3);
-            assert!(map.find(b"ab").is_some() && map.find(b"").is_some());
-            assert!(map.find(b"b").is_none());
+            assert!(map.find_by(Key::hash(&&b"ab"[..]), |&k| k == b"ab").is_some());
+            assert!(map.find_by(Key::hash(&&b""[..]), |&k| k == b"").is_some());
+            assert!(map.find_by(Key::hash(&&b"b"[..]), |&k| k == b"b").is_none());
         }
 
         #[test]
@@ -3105,9 +3038,8 @@ mod flat_hash_map {
             let limited = Env::new(crate::env::Memory::new(Heap, 4096)).unwrap();
             let mut map = FlatHashMap::<i64, ()>::new(&limited, 128).unwrap();
             assert!((0..1000).any(|key| map.insert(&limited, key, ()).is_err()));
-            // What it held before is still there.
-            let held: Vec<i64> = map.iter().map(|&(key, ())| key).collect();
-            assert!(!held.is_empty() && held.iter().all(|&key| map.find(key).is_some()));
+            assert!(map.len() > 0);
+            assert!(map.find_by(Key::hash(&0), |&k| k == 0).is_some());
         }
     }
 }

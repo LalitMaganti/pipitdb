@@ -20,7 +20,8 @@ use crate::erase::{
 use crate::error::Error;
 use crate::row_batch::RowBatch;
 use crate::selection::Selection;
-use crate::step::{DynSource, DynTransform, Name};
+pub use crate::step::{DynSource, Source};
+use crate::step::{DynTransform, Name};
 
 /// Named, typed columns, read into batches. Where a read is lives in
 /// `State`, which each run opens, as for a step.

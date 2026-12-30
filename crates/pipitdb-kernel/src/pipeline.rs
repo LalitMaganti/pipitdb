@@ -112,7 +112,7 @@ impl<'a> Pipeline<'a> {
     /// which its steps read by their ids, binding `params` to `statement`'s
     /// declared parameter slots if any.
     #[inline]
-    pub fn start_with_sinks<'r>(
+    pub(crate) fn start_with_sinks<'r>(
         &'r self,
         env: &'r Env,
         statement: Option<&'r Statement>,

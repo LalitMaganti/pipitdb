@@ -26,6 +26,7 @@ use crate::names::{Name, Names};
 pub use crate::plan::PLAN_NODES_MAX;
 use crate::plan::{CHILDREN_MAX, ColumnId, DynOp, LogicalPlan, PlanNodeId, Scope, has};
 use crate::scalar::BindScalarOp;
+pub use crate::window_builtin::Ranking;
 
 /// What a front end asks to compute: a query, built but not yet prepared.
 pub struct Query<'e> {
