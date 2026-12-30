@@ -198,6 +198,9 @@ pub struct Compiler<'q, 'c> {
     /// When true, `find_column` rejects all column references (used by
     /// [`Compiler::without_columns`]).
     scope_hidden: bool,
+    /// When true, `JOIN ... USING (...)` keeps left columns in their original
+    /// order (SQL semantics) rather than moving joined keys first (PipeSQL).
+    pub using_preserve_left: bool,
     /// Lexically scoped `WITH` entries.
     ctes: CteStack<'q>,
     /// How many queries are being compiled, each within the last.
@@ -653,11 +656,8 @@ impl<'q, 'c> Compiler<'q, 'c> {
         } else {
             self.join_rows(kind, build.rows, build.columns)?
         };
-        let mut coalesce_right: &[Column] = &[];
         let (condition, node) = if !using.is_empty() && using.child_count() > 0 {
-            let (expr, right) = self.compile_using(build.columns, using, kind, right_outer)?;
-            coalesce_right = right;
-            (Some(expr), using)
+            (Some(self.compile_using(build.columns, using, right_outer)?), using)
         } else if !on.is_empty() {
             self.scope.extend_from_slice(build.columns)?;
             (Some(compile_expr(self, on)?), on)
@@ -665,6 +665,8 @@ impl<'q, 'c> Compiler<'q, 'c> {
             self.scope.extend_from_slice(build.columns)?;
             (None, table)
         };
+        let joined = self.builder.joined(joining, condition).map_err(|e| self.at(e, node))?;
+        self.set_rows(joined);
         if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
             if right_outer {
                 self.clear_aliases();
@@ -678,18 +680,20 @@ impl<'q, 'c> Compiler<'q, 'c> {
                 }
                 self.aliases.truncate(prev_aliases);
             }
-        }
-        let joined = self.builder.joined(joining, condition).map_err(|e| self.at(e, node))?;
-        self.set_rows(joined);
-        if !coalesce_right.is_empty() {
-            let mut ext = self.builder.extend(coalesce_right.len())?;
-            for (idx, &right) in coalesce_right.iter().enumerate() {
-                let left = at!(self.scope, idx).column;
-                let a = self.builder.column_value(left)?;
-                let b = self.builder.column_value(right)?;
+        } else if kind == JoinKind::Full && !using.is_empty() && using.child_count() > 0 {
+            let mut ext = self.builder.extend(using.child_count() as usize)?;
+            for i in 0..using.child_count() {
+                let name = self.child(using, i);
+                let left = self.find_column(name)?;
+                let right = self.find_in(build.columns, name)?;
+                let a = self.builder.column_value(left.column)?;
+                let b = self.builder.column_value(right.column)?;
                 let _ = self.builder.case(&[(None, a)], b)?;
                 let expr = finish_expr(self, using)?;
-                at_mut!(self.scope, idx).column = self.builder.compute(&mut ext, expr)?;
+                let col = self.builder.compute(&mut ext, expr)?;
+                if let Some(slot) = self.scope.iter_mut().find(|n| n.column == left.column) {
+                    slot.column = col;
+                }
             }
             self.apply_extension(ext)?;
         }
@@ -749,17 +753,16 @@ impl<'q, 'c> Compiler<'q, 'c> {
     }
 
     /// Compiles `JOIN ... USING (k1, ...)` against `build`, updating
-    /// `self.scope` to put joined keys first (from `build` when `right_outer`).
-    /// For `FULL` joins, also returns the right-side joined key columns to
-    /// coalesce with `self.scope[..n]` after the join.
+    /// `self.scope` (preserving left column order when
+    /// `self.using_preserve_left` is set, else placing joined keys first).
     #[inline(never)]
     pub(crate) fn compile_using(
         &mut self,
         build: &[Named],
         using: Node,
-        kind: JoinKind,
         right_outer: bool,
-    ) -> Result<(Expr, &'q [Column]), Error> {
+    ) -> Result<Expr, Error> {
+        let preserve_left = self.using_preserve_left;
         let scope = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
         let joined_left = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
         let joined_right = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
@@ -778,14 +781,21 @@ impl<'q, 'c> Compiler<'q, 'c> {
                 equal = self.builder.binary(Binary::And, prev, equal)?;
             }
             before = Some(equal);
-            scope.push(if right_outer { right } else { left })?;
+            if !preserve_left {
+                scope.push(if right_outer { right } else { left })?;
+            }
             joined_left.push(left)?;
             joined_right.push(right.column)?;
         }
         for column in self.scope.iter() {
-            if !joined_left.iter().any(|j| j == column) {
-                scope.push(*column)?;
-            }
+            let out = match joined_left.iter().position(|j| j == column) {
+                Some(_) if !preserve_left => continue,
+                Some(idx) if right_outer => {
+                    Named { name: column.name, column: *at!(joined_right, idx) }
+                }
+                _ => *column,
+            };
+            scope.push(out)?;
         }
         for column in build {
             if !joined_right.contains(&column.column) {
@@ -794,7 +804,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         }
         let expr = finish_expr(self, using)?;
         self.scope = scope;
-        Ok((expr, if kind == JoinKind::Full { &**joined_right } else { &[] }))
+        Ok(expr)
     }
 
     /// Where `name`, a `Name` or a `Qualified`, is written, from its alias
@@ -942,6 +952,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         // are dropped once it's compiled.
         let start = core::mem::replace(&mut self.aliases_start, self.aliases.len());
         let hidden = core::mem::replace(&mut self.scope_hidden, false);
+        let preserve_left = core::mem::replace(&mut self.using_preserve_left, false);
         let subs = core::mem::replace(
             &mut self.substitutions,
             SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?,
@@ -950,6 +961,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         let compiled = self.compile_query(query);
         self.depth -= 1;
         self.substitutions = subs;
+        self.using_preserve_left = preserve_left;
         self.scope_hidden = hidden;
         self.clear_aliases();
         self.aliases_start = start;
@@ -1155,6 +1167,7 @@ fn compile_ast<'e>(
         alias_columns: SmallVec::new_in(&scoped, SMALL_VEC_MAX)?,
         aliases_start: 0,
         scope_hidden: false,
+        using_preserve_left: false,
         ctes: CteStack::new(&scoped)?,
         depth: 0,
         expr_depth: 0,

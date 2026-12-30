@@ -348,6 +348,60 @@ fn joins_full_outer() {
 }
 
 #[test]
+fn joins_using_column_order() {
+    // Chained single-key USING preserves left column order (a, b, c, d).
+    let chain = run_with(
+        &REGISTRY,
+        "SELECT * FROM (SELECT 1 AS a, 2 AS b FROM t LIMIT 1) AS t1 \
+         JOIN (SELECT 2 AS b, 3 AS c FROM t LIMIT 1) AS t2 USING (b) \
+         JOIN (SELECT 3 AS c, 4 AS d FROM t LIMIT 1) AS t3 USING (c) \
+         ORDER BY 1, 2, 3, 4",
+    );
+    let names: Vec<&[u8]> = chain.iter().map(|(n, _)| n.as_slice()).collect();
+    let vals: Vec<_> = chain.iter().map(|(_, v)| v.clone()).collect();
+    assert_eq!(names, [&b"a"[..], b"b", b"c", b"d"]);
+    assert_eq!(vals, [nums(&[1]), nums(&[2]), nums(&[3]), nums(&[4])]);
+
+    // Chained multi-key USING preserves left column order (a, b, c, d, e).
+    let multi = run_with(
+        &REGISTRY,
+        "SELECT * FROM (SELECT 1 AS a, 2 AS b, 2 AS c FROM t LIMIT 1) AS t1 \
+         JOIN (SELECT 2 AS b, 2 AS c, 3 AS d, 4 AS e FROM t LIMIT 1) AS t2 USING (b, c) \
+         JOIN (SELECT 3 AS d, 4 AS e FROM t LIMIT 1) AS t3 USING (d, e)",
+    );
+    let mnames: Vec<&[u8]> = multi.iter().map(|(n, _)| n.as_slice()).collect();
+    let mvals: Vec<_> = multi.iter().map(|(_, v)| v.clone()).collect();
+    assert_eq!(mnames, [&b"a"[..], b"b", b"c", b"d", b"e"]);
+    assert_eq!(mvals, [nums(&[1]), nums(&[2]), nums(&[2]), nums(&[3]), nums(&[4])]);
+
+    // RIGHT JOIN USING preserves left column order while taking the right key value in-place.
+    let right = run_with(
+        &REGISTRY,
+        "SELECT * FROM (SELECT v AS a, k AS b FROM t) AS t1 \
+         RIGHT JOIN (SELECT k AS b, w AS c FROM u) AS t2 USING (b) \
+         ORDER BY b, a",
+    );
+    let rnames: Vec<&[u8]> = right.iter().map(|(n, _)| n.as_slice()).collect();
+    assert_eq!(rnames, [&b"a"[..], b"b", b"c"]);
+    assert_eq!(right[0].1, [Some(10.0), Some(20.0), Some(30.0), None]);
+    assert_eq!(right[1].1, nums(&[1, 1, 2, 4]));
+    assert_eq!(right[2].1, nums(&[100, 100, 200, 400]));
+
+    // FULL JOIN USING preserves left column order and coalesces the key in-place.
+    let full = run_with(
+        &REGISTRY,
+        "SELECT * FROM (SELECT v AS a, k AS b FROM t) AS t1 \
+         FULL JOIN (SELECT k AS b, w AS c FROM u) AS t2 USING (b) \
+         ORDER BY b, a",
+    );
+    let fnames: Vec<&[u8]> = full.iter().map(|(n, _)| n.as_slice()).collect();
+    assert_eq!(fnames, [&b"a"[..], b"b", b"c"]);
+    assert_eq!(full[0].1, [Some(10.0), Some(20.0), Some(30.0), Some(40.0), None]);
+    assert_eq!(full[1].1, nums(&[1, 1, 2, 3, 4]));
+    assert_eq!(full[2].1, [Some(100.0), Some(100.0), Some(200.0), None, Some(400.0)]);
+}
+
+#[test]
 fn group_by_having_and_nested_aggregates() {
     // Global aggregates without GROUP BY
     assert_eq!(col0("SELECT sum(v) + count(*) FROM t"), nums(&[104]));
