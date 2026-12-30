@@ -26,8 +26,8 @@ use pipit_kernel::scannable::{Catalog, DynScannable};
 use pipit_kernel::selection::Kept;
 use pipit_kernel::session::{Session, Step};
 use pipit_parquet::{Codec, Codecs};
-use pipit_pipesql::compile::compile;
-use pipit_pipesql::registry::Registry;
+use pipit_syntax::compile::compile;
+use pipit_syntax::registry::Registry;
 use pipitdb::io::Source;
 use pipitdb::io::file::FileSource;
 use pipitdb::io::http::{HttpSource, Transport, Ureq};
@@ -39,7 +39,7 @@ static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
 ]);
 
 static REGISTRY: Registry = Registry::new(&[&PIPESQL, &pipit_sql::SQL]).with_functions(&[
-    pipit_pipesql::choices::CHOICES,
+    pipit_syntax::choices::CHOICES,
     pipit_builtins::STRING_FUNCTIONS,
     pipit_builtins::REGEX_FUNCTIONS,
     pipit_builtins::DATE_FUNCTIONS,

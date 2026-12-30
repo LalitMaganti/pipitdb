@@ -59,17 +59,17 @@ use pipit_kernel::env::Memory;
 use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::row_batch::RowBatch;
 use pipit_kernel::session::OutputColumn;
-use pipit_pipesql::registry::Registry;
+use pipit_syntax::registry::Registry;
 
 pub use io::Source;
 #[cfg(feature = "http")]
 pub use io::http::Transport;
 pub use pipit_kernel::scannable::{Scannable, Unreadable};
-pub use pipit_pipesql::error::{
+pub use pipit_syntax::error::{
     BindError, ErrorKind, LexError, LimitError, Span, SyntaxError, TypeError, Unsupported,
     UnsupportedError,
 };
-pub use pipit_pipesql::lexer::TokenKind;
+pub use pipit_syntax::lexer::TokenKind;
 
 static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
     pipit_pipesql::stages::RELATIONAL,
@@ -85,7 +85,7 @@ static REGISTRY: Registry = Registry::new(&[
     &pipit_sql::SQL,
 ])
 .with_functions(&[
-    pipit_pipesql::choices::CHOICES,
+    pipit_syntax::choices::CHOICES,
     pipit_builtins::STRING_FUNCTIONS,
     #[cfg(feature = "dates")]
     pipit_builtins::DATE_FUNCTIONS,
@@ -150,7 +150,7 @@ impl Error {
         }
     }
 
-    pub(crate) fn from_syntax(query: &str, error: pipit_pipesql::error::Error) -> Error {
+    pub(crate) fn from_syntax(query: &str, error: pipit_syntax::error::Error) -> Error {
         let kind = error.kind();
         if kind == ErrorKind::OutOfMemory {
             return Error::Run(RunError::OutOfMemory);
@@ -160,7 +160,7 @@ impl Error {
         } else {
             error.span
         };
-        let message = pipit_pipesql::diagnostics::render(query, "query", &error);
+        let message = pipit_syntax::diagnostics::render(query, "query", &error);
         match kind {
             ErrorKind::Lex(kind) => Error::Lex(QueryError { kind, span, message }),
             ErrorKind::Syntax(kind) => Error::Syntax(QueryError { kind, span, message }),

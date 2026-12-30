@@ -12,8 +12,9 @@ pipitdb-builtins = { path = "../pipitdb-builtins", default-features = false, fea
 pipitdb-csv = { path = "../pipitdb-csv", optional = true }
 pipitdb-kernel = { path = "../pipitdb-kernel" }
 pipitdb-parquet = { path = "../pipitdb-parquet", optional = true }
-pipitdb-pipesql = { path = "../pipitdb-pipesql", features = ["diagnostics"] }
+pipitdb-pipesql = { path = "../pipitdb-pipesql" }
 pipitdb-sql = { path = "../pipitdb-sql", optional = true }
+pipitdb-syntax = { path = "../pipitdb-syntax", features = ["diagnostics"] }
 
 # Wasm has no sockets: a host there brings its own `Transport`.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

@@ -20,7 +20,7 @@ use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::scannable::{Catalog, DynScannable, Scannable};
 use pipit_kernel::selection::Kept;
 use pipit_kernel::session::{self, OutputColumn, Prepared, Session};
-use pipit_pipesql::compile::compile;
+use pipit_syntax::compile::compile;
 
 #[cfg(any(feature = "parquet", feature = "csv"))]
 use crate::RunError;
