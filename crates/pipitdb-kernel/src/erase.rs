@@ -137,7 +137,7 @@ impl<'a, Raw: 'a> Erased<'a, Raw> {
     }
 
     /// As `with_table`, of a value already boxed.
-    pub fn from_box<T: 'a, Of: TableOf<T, Raw = Raw>>(
+    pub(crate) fn from_box<T: 'a, Of: TableOf<T, Raw = Raw>>(
         value: Box<T>,
         table: &'a Of,
     ) -> Erased<'a, Raw> {

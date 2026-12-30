@@ -13,8 +13,7 @@ use crate::expression::is_null;
 use crate::keywords::same_word;
 
 const WINDOW_FUNCS: [&[u8]; 5] = [b"row_number", b"rank", b"dense_rank", b"lag", b"lead"];
-const RANKS: [pipit_kernel::window_builtin::Ranking; 3] =
-    [RowNumber::new(), Rank::new(), DenseRank::new()];
+const RANKS: [pipit_kernel::query::Ranking; 3] = [RowNumber::new(), Rank::new(), DenseRank::new()];
 
 /// Compiles every window function expression (`Tag::Over`) inside `roots` and
 /// records `(over_node, output_column)` in `compiler.substitutions`.

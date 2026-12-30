@@ -8,6 +8,7 @@ use crate::constraints::{Summary, Values, summarize_one};
 use crate::context::Context;
 use crate::expression::{ExprOp, ExprStep};
 use crate::filter::{self, Range};
+pub use crate::filter::{float_key, string_key};
 use crate::selection::Selection;
 use crate::string_pool::{Id, StringPool};
 

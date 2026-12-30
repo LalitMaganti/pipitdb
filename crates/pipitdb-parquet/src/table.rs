@@ -9,9 +9,8 @@ use pipit_kernel::containers::{SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::context::Context;
 use pipit_kernel::env::Env;
 use pipit_kernel::row_batch::{BATCH_ROWS_MAX, RowBatch};
-use pipit_kernel::scannable::{Scannable, Summary, Unreadable};
+use pipit_kernel::scannable::{DynSource, Scannable, Source, Summary, Unreadable};
 use pipit_kernel::selection::{Kept, Selection};
-use pipit_kernel::step::{DynSource, Source};
 
 use crate::chunk::ChunkReader;
 use crate::footer::ParquetFile;
@@ -639,8 +638,8 @@ mod tests {
     use std::string::{String, ToString};
     use std::vec::Vec;
 
+    use pipit_kernel::condition::float_key;
     use pipit_kernel::env::Env;
-    use pipit_kernel::filter::float_key;
 
     use super::*;
     use crate::Uncompressed;
