@@ -5,14 +5,14 @@ use pipit_kernel::containers::SmallVec;
 use pipit_kernel::ops::{Aggregate, Compute, JoinKind};
 use pipit_kernel::query::SMALL_VEC_MAX;
 
-use pipit_syntax::aggregate::{aggregate, compile_aggregate_call};
 use pipit_syntax::ast::{Node, Tag};
+use pipit_syntax::compile::compile_windows;
 use pipit_syntax::compile::{Compiler, Named, SetOp};
+use pipit_syntax::compile::{aggregate, compile_aggregate_call};
 use pipit_syntax::error::{Error, ErrorCode, Unsupported};
-use pipit_syntax::keywords::same_word;
 use pipit_syntax::lexer::TokenKind;
+use pipit_syntax::lexer::same_word;
 use pipit_syntax::parser::Parser;
-use pipit_syntax::window::compile_windows;
 
 use crate::frontend::Rule;
 

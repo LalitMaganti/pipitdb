@@ -7,8 +7,8 @@ use pipit_kernel::query::build_setting;
 use pipit_syntax::ast::{Node, Tag};
 use pipit_syntax::compile::Compiler;
 use pipit_syntax::error::{Error, ErrorCode};
-use pipit_syntax::keywords::{KeywordTable, same_word};
 use pipit_syntax::lexer::TokenKind;
+use pipit_syntax::lexer::{KeywordTable, same_word};
 use pipit_syntax::parser::Parser;
 use pipit_syntax::registry::Frontend;
 

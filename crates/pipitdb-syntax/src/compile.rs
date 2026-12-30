@@ -19,12 +19,17 @@ use pipit_kernel::query::{Binary, Builder, Column, Expr, Query, Relation};
 use pipit_kernel::query::{PLAN_NODES_MAX, SMALL_VEC_MAX};
 use pipit_kernel::scannable::{Catalog, DynScannable};
 
+pub use crate::aggregate::{
+    GroupKey, aggregate, collect_post_agg, compile_aggregate_call, compute_group_key,
+    count_aggregates, has_aggregate,
+};
 use crate::ast::{Ast, Node, Tag};
 use crate::error::{Error, ErrorCode, Span};
 use crate::expression::{compile_expr, finish_expr};
 use crate::keywords::{hash, same_word};
 use crate::parser::{QUERIES_NESTED_MAX, parse_next_query, parse_query};
 use crate::registry::Registry;
+pub use crate::window::compile_windows;
 
 /// Which set operation combines two relations.
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -3,8 +3,8 @@
 
 use pipit_syntax::ast::{Node, Tag};
 use pipit_syntax::error::{Error, ErrorCode, Span};
-use pipit_syntax::keywords::same_word;
 use pipit_syntax::lexer::TokenKind;
+use pipit_syntax::lexer::same_word;
 use pipit_syntax::parser::Parser;
 
 /// Join kind encoded in a join node's first child (`Tag::Integer`, `len == 0`).

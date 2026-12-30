@@ -8,17 +8,17 @@ extern crate alloc;
 #[macro_use]
 extern crate pipit_kernel;
 
-pub mod aggregate;
+pub(crate) mod aggregate;
 pub mod ast;
-pub mod choices;
+pub(crate) mod choices;
 pub mod compile;
 #[cfg(feature = "diagnostics")]
 pub mod diagnostics;
 pub mod error;
 pub mod expression;
-pub mod keywords;
+pub(crate) mod keywords;
 pub mod lexer;
 pub mod parser;
 pub mod registry;
 pub(crate) mod subquery;
-pub mod window;
+pub(crate) mod window;
