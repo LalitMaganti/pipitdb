@@ -23,6 +23,9 @@ use crate::expression::{
 };
 use crate::function::DynFunction;
 use crate::names::{Name, Names};
+pub use crate::ops::{
+    CteId, Extension, Grouping, JoinKind, Joining, Nulls, Order, Sorting, Windowing,
+};
 pub use crate::plan::PLAN_NODES_MAX;
 use crate::plan::{CHILDREN_MAX, ColumnId, DynOp, LogicalPlan, PlanNodeId, Scope, has};
 use crate::scalar::BindScalarOp;
@@ -649,8 +652,8 @@ mod tests {
     use crate::buffer::Buffer;
     use crate::column::ColumnView;
     use crate::context::Context;
+    use crate::ops::Order;
     use crate::ops::aggregates::{Count, Sum};
-    use crate::ops::{Aggregate, Compute, Order, Scan, Sort};
     use crate::scannable::DynScannable;
     use crate::table::Table;
 
@@ -724,8 +727,6 @@ mod tests {
     }
 
     fn param_query<'e>(env: &'e Env, table: &'e DynScannable<'e>) -> Query<'e> {
-        use crate::ops::Filter;
-
         let mut builder = Builder::new(env).unwrap();
         let (rows, cols) = builder.scan(table).unwrap();
         let a = cols.iter().next().unwrap();

@@ -1,9 +1,10 @@
 //! Shared window function compilation for SQL and PipeSQL.
 
 use pipit_kernel::containers::SmallVec;
-use pipit_kernel::ops::windows::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
-use pipit_kernel::ops::{Compute, DynWindowFunction, Extension, Nulls, Order, Window, Windowing};
+use pipit_kernel::function::DynWindowFunction;
+use pipit_kernel::function::windows::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
 use pipit_kernel::query::SMALL_VEC_MAX;
+use pipit_kernel::query::{Extension, Nulls, Order, Windowing};
 
 use crate::aggregate::{aggregate, bind_aggregate_call, child_count_of};
 use crate::ast::{Node, Tag};

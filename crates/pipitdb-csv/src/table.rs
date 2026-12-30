@@ -800,7 +800,6 @@ mod tests {
 
     #[test]
     fn scans_csv_via_need_bytes() {
-        use pipit_kernel::ops::Scan;
         use pipit_kernel::query::{Builder, Named};
         use pipit_kernel::scannable::DynScannable;
         use pipit_kernel::session::{Session, Step as RunStep};

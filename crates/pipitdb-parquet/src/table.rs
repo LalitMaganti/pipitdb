@@ -1056,7 +1056,6 @@ mod tests {
 
     #[test]
     fn scans_and_materializes_lazy_columns_via_need_bytes() {
-        use pipit_kernel::ops::{Filter, Scan};
         use pipit_kernel::query::{Binary, Builder, Named};
         use pipit_kernel::scannable::DynScannable;
         use pipit_kernel::session::{Session, Step as RunStep};
@@ -1120,7 +1119,6 @@ mod tests {
 
     #[test]
     fn prunes_row_groups_by_string_statistics() {
-        use pipit_kernel::ops::{Filter, Scan};
         use pipit_kernel::query::{Binary, Builder, Named};
         use pipit_kernel::scannable::DynScannable;
         use pipit_kernel::session::{Session, Step as RunStep};

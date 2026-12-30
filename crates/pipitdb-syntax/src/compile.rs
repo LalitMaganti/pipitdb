@@ -8,15 +8,13 @@ use pipit_kernel::containers::{SmallVec, SpillVec};
 use pipit_kernel::env::AllocError;
 use pipit_kernel::env::Env;
 use pipit_kernel::env::ScopedAllocator;
-use pipit_kernel::function::{DynFunction, Function};
-use pipit_kernel::ops::aggregates::{Max, Min};
-use pipit_kernel::ops::{
-    Aggregate, Compute, Cte, CteId, DynAggregate, Extension, Filter, Join, JoinKind, Joining,
-    Limit, Nulls, Order, Scan, Sort, Union,
-};
+use pipit_kernel::function::aggregates::{Max, Min};
+use pipit_kernel::function::{DynAggregate, DynFunction, Function};
 pub use pipit_kernel::query::Named;
-use pipit_kernel::query::{Binary, Builder, Column, Expr, Query, Relation};
-use pipit_kernel::query::{PLAN_NODES_MAX, SMALL_VEC_MAX};
+use pipit_kernel::query::{
+    Binary, Builder, Column, CteId, Expr, Extension, JoinKind, Joining, Nulls, Order,
+    PLAN_NODES_MAX, Query, Relation, SMALL_VEC_MAX,
+};
 use pipit_kernel::scannable::{Catalog, DynScannable};
 
 pub use crate::aggregate::{

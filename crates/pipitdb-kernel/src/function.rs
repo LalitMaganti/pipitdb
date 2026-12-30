@@ -11,6 +11,7 @@ use crate::env::Env;
 use crate::erase::{Erased, FunctionTable, Opaque};
 use crate::error::Error;
 pub use crate::expression::validity_of;
+pub use crate::ops::{DynAggregate, DynWindowFunction, aggregates, windows};
 
 pub trait Function {
     /// Computes it at every row of a batch from its arguments' columns, of

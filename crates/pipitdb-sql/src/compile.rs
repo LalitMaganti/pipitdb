@@ -1,8 +1,7 @@
 //! Compiles `Tag::Select` AST nodes into `pipit_kernel` logical plans.
 
 use pipit_kernel::containers::SmallVec;
-use pipit_kernel::ops::{Aggregate, Compute, Extension, JoinKind};
-use pipit_kernel::query::{Column, SMALL_VEC_MAX};
+use pipit_kernel::query::{Column, Extension, JoinKind, SMALL_VEC_MAX};
 use pipit_syntax::ast::{Node, Tag};
 use pipit_syntax::compile::compile_windows;
 use pipit_syntax::compile::{Compiler, Named, SetOp};

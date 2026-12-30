@@ -12,13 +12,10 @@ use pipit_kernel::containers::SmallVec;
 use pipit_kernel::context::Context;
 use pipit_kernel::env::Heap;
 use pipit_kernel::env::{Env, Memory};
-use pipit_kernel::ops::aggregates::{Avg, Count, Max, Min, Sum};
-use pipit_kernel::ops::windows::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
-use pipit_kernel::ops::{
-    Aggregate, Compute, Cte, DynAggregate, DynWindowFunction, Filter, Join, JoinKind, Limit, Nulls,
-    Order, Scan, Sort, Union, Window,
-};
-use pipit_kernel::query::{Binary, Builder, Named, Unary};
+use pipit_kernel::function::aggregates::{Avg, Count, Max, Min, Sum};
+use pipit_kernel::function::windows::{DenseRank, Lag, Lead, Rank, RowNumber, WindowAggregate};
+use pipit_kernel::function::{DynAggregate, DynWindowFunction};
+use pipit_kernel::query::{Binary, Builder, JoinKind, Named, Nulls, Order, Unary};
 use pipit_kernel::scannable::DynScannable;
 use pipit_kernel::scannable::Table;
 use pipit_kernel::session::{Prepared, Session, Step};
