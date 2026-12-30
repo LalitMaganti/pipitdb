@@ -19,8 +19,8 @@ use pipit_kernel::env::Env;
 use pipit_kernel::error::Error as KernelError;
 use pipit_kernel::scannable::{Catalog, DynScannable, Scannable};
 use pipit_kernel::selection::Kept;
-use pipit_kernel::session::{self, OutputColumn, Prepared, Session};
-use pipit_syntax::compile::compile;
+use pipit_kernel::session::{self, OutputColumn, Prepared as KernelPrepared, Session};
+use pipit_syntax::compile::{compile, compile_next};
 
 #[cfg(any(feature = "parquet", feature = "csv"))]
 use crate::RunError;
@@ -155,6 +155,44 @@ impl<'e> Database<'e> {
             session.prepare(query).map_err(|error| Error::from_prepare_kernel(pipesql, error))?;
         Ok(Statement { prepared, session })
     }
+
+    /// Compiles and prepares the first statement in `sql`, returning it along
+    /// with the unparsed tail after that statement's `;`. Returns `Ok(None)`
+    /// if `sql` contains only whitespace, comments, or empty `;` statements.
+    pub fn prepare_next<'q>(&self, sql: &'q str) -> Result<Option<Prepared<'_, 'q>>, Error> {
+        let Some((statement, next_offset)) = self.prepare_at(sql, 0)? else {
+            return Ok(None);
+        };
+        Ok(Some(Prepared { statement, tail: &sql[next_offset as usize..] }))
+    }
+
+    pub(crate) fn prepare_at(
+        &self,
+        sql: &str,
+        offset: u32,
+    ) -> Result<Option<(Statement<'_>, u32)>, Error> {
+        let Some((query, next_offset)) =
+            compile_next(self.env, &REGISTRY, self, sql.as_bytes(), offset)
+                .map_err(|error| Error::from_syntax(sql, error))?
+        else {
+            return Ok(None);
+        };
+        let session = Session::new(self.env);
+        let span = crate::Span { start: offset, len: next_offset.saturating_sub(offset) };
+        let prepared =
+            session.prepare(query).map_err(|error| Error::from_prepare_kernel_span(span, error))?;
+        Ok(Some((Statement { prepared, session }, next_offset)))
+    }
+}
+
+/// A prepared statement and the unparsed remainder of the SQL string it came
+/// from.
+pub struct Prepared<'db, 'q> {
+    /// The prepared statement.
+    pub statement: Statement<'db>,
+    /// The unparsed tail after this statement (and its terminating `;`, if
+    /// any).
+    pub tail: &'q str,
 }
 
 impl Catalog for Database<'_> {
@@ -251,7 +289,7 @@ impl OpenTable<'_, '_> {
 
 /// A prepared query, runnable through [`Statement::run`].
 pub struct Statement<'db> {
-    prepared: Prepared<'db>,
+    prepared: KernelPrepared<'db>,
     session: Session<'db>,
 }
 

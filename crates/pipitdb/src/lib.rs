@@ -176,6 +176,10 @@ impl Error {
         let span = Span { start: 0, len: u32::try_from(query.len()).unwrap_or(u32::MAX) };
         from_kernel_with_span(error, span)
     }
+
+    pub(crate) fn from_prepare_kernel_span(span: Span, error: KernelError) -> Error {
+        from_kernel_with_span(error, span)
+    }
 }
 
 /// Why running a query failed.
@@ -487,15 +491,35 @@ impl<'e> Database<'e> {
         Ok(Statement { inner, env: self.inner.env(), files: &self.files })
     }
 
-    /// Runs `pipesql` and collects its whole result.
-    pub fn query(&self, pipesql: &str) -> Result<Output, Error> {
-        let mut statement = self.prepare(pipesql)?;
-        let columns: Vec<String> = statement.columns().map(|c| String::from(c.name)).collect();
-        let mut output = Output { rows: Vec::new(), columns };
-        let mut rows = statement.query()?;
-        while let Some(row) = rows.next()? {
-            let values = (0..output.columns.len()).map(|column| row.get(column));
-            output.rows.push(values.collect::<Result<_, _>>()?);
+    /// Compiles and prepares the first statement in `sql`, returning it along
+    /// with the unparsed tail after that statement's `;`. Returns `Ok(None)`
+    /// if `sql` contains only whitespace, comments, or empty `;` statements.
+    pub fn prepare_next<'q>(&self, sql: &'q str) -> Result<Option<Prepared<'_, 'q>>, Error> {
+        let Some(next) = self.inner.prepare_next(sql)? else {
+            return Ok(None);
+        };
+        let statement =
+            Statement { inner: next.statement, env: self.inner.env(), files: &self.files };
+        Ok(Some(Prepared { statement, tail: next.tail }))
+    }
+
+    /// Runs every semicolon-delimited statement in `sql` sequentially and
+    /// collects the last statement's result (or an empty [`Output`] if `sql`
+    /// has no statements).
+    pub fn query(&self, sql: &str) -> Result<Output, Error> {
+        let mut offset = 0;
+        let mut output = Output::default();
+        while let Some((inner, next_offset)) = self.inner.prepare_at(sql, offset)? {
+            offset = next_offset;
+            let mut statement = Statement { inner, env: self.inner.env(), files: &self.files };
+            let columns: Vec<String> = statement.columns().map(|c| String::from(c.name)).collect();
+            let mut current = Output { rows: Vec::new(), columns };
+            let mut rows = statement.query()?;
+            while let Some(row) = rows.next()? {
+                let values = (0..current.columns.len()).map(|column| row.get(column));
+                current.rows.push(values.collect::<Result<_, _>>()?);
+            }
+            output = current;
         }
         Ok(output)
     }
@@ -601,6 +625,16 @@ pub struct Column<'a> {
     pub data_type: Type,
     /// Whether it can hold `NULL`.
     pub nullable: bool,
+}
+
+/// A prepared statement and the unparsed remainder of the SQL string it came
+/// from.
+pub struct Prepared<'db, 'q> {
+    /// The prepared statement.
+    pub statement: Statement<'db>,
+    /// The unparsed tail after this statement (and its terminating `;`, if
+    /// any).
+    pub tail: &'q str,
 }
 
 /// A query, prepared to run any number of times over a database's tables.
@@ -1019,6 +1053,55 @@ mod tests {
         let error = error.unwrap_err();
         assert_eq!(error, Error::Run(RunError::Overflow));
         assert_eq!(error.to_string(), "an integer result didn't fit in 64 bits");
+    }
+
+    #[test]
+    fn prepares_multiple_statements_with_tail_and_query_returns_last() {
+        let db = database();
+        let sql = ";; -- leading comment\nFROM ids |> WHERE id = 10 |> SELECT v;\n\
+                   SELECT v FROM ids WHERE id = 12; ; /* trailing */";
+
+        // `prepare_next` yields each statement and its unparsed tail.
+        let mut rest = sql;
+        let mut results = Vec::new();
+        while let Some(Prepared { mut statement, tail }) = db.prepare_next(rest).unwrap() {
+            let mut rows = statement.query().unwrap();
+            let mut values = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                values.push(row.get_i64(0).unwrap());
+            }
+            results.push(values);
+            rest = tail;
+        }
+        assert_eq!(results, [alloc::vec![Some(1)], alloc::vec![Some(3)]]);
+
+        // `query` runs all statements and returns the last statement's output.
+        let last = db.query(sql).unwrap();
+        assert_eq!(last.rows, [alloc::vec![Value::Int64(3)]]);
+
+        // Empty / comment-only input returns an empty output.
+        let empty = db.query(";; -- nothing here").unwrap();
+        assert!(empty.columns.is_empty() && empty.rows.is_empty());
+
+        // Statement 1 succeeds even when statement 2 has a lex error right after `;`.
+        let mixed = "FROM ids |> SELECT id; 'unterminated";
+        let first = db.prepare_next(mixed).unwrap().unwrap();
+        let err = db.prepare_next(first.tail).err().unwrap();
+        let Error::Lex(ref query_error) = err else {
+            panic!("expected Lex error, got {err:?}");
+        };
+        assert_eq!(query_error.kind, LexError::UnterminatedString);
+        assert_eq!(&first.tail[query_error.span.range()], "'unterminated");
+
+        // `query` preserves exact full-input spans and line numbers on later statements.
+        let bad_second = "FROM ids |> SELECT id;\nFROM nowhere";
+        let err = db.query(bad_second).unwrap_err();
+        let Error::Bind(ref query_error) = err else {
+            panic!("expected Bind error, got {err:?}");
+        };
+        assert_eq!(query_error.kind, BindError::UnknownTable);
+        assert_eq!(&bad_second[query_error.span.range()], "nowhere");
+        assert!(err.to_string().contains("query:2:6"), "{err}");
     }
 
     #[test]
