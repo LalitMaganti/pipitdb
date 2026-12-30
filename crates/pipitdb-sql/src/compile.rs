@@ -1,7 +1,7 @@
 //! Compiles `Tag::Select` AST nodes into `pipit_kernel` logical plans.
 
 use pipit_kernel::containers::SmallVec;
-use pipit_kernel::ops::{Aggregate, Compute, Extension, Filter, Join, JoinKind};
+use pipit_kernel::ops::{Aggregate, Compute, Extension, JoinKind};
 use pipit_kernel::query::{Column, SMALL_VEC_MAX};
 use pipit_syntax::aggregate::{
     GroupKey, collect_post_agg, compute_group_key, count_aggregates, has_aggregate,
@@ -13,7 +13,7 @@ use pipit_syntax::expression::compile_expr;
 use pipit_syntax::keywords::same_word;
 use pipit_syntax::window::compile_windows;
 
-use crate::parse::{SqlJoinKind, SqlSetOp};
+use crate::parse::SqlSetOp;
 
 /// Compiles a SQL query `Tag::List` node into `compiler`.
 pub(crate) fn compile_sql(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
@@ -52,11 +52,7 @@ fn compile_select_block(
     let having = compiler.child(select, 5);
     compile_from(compiler, from, select)?;
     if !where_expr.is_empty() {
-        let condition = compile_expr(compiler, where_expr)?;
-        let rows = compiler.rows();
-        let rows =
-            compiler.builder.filter(rows, condition).map_err(|e| compiler.at(e, where_expr))?;
-        compiler.set_rows(rows);
+        compiler.apply_filter(where_expr)?;
     }
     let grouped = group_by.child_count() > 0
         || !having.is_empty()
@@ -74,7 +70,7 @@ fn compile_from(compiler: &mut Compiler<'_, '_>, from: Node, select: Node) -> Re
     if from.child_count() == 0 {
         return Err(Error::new(ErrorCode::ExpectedSource, compiler.span(select)));
     }
-    let (source, alias) = source_of(compiler, compiler.child(from, 0));
+    let (source, alias) = compiler.source_of(compiler.child(from, 0));
     let relation = compiler.compile_relation(source)?;
     if let Some(alias) = alias {
         compiler.add_alias(alias, relation.columns, relation.table)?;
@@ -89,41 +85,19 @@ fn compile_from(compiler: &mut Compiler<'_, '_>, from: Node, select: Node) -> Re
 
 /// Compiles one join item `[kind_marker, source, on, using]`.
 fn compile_join(compiler: &mut Compiler<'_, '_>, item: Node) -> Result<(), Error> {
-    let kind = match compiler.child(item, 0).span().start {
-        0 => SqlJoinKind::Inner,
-        1 => SqlJoinKind::Left,
-        2 => SqlJoinKind::Right,
+    let (kind, right_outer) = match compiler.child(item, 0).span().start {
+        0 => (JoinKind::Inner, false),
+        1 => (JoinKind::Left, false),
+        2 => (JoinKind::Left, true),
         _ => failed!(),
     };
-    let (table, alias) = source_of(compiler, compiler.child(item, 1));
-    let on = compiler.child(item, 2);
-    let using = compiler.child(item, 3);
-    let build = compiler.compile_relation(table)?;
-    if let Some(alias) = alias {
-        compiler.add_alias(alias, build.columns, build.table)?;
-    }
-    let joining = match kind {
-        SqlJoinKind::Inner => compiler.join_rows(JoinKind::Inner, build.rows, build.columns)?,
-        SqlJoinKind::Left => compiler.join_rows(JoinKind::Left, build.rows, build.columns)?,
-        SqlJoinKind::Right => {
-            let so_far = compiler.rows();
-            let carried = compiler.builder.columns(&so_far)?;
-            let probe = (build.rows, build.columns.iter().map(|n| n.column));
-            compiler.builder.join(JoinKind::Left, probe, (so_far, carried.iter().copied()))?
-        }
-    };
-    let (condition, node) = if using.child_count() > 0 {
-        (Some(compiler.compile_using(build.columns, using, kind == SqlJoinKind::Right)?), using)
-    } else if !on.is_empty() {
-        compiler.scope.extend_from_slice(build.columns)?;
-        (Some(compile_expr(compiler, on)?), on)
-    } else {
-        compiler.scope.extend_from_slice(build.columns)?;
-        (None, table)
-    };
-    let joined = compiler.builder.joined(joining, condition).map_err(|e| compiler.at(e, node))?;
-    compiler.set_rows(joined);
-    Ok(())
+    compiler.apply_join(
+        kind,
+        right_outer,
+        compiler.child(item, 1),
+        compiler.child(item, 2),
+        compiler.child(item, 3),
+    )
 }
 
 /// Compiles a non-aggregated `SELECT [DISTINCT] ... [ORDER BY ...] [LIMIT ...]`.
@@ -141,9 +115,7 @@ fn compile_plain(
     for i in 0..select_list.child_count() {
         project_item(compiler, compiler.child(select_list, i), scope, &mut extension)?;
     }
-    let rows = compiler.rows();
-    let rows = compiler.builder.extended(rows, extension)?;
-    compiler.set_rows(rows);
+    compiler.apply_extension(extension)?;
     if distinct {
         compiler.substitutions.retain(|_| false);
         compiler.apply_distinct(scope)?;
@@ -212,10 +184,7 @@ fn compile_grouped(
 
     compiler.substitutions = subs;
     if !having.is_empty() {
-        let cond = compile_expr(compiler, having)?;
-        let rows = compiler.rows();
-        let rows = compiler.builder.filter(rows, cond).map_err(|e| compiler.at(e, having))?;
-        compiler.set_rows(rows);
+        compiler.apply_filter(having)?;
     }
     compile_windows(compiler, &[select_list, order_by])?;
     let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
@@ -223,9 +192,7 @@ fn compile_grouped(
     for i in 0..select_list.child_count() {
         project_grouped_item(compiler, compiler.child(select_list, i), scope, &mut post_ext)?;
     }
-    let rows = compiler.rows();
-    let rows = compiler.builder.extended(rows, post_ext)?;
-    compiler.set_rows(rows);
+    compiler.apply_extension(post_ext)?;
     if distinct {
         compiler.apply_distinct(scope)?;
     }
@@ -255,7 +222,7 @@ fn resolve_group_key(
         if idx >= select_list.child_count() {
             return Err(Error::new(ErrorCode::UnknownColumn, compiler.span(key)));
         }
-        let (expr, _) = unalias(compiler, compiler.child(select_list, idx));
+        let (expr, _) = compiler.unalias(compiler.child(select_list, idx));
         if expr.tag() == Tag::Star
             || (expr.tag() == Tag::Qualified && compiler.child(expr, 1).tag() == Tag::Star)
         {
@@ -294,7 +261,7 @@ fn project_item(
         scope.extend_from_slice(cols)?;
         return Ok(());
     }
-    let (value, alias) = unalias(compiler, item);
+    let (value, alias) = compiler.unalias(item);
     let name = alias.map(|a| compiler.add_name(a.span())).transpose()?;
     if matches!(value.tag(), Tag::Name | Tag::Qualified) {
         let column = compiler.find_column(value)?;
@@ -322,7 +289,7 @@ fn project_grouped_item(
     {
         return Err(Error::unsupported(Unsupported::SelectExpression, compiler.span(item)));
     }
-    let (value, alias) = unalias(compiler, item);
+    let (value, alias) = compiler.unalias(item);
     let name = match alias {
         Some(a) => compiler.add_name(a.span())?,
         None if value.tag() == Tag::Name => compiler.add_name(value.span())?,
@@ -421,22 +388,4 @@ fn compile_right_branch<'q, 'c>(
     result?;
     let Some(right_rows) = right_rows else { failed!() };
     Ok(pipit_syntax::compile::Scanned { rows: right_rows, columns: right_scope, table: None })
-}
-
-/// The source and its alias (`Some(name)` for a bare table name or `AS alias`).
-fn source_of(compiler: &Compiler<'_, '_>, node: Node) -> (Node, Option<Node>) {
-    match node.tag() {
-        Tag::Named => (compiler.child(node, 0), Some(compiler.child(node, 1))),
-        Tag::Name => (node, Some(node)),
-        _ => (node, None),
-    }
-}
-
-/// Unwraps `Named(expr, alias)` into `(expr, Some(alias))`, or `(node, None)`.
-fn unalias(compiler: &Compiler<'_, '_>, node: Node) -> (Node, Option<Node>) {
-    if node.tag() == Tag::Named {
-        (compiler.child(node, 0), Some(compiler.child(node, 1)))
-    } else {
-        (node, None)
-    }
 }

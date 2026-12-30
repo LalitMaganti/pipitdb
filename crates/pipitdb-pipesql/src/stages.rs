@@ -3,7 +3,7 @@
 
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::names::Name;
-use pipit_kernel::ops::{Aggregate, Compute, Extension, Filter, Join, JoinKind};
+use pipit_kernel::ops::{Aggregate, Compute, Extension, JoinKind};
 use pipit_kernel::query::SMALL_VEC_MAX;
 
 use crate::aggregate::{aggregate, compile_aggregate_call};
@@ -280,7 +280,7 @@ fn parse_distinct_sources(parser: &mut Parser<'_>) -> Result<Node, Error> {
 /// cross-joining any after the first. Each source's columns are in scope and
 /// named by its alias, or by its table name if it has none.
 fn compile_from(compiler: &mut Compiler<'_, '_>, list: Node) -> Result<(), Error> {
-    let (source, alias) = source_of(compiler, compiler.child(list, 0));
+    let (source, alias) = compiler.source_of(compiler.child(list, 0));
     let relation = compiler.compile_relation(source)?;
     if let Some(alias) = alias {
         compiler.add_alias(alias, relation.columns, relation.table)?;
@@ -288,7 +288,13 @@ fn compile_from(compiler: &mut Compiler<'_, '_>, list: Node) -> Result<(), Error
     compiler.scope = relation.columns;
     compiler.set_rows(relation.rows);
     for i in 1..list.child_count() {
-        join_source(compiler, compiler.child(list, i), JoinKind::Inner, None)?;
+        compiler.apply_join(
+            JoinKind::Inner,
+            false,
+            compiler.child(list, i),
+            Node::empty(),
+            Node::empty(),
+        )?;
     }
     Ok(())
 }
@@ -340,84 +346,39 @@ fn compile_as(compiler: &mut Compiler<'_, '_>, name: Node) -> Result<(), Error> 
     compiler.add_alias(name, scope, None)
 }
 
-/// Unpacks a source node into the source and its alias: the `AS` name if
-/// `Named`, or the source itself if it's a table name; a subquery without `AS`
-/// has none.
-fn source_of(compiler: &Compiler<'_, '_>, node: Node) -> (Node, Option<Node>) {
-    if node.tag() == Tag::Named {
-        (compiler.child(node, 0), Some(compiler.child(node, 1)))
-    } else {
-        (node, (node.tag() == Tag::Name).then_some(node))
-    }
-}
-
 /// `WHERE c`: keeps the rows condition `c` is true for.
 fn compile_where(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
-    let condition = compile_expr(compiler, node)?;
-    let rows = compiler.rows();
-    let rows = compiler.builder.filter(rows, condition).map_err(|e| compiler.at(e, node))?;
-    compiler.set_rows(rows);
-    Ok(())
+    compiler.apply_filter(node)
 }
 
 /// `[INNER] JOIN t ON c`: each pair of a row so far and a row of table `t`
 /// that condition `c` is true for, with the columns of both. Or `USING (k)`,
 /// as `ON k = t.k`, with `k` once.
 fn compile_inner_join(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
-    join_source(
-        compiler,
-        compiler.child(node, 0),
+    compiler.apply_join(
         JoinKind::Inner,
-        Some((compiler.child(node, 1), compiler.child(node, 2))),
+        false,
+        compiler.child(node, 0),
+        compiler.child(node, 1),
+        compiler.child(node, 2),
     )
 }
 
 /// `LEFT [OUTER] JOIN t ON c`: as `JOIN`, and each row so far that `c` is
 /// true for with no row of `t`, with nulls for `t`'s columns.
 fn compile_left_join(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
-    join_source(
-        compiler,
-        compiler.child(node, 0),
+    compiler.apply_join(
         JoinKind::Left,
-        Some((compiler.child(node, 1), compiler.child(node, 2))),
+        false,
+        compiler.child(node, 0),
+        compiler.child(node, 1),
+        compiler.child(node, 2),
     )
 }
 
 /// `CROSS JOIN t`: each pair of a row so far and a row of table `t`.
 fn compile_cross_join(compiler: &mut Compiler<'_, '_>, source: Node) -> Result<(), Error> {
-    join_source(compiler, source, JoinKind::Inner, None)
-}
-
-/// Joins the rows so far to `source`, of `kind`, with optional `(on, using)`
-/// condition.
-fn join_source(
-    compiler: &mut Compiler<'_, '_>,
-    source: Node,
-    kind: JoinKind,
-    condition: Option<(Node, Node)>,
-) -> Result<(), Error> {
-    let (table, alias) = source_of(compiler, source);
-    let build = compiler.compile_relation(table)?;
-    if let Some(alias) = alias {
-        compiler.add_alias(alias, build.columns, build.table)?;
-    }
-    let joining = compiler.join_rows(kind, build.rows, build.columns)?;
-    let (condition, node) = match condition {
-        Some((_, using)) if using.child_count() != 0 => {
-            (Some(compiler.compile_using(build.columns, using, false)?), using)
-        }
-        Some((on, _)) => {
-            compiler.scope.extend_from_slice(build.columns)?;
-            (Some(compile_expr(compiler, on)?), on)
-        }
-        None => {
-            compiler.scope.extend_from_slice(build.columns)?;
-            (None, table)
-        }
-    };
-    let joined = compiler.builder.joined(joining, condition).map_err(|e| compiler.at(e, node))?;
-    compiler.set_rows(joined);
-    Ok(())
+    compiler.apply_join(JoinKind::Inner, false, source, Node::empty(), Node::empty())
 }
 
 // These stages change which columns are in scope and what they're called,
@@ -450,28 +411,18 @@ fn project(compiler: &mut Compiler<'_, '_>, list: Node, extend: bool) -> Result<
             scope.extend_from_slice(compiler.scope)?;
             continue;
         }
-        let (value, alias) = unalias(compiler, item);
+        let (value, alias) = compiler.unalias(item);
         let name = name_of(compiler, alias)?;
         scope.push(value_of(compiler, value, name, &mut extension)?)?;
     }
     compiler.substitutions.retain(|_| false);
-    let rows = compiler.rows();
-    let rows = compiler.builder.extended(rows, extension)?;
-    compiler.set_rows(rows);
+    compiler.apply_extension(extension)?;
     // A new table, as GoogleSQL's `SELECT` makes, which no alias names.
     compiler.scope = scope;
     if !extend {
         compiler.clear_aliases();
     }
     Ok(())
-}
-
-/// `item`, and its name if it's a `Named`.
-fn unalias(compiler: &Compiler<'_, '_>, item: Node) -> (Node, Option<Node>) {
-    if item.tag() != Tag::Named {
-        return (item, None);
-    }
-    (compiler.child(item, 0), Some(compiler.child(item, 1)))
 }
 
 /// The name `alias` gives, if there is one.
@@ -551,9 +502,7 @@ fn change_in_place(
             column.column = value_of(compiler, value, Some(found.name), &mut extension)?.column;
         }
     }
-    let rows = compiler.rows();
-    let rows = compiler.builder.extended(rows, extension)?;
-    compiler.set_rows(rows);
+    compiler.apply_extension(extension)?;
     compiler.scope = scope;
     Ok(())
 }
@@ -626,14 +575,14 @@ fn compile_aggregate(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), 
     let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
     let mut extension = compiler.builder.extend(keys + aggregates)?;
     for i in 0..by.child_count() {
-        let (key, alias) = unalias(compiler, compiler.child(by, i));
+        let (key, alias) = compiler.unalias(compiler.child(by, i));
         let name = name_of(compiler, alias)?;
         let column = value_of(compiler, key, name, &mut extension)?;
         compiler.builder.group_by(&mut grouping, column.column).map_err(|e| compiler.at(e, key))?;
         scope.push(column)?;
     }
     for i in 0..list.child_count() {
-        let (item, alias) = unalias(compiler, compiler.child(list, i));
+        let (item, alias) = compiler.unalias(compiler.child(list, i));
         let span = compiler.span(item);
         if item.tag() != Tag::Call || item.child_count() != 2 {
             return Err(Error::unsupported(Unsupported::Aggregate, span));
