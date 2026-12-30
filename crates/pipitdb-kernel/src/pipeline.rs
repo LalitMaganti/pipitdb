@@ -307,6 +307,18 @@ pub struct Execution<'p> {
     output: RowBatch<'p>,
 }
 
+/// Where a run suspended on `Error::Pending`, so the next `poll_next`
+/// resumes without resetting an in-progress batch or re-running earlier steps.
+#[derive(Clone, Copy)]
+enum Paused {
+    /// Not suspended.
+    None,
+    /// An operator in segment `k` suspended; resume without resetting `output`.
+    Operator(usize),
+    /// Transform `step` in segment `k` suspended on its batch.
+    Transform(usize, usize),
+}
+
 /// A run's records and states, and how it went.
 pub(crate) struct Run<'p> {
     /// What's run, with its segments, its steps' slots, and its source's
@@ -314,9 +326,8 @@ pub(crate) struct Run<'p> {
     states: RunStates<'p, Segment, Slot<'p>>,
     /// The next operator segment whose `start` hasn't run yet.
     started: usize,
-    /// If a transform suspended on `Error::Pending`, its `(segment, step)` to
-    /// resume on the same batch without re-running earlier steps.
-    paused_transform: Option<(usize, usize)>,
+    /// Where this run suspended on `Error::Pending`, if it did.
+    paused: Paused,
     /// Why a step failed, if one has. Its segment then reports that it
     /// ended, so the loop pays for failures only where segments end.
     failed: Cell<Option<Error>>,
@@ -486,7 +497,7 @@ impl<'p> Run<'p> {
         };
         let states =
             RunStates::new(context, pipeline, lent, segment, |_| Slot { input: RowBatch::new() })?;
-        Ok(Run { states, started: 1, paused_transform: None, failed: Cell::new(None) })
+        Ok(Run { states, started: 1, paused: Paused::None, failed: Cell::new(None) })
     }
 
     pub(crate) fn poll_next(
@@ -517,20 +528,21 @@ impl<'p> Run<'p> {
             }
         }
         let last = count - 1;
-        let (mut k, mut resume_transform) = match self.paused_transform.take() {
-            Some((k, i)) => (k, Some(i)),
-            None => (self.ready(last), None),
+        let (mut k, mut resume) = match core::mem::replace(&mut self.paused, Paused::None) {
+            Paused::None => (self.ready(last), Paused::None),
+            Paused::Operator(k) => (k, Paused::Operator(k)),
+            Paused::Transform(k, i) => (k, Paused::Transform(k, i)),
         };
         loop {
-            if resume_transform.is_none()
+            if matches!(resume, Paused::None)
                 && let Some(sink) = self.unbuilt_segment_dep(k, context)
             {
                 return Ok(RunPoll::NeedSink(sink));
             }
-            let made = if let Some(first) = resume_transform.take() {
-                self.resume_transform(context, k, first, output)
-            } else {
-                self.make(context, k, output)
+            let made = match core::mem::replace(&mut resume, Paused::None) {
+                Paused::Transform(_, first) => self.resume_transform(context, k, first, output),
+                Paused::Operator(_) => self.make(context, k, true, output),
+                Paused::None => self.make(context, k, false, output),
             };
             match made {
                 Made::Nothing => k = self.ready(k),
@@ -597,7 +609,7 @@ impl<'p> Run<'p> {
         let last = self.states.pipeline().segment_count - 1;
         let mut k = self.ready(last);
         loop {
-            match self.make(context, k, output) {
+            match self.make(context, k, false, output) {
                 Made::Nothing => k = self.ready(k),
                 Made::Batch if k == last => return Ok(true),
                 Made::End if let Some(error) = self.failed.get() => return Err(error),
@@ -638,7 +650,13 @@ impl<'p> Run<'p> {
 
     /// Runs segment `k` once. Its batch goes to the next operator's input, or
     /// to `output` if it is the last segment.
-    fn make(&mut self, context: &mut Context, k: usize, output: &mut RowBatch<'p>) -> Made {
+    fn make(
+        &mut self,
+        context: &mut Context,
+        k: usize,
+        resuming: bool,
+        output: &mut RowBatch<'p>,
+    ) -> Made {
         let (segments, slots, mut calls) = self.states.split();
         let segment = at_mut!(segments, k);
         let end = segment.end;
@@ -649,19 +667,14 @@ impl<'p> Run<'p> {
             (Self::read_source(failed, &mut calls, context, batch), 0)
         } else {
             let input = &at!(before, segment.head).input;
-            let made = Self::execute(failed, &mut calls, context, segment, input, batch);
+            let made = Self::execute(failed, &mut calls, context, segment, resuming, input, batch);
+            if made == Made::Pending {
+                self.paused = Paused::Operator(k);
+            }
             (made, segment.head + 1)
         };
         if made == Made::Batch {
-            Self::transform(
-                failed,
-                &mut self.paused_transform,
-                k,
-                &mut calls,
-                context,
-                (first, end),
-                batch,
-            )
+            Self::transform(failed, &mut self.paused, k, &mut calls, context, (first, end), batch)
         } else {
             made
         }
@@ -678,21 +691,13 @@ impl<'p> Run<'p> {
         let end = at!(segments, k).end;
         let Some((_, after)) = slots.split_at_mut_checked(end) else { failed!() };
         let batch = if after.is_empty() { output } else { &mut at_mut!(after, 0).input };
-        Self::transform(
-            &self.failed,
-            &mut self.paused_transform,
-            k,
-            &mut calls,
-            context,
-            (first, end),
-            batch,
-        )
+        Self::transform(&self.failed, &mut self.paused, k, &mut calls, context, (first, end), batch)
     }
 
     /// Runs transforms `first` to `end` over `batch`.
     fn transform(
         failed: &Cell<Option<Error>>,
-        paused: &mut Option<(usize, usize)>,
+        paused: &mut Paused,
         k: usize,
         calls: &mut RunCalls<'_, 'p>,
         context: &mut Context,
@@ -709,7 +714,7 @@ impl<'p> Run<'p> {
             match calls.process(i, context, batch) {
                 Ok(()) => {}
                 Err(Error::Pending) => {
-                    *paused = Some((k, i));
+                    *paused = Paused::Transform(k, i);
                     return Made::Pending;
                 }
                 Err(error) => return Self::fail(failed, error),
@@ -755,6 +760,7 @@ impl<'p> Run<'p> {
         calls: &mut RunCalls<'_, 'p>,
         context: &mut Context,
         segment: &mut Segment,
+        resuming: bool,
         input: &RowBatch,
         output: &mut RowBatch<'p>,
     ) -> Made {
@@ -762,11 +768,15 @@ impl<'p> Run<'p> {
         let progress = match segment.status {
             Status::Done => return Self::end(output),
             Status::Ready => {
-                output.reset(0);
+                if !resuming {
+                    output.reset(0);
+                }
                 calls.execute(op, context, input, output)
             }
             Status::Ended => {
-                output.reset(0);
+                if !resuming {
+                    output.reset(0);
+                }
                 calls.finish(op, context, output)
             }
             Status::Waiting => failed!(),
@@ -1684,5 +1694,73 @@ pub(crate) mod tests {
         let mut execution = empty.start_with_sinks(env, None, &sinks, None, &[]).unwrap();
         assert!(matches!(execution.step().unwrap(), RunStep::Done));
         assert_eq!(builds_b.get(), 1);
+    }
+
+    #[test]
+    fn waits_on_need_bytes_in_operator_finish_without_resetting_output() {
+        struct AppendStream {
+            right: BreakerId,
+        }
+        impl Operator for AppendStream {
+            const NAME: &'static str = "AppendStream";
+            type State = ();
+            fn new_state(&self, _: &mut Context) -> Result<(), Error> {
+                Ok(())
+            }
+            fn execute(
+                &self,
+                context: &mut Context,
+                (): &mut (),
+                input: &RowBatch,
+                output: &mut RowBatch,
+            ) -> Result<Progress, Error> {
+                output.copy_from(context.env(), input)?;
+                Ok(Progress::NeedInput)
+            }
+            fn finish(
+                &self,
+                context: &mut Context,
+                (): &mut (),
+                output: &mut RowBatch,
+            ) -> Result<Progress, Error> {
+                if crate::erase::poll_stream(context, self.right, output)? {
+                    Ok(Progress::MoreOutput)
+                } else {
+                    Ok(Progress::Done)
+                }
+            }
+        }
+        let env = Env::current();
+        let mut sinks = Sinks::new(env).unwrap();
+        // Right stream has both a suspending source and a suspending transform
+        // in its final segment, so `output` already holds rows when the
+        // transform suspends on `Error::Pending`.
+        let right_pipe = pipeline(
+            WaitingNumbers { numbers: Numbers { batches: 2 }, file: 1 },
+            [transform(WaitingTransform { file: 2 })],
+        );
+        let right = sinks.add_stream(right_pipe).unwrap();
+        let outer = pipeline(Numbers { batches: 1 }, [operator(AppendStream { right })]);
+        let mut execution = outer.start_with_sinks(env, None, &sinks, None, &[]).unwrap();
+        let (mut reads, mut out) = (0, Vec::new());
+        loop {
+            match execution.step().unwrap() {
+                RunStep::NeedBytes(mut req) => {
+                    reads += 1;
+                    let offset = req.offset();
+                    req.dst().copy_from_slice(&offset.to_le_bytes());
+                    req.complete();
+                }
+                RunStep::Batch(batch) => {
+                    let rows = (0..batch.selection().len() as usize)
+                        .map(|r| batch.column(0).int64s()[r])
+                        .collect::<Vec<_>>();
+                    out.push(rows);
+                }
+                RunStep::Done => break,
+            }
+        }
+        assert_eq!(reads, 4);
+        assert_eq!(out, [[0, 1], [0, 1], [2, 3]]);
     }
 }
