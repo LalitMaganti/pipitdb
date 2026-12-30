@@ -4,8 +4,8 @@
 use pipit_syntax::ast::{Node, Tag};
 use pipit_syntax::error::{Error, ErrorCode, Span};
 use pipit_syntax::keywords::same_word;
-use pipit_syntax::lexer::{Token, TokenKind};
-use pipit_syntax::parser::{Parser, leaf};
+use pipit_syntax::lexer::TokenKind;
+use pipit_syntax::parser::Parser;
 
 /// Join kind encoded in a join node's first child (`Tag::Integer`, `len == 0`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,22 +91,15 @@ pub(crate) fn parse_sql(parser: &mut Parser<'_>) -> Result<Node, Error> {
 fn parse_set_op(parser: &mut Parser<'_>) -> Result<Node, Error> {
     let mut left = parse_intersect(parser)?;
     loop {
-        let op = if parser.at_word("union") {
-            parser.advance()?;
-            if parser.at_word("all") {
-                parser.advance()?;
+        let op = if parser.eat_word("union")? {
+            if parser.eat_word("all")? {
                 SqlSetOp::UnionAll
             } else {
-                if parser.at_word("distinct") {
-                    parser.advance()?;
-                }
+                parser.eat_word("distinct")?;
                 SqlSetOp::UnionDistinct
             }
-        } else if parser.at_word("except") {
-            parser.advance()?;
-            if parser.at_word("distinct") {
-                parser.advance()?;
-            }
+        } else if parser.eat_word("except")? {
+            parser.eat_word("distinct")?;
             SqlSetOp::Except
         } else {
             return Ok(left);
@@ -120,11 +113,8 @@ fn parse_set_op(parser: &mut Parser<'_>) -> Result<Node, Error> {
 /// Parses `primary (INTERSECT [DISTINCT] primary)*`.
 fn parse_intersect(parser: &mut Parser<'_>) -> Result<Node, Error> {
     let mut left = parse_primary(parser)?;
-    while parser.at_word("intersect") {
-        parser.advance()?;
-        if parser.at_word("distinct") {
-            parser.advance()?;
-        }
+    while parser.eat_word("intersect")? {
+        parser.eat_word("distinct")?;
         let right = parse_primary(parser)?;
         let tag = marker(SqlSetOp::Intersect as u32);
         left = parser.list(Tag::List, &[tag, left, right]);
@@ -142,49 +132,25 @@ fn parse_primary(parser: &mut Parser<'_>) -> Result<Node, Error> {
 
 /// Parses `SELECT [DISTINCT|ALL] items [FROM ...] [WHERE ...] [GROUP BY ...] [HAVING ...]`.
 fn parse_select_block(parser: &mut Parser<'_>) -> Result<Node, Error> {
-    if !parser.at_word("select") {
-        return Err(Error::new(ErrorCode::ExpectedWord, parser.current().span));
-    }
-    parser.advance()?;
+    parser.expect_word("select")?;
     let distinct = if parser.at_word("distinct") {
         let token = parser.advance()?;
         Node::leaf(Tag::Word, token.span)
     } else {
-        if parser.at_word("all") {
-            parser.advance()?;
-        }
+        parser.eat_word("all")?;
         Node::empty()
     };
-    let select_list =
-        parser.items(Tag::List, TokenKind::Comma, &mut |parser, _| parse_select_item(parser))?;
-    let from = if parser.at_word("from") {
-        parser.advance()?;
-        parse_from(parser)?
+    let select_list = parser.comma_list(parse_select_item)?;
+    let from =
+        if parser.eat_word("from")? { parse_from(parser)? } else { parser.list(Tag::List, &[]) };
+    let where_expr = if parser.eat_word("where")? { parser.expression()? } else { Node::empty() };
+    let group_by = if parser.eat_word("group")? {
+        parser.expect_word("by")?;
+        parser.comma_list(Parser::expression)?
     } else {
         parser.list(Tag::List, &[])
     };
-    let where_expr = if parser.at_word("where") {
-        parser.advance()?;
-        parser.expression()?
-    } else {
-        Node::empty()
-    };
-    let group_by = if parser.at_word("group") {
-        parser.advance()?;
-        if !parser.at_word("by") {
-            return Err(Error::new(ErrorCode::ExpectedWord, parser.current().span));
-        }
-        parser.advance()?;
-        parser.items(Tag::List, TokenKind::Comma, &mut |parser, _| parser.expression())?
-    } else {
-        parser.list(Tag::List, &[])
-    };
-    let having = if parser.at_word("having") {
-        parser.advance()?;
-        parser.expression()?
-    } else {
-        Node::empty()
-    };
+    let having = if parser.eat_word("having")? { parser.expression()? } else { Node::empty() };
     Ok(parser.list(Tag::List, &[distinct, select_list, from, where_expr, group_by, having]))
 }
 
@@ -194,23 +160,12 @@ fn parse_select_item(parser: &mut Parser<'_>) -> Result<Node, Error> {
         let token = parser.advance()?;
         return Ok(Node::leaf(Tag::Star, token.span));
     }
-    let start_tok = parser.current();
-    let start = start_tok.span.start - u32::from(start_tok.kind == TokenKind::Quoted);
+    let start = parser.token_start();
     let expr = parser.expression()?;
     if let Some(alias) = parse_optional_alias(parser, SELECT_CLAUSE_WORDS)? {
         return Ok(parser.list(Tag::Named, &[expr, alias]));
     }
-    if matches!(expr.tag(), Tag::Name | Tag::Qualified) {
-        return Ok(expr);
-    }
-    // Name unaliased expressions as written, just like PipeSQL's `Written`.
-    let end = parser.previous_end();
-    let span = Span { start, len: end - start };
-    if core::str::from_utf8(parser.bytes(span)).is_ok() {
-        let name = leaf(Token { kind: TokenKind::Identifier, span })?;
-        return Ok(parser.list(Tag::Named, &[expr, name]));
-    }
-    Ok(expr)
+    parser.written_name(expr, start)
 }
 
 /// Parses `FROM` table references: comma joins and `[INNER|LEFT|RIGHT|CROSS] JOIN`.
@@ -243,16 +198,11 @@ fn parse_from(parser: &mut Parser<'_>) -> Result<Node, Error> {
         let source = parse_table_source(parser)?;
         let (on, using) = if cross {
             (Node::empty(), parser.list(Tag::List, &[]))
-        } else if parser.at_word("on") {
-            parser.advance()?;
+        } else if parser.eat_word("on")? {
             (parser.expression()?, parser.list(Tag::List, &[]))
-        } else if parser.at_word("using") {
-            parser.advance()?;
-            parser.expect(TokenKind::LeftParen)?;
-            let cols = parser.items(Tag::List, TokenKind::Comma, &mut |parser, _| {
-                Ok(Node::leaf(Tag::Name, parser.name()?.span))
-            })?;
-            parser.expect(TokenKind::RightParen)?;
+        } else if parser.eat_word("using")? {
+            let cols =
+                parser.parens(|p| p.comma_list(|p| Ok(Node::leaf(Tag::Name, p.name()?.span))))?;
             (Node::empty(), cols)
         } else {
             return Err(Error::new(ErrorCode::ExpectedWord, parser.current().span));
@@ -267,27 +217,26 @@ fn parse_from(parser: &mut Parser<'_>) -> Result<Node, Error> {
 /// Parses `[INNER | LEFT [OUTER] | RIGHT [OUTER] | CROSS] JOIN`, returning
 /// `(kind, is_cross)`.
 fn parse_join_keyword(parser: &mut Parser<'_>) -> Result<Option<(SqlJoinKind, bool)>, Error> {
-    if parser.at_word("join") {
-        parser.advance()?;
+    if parser.eat_word("join")? {
         return Ok(Some((SqlJoinKind::Inner, false)));
     }
-    if parser.at_word("inner") {
-        parser.advance()?;
-        expect_word(parser, "join")?;
+    if parser.eat_word("inner")? {
+        parser.expect_word("join")?;
         return Ok(Some((SqlJoinKind::Inner, false)));
     }
-    if parser.at_word("cross") {
-        parser.advance()?;
-        expect_word(parser, "join")?;
+    if parser.eat_word("cross")? {
+        parser.expect_word("join")?;
         return Ok(Some((SqlJoinKind::Inner, true)));
     }
     if parser.at_word("left") || parser.at_word("right") {
-        let kind = if parser.at_word("left") { SqlJoinKind::Left } else { SqlJoinKind::Right };
-        parser.advance()?;
-        if parser.at_word("outer") {
+        let kind = if parser.eat_word("left")? {
+            SqlJoinKind::Left
+        } else {
             parser.advance()?;
-        }
-        expect_word(parser, "join")?;
+            SqlJoinKind::Right
+        };
+        parser.eat_word("outer")?;
+        parser.expect_word("join")?;
         return Ok(Some((kind, false)));
     }
     Ok(None)
@@ -312,8 +261,7 @@ fn parse_optional_alias(
     parser: &mut Parser<'_>,
     forbidden: &[&[u8]],
 ) -> Result<Option<Node>, Error> {
-    if parser.at_word("as") {
-        parser.advance()?;
+    if parser.eat_word("as")? {
         return Ok(Some(Node::leaf(Tag::Name, parser.name()?.span)));
     }
     let current = parser.current();
@@ -333,22 +281,15 @@ fn parse_optional_alias(
 
 /// Parses optional trailing `ORDER BY ...` and `LIMIT expr [OFFSET expr]`.
 fn parse_trailing(parser: &mut Parser<'_>) -> Result<Node, Error> {
-    let order_by = if parser.at_word("order") {
-        parser.advance()?;
-        expect_word(parser, "by")?;
-        parser.items(Tag::List, TokenKind::Comma, &mut |parser, _| parser.ordered())?
+    let order_by = if parser.eat_word("order")? {
+        parser.expect_word("by")?;
+        parser.comma_list(Parser::ordered)?
     } else {
         parser.list(Tag::List, &[])
     };
-    let (limit, offset) = if parser.at_word("limit") {
-        parser.advance()?;
+    let (limit, offset) = if parser.eat_word("limit")? {
         let limit = parser.expression()?;
-        let offset = if parser.at_word("offset") {
-            parser.advance()?;
-            parser.expression()?
-        } else {
-            Node::empty()
-        };
+        let offset = if parser.eat_word("offset")? { parser.expression()? } else { Node::empty() };
         (limit, offset)
     } else {
         (Node::empty(), Node::empty())
@@ -357,15 +298,6 @@ fn parse_trailing(parser: &mut Parser<'_>) -> Result<Node, Error> {
         return Ok(Node::empty());
     }
     Ok(parser.list(Tag::List, &[order_by, limit, offset]))
-}
-
-/// Consumes `word` (ignoring case) or returns `ExpectedWord`.
-fn expect_word(parser: &mut Parser<'_>, word: &str) -> Result<(), Error> {
-    if !parser.at_word(word) {
-        return Err(Error::new(ErrorCode::ExpectedWord, parser.current().span));
-    }
-    parser.advance()?;
-    Ok(())
 }
 
 /// Encodes a small enum discriminant as a non-empty `Tag::Integer` leaf.

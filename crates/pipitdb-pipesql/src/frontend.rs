@@ -6,10 +6,10 @@
 use pipit_kernel::settings::build_setting;
 use pipit_syntax::ast::{Node, Tag};
 use pipit_syntax::compile::Compiler;
-use pipit_syntax::error::{Error, ErrorCode, Span};
+use pipit_syntax::error::{Error, ErrorCode};
 use pipit_syntax::keywords::{KeywordTable, same_word};
-use pipit_syntax::lexer::{Token, TokenKind};
-use pipit_syntax::parser::{Parser, leaf};
+use pipit_syntax::lexer::TokenKind;
+use pipit_syntax::parser::Parser;
 use pipit_syntax::registry::Frontend;
 
 /// How many stage keywords a `PipeSql` frontend has room for. Set at build
@@ -173,9 +173,7 @@ impl PipeSql {
                 Item::Parenthesized(words, shared) => parse_parenthesized(parser, words, shared)?,
                 Item::Ctes => parser.with_list(true)?,
                 Item::Optional(word) => {
-                    if parser.at_word(word) {
-                        parser.advance()?;
-                    }
+                    parser.eat_word(word)?;
                     parser.list(Tag::List, &[])
                 }
             };
@@ -234,13 +232,12 @@ fn parse_shared(parser: &mut Parser<'_>, shared: Shared) -> Result<Node, Error> 
 }
 
 fn parse_as_name(parser: &mut Parser<'_>, node: Node, required: bool) -> Result<Node, Error> {
-    if !parser.at_word("as") {
+    if !parser.eat_word("as")? {
         if required {
             return Err(Error::new(ErrorCode::ExpectedAs, parser.current().span));
         }
         return Ok(node);
     }
-    parser.advance()?;
     let name = parse_shared(parser, Shared::Name)?;
     Ok(Node::list(Tag::Named, 2, parser.write(&[node, name])))
 }
@@ -253,25 +250,16 @@ fn parse_named(parser: &mut Parser<'_>, shared: Shared) -> Result<Node, Error> {
         return Ok(Node::list(Tag::Named, 2, parser.write(&[expression, name])));
     }
     let aliased = matches!(shared, Shared::Aliased | Shared::Written);
-    let current = parser.current();
-    let start = current.span.start - u32::from(current.kind == TokenKind::Quoted);
+    let start = parser.token_start();
     let expression = parse_shared(parser, if aliased { Shared::Expr } else { Shared::Column })?;
-    if shared == Shared::Written
-        && !parser.at_word("as")
-        && !matches!(expression.tag(), Tag::Name | Tag::Qualified)
-    {
-        let end = parser.previous_end();
-        let span = Span { start, len: end - start };
-        if core::str::from_utf8(parser.bytes(span)).is_ok() {
-            let name = leaf(Token { kind: TokenKind::Identifier, span })?;
-            return Ok(Node::list(Tag::Named, 2, parser.write(&[expression, name])));
-        }
+    if shared == Shared::Written && !parser.at_word("as") {
+        return parser.written_name(expression, start);
     }
     parse_as_name(parser, expression, !aliased)
 }
 
 fn parse_list_of(parser: &mut Parser<'_>, shared: Shared) -> Result<Node, Error> {
-    parser.items(Tag::List, TokenKind::Comma, &mut |parser, _| parse_shared(parser, shared))
+    parser.comma_list(|parser| parse_shared(parser, shared))
 }
 
 fn parse_clause(
