@@ -1,13 +1,148 @@
 //! Errors a caller can cause, such as a bad query. They carry no text:
 //! The `diagnostics` feature turns them into messages.
 
+use crate::lexer::TokenKind;
 use pipit_kernel::allocator::AllocError;
+use pipit_kernel::scannable::Unreadable;
 
 /// The bytes `start..start + len` of the query.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Span {
+    /// Start byte offset in the query text.
     pub start: u32,
+    /// Length in bytes.
     pub len: u32,
+}
+
+impl Span {
+    /// The byte range `start..start + len` in the query text.
+    pub const fn range(self) -> core::ops::Range<usize> {
+        let start = self.start as usize;
+        start..start.saturating_add(self.len as usize)
+    }
+}
+
+/// Lexing errors: invalid characters, unterminated strings, or malformed literals.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LexError {
+    /// A character no token starts with.
+    UnexpectedCharacter,
+    /// A string with no closing quote.
+    UnterminatedString,
+    /// A token longer than 16 MiB.
+    TokenTooLong,
+    /// An integer literal doesn't fit in 64 bits.
+    NumberTooLarge,
+}
+
+/// Parsing errors: unexpected or missing tokens, clauses, or stages.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SyntaxError {
+    /// An expression isn't next where one is needed.
+    ExpectedExpression,
+    /// A token where none of its kind can go.
+    UnexpectedToken,
+    /// A specific token kind was expected.
+    ExpectedToken(Option<TokenKind>),
+    /// A stage's keyword names no rule in the registry.
+    UnknownStage,
+    /// A query must start with a source, such as `FROM`.
+    ExpectedSource,
+    /// A source can only start a query.
+    UnexpectedSource,
+    /// `AS` isn't next where a stage needs it.
+    ExpectedAs,
+    /// A keyword word isn't next where one is required.
+    ExpectedWord,
+}
+
+/// Name-binding errors: unknown, duplicate, or ambiguous tables, columns, or functions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BindError {
+    /// `FROM` names a table the catalog doesn't have.
+    UnknownTable,
+    /// A name isn't one of the columns in scope.
+    UnknownColumn,
+    /// A table or projection has two columns of one name, ignoring case.
+    DuplicateColumn,
+    /// A name matches more than one column in scope, ignoring case.
+    AmbiguousColumn,
+    /// A list names a column twice, ignoring case, where it can only appear once.
+    ListedTwice,
+    /// `DROP` would leave no columns.
+    NoColumnsLeft,
+    /// A call names no registered function.
+    UnknownFunction,
+    /// A computed column has no alias where one is required.
+    ExpectedName,
+}
+
+/// Type and argument errors.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TypeError {
+    /// Arithmetic on a string.
+    ExpectedNumber,
+    /// `%` with a float on either side.
+    ExpectedInteger,
+    /// A comparison or `IN` list mixing numbers and strings.
+    ExpectedOneKind,
+    /// `LIKE` of a number.
+    ExpectedString,
+    /// A call has more or fewer arguments than its function takes.
+    ArgumentCount,
+    /// Arguments of `coalesce`, `iif`, or `CASE` that mix strings and numbers.
+    ChoicesOfOneType,
+    /// A string used as a boolean condition.
+    NumberCondition,
+    /// An argument of a type its function doesn't take.
+    ArgumentType,
+    /// An argument value a function can't take (e.g. non-literal or invalid regex).
+    InvalidArgument,
+    /// A set operation's inputs have different numbers of columns.
+    ColumnCount,
+}
+
+/// Parsed queries that use a feature or column type pipitdb doesn't support yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnsupportedError {
+    /// A SQL/PipeSQL feature that isn't supported yet.
+    Feature(Option<Unsupported>),
+    /// A table column whose physical/logical type can't be read yet.
+    UnreadableColumn(Option<Unreadable>),
+}
+
+/// Structural limits exceeded while parsing or compiling a query.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LimitError {
+    /// Query text or AST exceeds maximum size.
+    QueryTooLarge,
+    /// Expression, call, or query nesting exceeds maximum depth.
+    NestingTooDeep,
+    /// A list of stages, items, or CTEs exceeds maximum length.
+    ListTooLong,
+    /// A filter condition exceeds maximum predicate nodes.
+    ConditionTooLarge,
+    /// An expression exceeds maximum expression nodes.
+    ExpressionTooLarge,
+}
+
+/// Structured classification of a syntax or compile [`Error`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ErrorKind {
+    /// Lexing failed.
+    Lex(LexError),
+    /// Parsing failed.
+    Syntax(SyntaxError),
+    /// Name binding failed.
+    Bind(BindError),
+    /// Type or argument checking failed.
+    Type(TypeError),
+    /// Unsupported feature or column type.
+    Unsupported(UnsupportedError),
+    /// Structural limit exceeded.
+    Limit(LimitError),
+    /// Memory ran out while parsing or compiling.
+    OutOfMemory,
 }
 
 /// Codes start at 1 and have no gaps.
@@ -241,6 +376,28 @@ impl ErrorCode {
             35 => ErrorCode::ArgumentType,
             36 => ErrorCode::InvalidArgument,
             37 => ErrorCode::UnreadableColumn,
+            38 => ErrorCode::ColumnCount,
+            _ => return None,
+        })
+    }
+}
+
+impl Unsupported {
+    /// The `Unsupported` variant whose value is `value`, if any.
+    pub const fn from_u16(value: u16) -> Option<Unsupported> {
+        Some(match value {
+            1 => Unsupported::SelectExpression,
+            2 => Unsupported::Where,
+            3 => Unsupported::NumberType,
+            4 => Unsupported::Decimal,
+            5 => Unsupported::Limit,
+            6 => Unsupported::Aggregate,
+            7 => Unsupported::AggregateType,
+            9 => Unsupported::OrderBy,
+            10 => Unsupported::Join,
+            12 => Unsupported::ReadTwice,
+            13 => Unsupported::Subquery,
+            14 => Unsupported::WindowFrame,
             _ => return None,
         })
     }
@@ -249,6 +406,56 @@ impl ErrorCode {
 impl Error {
     pub fn new(code: ErrorCode, span: Span) -> Error {
         Error { code, detail: 0, span }
+    }
+
+    /// Classifies this error into its typed category and subtype.
+    pub fn kind(self) -> ErrorKind {
+        match self.code {
+            ErrorCode::UnexpectedCharacter => ErrorKind::Lex(LexError::UnexpectedCharacter),
+            ErrorCode::UnterminatedString => ErrorKind::Lex(LexError::UnterminatedString),
+            ErrorCode::TokenTooLong => ErrorKind::Lex(LexError::TokenTooLong),
+            ErrorCode::NumberTooLarge => ErrorKind::Lex(LexError::NumberTooLarge),
+            ErrorCode::ExpectedExpression => ErrorKind::Syntax(SyntaxError::ExpectedExpression),
+            ErrorCode::UnexpectedToken => ErrorKind::Syntax(SyntaxError::UnexpectedToken),
+            ErrorCode::ExpectedToken => ErrorKind::Syntax(SyntaxError::ExpectedToken(
+                u8::try_from(self.detail).ok().and_then(TokenKind::from_u8),
+            )),
+            ErrorCode::UnknownStage => ErrorKind::Syntax(SyntaxError::UnknownStage),
+            ErrorCode::ExpectedSource => ErrorKind::Syntax(SyntaxError::ExpectedSource),
+            ErrorCode::UnexpectedSource => ErrorKind::Syntax(SyntaxError::UnexpectedSource),
+            ErrorCode::ExpectedAs => ErrorKind::Syntax(SyntaxError::ExpectedAs),
+            ErrorCode::ExpectedWord => ErrorKind::Syntax(SyntaxError::ExpectedWord),
+            ErrorCode::UnknownTable => ErrorKind::Bind(BindError::UnknownTable),
+            ErrorCode::UnknownColumn => ErrorKind::Bind(BindError::UnknownColumn),
+            ErrorCode::DuplicateColumn => ErrorKind::Bind(BindError::DuplicateColumn),
+            ErrorCode::AmbiguousColumn => ErrorKind::Bind(BindError::AmbiguousColumn),
+            ErrorCode::ListedTwice => ErrorKind::Bind(BindError::ListedTwice),
+            ErrorCode::NoColumnsLeft => ErrorKind::Bind(BindError::NoColumnsLeft),
+            ErrorCode::UnknownFunction => ErrorKind::Bind(BindError::UnknownFunction),
+            ErrorCode::ExpectedName => ErrorKind::Bind(BindError::ExpectedName),
+            ErrorCode::ExpectedNumber => ErrorKind::Type(TypeError::ExpectedNumber),
+            ErrorCode::ExpectedInteger => ErrorKind::Type(TypeError::ExpectedInteger),
+            ErrorCode::ExpectedOneKind => ErrorKind::Type(TypeError::ExpectedOneKind),
+            ErrorCode::ExpectedString => ErrorKind::Type(TypeError::ExpectedString),
+            ErrorCode::ArgumentCount => ErrorKind::Type(TypeError::ArgumentCount),
+            ErrorCode::ChoicesOfOneType => ErrorKind::Type(TypeError::ChoicesOfOneType),
+            ErrorCode::NumberCondition => ErrorKind::Type(TypeError::NumberCondition),
+            ErrorCode::ArgumentType => ErrorKind::Type(TypeError::ArgumentType),
+            ErrorCode::InvalidArgument => ErrorKind::Type(TypeError::InvalidArgument),
+            ErrorCode::ColumnCount => ErrorKind::Type(TypeError::ColumnCount),
+            ErrorCode::Unsupported => ErrorKind::Unsupported(UnsupportedError::Feature(
+                Unsupported::from_u16(self.detail),
+            )),
+            ErrorCode::UnreadableColumn => ErrorKind::Unsupported(
+                UnsupportedError::UnreadableColumn(Unreadable::from_u16(self.detail)),
+            ),
+            ErrorCode::QueryTooLarge => ErrorKind::Limit(LimitError::QueryTooLarge),
+            ErrorCode::NestingTooDeep => ErrorKind::Limit(LimitError::NestingTooDeep),
+            ErrorCode::ListTooLong => ErrorKind::Limit(LimitError::ListTooLong),
+            ErrorCode::ConditionTooLarge => ErrorKind::Limit(LimitError::ConditionTooLarge),
+            ErrorCode::ExpressionTooLarge => ErrorKind::Limit(LimitError::ExpressionTooLarge),
+            ErrorCode::OutOfMemory => ErrorKind::OutOfMemory,
+        }
     }
 
     /// `Unsupported`, for what isn't.

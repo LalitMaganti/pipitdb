@@ -64,7 +64,12 @@ use pipit_pipesql::registry::Registry;
 pub use io::Source;
 #[cfg(feature = "http")]
 pub use io::http::Transport;
-pub use pipit_kernel::scannable::Scannable;
+pub use pipit_kernel::scannable::{Scannable, Unreadable};
+pub use pipit_pipesql::error::{
+    BindError, ErrorKind, LexError, LimitError, Span, SyntaxError, TypeError, Unsupported,
+    UnsupportedError,
+};
+pub use pipit_pipesql::lexer::TokenKind;
 
 static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
     pipit_pipesql::stages::RELATIONAL,
@@ -88,18 +93,89 @@ static REGISTRY: Registry = Registry::new(&[
     pipit_builtins::MATH_FUNCTIONS,
 ]);
 
+/// Details of a query error: its typed subtype `K`, where in the query it
+/// happened, and the rendered message.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct QueryError<K> {
+    /// The specific error within its category.
+    pub kind: K,
+    /// Byte range in the query where the error happened.
+    pub span: Span,
+    /// Rendered human-readable diagnostic message.
+    pub message: String,
+}
+
+impl<K> fmt::Display for QueryError<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Why something failed, which it says in words when displayed.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Error {
     /// A table couldn't be added: where its files are, and why.
     Open(String),
-    /// The query isn't one PipeSQL takes: why, and where in it.
-    Query(String),
+    /// Lexing the query failed.
+    Lex(QueryError<LexError>),
+    /// Parsing the query failed.
+    Syntax(QueryError<SyntaxError>),
+    /// Binding names in the query failed.
+    Bind(QueryError<BindError>),
+    /// Type or argument checking in the query failed.
+    Type(QueryError<TypeError>),
+    /// The query uses a feature or column type pipitdb doesn't support yet.
+    Unsupported(QueryError<UnsupportedError>),
+    /// The query exceeded a structural limit (size, nesting, or plan depth).
+    Limit(QueryError<LimitError>),
     /// Running the query failed.
     Run(RunError),
     /// A row's value was read from a column it doesn't have, or as a type
     /// it isn't.
     Column(String),
+}
+
+impl Error {
+    /// The byte span in the query where the error occurred, if it is a query
+    /// error.
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Error::Lex(error) => Some(error.span),
+            Error::Syntax(error) => Some(error.span),
+            Error::Bind(error) => Some(error.span),
+            Error::Type(error) => Some(error.span),
+            Error::Unsupported(error) => Some(error.span),
+            Error::Limit(error) => Some(error.span),
+            Error::Open(_) | Error::Run(_) | Error::Column(_) => None,
+        }
+    }
+
+    pub(crate) fn from_syntax(query: &str, error: pipit_pipesql::error::Error) -> Error {
+        let kind = error.kind();
+        if kind == ErrorKind::OutOfMemory {
+            return Error::Run(RunError::OutOfMemory);
+        }
+        let span = if error.span.start == u32::MAX {
+            Span { start: 0, len: u32::try_from(query.len()).unwrap_or(u32::MAX) }
+        } else {
+            error.span
+        };
+        let message = pipit_pipesql::diagnostics::render(query, "query", &error);
+        match kind {
+            ErrorKind::Lex(kind) => Error::Lex(QueryError { kind, span, message }),
+            ErrorKind::Syntax(kind) => Error::Syntax(QueryError { kind, span, message }),
+            ErrorKind::Bind(kind) => Error::Bind(QueryError { kind, span, message }),
+            ErrorKind::Type(kind) => Error::Type(QueryError { kind, span, message }),
+            ErrorKind::Unsupported(kind) => Error::Unsupported(QueryError { kind, span, message }),
+            ErrorKind::Limit(kind) => Error::Limit(QueryError { kind, span, message }),
+            ErrorKind::OutOfMemory => Error::Run(RunError::OutOfMemory),
+        }
+    }
+
+    pub(crate) fn from_prepare_kernel(query: &str, error: KernelError) -> Error {
+        let span = Span { start: 0, len: u32::try_from(query.len()).unwrap_or(u32::MAX) };
+        from_kernel_with_span(error, span)
+    }
 }
 
 /// Why running a query failed.
@@ -124,7 +200,13 @@ pub enum RunError {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Open(why) | Error::Query(why) | Error::Column(why) => f.write_str(why),
+            Error::Open(why) | Error::Column(why) => f.write_str(why),
+            Error::Lex(error) => fmt::Display::fmt(error, f),
+            Error::Syntax(error) => fmt::Display::fmt(error, f),
+            Error::Bind(error) => fmt::Display::fmt(error, f),
+            Error::Type(error) => fmt::Display::fmt(error, f),
+            Error::Unsupported(error) => fmt::Display::fmt(error, f),
+            Error::Limit(error) => fmt::Display::fmt(error, f),
             Error::Run(error) => f.write_str(match error {
                 RunError::OutOfMemory => "out of memory",
                 RunError::Io => "data couldn't be read",
@@ -142,25 +224,51 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-/// Errors that say what's wrong with a query are `Query`'s, as PipeSQL's
-/// own are.
+/// Converts a kernel error to [`Error`], attaching `span` to query-level
+/// errors.
+fn from_kernel_with_span(error: KernelError, span: Span) -> Error {
+    Error::Run(match error {
+        KernelError::OutOfMemory => RunError::OutOfMemory,
+        KernelError::Io | KernelError::Pending => RunError::Io,
+        KernelError::Corrupt => RunError::Corrupt,
+        KernelError::Unsupported => RunError::Unsupported,
+        KernelError::Overflow => RunError::Overflow,
+        KernelError::TooManyRows => RunError::TooManyRows,
+        KernelError::NegativeLimit => RunError::NegativeLimit,
+        KernelError::TooDeep => {
+            return Error::Limit(QueryError {
+                kind: LimitError::NestingTooDeep,
+                span,
+                message: describe(error).into(),
+            });
+        }
+        KernelError::TooLarge => {
+            return Error::Limit(QueryError {
+                kind: LimitError::QueryTooLarge,
+                span,
+                message: describe(error).into(),
+            });
+        }
+        KernelError::WrongType(_) | KernelError::ParameterCount => {
+            return Error::Type(QueryError {
+                kind: TypeError::ArgumentType,
+                span,
+                message: describe(error).into(),
+            });
+        }
+        KernelError::WrongSession | KernelError::NotInScope => {
+            return Error::Bind(QueryError {
+                kind: BindError::UnknownColumn,
+                span,
+                message: describe(error).into(),
+            });
+        }
+    })
+}
+
 impl From<KernelError> for Error {
     fn from(error: KernelError) -> Error {
-        Error::Run(match error {
-            KernelError::OutOfMemory => RunError::OutOfMemory,
-            KernelError::Io | KernelError::Pending => RunError::Io,
-            KernelError::Corrupt => RunError::Corrupt,
-            KernelError::Unsupported => RunError::Unsupported,
-            KernelError::Overflow => RunError::Overflow,
-            KernelError::TooManyRows => RunError::TooManyRows,
-            KernelError::NegativeLimit => RunError::NegativeLimit,
-            KernelError::WrongSession
-            | KernelError::WrongType(_)
-            | KernelError::TooDeep
-            | KernelError::TooLarge
-            | KernelError::NotInScope
-            | KernelError::ParameterCount => return Error::Query(describe(error).into()),
-        })
+        from_kernel_with_span(error, Span { start: 0, len: 0 })
     }
 }
 
@@ -715,7 +823,7 @@ mod tests {
             "{location}: file 1 is compressed with GZIP, which this build can't decompress"
         );
         assert_eq!(db.add("t", location), Err(Error::Open(lacks)));
-        assert!(matches!(db.query("FROM t"), Err(Error::Query(_))));
+        assert!(matches!(db.query("FROM t"), Err(Error::Bind(_))));
     }
 
     #[test]
@@ -891,8 +999,24 @@ mod tests {
     #[test]
     fn says_why_a_query_failed() {
         let error = database().query("FROM nowhere").unwrap_err();
-        assert!(matches!(error, Error::Query(_)));
+        let Error::Bind(ref query_error) = error else {
+            panic!("expected Bind error, got {error:?}");
+        };
+        assert_eq!(query_error.kind, BindError::UnknownTable);
+        assert_eq!(query_error.span, Span { start: 5, len: 7 });
+        assert_eq!(&"FROM nowhere"[query_error.span.range()], "nowhere");
         assert!(error.to_string().starts_with("error[E0014]"), "{error}");
+
+        let error = database().query("FROM ids |> SELECT 'unterminated").unwrap_err();
+        assert!(matches!(error, Error::Lex(QueryError { kind: LexError::UnterminatedString, .. })));
+
+        let error = database().query("SELECT FROM").unwrap_err();
+        assert!(matches!(error, Error::Syntax(_)));
+        assert!(error.span().is_some());
+
+        let error = database().query("FROM ids |> SELECT 'a' + 1 AS x").unwrap_err();
+        assert!(matches!(error, Error::Type(QueryError { kind: TypeError::ExpectedNumber, .. })));
+
         let error = database().query("FROM ids |> SELECT v + 9223372036854775807 AS x");
         let error = error.unwrap_err();
         assert_eq!(error, Error::Run(RunError::Overflow));
