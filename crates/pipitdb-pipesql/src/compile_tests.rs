@@ -400,6 +400,90 @@ fn reads_queries_with_names() {
 }
 
 #[test]
+fn with_as_a_pipe_stage() {
+    // `|> WITH` passes rows through, allows a trailing comma, and exposes names
+    // to subsequent stages and subqueries.
+    assert_eq!(
+        kept(
+            "FROM t |> WHERE a = 1 |> WITH big AS (FROM t |> WHERE a = 2), |> CROSS JOIN big |> SELECT t.a + big.a AS s"
+        ),
+        [3.0]
+    );
+    assert_eq!(
+        kept(
+            "FROM t |> WITH a AS (FROM t |> WHERE a = 1) |> WITH b AS (FROM a) |> WHERE a IN (FROM b |> SELECT a) |> SELECT b"
+        ),
+        [10.0]
+    );
+    // Shared CTE read twice, and `|> WITH` as a final pass-through stage.
+    assert_eq!(
+        kept(
+            "FROM t |> WITH s AS (FROM t |> WHERE a = 1) |> JOIN s ON t.a = s.a |> JOIN s AS s2 ON t.a = s2.a |> SELECT t.b"
+        ),
+        [10.0]
+    );
+    assert_eq!(kept("FROM t |> WITH s AS (FROM t), |> SELECT a"), [1.0, 2.0]);
+    assert_eq!(
+        error("FROM t |> WITH x AS (FROM x) |> JOIN x ON t.a = x.a").0,
+        ErrorCode::UnknownTable
+    );
+    // `|> WITH` inside a subquery stays local to that subquery.
+    assert_eq!(
+        error("FROM (FROM t |> WITH a AS (FROM t) |> SELECT a) AS s |> CROSS JOIN a").0,
+        ErrorCode::UnknownTable
+    );
+    // Duplicate names in the same `WITH` list are rejected.
+    assert_eq!(error("WITH a AS (FROM t), a AS (FROM t) FROM a").0, ErrorCode::ListedTwice);
+    assert_eq!(
+        error("FROM t |> WITH a AS (FROM t), a AS (FROM t) |> SELECT a").0,
+        ErrorCode::ListedTwice
+    );
+}
+
+#[test]
+fn with_stage_shadowing() {
+    // Inner `|> WITH` shadows outer `WITH`, then outer is restored on exit.
+    assert_eq!(
+        kept(
+            "WITH a AS (FROM t |> WHERE a = 1) FROM (FROM t |> WITH a AS (FROM t |> WHERE a = 2) |> JOIN a ON t.a = a.a |> SELECT a.a) AS inner_a |> CROSS JOIN a |> SELECT inner_a.a + a.a AS s"
+        ),
+        [3.0]
+    );
+    // Sequential `|> WITH` shadows an earlier binding while reading it in its body.
+    assert_eq!(
+        kept(
+            "FROM t |> WITH a AS (FROM t |> WHERE a = 1) |> WITH a AS (FROM a |> SELECT a + 10 AS a) |> CROSS JOIN a |> SELECT a.a"
+        ),
+        [11.0, 11.0]
+    );
+    // `|> WITH` shadowing a catalog table reads the catalog table in its own body.
+    assert_eq!(
+        kept(
+            "FROM t |> WITH t AS (FROM t |> WHERE a = 2) |> JOIN t AS t2 ON t.a = t2.a |> SELECT t2.b"
+        ),
+        [20.0]
+    );
+    // Shadowing when both outer and inner CTEs are shared (read twice): each gets its own CteId.
+    assert_eq!(
+        kept(
+            "WITH a AS (FROM t |> WHERE a = 1) FROM (FROM t |> WITH a AS (FROM t |> WHERE a = 2) |> JOIN a ON t.a = a.a |> JOIN a AS a2 ON t.a = a2.a |> SELECT a.a) AS inner_a |> CROSS JOIN a |> CROSS JOIN a AS a_outer |> SELECT inner_a.a + a.a + a_outer.a AS s"
+        ),
+        [4.0]
+    );
+    // Lazily compiled outer CTE with its own `|> WITH` does not see inner CTEs.
+    assert_eq!(
+        kept(
+            "WITH a AS (FROM t |> WITH c AS (FROM t |> WHERE a = 1) |> CROSS JOIN c |> SELECT t.a + c.a AS x) FROM t |> WITH b AS (FROM t |> WHERE a = 2) |> JOIN a ON t.a = 1 |> JOIN b ON t.a = 1 |> SELECT a.x + b.a AS y"
+        ),
+        [4.0, 5.0]
+    );
+    assert_eq!(
+        error("WITH a AS (FROM b) FROM t |> WITH b AS (FROM t) |> JOIN a ON t.a = a.a").0,
+        ErrorCode::UnknownTable
+    );
+}
+
+#[test]
 fn names_columns_by_table_aliases() {
     // A table's name is its alias, and a column keeps its own name.
     assert_eq!(run("FROM t |> SELECT t.a"), [(b"a".to_vec(), [1.0, 2.0].to_vec())]);

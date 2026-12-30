@@ -63,6 +63,108 @@ const ALIASES_MAX: usize = PLAN_NODES_MAX;
 /// How many aliases are held in place, as most queries have no more.
 const ALIASES_INLINE: usize = 8;
 
+/// The most `WITH` entries a query can define across all scopes.
+const CTES_MAX: usize = 64;
+
+/// One `WITH` entry in a [`CteStack`].
+struct CteEntry {
+    /// The CTE's name node.
+    name: Node,
+    /// The CTE's `Query` body.
+    query: Node,
+    /// Index of the previous CTE visible in this CTE's lexical scope.
+    prev: Option<u32>,
+    /// Whether the CTE is referenced more than once and should be materialized.
+    shared: bool,
+    /// Once materialized as a shared CTE: `(cte_id, name_start, name_len)`.
+    compiled: Option<(CteId, usize, usize)>,
+}
+
+/// Lexically scoped `WITH` entries, forming a parent-linked active stack so
+/// lazily compiled outer CTEs see only the entries defined before them.
+struct CteStack<'q> {
+    /// All entries pushed so far.
+    entries: &'q mut SmallVec<CteEntry>,
+    /// Innermost entry currently in scope, if any.
+    active: Option<u32>,
+    /// Column names of materialized shared CTEs, concatenated.
+    names: &'q mut SmallVec<Name>,
+}
+
+impl<'q> CteStack<'q> {
+    fn new(scoped: &'q ScopedAllocator<'q>) -> Result<CteStack<'q>, AllocError> {
+        Ok(CteStack {
+            entries: SmallVec::new_in(scoped, CTES_MAX)?,
+            active: None,
+            names: SmallVec::new_in(scoped, SMALL_VEC_MAX)?,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn mark(&self) -> Option<u32> {
+        self.active
+    }
+
+    fn restore(&mut self, mark: Option<u32>) {
+        self.active = mark;
+    }
+
+    /// Switches the active scope to the entries defined before `idx`, returning
+    /// the previous active mark to restore afterwards.
+    fn enter(&mut self, idx: u32) -> Option<u32> {
+        let prev = at!(self.entries, idx as usize).prev;
+        core::mem::replace(&mut self.active, prev)
+    }
+
+    fn push(&mut self, name: Node, query: Node, shared: bool) -> Result<(), AllocError> {
+        #[expect(clippy::cast_possible_truncation, reason = "at most `CTES_MAX`")]
+        let idx = self.entries.len() as u32;
+        self.entries.push(CteEntry { name, query, prev: self.active, shared, compiled: None })?;
+        self.active = Some(idx);
+        Ok(())
+    }
+
+    fn find(&self, source: &[u8], text: &[u8]) -> Option<u32> {
+        let mut cur = self.active;
+        while let Some(idx) = cur {
+            let entry = at!(self.entries, idx as usize);
+            let span = entry.name.span();
+            let entry_text = at!(source, span.start as usize..(span.start + span.len) as usize);
+            if same_word(entry_text, text) {
+                return Some(idx);
+            }
+            cur = entry.prev;
+        }
+        None
+    }
+
+    fn entry(&self, idx: u32) -> &CteEntry {
+        at!(self.entries, idx as usize)
+    }
+
+    fn record_compiled(
+        &mut self,
+        idx: u32,
+        cte_id: CteId,
+        columns: &[Named],
+    ) -> Result<(CteId, usize, usize), AllocError> {
+        let name_start = self.names.len();
+        for &named in columns {
+            self.names.push(named.name)?;
+        }
+        let compiled = (cte_id, name_start, columns.len());
+        at_mut!(self.entries, idx as usize).compiled = Some(compiled);
+        Ok(compiled)
+    }
+
+    fn names(&self, start: usize, len: usize) -> &[Name] {
+        at!(self.names, start..start + len)
+    }
+}
+
 /// A plan being compiled from a query, which each stage's rule adds to.
 pub struct Compiler<'q, 'c> {
     /// The query's text, which the tree's spans are into.
@@ -93,19 +195,8 @@ pub struct Compiler<'q, 'c> {
     /// When true, `find_column` rejects all column references (used by
     /// [`Compiler::without_columns`]).
     scope_hidden: bool,
-    /// The queries `WITH` names, as a `List` of `Named`s, if any.
-    named: Option<Node>,
-    /// How many of `named` a name can be: those before the one being
-    /// compiled, so none reads itself.
-    named_visible: u32,
-    /// Compiled shared CTEs: `(cte_id, name_start, name_len)` for each `WITH`
-    /// entry compiled so far.
-    named_ctes: &'q mut [Option<(CteId, usize, usize)>],
-    /// Bitmask of `WITH` entries referenced more than once (materialized);
-    /// entries with bit 0 are inlined directly.
-    named_shared: u64,
-    /// Column names of compiled CTEs, concatenated.
-    cte_names: &'q mut SmallVec<Name>,
+    /// Lexically scoped `WITH` entries.
+    ctes: CteStack<'q>,
     /// How many queries are being compiled, each within the last.
     depth: usize,
     /// How deep the expression a subquery being compiled is in nests: its
@@ -608,6 +699,31 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Error::new(ErrorCode::UnknownColumn, span)
     }
 
+    /// Adds the `Named` `(query, name)` entries of `list` to the current
+    /// lexical CTE scope, in order, so each sees those before it.
+    pub fn push_ctes(&mut self, list: Node) -> Result<(), Error> {
+        let n = list.child_count();
+        if self.ctes.len() + n as usize > CTES_MAX {
+            let past_index = CTES_MAX.saturating_sub(self.ctes.len());
+            #[expect(clippy::cast_possible_truncation, reason = "at most `CTES_MAX`")]
+            let past = self.child(list, past_index as u32);
+            return Err(Error::new(ErrorCode::ListTooLong, self.child(past, 1).span()));
+        }
+        let shared_mask = shared_ctes(self.ast, self.source, list);
+        for i in 0..n {
+            let named = self.child(list, i);
+            let [query, name] = [0, 1].map(|j| self.child(named, j));
+            let text = self.bytes(name.span());
+            if (0..i)
+                .any(|j| same_word(self.bytes(self.child(self.child(list, j), 1).span()), text))
+            {
+                return Err(Error::new(ErrorCode::ListedTwice, name.span()));
+            }
+            self.ctes.push(name, query, (shared_mask >> i) & 1 != 0)?;
+        }
+        Ok(())
+    }
+
     /// The relation `source` reads: a query in parentheses, compiled; or a
     /// name, of a query `WITH` named, compiled where it's read, or else of a
     /// table in the catalog, scanned. Every source of rows is compiled
@@ -617,38 +733,35 @@ impl<'q, 'c> Compiler<'q, 'c> {
             return self.compile_subquery(source);
         }
         let span = source.span();
-        if let Some((at, query)) = self.named_query(span) {
-            if self.named_shared >> at & 1 == 0 {
-                let visible = core::mem::replace(&mut self.named_visible, at);
+        if let Some(idx) = self.ctes.find(self.source, self.bytes(span)) {
+            let (query, shared, compiled) = {
+                let entry = self.ctes.entry(idx);
+                (entry.query, entry.shared, entry.compiled)
+            };
+            if !shared {
+                let mark = self.ctes.enter(idx);
                 let relation = self.compile_subquery(query);
-                self.named_visible = visible;
+                self.ctes.restore(mark);
                 return relation;
             }
-            let (cte_id, name_start, name_len) =
-                if let Some(entry) = *at!(self.named_ctes, at as usize) {
-                    entry
-                } else {
-                    // It reads only the queries named before it.
-                    let visible = core::mem::replace(&mut self.named_visible, at);
-                    let compiled = self.compile_subquery(query);
-                    self.named_visible = visible;
-                    let scanned = compiled?;
-                    let cols = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
-                    let name_start = self.cte_names.len();
-                    for &named in scanned.columns.iter() {
-                        cols.push(named.column)?;
-                        self.cte_names.push(named.name)?;
-                    }
-                    let cte_id = self.builder.define_cte(scanned.rows, cols)?;
-                    let entry = (cte_id, name_start, cols.len());
-                    *at_mut!(self.named_ctes, at as usize) = Some(entry);
-                    entry
-                };
+            let (cte_id, name_start, name_len) = if let Some(entry) = compiled {
+                entry
+            } else {
+                // It reads only the queries named before it.
+                let mark = self.ctes.enter(idx);
+                let compiled = self.compile_subquery(query);
+                self.ctes.restore(mark);
+                let scanned = compiled?;
+                let cols = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
+                for &named in scanned.columns.iter() {
+                    cols.push(named.column)?;
+                }
+                let cte_id = self.builder.define_cte(scanned.rows, cols)?;
+                self.ctes.record_compiled(idx, cte_id, scanned.columns)?
+            };
             let (relation, made) = self.builder.read_cte(cte_id)?;
             let columns = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
-            for (&name, column) in
-                at!(self.cte_names, name_start..name_start + name_len).iter().zip(made.iter())
-            {
+            for (&name, column) in self.ctes.names(name_start, name_len).iter().zip(made.iter()) {
                 columns.push(Named { name, column })?;
             }
             return Ok(Scanned { rows: relation, columns, table: None });
@@ -668,18 +781,6 @@ impl<'q, 'c> Compiler<'q, 'c> {
             return Err(Error::new(ErrorCode::DuplicateColumn, span));
         }
         Ok(Scanned { rows: relation, columns, table: Some(table) })
-    }
-
-    /// The query `WITH` named as `span`'s text, ignoring case, if one before
-    /// the one being compiled is: its place among them, and its `Query`.
-    fn named_query(&self, span: Span) -> Option<(u32, Node)> {
-        let named = self.named?;
-        let text = self.bytes(span);
-        (0..self.named_visible).find_map(|at| {
-            let named = self.child(named, at);
-            let [query, name] = [0, 1].map(|i| self.child(named, i));
-            same_word(self.bytes(name.span()), text).then_some((at, query))
-        })
     }
 
     /// The query `query`, a `Query`, compiled into the plan in a scope of its
@@ -717,9 +818,13 @@ impl<'q, 'c> Compiler<'q, 'c> {
         Ok(Scanned { rows: made, columns, table: None })
     }
 
-    /// Compiles `query`, a `Tag::Query`, using the `Frontend` that parsed it.
+    /// Compiles `query`, a `Tag::Query`, using the `Frontend` that parsed it,
+    /// restoring the CTE scope afterwards so `|> WITH` stays local to it.
     fn compile_query(&mut self, query: Node) -> Result<(), Error> {
-        self.registry.frontend(query.frontend()).compile(self, self.child(query, 0))
+        let mark = self.ctes.mark();
+        let result = self.registry.frontend(query.frontend()).compile(self, self.child(query, 0));
+        self.ctes.restore(mark);
+        result
     }
 
     /// Starts a join by `kind` of the rows so far, of every column they
@@ -857,12 +962,6 @@ pub fn compile<'e>(
         Tag::With => (Some(ast.node(root.first_child())), ast.node(root.first_child() + 1)),
         _ => (None, root),
     };
-    // One bit each for whether it's been read.
-    if let Some(named) = named.filter(|named| named.child_count() > 64) {
-        let past = ast.node(named.first_child() + 64);
-        return Err(Error::new(ErrorCode::ListTooLong, ast.node(past.first_child() + 1).span()));
-    }
-    let named_shared = named.map_or(0, |list| shared_ctes(&ast, source, list));
     let scoped = ScopedAllocator::new(env);
     let mut compiler = Compiler {
         source,
@@ -878,15 +977,14 @@ pub fn compile<'e>(
         alias_columns: SmallVec::new_in(&scoped, SMALL_VEC_MAX)?,
         aliases_start: 0,
         scope_hidden: false,
-        named,
-        named_visible: named.map_or(0, Node::child_count),
-        named_ctes: scoped.slice_fill(named.map_or(0, Node::child_count) as usize, None)?,
-        named_shared,
-        cte_names: SmallVec::new_in(&scoped, SMALL_VEC_MAX)?,
+        ctes: CteStack::new(&scoped)?,
         depth: 0,
         expr_depth: 0,
         substitutions: SmallVec::new_in(&scoped, SMALL_VEC_MAX)?,
     };
+    if let Some(named) = named {
+        compiler.push_ctes(named)?;
+    }
     compiler.compile_query(query)?;
     let rows = compiler.rows();
     let Compiler { builder, scope, .. } = compiler;

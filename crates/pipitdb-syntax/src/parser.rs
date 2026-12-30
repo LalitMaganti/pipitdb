@@ -836,11 +836,11 @@ impl Parser<'_> {
         Ok(query)
     }
 
-    /// `WITH a AS (query), b AS (query)`, then the query that reads them, as
-    /// a `With`.
-    fn with(&mut self) -> Result<Node, Error> {
-        self.advance()?;
-        let named = self.items(Tag::List, TokenKind::Comma, &mut |parser, _| {
+    /// `a AS (query), b AS (query)` as a `List` of `Named`s. When
+    /// `trailing_comma` is true, a trailing comma before a non-name token
+    /// (such as `|>` or `)`) is allowed.
+    pub fn with_list(&mut self, trailing_comma: bool) -> Result<Node, Error> {
+        self.items_separated(Tag::List, TokenKind::Comma, trailing_comma, &mut |parser, _| {
             let name = Node::leaf(Tag::Name, parser.name()?.span);
             if !parser.at_word("as") {
                 return Err(Error::new(ErrorCode::ExpectedAs, parser.current().span));
@@ -848,7 +848,14 @@ impl Parser<'_> {
             parser.advance()?;
             let query = parser.subquery()?;
             Ok(Node::list(Tag::Named, 2, parser.write(&[query, name])))
-        })?;
+        })
+    }
+
+    /// `WITH a AS (query), b AS (query)`, then the query that reads them, as
+    /// a `With`.
+    fn with(&mut self) -> Result<Node, Error> {
+        self.advance()?;
+        let named = self.with_list(false)?;
         let query = self.query()?;
         Ok(Node::list(Tag::With, 2, self.write(&[named, query])))
     }
@@ -950,6 +957,16 @@ impl Parser<'_> {
         separator: TokenKind,
         item: &mut dyn FnMut(&mut Self, bool) -> Result<Node, Error>,
     ) -> Result<Node, Error> {
+        self.items_separated(tag, separator, false, item)
+    }
+
+    fn items_separated(
+        &mut self,
+        tag: Tag,
+        separator: TokenKind,
+        trailing_before_non_name: bool,
+        item: &mut dyn FnMut(&mut Self, bool) -> Result<Node, Error>,
+    ) -> Result<Node, Error> {
         let mut items = SpillVec::<Node, LIST_INLINE>::new(self.env, LIST_MAX);
         loop {
             if items.len() == LIST_MAX {
@@ -961,6 +978,11 @@ impl Parser<'_> {
                 return Ok(self.list(tag, &items));
             }
             self.advance()?;
+            if trailing_before_non_name
+                && !matches!(self.current().kind, TokenKind::Identifier | TokenKind::Quoted)
+            {
+                return Ok(self.list(tag, &items));
+            }
         }
     }
 
