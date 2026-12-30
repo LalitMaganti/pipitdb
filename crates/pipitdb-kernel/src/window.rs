@@ -4,7 +4,7 @@
 use core::marker::PhantomData;
 
 use crate::aggregate::Accumulators;
-use crate::column::{ColumnView, DataType, Forms};
+use crate::column::{ColumnView, DataType};
 use crate::containers::{Blocks, SMALL_VEC_MAX, SmallVec};
 use crate::context::Context;
 use crate::erase::{Copied, Opaque, WindowTable};
@@ -162,6 +162,8 @@ impl<T: WindowFunction + Copy + 'static> From<T> for DynWindowFunction {
 // Logical plan operation (`WindowOp`) and physical operator (`Window`)
 // =============================================================================
 
+/// Buffers each partition in a `RowStore` (and may sort its input), so it
+/// uses the default `Op::reads` to require every input column flat.
 pub(crate) struct WindowOp {
     pub(crate) keys: SmallVec<SortKey>,
     pub(crate) partition_count: u16,
@@ -176,17 +178,13 @@ impl<'c> Op<'c> for WindowOp {
         if !needed.is_needed(self.output) {
             return Pruned::Child(0);
         }
-        self.reads(needed);
-        Pruned::Keep
-    }
-
-    fn reads(&self, reads: &mut Needed) {
         for key in self.keys.iter() {
-            reads.need(key.column);
+            needed.need(key.column);
         }
         for col in self.inputs.into_iter().flatten() {
-            reads.need(col);
+            needed.need(col);
         }
+        Pruned::Keep
     }
 
     fn scope(&self, scope: &mut Scope<'_>) -> Result<(), Error> {
@@ -282,7 +280,6 @@ impl Window {
 
 struct WindowState {
     rows: RowStore,
-    flat: RowBatch<'static>,
     part: RowBatch<'static>,
     ties: SmallVec<u32>,
     states: Blocks<i64>,
@@ -302,20 +299,15 @@ impl WindowState {
         self.tie_count = 0;
     }
 
-    fn flatten_input(&mut self, context: &mut Context, input: &RowBatch) -> Result<(), Error> {
+    fn append_slice(
+        &mut self,
+        context: &mut Context,
+        input: &RowBatch,
+        from: u32,
+        count: u32,
+    ) -> Result<(), Error> {
         let env = context.env();
-        self.flat.reset(input.row_count());
-        for c in 0..input.column_count() {
-            let flat = input.column(c).in_forms(context, Forms::FLAT)?.into_owned();
-            self.flat.push_column(env, flat)?;
-        }
-        self.flat.selection_mut().clone_from(input.selection());
-        Ok(())
-    }
-
-    fn append_slice(&mut self, context: &mut Context, from: u32, count: u32) -> Result<(), Error> {
-        let env = context.env();
-        self.part.copy_from(env, &self.flat)?;
+        self.part.copy_from(env, input)?;
         self.part.selection_mut().keep_range(from, count);
         self.rows.append(context, &self.part)
     }
@@ -331,7 +323,6 @@ impl Operator for Window {
         let words = self.function.info().accumulator_words.max(1);
         Ok(WindowState {
             rows: RowStore::new(env)?,
-            flat: RowBatch::new(),
             part: RowBatch::new(),
             ties: SmallVec::new(env, SMALL_VEC_MAX)?,
             states: Blocks::new(env, words)?,
@@ -358,12 +349,9 @@ impl Operator for Window {
             return Ok(Progress::NeedInput);
         }
         let from = state.resume;
-        if from == 0 {
-            state.flatten_input(context, input)?;
-        }
-        let to = self.partition_end(context, state, from, n)?;
+        let to = self.partition_end(context, state, input, from, n)?;
         if to > from {
-            self.ingest_slice(context, state, from, to)?;
+            self.ingest_slice(context, state, input, from, to)?;
         }
         if to == n {
             state.resume = 0;
@@ -407,6 +395,7 @@ impl Window {
         &self,
         context: &mut Context,
         state: &mut WindowState,
+        input: &RowBatch,
         from: u32,
         n: u32,
     ) -> Result<u32, Error> {
@@ -414,22 +403,22 @@ impl Window {
         if pcols.is_empty() {
             return Ok(n);
         }
-        let first_row = selected_row(state.flat.selection(), from);
+        let first_row = selected_row(input.selection(), from);
         if state.rows.len() > 0 {
             state.rows.flush(context)?;
             let last = state.rows.len() - 1;
-            if pcols.iter().any(|&c| {
-                state.rows.cell(c, last) != CellValue::from_batch(&state.flat, c, first_row)
-            }) {
+            if pcols
+                .iter()
+                .any(|&c| state.rows.cell(c, last) != CellValue::from_batch(input, c, first_row))
+            {
                 return Ok(from);
             }
         }
         let mut to = from + 1;
         while to < n {
-            let row = selected_row(state.flat.selection(), to);
+            let row = selected_row(input.selection(), to);
             if pcols.iter().any(|&c| {
-                CellValue::from_batch(&state.flat, c, first_row)
-                    != CellValue::from_batch(&state.flat, c, row)
+                CellValue::from_batch(input, c, first_row) != CellValue::from_batch(input, c, row)
             }) {
                 break;
             }
@@ -467,13 +456,14 @@ impl Window {
         &self,
         context: &mut Context,
         state: &mut WindowState,
+        input: &RowBatch,
         from: u32,
         to: u32,
     ) -> Result<(), Error> {
         let count = to - from;
         let prev_len = state.rows.len();
         let prev_ties = state.tie_count;
-        state.append_slice(context, from, count)?;
+        state.append_slice(context, input, from, count)?;
         let info = self.function.info();
         if info.needs_ties {
             self.number_ties(context, state, prev_len, count)?;
@@ -951,5 +941,200 @@ mod tests {
         let prepared = session.prepare(plan).unwrap();
         let res = run_i64s(&mut session, &prepared);
         assert!(res[0].is_empty() && res[1].is_empty());
+    }
+
+    #[test]
+    fn window_with_dictionary_and_constant_passthrough_columns() {
+        let env = Env::current();
+        let mut ctx = Context::new(env, None);
+        let a_val = i64_col(env, &[Some(7)]);
+        let a = ColumnView::constant(&mut ctx, &a_val, 4).unwrap();
+        let entries =
+            ColumnView::from_strings(&mut ctx, 2, |i| Some([b"x".as_slice(), b"y"][i])).unwrap();
+        let mut idx_b = Buffer::allocate(env, 4 * 4).unwrap();
+        idx_b.as_mut_slice::<u32>().copy_from_slice(&[0, 1, 0, 1]);
+        let b_col = ColumnView::dictionary(&mut ctx, &entries, idx_b).unwrap();
+        let mut idx_s = Buffer::allocate(env, 4 * 4).unwrap();
+        idx_s.as_mut_slice::<u32>().copy_from_slice(&[1, 0, 1, 1]);
+        let s_col = ColumnView::dictionary(&mut ctx, &entries, idx_s).unwrap();
+        let table = Table::new(
+            env,
+            &[("a", DataType::Int64), ("b", DataType::String), ("s", DataType::String)],
+            &[&[a, b_col, s_col]],
+        )
+        .unwrap();
+        let table = DynScannable::new(env, table).unwrap();
+
+        let mut b = Builder::new(env).unwrap();
+        let (rel, cols) = b.scan(&table).unwrap();
+        let cols: Vec<_> = cols.iter().collect();
+        let (a_id, b_id, s_id) = (cols[0], cols[1], cols[2]);
+        let (rel, w) = add_win(
+            &mut b,
+            rel,
+            &[s_id],
+            &[],
+            WindowAggregate::new(Count::new(None)),
+            [None; 2],
+            None,
+        );
+        let out = named_out(&mut b, &[("a", a_id), ("b", b_id), ("w", w)]);
+        let (mut session, plan) = (Session::new(env), b.finish(rel, out).unwrap());
+        let prepared = session.prepare(plan).unwrap();
+        let mut rows = prepared.run(&mut session).unwrap();
+        let mut got = Vec::new();
+        while let Some(batch) = rows.next().unwrap() {
+            for i in 0..batch.selection().len() {
+                let r = batch.selection().kept().row(i);
+                let ca = batch.column(prepared.columns()[0].position).int64s()[r as usize];
+                let cb =
+                    batch.column(prepared.columns()[1].position).string_values().get(r as usize);
+                let cw = batch.column(prepared.columns()[2].position).int64s()[r as usize];
+                got.push((ca, cb.to_vec(), cw));
+            }
+        }
+        // Sorted by s ("x" has 1 row with b="y"; "y" has 3 rows with b="x","x","y").
+        assert_eq!(
+            got,
+            [
+                (7, b"y".to_vec(), 1),
+                (7, b"x".to_vec(), 3),
+                (7, b"x".to_vec(), 3),
+                (7, b"y".to_vec(), 3)
+            ]
+        );
+    }
+
+    struct LazyTable {
+        cols: [(&'static str, &'static [i64]); 3],
+    }
+
+    impl crate::scannable::Scannable for LazyTable {
+        type State<'s> = bool;
+        type Loader<'s> = ();
+
+        fn column_count(&self) -> u32 {
+            3
+        }
+
+        fn column_name(&self, c: u32) -> &str {
+            self.cols[c as usize].0
+        }
+
+        fn column_type(&self, _: u32) -> DataType {
+            DataType::Int64
+        }
+
+        fn forms(&self, _: u32) -> crate::column::Forms {
+            crate::column::Forms::FLAT | crate::column::Forms::LAZY
+        }
+
+        fn open(&self, _: &mut Context, _: &[(u32, crate::column::Forms)]) -> Result<bool, Error> {
+            Ok(false)
+        }
+
+        fn next<'s>(
+            &'s self,
+            context: &mut Context,
+            columns: &[(u32, crate::column::Forms)],
+            done: &mut bool,
+            batch: &mut crate::row_batch::RowBatch<'s>,
+        ) -> Result<bool, Error> {
+            if core::mem::replace(done, true) {
+                return Ok(false);
+            }
+            let n = self.cols[0].1.len();
+            batch.reset(u32::try_from(n).unwrap());
+            for &(c, forms) in columns {
+                let view = if forms.contains(crate::column::Forms::LAZY) {
+                    ColumnView::lazy(
+                        context,
+                        DataType::Int64,
+                        &[u8::try_from(c).unwrap()],
+                        u32::try_from(n).unwrap(),
+                    )?
+                } else {
+                    let vals: Vec<_> = self.cols[c as usize].1.iter().copied().map(Some).collect();
+                    i64_col(context.env(), &vals)
+                };
+                batch.push_column(context.env(), view)?;
+            }
+            Ok(true)
+        }
+
+        fn new_loader(&self, _: &mut Context) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn load(
+            &self,
+            context: &mut Context,
+            (): &mut (),
+            lazy: &ColumnView,
+            _: &crate::selection::Selection,
+            _: crate::column::Forms,
+        ) -> Result<ColumnView, Error> {
+            let c = usize::from(lazy.handle().0[0]);
+            let vals: Vec<_> = self.cols[c].1.iter().copied().map(Some).collect();
+            Ok(i64_col(context.env(), &vals))
+        }
+    }
+
+    #[test]
+    fn window_materializes_lazy_passthrough_columns() {
+        let env = Env::current();
+        let table = DynScannable::new(
+            env,
+            LazyTable {
+                cols: [("person", &[1, 2, 1, 3]), ("v", &[10, 20, 30, 40]), ("b", &[4, 2, 3, 1])],
+            },
+        )
+        .unwrap();
+
+        // Case 1: COUNT(*) OVER () with a filter above Window on a lazy passthrough column.
+        let mut b = Builder::new(env).unwrap();
+        let (rel, cols) = b.scan(&table).unwrap();
+        let cols: Vec<_> = cols.iter().collect();
+        let person = cols[0];
+        let (rel, n) =
+            add_win(&mut b, rel, &[], &[], WindowAggregate::new(Count::new(None)), [None; 2], None);
+        let p_ref = b.column_value(person).unwrap();
+        let one = b.int(1).unwrap();
+        let eq_p = b.binary(Binary::Equal, p_ref, one).unwrap();
+        let n_ref = b.column_value(n).unwrap();
+        let four = b.int(4).unwrap();
+        let eq_n = b.binary(Binary::Equal, n_ref, four).unwrap();
+        let _ = b.binary(Binary::And, eq_p, eq_n).unwrap();
+        let pred = b.expr().unwrap();
+        let rel = b.filter(rel, pred).unwrap();
+        let out = named_out(&mut b, &[("person", person), ("n", n)]);
+        let (mut session, plan) = (Session::new(env), b.finish(rel, out).unwrap());
+        let prepared = session.prepare(plan).unwrap();
+        let res = run_i64s(&mut session, &prepared);
+        assert_eq!(res[0], [Some(1), Some(1)]);
+        assert_eq!(res[1], [Some(4), Some(4)]);
+
+        // Case 2: Partitioned window (inserting Sort) with a lazy passthrough column ordered above.
+        let mut b = Builder::new(env).unwrap();
+        let (rel, cols) = b.scan(&table).unwrap();
+        let cols: Vec<_> = cols.iter().collect();
+        let (person, v, ord_b) = (cols[0], cols[1], cols[2]);
+        let (rel, max_v) = add_win(
+            &mut b,
+            rel,
+            &[person],
+            &[],
+            WindowAggregate::new(Max::new(DataType::Int64)),
+            [Some(v), None],
+            None,
+        );
+        let mut sort = b.sort(1).unwrap();
+        sort.by(ord_b, Order::Ascending).unwrap();
+        let rel = b.sorted(rel, sort).unwrap();
+        let out = named_out(&mut b, &[("max_v", max_v), ("b", ord_b)]);
+        let prepared = session.prepare(b.finish(rel, out).unwrap()).unwrap();
+        let res = run_i64s(&mut session, &prepared);
+        assert_eq!(res[0], [Some(40), Some(20), Some(30), Some(30)]);
+        assert_eq!(res[1], [Some(1), Some(2), Some(3), Some(4)]);
     }
 }
