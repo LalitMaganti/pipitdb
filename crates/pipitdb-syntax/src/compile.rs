@@ -504,13 +504,16 @@ impl<'q, 'c> Compiler<'q, 'c> {
     }
 
     /// Compiles `ORDER BY` over `list` of `Tag::SortKey` nodes. When
-    /// `output_scope` is `Some`, 1-based ordinals and bare output aliases
-    /// resolve against it before falling back to `self.scope`.
+    /// `output_scope` is `Some`, 1-based ordinals and bare output names
+    /// resolve against it before falling back to `self.scope`. When a bare
+    /// name is ambiguous in the output scope, `output_aliases` (explicit
+    /// `SELECT` aliases) disambiguates it before reporting ambiguity.
     #[inline(never)]
     pub fn apply_order_by(
         &mut self,
         list: Node,
         output_scope: Option<&[Named]>,
+        output_aliases: &[Named],
     ) -> Result<(), Error> {
         let count = list.child_count() as usize;
         let mut sorting = self.builder.sort(count)?;
@@ -518,8 +521,8 @@ impl<'q, 'c> Compiler<'q, 'c> {
         for i in 0..list.child_count() {
             let key = self.child(list, i);
             let value = self.child(key, 0);
+            let ord_scope = output_scope.unwrap_or(self.scope);
             let column = if value.tag() == Tag::Integer {
-                let ord_scope = output_scope.unwrap_or(self.scope);
                 let pos = self.integer(value)?;
                 let Some(named) = pos
                     .checked_sub(1)
@@ -529,11 +532,14 @@ impl<'q, 'c> Compiler<'q, 'c> {
                     return Err(Error::new(ErrorCode::UnknownColumn, self.span(value)));
                 };
                 named.column
-            } else if let Some(out) = output_scope
-                && value.tag() == Tag::Name
-                && let Ok(found) = self.find_in(out, value)
-            {
-                found.column
+            } else if value.tag() == Tag::Name {
+                match self.find_in(ord_scope, value) {
+                    Ok(found) => found.column,
+                    Err(e) if e.code == ErrorCode::AmbiguousColumn => {
+                        self.find_in(output_aliases, value).map_err(|_| e)?.column
+                    }
+                    Err(_) => self.compile_column(value, &mut extension)?,
+                }
             } else {
                 self.compile_column(value, &mut extension)?
             };

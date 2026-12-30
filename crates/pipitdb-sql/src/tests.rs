@@ -248,6 +248,39 @@ fn group_by_having_and_nested_aggregates() {
     );
     // COUNT(DISTINCT ...)
     assert_eq!(col0("SELECT count(DISTINCT k) FROM t"), nums(&[3]));
+
+    // GROUP BY ordinal + alias and index-named quoted alias.
+    let ord_alias =
+        run_with(&REGISTRY, "SELECT k % 2 AS x, count(*) AS c FROM t GROUP BY 1, x ORDER BY -x");
+    assert_eq!(ord_alias[0].1, nums(&[1, 0]));
+    assert_eq!(ord_alias[1].1, nums(&[3, 1]));
+
+    let idx_alias = run_with(
+        &REGISTRY,
+        r#"SELECT k % 2 AS x, k % 3 AS "0", count(*) AS c FROM t GROUP BY 1, "0" ORDER BY "0" DESC, x DESC"#,
+    );
+    assert_eq!(idx_alias[0].1, nums(&[0, 1, 1]));
+    assert_eq!(idx_alias[1].1, nums(&[2, 1, 0]));
+    assert_eq!(idx_alias[2].1, nums(&[1, 2, 1]));
+
+    // GROUP BY refers to base column while ORDER BY resolves to SELECT alias
+    // (including when an unaliased column shares the name).
+    let shadowed =
+        run_with(&REGISTRY, "SELECT k, k % 2 AS k, sum(v) FROM t GROUP BY k ORDER BY k, 3");
+    assert_eq!(shadowed[0].1, nums(&[2, 1, 3]));
+    assert_eq!(shadowed[1].1, nums(&[0, 1, 1]));
+    assert_eq!(shadowed[2].1, nums(&[30, 30, 40]));
+
+    let aliased_only =
+        run_with(&REGISTRY, "SELECT k % 2 AS k, sum(v) FROM t GROUP BY k ORDER BY k, 2");
+    assert_eq!(aliased_only[0].1, nums(&[0, 1, 1]));
+    assert_eq!(aliased_only[1].1, nums(&[30, 30, 40]));
+
+    // Non-grouped ORDER BY prefers explicit alias over shadowed unaliased column
+    // and rejects truly ambiguous output names.
+    assert_eq!(col0("SELECT k, k % 2 AS k FROM u ORDER BY k, 1"), nums(&[2, 4, 1]));
+    assert_eq!(err("SELECT k, k FROM u ORDER BY k"), ErrorCode::AmbiguousColumn);
+    assert_eq!(err("SELECT k + 1 AS x, k + 2 AS x FROM u ORDER BY x"), ErrorCode::AmbiguousColumn);
 }
 
 #[test]
