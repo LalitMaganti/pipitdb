@@ -29,8 +29,7 @@ use pipit_parquet::{Codec, Codecs};
 use pipit_syntax::compile::compile;
 use pipit_syntax::registry::Registry;
 use pipitdb::io::Source;
-use pipitdb::io::file::FileSource;
-use pipitdb::io::http::{HttpSource, Transport, Ureq};
+use pipitdb::io::{FileSource, HttpSource, Transport, Ureq};
 
 static PIPESQL: pipit_pipesql::PipeSql = pipit_pipesql::PipeSql::new(&[
     pipit_pipesql::stages::RELATIONAL,
