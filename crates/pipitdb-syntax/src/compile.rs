@@ -620,7 +620,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
     }
 
     /// Joins the current rows to `source` with `kind` (swapping probe and build
-    /// for `RIGHT OUTER` when `right_outer` is true) and optional `on`
+    /// for `RIGHT` joins when `right_outer` is true) and optional `on`
     /// expression or `using` column list.
     #[inline(never)]
     pub fn apply_join(
@@ -633,6 +633,14 @@ impl<'q, 'c> Compiler<'q, 'c> {
     ) -> Result<(), Error> {
         let (table, alias) = self.source_of(source);
         let build = self.compile_relation(table)?;
+        let prev_aliases = self.aliases.len();
+        let prev_scope = if matches!(kind, JoinKind::Semi | JoinKind::Anti) && !right_outer {
+            let saved = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
+            saved.extend_from_slice(self.scope)?;
+            Some(saved)
+        } else {
+            None
+        };
         if let Some(alias) = alias {
             self.add_alias(alias, build.columns, build.table)?;
         }
@@ -640,7 +648,8 @@ impl<'q, 'c> Compiler<'q, 'c> {
             let so_far = self.rows();
             let carried = self.builder.columns(&so_far)?;
             let probe = (build.rows, build.columns.iter().map(|n| n.column));
-            self.builder.join(JoinKind::Left, probe, (so_far, carried.iter().copied()))?
+            let swapped_kind = if kind == JoinKind::Inner { JoinKind::Left } else { kind };
+            self.builder.join(swapped_kind, probe, (so_far, carried.iter().copied()))?
         } else {
             self.join_rows(kind, build.rows, build.columns)?
         };
@@ -653,6 +662,20 @@ impl<'q, 'c> Compiler<'q, 'c> {
             self.scope.extend_from_slice(build.columns)?;
             (None, table)
         };
+        if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+            if right_outer {
+                self.clear_aliases();
+                if let Some(alias) = alias {
+                    self.add_alias(alias, build.columns, build.table)?;
+                }
+                self.scope = build.columns;
+            } else {
+                if let Some(prev) = prev_scope {
+                    self.scope = prev;
+                }
+                self.aliases.truncate(prev_aliases);
+            }
+        }
         let joined = self.builder.joined(joining, condition).map_err(|e| self.at(e, node))?;
         self.set_rows(joined);
         Ok(())

@@ -82,6 +82,10 @@ fn compile_join(compiler: &mut Compiler<'_, '_>, item: Node) -> Result<(), Error
         0 => (JoinKind::Inner, false),
         1 => (JoinKind::Left, false),
         2 => (JoinKind::Left, true),
+        3 => (JoinKind::Semi, false),
+        4 => (JoinKind::Anti, false),
+        5 => (JoinKind::Semi, true),
+        6 => (JoinKind::Anti, true),
         _ => failed!(),
     };
     compiler.apply_join(
