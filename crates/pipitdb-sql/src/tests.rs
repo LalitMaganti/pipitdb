@@ -643,9 +643,33 @@ fn values_source() {
 }
 
 #[test]
+fn select_without_from_and_column_alias_lists() {
+    // SELECT without FROM (expressions, WHERE, UNION ALL).
+    let no_from = run_with(&REGISTRY, "SELECT 1 + 2 AS a, 10 * 3 AS b");
+    assert_eq!(no_from[0].1, nums(&[3]));
+    assert_eq!(no_from[1].1, nums(&[30]));
+    assert_eq!(col0("SELECT 1 WHERE 1 = 0"), &[]);
+    assert_eq!(col0("SELECT 1 UNION ALL SELECT 2 ORDER BY 1"), nums(&[1, 2]));
+
+    // FROM (VALUES ...) AS alias(cols...) and JOIN USING against a real table.
+    let aliased =
+        run_with(&REGISTRY, "SELECT x, y FROM (VALUES (1, 10), (2, 20)) AS v(x, y) ORDER BY x");
+    assert_eq!(aliased[0].0, b"x");
+    assert_eq!(aliased[1].0, b"y");
+    assert_eq!(aliased[0].1, nums(&[1, 2]));
+    assert_eq!(aliased[1].1, nums(&[10, 20]));
+    assert_eq!(
+        col0(
+            "SELECT t.v + v.y FROM t JOIN (VALUES (1, 100), (2, 200)) AS v(k, y) USING (k) ORDER BY 1"
+        ),
+        nums(&[110, 120, 230])
+    );
+}
+
+#[test]
 fn reports_sql_errors() {
-    assert_eq!(err("SELECT 1"), ErrorCode::ExpectedSource);
     assert_eq!(err("VALUES (1), (2, 3)"), ErrorCode::ColumnCount);
+    assert_eq!(err("SELECT * FROM (VALUES (1)) AS v(a, b)"), ErrorCode::ColumnCount);
     assert_eq!(err("SELECT sum(count(*)) FROM t"), ErrorCode::Unsupported);
     assert_eq!(err("SELECT k FROM t UNION ALL SELECT k, w FROM u"), ErrorCode::ColumnCount);
     assert_eq!(err("SELECT missing FROM t"), ErrorCode::UnknownColumn);

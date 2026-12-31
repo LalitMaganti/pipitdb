@@ -176,6 +176,9 @@ fn parse_select_item(parser: &mut Parser<'_>) -> Result<Node, Error> {
         let token = parser.advance()?;
         return Ok(Node::leaf(Tag::Star, token.span));
     }
+    if parser.at_word("from") {
+        return Err(Error::new(ErrorCode::ExpectedExpression, parser.current().span));
+    }
     let start = parser.token_start();
     let expr = parser.expression()?;
     if let Some(alias) = parse_optional_alias(parser, SELECT_CLAUSE_WORDS)? {
@@ -283,7 +286,8 @@ fn parse_join_keyword(parser: &mut Parser<'_>) -> Result<Option<(SqlJoinKind, bo
     Ok(None)
 }
 
-/// Parses a table name or parenthesized subquery, with optional `[AS] alias`.
+/// Parses a table name or parenthesized subquery, with optional
+/// `[AS] alias [(col1, ...)]`.
 fn parse_table_source(parser: &mut Parser<'_>) -> Result<Node, Error> {
     let source = if parser.current().kind == TokenKind::LeftParen {
         parser.subquery()?
@@ -291,7 +295,12 @@ fn parse_table_source(parser: &mut Parser<'_>) -> Result<Node, Error> {
         parser.name_node()?
     };
     if let Some(alias) = parse_optional_alias(parser, FROM_CLAUSE_WORDS)? {
-        return Ok(parser.list(Tag::Named, &[source, alias]));
+        let named = parser.list(Tag::Named, &[source, alias]);
+        if parser.current().kind == TokenKind::LeftParen {
+            let cols = parser.parens(|p| p.comma_list(Parser::name_node))?;
+            return Ok(parser.list(Tag::List, &[named, cols]));
+        }
+        return Ok(named);
     }
     Ok(source)
 }
