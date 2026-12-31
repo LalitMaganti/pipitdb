@@ -11,6 +11,18 @@ use pipit_kernel::containers::BlockList;
 use pipit_kernel::memory::AllocError;
 use pipit_kernel::memory::Env;
 
+/// Explicit materialization hint on a `WITH` CTE entry (`AS [NOT] MATERIALIZED`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum CteMaterialization {
+    /// No explicit hint: materialize only when referenced more than once.
+    Default = 0,
+    /// `AS MATERIALIZED`: always materialize as a shared CTE.
+    Materialized = 1,
+    /// `AS NOT MATERIALIZED`: always inline at each reference.
+    NotMaterialized = 2,
+}
+
 /// Leaves come first, so `tag < Unary` tells them apart.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(u8)]
@@ -268,6 +280,10 @@ impl Node {
         Node { tag: tag as u8, data: [a, b, c], payload: first_child }
     }
 
+    pub(crate) fn cte(materialization: CteMaterialization, first_child: u32) -> Node {
+        Node { tag: Tag::Named as u8, data: [materialization as u8, 0, 0], payload: first_child }
+    }
+
     pub(crate) fn sort_key(descending: bool, nulls_first: bool, first_child: u32) -> Node {
         Node {
             tag: Tag::SortKey as u8,
@@ -304,6 +320,16 @@ impl Node {
     pub fn child_count(self) -> u32 {
         check!(matches!(self.tag(), Tag::Call | Tag::Case | Tag::List));
         self.data_u24()
+    }
+
+    /// For a `WITH` CTE `Named` node: its explicit materialization hint.
+    pub(crate) fn cte_materialization(self) -> CteMaterialization {
+        check!(self.tag() == Tag::Named);
+        match self.data[0] {
+            1 => CteMaterialization::Materialized,
+            2 => CteMaterialization::NotMaterialized,
+            _ => CteMaterialization::Default,
+        }
     }
 
     /// For `SortKey`: whether it sorts descending.

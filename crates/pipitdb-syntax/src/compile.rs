@@ -20,7 +20,7 @@ pub use crate::aggregate::{
     GroupKey, aggregate, collect_post_agg, compile_aggregate_call, compute_group_key,
     count_aggregates, has_aggregate,
 };
-use crate::ast::{Ast, Node, Tag};
+use crate::ast::{Ast, CteMaterialization, Node, Tag};
 use crate::error::{Error, ErrorCode, Span};
 use crate::expression::{compile_expr, finish_expr};
 use crate::keywords::{hash, same_word};
@@ -76,8 +76,10 @@ struct CteEntry {
     query: Node,
     /// Index of the previous CTE visible in this CTE's lexical scope.
     prev: Option<u32>,
-    /// Whether the CTE is referenced more than once and should be materialized.
+    /// Whether the CTE is referenced more than once.
     shared: bool,
+    /// Explicit `AS [NOT] MATERIALIZED` hint, if any.
+    materialization: CteMaterialization,
     /// Once materialized as a shared CTE: `(cte_id, name_start, name_len)`.
     compiled: Option<(CteId, usize, usize)>,
 }
@@ -121,10 +123,23 @@ impl<'q> CteStack<'q> {
         core::mem::replace(&mut self.active, prev)
     }
 
-    fn push(&mut self, name: Node, query: Node, shared: bool) -> Result<(), AllocError> {
+    fn push(
+        &mut self,
+        name: Node,
+        query: Node,
+        shared: bool,
+        materialization: CteMaterialization,
+    ) -> Result<(), AllocError> {
         #[expect(clippy::cast_possible_truncation, reason = "at most `CTES_MAX`")]
         let idx = self.entries.len() as u32;
-        self.entries.push(CteEntry { name, query, prev: self.active, shared, compiled: None })?;
+        self.entries.push(CteEntry {
+            name,
+            query,
+            prev: self.active,
+            shared,
+            materialization,
+            compiled: None,
+        })?;
         self.active = Some(idx);
         Ok(())
     }
@@ -864,7 +879,8 @@ impl<'q, 'c> Compiler<'q, 'c> {
             {
                 return Err(Error::new(ErrorCode::ListedTwice, name.span()));
             }
-            self.ctes.push(name, query, (shared_mask >> i) & 1 != 0)?;
+            let shared = (shared_mask >> i) & 1 != 0;
+            self.ctes.push(name, query, shared, named.cte_materialization())?;
         }
         Ok(())
     }
@@ -879,11 +895,16 @@ impl<'q, 'c> Compiler<'q, 'c> {
         }
         let span = source.span();
         if let Some(idx) = self.ctes.find(self.source, self.bytes(span)) {
-            let (query, shared, compiled) = {
+            let (query, shared, materialization, compiled) = {
                 let entry = self.ctes.entry(idx);
-                (entry.query, entry.shared, entry.compiled)
+                (entry.query, entry.shared, entry.materialization, entry.compiled)
             };
-            if !shared {
+            let materialize = match materialization {
+                CteMaterialization::Materialized => true,
+                CteMaterialization::NotMaterialized => false,
+                CteMaterialization::Default => shared,
+            };
+            if !materialize {
                 let mark = self.ctes.enter(idx);
                 let relation = self.compile_subquery(query);
                 self.ctes.restore(mark);
