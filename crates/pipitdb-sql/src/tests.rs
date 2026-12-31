@@ -462,6 +462,24 @@ fn group_by_having_and_nested_aggregates() {
     assert_eq!(col0("SELECT k, k % 2 AS k FROM u ORDER BY k, 1"), nums(&[2, 4, 1]));
     assert_eq!(err("SELECT k, k FROM u ORDER BY k"), ErrorCode::AmbiguousColumn);
     assert_eq!(err("SELECT k + 1 AS x, k + 2 AS x FROM u ORDER BY x"), ErrorCode::AmbiguousColumn);
+
+    // GROUP BY ALL: groups by all non-aggregate, non-window SELECT expressions.
+    let gba = run_with(&REGISTRY, "SELECT k, k + 10 AS k10, sum(v) FROM t GROUP BY ALL ORDER BY k");
+    assert_eq!(gba[0].1, nums(&[1, 2, 3]));
+    assert_eq!(gba[1].1, nums(&[11, 12, 13]));
+    assert_eq!(gba[2].1, nums(&[30, 30, 40]));
+    // GROUP BY ALL with only aggregates acts as a global aggregate.
+    assert_eq!(col0("SELECT sum(v) FROM t GROUP BY ALL"), nums(&[100]));
+    // GROUP BY ALL with no aggregates deduplicates the selected columns.
+    assert_eq!(col0("SELECT k FROM t GROUP BY ALL ORDER BY k"), nums(&[1, 2, 3]));
+    // GROUP BY ALL excludes window expressions from group keys.
+    let gba_win = run_with(
+        &REGISTRY,
+        "SELECT k, sum(v) AS sv, row_number() OVER (ORDER BY k) AS rn FROM t GROUP BY ALL ORDER BY k",
+    );
+    assert_eq!(gba_win[0].1, nums(&[1, 2, 3]));
+    assert_eq!(gba_win[1].1, nums(&[30, 30, 40]));
+    assert_eq!(gba_win[2].1, nums(&[1, 2, 3]));
 }
 
 #[test]

@@ -153,7 +153,12 @@ fn parse_select_block(parser: &mut Parser<'_>) -> Result<Node, Error> {
     let where_expr = if parser.eat_word("where")? { parser.expression()? } else { Node::empty() };
     let group_by = if parser.eat_word("group")? {
         parser.expect_word("by")?;
-        parser.comma_list(Parser::expression)?
+        if parser.at_word("all") {
+            let token = parser.advance()?;
+            Node::leaf(Tag::Word, token.span)
+        } else {
+            parser.comma_list(Parser::expression)?
+        }
     } else {
         parser.list(Tag::List, &[])
     };

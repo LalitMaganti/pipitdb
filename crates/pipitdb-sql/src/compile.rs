@@ -54,7 +54,8 @@ fn compile_select_block(
     if !where_expr.is_empty() {
         compiler.apply_filter(where_expr)?;
     }
-    let grouped = group_by.child_count() > 0
+    let grouped = group_by.tag() == Tag::Word
+        || group_by.child_count() > 0
         || !having.is_empty()
         || has_aggregate(compiler, select_list)
         || (!trailing.is_empty() && has_aggregate(compiler, compiler.child(trailing, 0)));
@@ -157,7 +158,9 @@ fn compile_grouped(
     let having = compiler.child(select, 5);
     let order_by = if trailing.is_empty() { Node::empty() } else { compiler.child(trailing, 0) };
 
-    let key_count = group_by.child_count() as usize;
+    let key_nodes = collect_group_keys(compiler, group_by, select_list)?;
+
+    let key_count = key_nodes.len();
     let agg_count = count_aggregates(compiler, select_list)
         + if having.is_empty() { 0 } else { count_aggregates(compiler, having) }
         + if order_by.is_empty() { 0 } else { count_aggregates(compiler, order_by) };
@@ -165,8 +168,7 @@ fn compile_grouped(
     let mut pre_ext = compiler.builder.extend(key_count + agg_count)?;
     let group_keys = SmallVec::<GroupKey>::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
 
-    for i in 0..group_by.child_count() {
-        let key_node = resolve_group_key(compiler, compiler.child(group_by, i), select_list)?;
+    for &key_node in key_nodes.iter() {
         let (input_col, col) = compute_group_key(compiler, key_node, &mut pre_ext)?;
         compiler.builder.group_by(&mut grouping, col).map_err(|e| compiler.at(e, key_node))?;
         group_keys.push(GroupKey { node: key_node, input_column: input_col, column: col })?;
@@ -218,6 +220,51 @@ fn compile_grouped(
         compile_limit_from_trailing(compiler, trailing)?;
     }
     Ok(())
+}
+
+/// Collects the resolved `GROUP BY` key expressions, expanding `GROUP BY ALL`
+/// to all non-aggregate, non-window expressions in `select_list`.
+fn collect_group_keys<'q>(
+    compiler: &Compiler<'q, '_>,
+    group_by: Node,
+    select_list: Node,
+) -> Result<&'q mut SmallVec<Node>, Error> {
+    let keys = SmallVec::<Node>::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
+    if group_by.tag() == Tag::Word {
+        for i in 0..select_list.child_count() {
+            let (expr, _) = compiler.unalias(compiler.child(select_list, i));
+            let is_star = expr.tag() == Tag::Star
+                || (expr.tag() == Tag::Qualified && compiler.child(expr, 1).tag() == Tag::Star);
+            if !is_star && !has_aggregate(compiler, expr) && !has_over(compiler, expr) {
+                keys.push(expr)?;
+            }
+        }
+    } else {
+        for i in 0..group_by.child_count() {
+            keys.push(resolve_group_key(compiler, compiler.child(group_by, i), select_list)?)?;
+        }
+    }
+    Ok(keys)
+}
+
+/// Whether `node` contains a window expression (`Tag::Over`), not descending
+/// into subqueries.
+fn has_over(compiler: &Compiler<'_, '_>, node: Node) -> bool {
+    if node.is_empty() || node.tag() == Tag::Query {
+        return false;
+    }
+    if node.tag() == Tag::Over {
+        return true;
+    }
+    let count = match node.tag() {
+        Tag::Unary | Tag::SortKey => 1,
+        Tag::Binary | Tag::Named | Tag::Qualified => 2,
+        Tag::Call | Tag::Case | Tag::List => node.child_count(),
+        _ => 0,
+    };
+    (0..count).any(|i| {
+        !(node.tag() == Tag::Named && i == 1) && has_over(compiler, compiler.child(node, i))
+    })
 }
 
 /// Resolves a `GROUP BY` item: 1-based ordinal into `select_list`, `SELECT`
