@@ -16,8 +16,7 @@
 //!   `YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`, as SQLite's.
 
 use pipit_kernel::Error;
-use pipit_kernel::batch::EvalContext;
-use pipit_kernel::batch::{ColumnView, DataType, StringsBuilder};
+use pipit_kernel::batch::{ColumnView, DataType, EvalContext, Selection, StringsBuilder};
 use pipit_kernel::function::validity_of;
 use pipit_kernel::function::{DynFunction, Function};
 use pipit_kernel::query::{Binary, Value};
@@ -232,6 +231,7 @@ impl Function for Compute {
     fn run(
         &self,
         context: &mut EvalContext,
+        _: &Selection,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, Error> {
         let Some(&t) = arguments.get(1) else { pipit_kernel::failed!() };
@@ -257,6 +257,7 @@ impl Function for Format {
     fn run(
         &self,
         context: &mut EvalContext,
+        _: &Selection,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, Error> {
         let Some(&t) = arguments.first() else { pipit_kernel::failed!() };

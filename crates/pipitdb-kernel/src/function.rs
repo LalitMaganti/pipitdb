@@ -12,15 +12,17 @@ use crate::erase::{Erased, FunctionTable, Opaque};
 use crate::error::Error;
 pub use crate::expression::validity_of;
 pub use crate::ops::{DynAggregate, DynWindowFunction, aggregates, windows};
+use crate::selection::Selection;
 
 pub trait Function {
-    /// Computes it at every row of a batch from its arguments' columns, of
-    /// the types it was bound with: null where any argument is, and only
-    /// there, as most of SQLite's functions are. It runs for rows the batch
-    /// doesn't keep, so it fails only for memory.
+    /// Computes it for the rows `selection` keeps of a batch from its
+    /// arguments' columns, of the types it was bound with, returning a column
+    /// of the same row count. Unselected rows may hold any value and should
+    /// not cause data errors.
     fn run(
         &self,
         context: &mut EvalContext,
+        selection: &Selection,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, Error>;
 }
@@ -33,8 +35,9 @@ pub struct DynFunction(Erased<'static, FunctionTable<Opaque>>);
 struct Functions<T>(PhantomData<T>);
 
 impl<T: Function> Functions<T> {
-    const TABLE: FunctionTable<T> =
-        FunctionTable { run: |function, context, arguments| function.run(context, arguments) };
+    const TABLE: FunctionTable<T> = FunctionTable {
+        run: |function, context, selection, arguments| function.run(context, selection, arguments),
+    };
 }
 
 impl DynFunction {
@@ -45,8 +48,9 @@ impl DynFunction {
     pub fn run(
         &self,
         context: &mut EvalContext,
+        selection: &Selection,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, Error> {
-        self.0.run(context, arguments)
+        self.0.run(context, selection, arguments)
     }
 }

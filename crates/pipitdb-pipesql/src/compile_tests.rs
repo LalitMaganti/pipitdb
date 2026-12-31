@@ -5,8 +5,7 @@ extern crate std;
 use std::format;
 use std::vec::Vec as StdVec;
 
-use pipit_kernel::batch::EvalContext;
-use pipit_kernel::batch::{ColumnView, DataType};
+use pipit_kernel::batch::{ColumnView, DataType, EvalContext, Selection};
 use pipit_kernel::memory::Buffer;
 
 use pipit_kernel::batch::Kept;
@@ -44,6 +43,7 @@ impl Function for Half {
     fn run(
         &self,
         context: &mut EvalContext,
+        _: &Selection,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, pipit_kernel::Error> {
         let validity = validity_of(context, arguments)?;
@@ -70,6 +70,7 @@ impl Function for Total {
     fn run(
         &self,
         context: &mut EvalContext,
+        _: &Selection,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, pipit_kernel::Error> {
         let validity = validity_of(context, arguments)?;
