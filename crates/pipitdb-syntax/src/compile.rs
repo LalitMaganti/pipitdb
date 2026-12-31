@@ -582,14 +582,37 @@ impl<'q, 'c> Compiler<'q, 'c> {
     /// Compiles `source` as the initial `FROM` relation, setting `scope`,
     /// `rows`, and its table alias (if any).
     pub fn apply_from(&mut self, source: Node) -> Result<(), Error> {
-        let (table, alias) = self.source_of(source);
-        let relation = self.compile_relation(table)?;
+        let (relation, alias) = self.compile_source(source)?;
         if let Some(alias) = alias {
             self.add_alias(alias, relation.columns, relation.table)?;
         }
         self.scope = relation.columns;
         self.set_rows(relation.rows);
         Ok(())
+    }
+
+    /// Compiles a `FROM` or `JOIN` source (table, subquery, `Named`, or
+    /// `List(Named, col_aliases)`), applying any column alias list in place.
+    fn compile_source(&mut self, source: Node) -> Result<(Scanned<'q, 'c>, Option<Node>), Error> {
+        let (inner, col_aliases) = if source.tag() == Tag::List {
+            (self.child(source, 0), Some(self.child(source, 1)))
+        } else {
+            (source, None)
+        };
+        let (table, alias) = self.source_of(inner);
+        let relation = self.compile_relation(table)?;
+        if let Some(cols) = col_aliases {
+            let n = cols.child_count() as usize;
+            if n > relation.columns.len() {
+                return Err(Error::new(ErrorCode::ColumnCount, self.span(cols)));
+            }
+            for i in 0..n {
+                #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
+                let name = self.child(cols, i as u32);
+                at_mut!(relation.columns, i).name = self.add_name(name.span())?;
+            }
+        }
+        Ok((relation, alias))
     }
 
     /// Compiles a projected item (`expr [AS name]` or column) into a `Named`
@@ -639,8 +662,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         on: Node,
         using: Node,
     ) -> Result<(), Error> {
-        let (table, alias) = self.source_of(source);
-        let build = self.compile_relation(table)?;
+        let (build, alias) = self.compile_source(source)?;
         let prev_aliases = self.aliases.len();
         let prev_scope = if matches!(kind, JoinKind::Semi | JoinKind::Anti) && !right_outer {
             let saved = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
@@ -668,7 +690,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
             (Some(compile_expr(self, on)?), on)
         } else {
             self.scope.extend_from_slice(build.columns)?;
-            (None, table)
+            (None, source)
         };
         let joined = self.builder.joined(joining, condition).map_err(|e| self.at(e, node))?;
         self.set_rows(joined);

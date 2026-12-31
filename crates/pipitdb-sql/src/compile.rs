@@ -83,7 +83,7 @@ fn compile_select_block(
     let where_expr = compiler.child(select, 3);
     let group_by = compiler.child(select, 4);
     let having = compiler.child(select, 5);
-    compile_from(compiler, from, select)?;
+    compile_from(compiler, from)?;
     if !where_expr.is_empty() {
         compiler.apply_filter(where_expr)?;
     }
@@ -99,10 +99,13 @@ fn compile_select_block(
     }
 }
 
-/// Compiles `FROM` and all its comma/explicit joins.
-fn compile_from(compiler: &mut Compiler<'_, '_>, from: Node, select: Node) -> Result<(), Error> {
+/// Compiles `FROM` and all its comma/explicit joins, or a single empty row
+/// when `FROM` is omitted.
+fn compile_from(compiler: &mut Compiler<'_, '_>, from: Node) -> Result<(), Error> {
     if from.child_count() == 0 {
-        return Err(Error::new(ErrorCode::ExpectedSource, compiler.span(select)));
+        let (rel, _) = compiler.builder.values(1, 0, &[])?;
+        compiler.set_rows(rel);
+        return Ok(());
     }
     compiler.apply_from(compiler.child(from, 0))?;
     for i in 1..from.child_count() {
