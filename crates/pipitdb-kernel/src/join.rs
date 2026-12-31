@@ -54,12 +54,15 @@ pub enum JoinKind {
     /// Each probe row that matches no build row, emitted once with only its
     /// first child's columns.
     Anti,
+    /// Each pair of rows whose condition is true, plus unmatched rows from
+    /// either side with nulls for the other side's columns.
+    Full,
 }
 
 impl JoinKind {
     /// Whether this join emits any columns from its second child.
     const fn outputs_build(self) -> bool {
-        matches!(self, JoinKind::Inner | JoinKind::Left)
+        matches!(self, JoinKind::Inner | JoinKind::Left | JoinKind::Full)
     }
 
     /// Whether each probe row is evaluated for existence only (at most once,
@@ -158,16 +161,16 @@ impl JoinOp {
         if self.is_build_column(column) { self.build } else { self.probe() }
     }
 
-    /// Whether it outputs the probe rows no build row matched: a left join
-    /// that builds its second child.
+    /// Whether it outputs the probe rows no build row matched: a full join,
+    /// or a left join that builds its second child.
     fn keeps_probe(&self) -> bool {
-        self.kind == JoinKind::Left && self.build == 1
+        self.kind == JoinKind::Full || (self.kind == JoinKind::Left && self.build == 1)
     }
 
-    /// Whether it outputs the build rows no probe row matched: a left join
-    /// that builds its first child.
+    /// Whether it outputs the build rows no probe row matched: a full join,
+    /// or a left join that builds its first child.
     fn keeps_build(&self) -> bool {
-        self.kind == JoinKind::Left && self.build == 0
+        self.kind == JoinKind::Full || (self.kind == JoinKind::Left && self.build == 0)
     }
 
     /// The build side's columns it outputs.
@@ -360,11 +363,11 @@ impl<'c> Op<'c> for JoinOp {
         Forms::FLAT | Forms::DICTIONARY
     }
 
-    /// A condition on a child's column can be applied to that child, but
-    /// for a left join's second: the join outputs each row of its first
-    /// whatever rows of its second it has.
+    /// A condition on a child's column can be applied to that child, except
+    /// for a full join's either side or a left join's second: the join outputs
+    /// unmatched rows from the preserved side regardless.
     fn moves_condition(&self, column: ColumnId) -> Option<u32> {
-        if self.mark == Some(column) {
+        if self.mark == Some(column) || self.kind == JoinKind::Full {
             return None;
         }
         let child = self.child_of(column);
@@ -442,7 +445,10 @@ impl<'c> Op<'c> for JoinOp {
         _: &Env,
         column: ColumnId,
     ) -> Result<Given, AllocError> {
-        if self.kind != JoinKind::Inner && self.child_of(column) == 1 || self.mark == Some(column) {
+        if self.kind == JoinKind::Full
+            || self.kind != JoinKind::Inner && self.child_of(column) == 1
+            || self.mark == Some(column)
+        {
             return Ok(Given::Stop);
         }
         Ok(Given::Passed(None))
@@ -1202,7 +1208,7 @@ impl Join {
 
     /// Whether it outputs the probe rows no build row matched.
     fn keeps_probe(&self) -> bool {
-        self.kind == JoinKind::Left && !self.keeps_build
+        self.kind == JoinKind::Full || (self.kind == JoinKind::Left && !self.keeps_build)
     }
 
     /// Starts joining `input`: no row matched, and with keys, each row's

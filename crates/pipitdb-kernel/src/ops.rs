@@ -235,12 +235,14 @@ mod join {
             let env = self.env;
             let probe_columns = SmallVec::fixed_from(env, probe_columns.map(|column| column.0))?;
             let build_columns = SmallVec::fixed_from(env, build_columns.map(|column| column.0))?;
-            if kind == JoinKind::Left {
-                for &column in build_columns.iter() {
-                    at_mut!(self.plan.columns, column as usize).nullable = true;
+            let mut columns = [probe_columns, build_columns];
+            for (side, cols) in columns.iter().enumerate() {
+                if kind == JoinKind::Full || (kind == JoinKind::Left && side == 1) {
+                    for &column in cols.iter() {
+                        at_mut!(self.plan.columns, column as usize).nullable = true;
+                    }
                 }
             }
-            let mut columns = [probe_columns, build_columns];
             // Ids are places in the plan's columns, and no column is both sides'.
             let mut seen = Bitmap::new(env, self.plan.columns.len())?;
             for columns in &mut columns {
