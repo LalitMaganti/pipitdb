@@ -653,8 +653,11 @@ impl<'q, 'c> Compiler<'q, 'c> {
         } else {
             self.join_rows(kind, build.rows, build.columns)?
         };
+        let mut coalesce_right: &[Column] = &[];
         let (condition, node) = if !using.is_empty() && using.child_count() > 0 {
-            (Some(self.compile_using(build.columns, using, right_outer)?), using)
+            let (expr, right) = self.compile_using(build.columns, using, kind, right_outer)?;
+            coalesce_right = right;
+            (Some(expr), using)
         } else if !on.is_empty() {
             self.scope.extend_from_slice(build.columns)?;
             (Some(compile_expr(self, on)?), on)
@@ -678,6 +681,18 @@ impl<'q, 'c> Compiler<'q, 'c> {
         }
         let joined = self.builder.joined(joining, condition).map_err(|e| self.at(e, node))?;
         self.set_rows(joined);
+        if !coalesce_right.is_empty() {
+            let mut ext = self.builder.extend(coalesce_right.len())?;
+            for (idx, &right) in coalesce_right.iter().enumerate() {
+                let left = at!(self.scope, idx).column;
+                let a = self.builder.column_value(left)?;
+                let b = self.builder.column_value(right)?;
+                let _ = self.builder.case(&[(None, a)], b)?;
+                let expr = finish_expr(self, using)?;
+                at_mut!(self.scope, idx).column = self.builder.compute(&mut ext, expr)?;
+            }
+            self.apply_extension(ext)?;
+        }
         Ok(())
     }
 
@@ -735,13 +750,16 @@ impl<'q, 'c> Compiler<'q, 'c> {
 
     /// Compiles `JOIN ... USING (k1, ...)` against `build`, updating
     /// `self.scope` to put joined keys first (from `build` when `right_outer`).
+    /// For `FULL` joins, also returns the right-side joined key columns to
+    /// coalesce with `self.scope[..n]` after the join.
     #[inline(never)]
     pub(crate) fn compile_using(
         &mut self,
         build: &[Named],
         using: Node,
+        kind: JoinKind,
         right_outer: bool,
-    ) -> Result<Expr, Error> {
+    ) -> Result<(Expr, &'q [Column]), Error> {
         let scope = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
         let joined_left = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
         let joined_right = SmallVec::new_in(self.scoped, SMALL_VEC_MAX)?;
@@ -776,7 +794,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
         }
         let expr = finish_expr(self, using)?;
         self.scope = scope;
-        Ok(expr)
+        Ok((expr, if kind == JoinKind::Full { &**joined_right } else { &[] }))
     }
 
     /// Where `name`, a `Name` or a `Qualified`, is written, from its alias

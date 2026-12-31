@@ -18,6 +18,7 @@ pub(crate) enum SqlJoinKind {
     Anti = 4,
     RightSemi = 5,
     RightAnti = 6,
+    Full = 7,
 }
 
 /// Set operation kind encoded in a set-op node's first child.
@@ -219,7 +220,7 @@ fn parse_from(parser: &mut Parser<'_>) -> Result<Node, Error> {
     Ok(parser.list(Tag::List, at!(entries, ..count)))
 }
 
-/// Parses `[INNER | LEFT [OUTER|SEMI|ANTI] | RIGHT [OUTER|SEMI|ANTI] | SEMI | ANTI | CROSS] JOIN`,
+/// Parses `[INNER | LEFT [OUTER|SEMI|ANTI] | RIGHT [OUTER|SEMI|ANTI] | FULL [OUTER] | SEMI | ANTI | CROSS] JOIN`,
 /// returning `(kind, is_cross)`.
 fn parse_join_keyword(parser: &mut Parser<'_>) -> Result<Option<(SqlJoinKind, bool)>, Error> {
     if parser.eat_word("join")? {
@@ -264,6 +265,11 @@ fn parse_join_keyword(parser: &mut Parser<'_>) -> Result<Option<(SqlJoinKind, bo
         };
         parser.expect_word("join")?;
         return Ok(Some((kind, false)));
+    }
+    if parser.eat_word("full")? {
+        parser.eat_word("outer")?;
+        parser.expect_word("join")?;
+        return Ok(Some((SqlJoinKind::Full, false)));
     }
     Ok(None)
 }

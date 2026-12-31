@@ -283,6 +283,71 @@ fn joins_semi_and_anti() {
 }
 
 #[test]
+fn joins_full_outer() {
+    // FULL OUTER JOIN ON: matched rows plus unmatched from both sides.
+    let full = run_with(
+        &REGISTRY,
+        "SELECT t.k, t.v, u.k, u.w FROM t FULL OUTER JOIN u ON t.k = u.k ORDER BY t.v, u.w",
+    );
+    assert_eq!(full[0].1, [None, Some(1.0), Some(1.0), Some(2.0), Some(3.0)]);
+    assert_eq!(full[1].1, [None, Some(10.0), Some(20.0), Some(30.0), Some(40.0)]);
+    assert_eq!(full[2].1, [Some(4.0), Some(1.0), Some(1.0), Some(2.0), None]);
+    assert_eq!(full[3].1, [Some(400.0), Some(100.0), Some(100.0), Some(200.0), None]);
+
+    // FULL JOIN USING coalesces the unqualified key while keeping qualified keys nullable.
+    let using = run_with(
+        &REGISTRY,
+        "SELECT k, t.k AS tk, u.k AS uk, v, w FROM t FULL JOIN u USING (k) ORDER BY k, v",
+    );
+    assert_eq!(using[0].1, nums(&[1, 1, 2, 3, 4]));
+    assert_eq!(using[1].1, [Some(1.0), Some(1.0), Some(2.0), Some(3.0), None]);
+    assert_eq!(using[2].1, [Some(1.0), Some(1.0), Some(2.0), None, Some(4.0)]);
+    assert_eq!(using[3].1, [Some(10.0), Some(20.0), Some(30.0), Some(40.0), None]);
+    assert_eq!(using[4].1, [Some(100.0), Some(100.0), Some(200.0), None, Some(400.0)]);
+
+    // Compound and non-equi ON predicates.
+    let compound = run_with(
+        &REGISTRY,
+        "SELECT t.v, u.w FROM t FULL JOIN u ON t.k = u.k AND t.v >= 20 ORDER BY t.v, u.w",
+    );
+    assert_eq!(compound[0].1, [None, Some(10.0), Some(20.0), Some(30.0), Some(40.0)]);
+    assert_eq!(compound[1].1, [Some(400.0), None, Some(100.0), Some(200.0), None]);
+
+    let nonequi = run_with(
+        &REGISTRY,
+        "SELECT t.v, u.w FROM t FULL JOIN u ON t.v * 10 = u.w ORDER BY t.v, u.w",
+    );
+    assert_eq!(nonequi[0].1, [Some(10.0), Some(20.0), Some(30.0), Some(40.0)]);
+    assert_eq!(nonequi[1].1, [Some(100.0), Some(200.0), None, Some(400.0)]);
+
+    // Post-join filters on either side must not be pushed below the join.
+    assert_eq!(col0("SELECT u.w FROM t FULL JOIN u ON t.k = u.k WHERE t.v IS NULL"), nums(&[400]));
+    assert_eq!(col0("SELECT t.v FROM t FULL JOIN u ON t.k = u.k WHERE u.w IS NULL"), nums(&[40]));
+
+    // Empty left side and empty right side.
+    assert_eq!(
+        col0(
+            "SELECT u.w FROM (SELECT k FROM t WHERE k < 0) e FULL JOIN u ON e.k = u.k ORDER BY u.w"
+        ),
+        nums(&[100, 200, 400])
+    );
+    assert_eq!(
+        col0(
+            "SELECT t.v FROM t FULL JOIN (SELECT k FROM u WHERE k < 0) e ON t.k = e.k ORDER BY t.v"
+        ),
+        nums(&[10, 20, 30, 40])
+    );
+
+    // NULL keys never match each other: each side's NULL row is emitted unmatched.
+    let nulls = run_with(
+        &REGISTRY,
+        "SELECT a.k, b.k FROM n a FULL JOIN (SELECT k, x FROM n WHERE k <= 2) b ON a.x = b.x ORDER BY a.k, b.k",
+    );
+    assert_eq!(nulls[0].1, [None, Some(1.0), Some(2.0), Some(3.0)]);
+    assert_eq!(nulls[1].1, [Some(2.0), Some(1.0), None, None]);
+}
+
+#[test]
 fn group_by_having_and_nested_aggregates() {
     // Global aggregates without GROUP BY
     assert_eq!(col0("SELECT sum(v) + count(*) FROM t"), nums(&[104]));
