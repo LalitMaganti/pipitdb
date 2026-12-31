@@ -129,10 +129,14 @@ fn parse_intersect(parser: &mut Parser<'_>) -> Result<Node, Error> {
     Ok(left)
 }
 
-/// Parses either a single `SELECT ...` block or a parenthesized `( query )`.
+/// Parses a `SELECT ...`, `VALUES (...)`, or parenthesized `( query )`.
 fn parse_primary(parser: &mut Parser<'_>) -> Result<Node, Error> {
     if parser.current().kind == TokenKind::LeftParen {
         return parser.subquery();
+    }
+    if parser.eat_word("values")? {
+        let rows = parser.comma_list(|p| p.parens(|p| p.comma_list(Parser::expression)))?;
+        return Ok(parser.list(Tag::List, &[rows]));
     }
     parse_select_block(parser)
 }

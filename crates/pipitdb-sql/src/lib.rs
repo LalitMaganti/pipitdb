@@ -29,7 +29,9 @@ pub static SQL: Sql = Sql;
 
 impl Frontend for Sql {
     fn starts(&self, parser: &Parser<'_>) -> bool {
-        parser.at_word("select") || parser.current().kind == TokenKind::LeftParen
+        parser.at_word("select")
+            || parser.at_word("values")
+            || parser.current().kind == TokenKind::LeftParen
     }
 
     fn parse(&self, parser: &mut Parser<'_>) -> Result<Node, Error> {

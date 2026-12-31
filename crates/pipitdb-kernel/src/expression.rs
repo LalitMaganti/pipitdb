@@ -219,6 +219,46 @@ pub(crate) struct Prepared {
     pub(crate) entries: Entries,
 }
 
+impl Compute {
+    /// Builds a `Compute` transform from pre-typed `programs`.
+    pub(crate) fn from_programs(programs: SmallVec<ExprProgram>) -> Compute {
+        Compute { programs }
+    }
+
+    /// Returns the starting step offset into `ComputeState::prepared` for each
+    /// program in `self.programs`.
+    pub(crate) fn program_offsets(&self, env: &Env) -> Result<SmallVec<usize>, AllocError> {
+        let mut offsets = SmallVec::fixed(env, self.programs.len())?;
+        let mut start = 0;
+        for program in self.programs.iter() {
+            offsets.push(start)?;
+            start += program.steps.len();
+        }
+        Ok(offsets)
+    }
+
+    /// Evaluates program `index` (whose prepared steps start at `start`) with
+    /// no input columns over `selection`, returning its output column.
+    pub(crate) fn eval_at(
+        &self,
+        context: &mut Context,
+        state: &mut ComputeState,
+        index: usize,
+        start: usize,
+        selection: &Selection,
+    ) -> Result<ColumnView, Error> {
+        let program = at!(self.programs, index);
+        let len = program.steps.len();
+        let prepared = at_mut!(state.prepared, start..start + len);
+        let registers = &mut state.registers;
+        run(context, program, prepared, registers, &[], selection, 0..len)?;
+        let Some(Some(result)) = registers.get_mut(len.wrapping_sub(1)).map(Option::take) else {
+            failed!()
+        };
+        Ok(result)
+    }
+}
+
 impl Transform for Compute {
     const NAME: &'static str = "Compute";
     type State = ComputeState;
@@ -1769,7 +1809,7 @@ pub struct ComputeOp {
 }
 
 /// An error typing the expression of `column`, as lowering reports it.
-fn lower_error(error: Error, column: ColumnId) -> LowerError {
+pub(crate) fn lower_error(error: Error, column: ColumnId) -> LowerError {
     match error {
         Error::OutOfMemory => LowerError::OutOfMemory,
         _ => LowerError::WrongType(column),

@@ -314,14 +314,58 @@ mod limit {
 
 /// Scanning a table's rows.
 mod scan {
-    use crate::column::Forms;
+    use crate::column::{DataType, Forms};
     use crate::containers::SmallVec;
-    use crate::error::Error;
+    use crate::error::{Error, TypeError};
+    use crate::expression::ExprOp;
     use crate::plan::{ColumnId, DynOp, ScanColumn, ScanOp};
-    use crate::query::{Builder, Columns, Relation};
+    use crate::query::{Builder, Columns, Expr, Relation};
     use crate::scannable::DynScannable;
+    use crate::values::{ValuesColumn, ValuesOp};
 
     impl<'e> Builder<'e> {
+        /// An inline `VALUES` source: `row_count` rows of `col_count`
+        /// column-free expressions (`cells` in row-major order), widening
+        /// mixed `Int64`/`Float64` columns to `Float64`. Use `row_count = 1`,
+        /// `col_count = 0` for `SELECT` without `FROM`.
+        pub fn values(
+            &mut self,
+            row_count: usize,
+            col_count: usize,
+            cells: &[Expr],
+        ) -> Result<(Relation, Columns), Error> {
+            check!(cells.len() == row_count * col_count);
+            #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
+            let first = self.plan.columns.len() as ColumnId;
+            let mut columns = SmallVec::fixed(self.env, col_count)?;
+            for c in 0..col_count {
+                let mut data_type = None;
+                let mut exprs = SmallVec::fixed(self.env, row_count)?;
+                for r in 0..row_count {
+                    let cell = at!(cells, r * col_count + c);
+                    let nodes = self.plan.exprs.nodes(cell.plan_expr());
+                    let is_null = matches!(nodes, [step] if step.op == ExprOp::Null);
+                    if !is_null {
+                        let cell_type = cell.data_type();
+                        data_type = Some(match (data_type, cell_type) {
+                            (None, t) => t,
+                            (Some(a), b) if a == b => a,
+                            (Some(DataType::Int64), DataType::Float64)
+                            | (Some(DataType::Float64), DataType::Int64) => DataType::Float64,
+                            _ => return Err(Error::WrongType(TypeError::Kinds)),
+                        });
+                    }
+                    exprs.push(cell.plan_expr())?;
+                }
+                let data_type = data_type.unwrap_or(DataType::Int64);
+                let binding = self.add_column(data_type, true)?.0;
+                columns.push(ValuesColumn { binding, data_type, exprs })?;
+            }
+            let node = self.add(DynOp::new(self.env, ValuesOp { row_count, columns })?, [])?;
+            #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
+            Ok((node, Columns { first, count: col_count as u32 }))
+        }
+
         /// The rows of `table`, of each of its columns, in order.
         pub fn scan(&mut self, table: &'e DynScannable<'e>) -> Result<(Relation, Columns), Error> {
             let count = table.column_count();

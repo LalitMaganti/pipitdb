@@ -615,8 +615,37 @@ fn composes_sql_and_pipesql_at_query_boundaries() {
 }
 
 #[test]
+fn values_source() {
+    // Standalone VALUES with default col0, col1 names and ORDER BY.
+    let vals = run_with(&REGISTRY, "VALUES (1, 10), (2, 20) ORDER BY col0 DESC");
+    assert_eq!(vals[0].0, b"col0");
+    assert_eq!(vals[1].0, b"col1");
+    assert_eq!(vals[0].1, nums(&[2, 1]));
+    assert_eq!(vals[1].1, nums(&[20, 10]));
+
+    // Mixed int/float widening and NULLs (numeric and string).
+    let mixed = run_with(&REGISTRY, "VALUES (1, 1.5), (NULL, 2) ORDER BY col1");
+    assert_eq!(mixed[0].1, [Some(1.0), None]);
+    assert_eq!(mixed[1].1, [Some(1.5), Some(2.0)]);
+    assert_eq!(col0("SELECT count(*) FROM (VALUES (NULL, 'a'), ('b', NULL)) AS s"), nums(&[2]));
+
+    // Subquery and JOIN against a real table, plus CTE defined with VALUES.
+    assert_eq!(
+        col0(
+            "SELECT t.v + v.col1 FROM t JOIN (VALUES (1, 100), (2, 200)) AS v ON t.k = v.col0 ORDER BY 1"
+        ),
+        nums(&[110, 120, 230])
+    );
+    assert_eq!(
+        col0("WITH v AS (VALUES (1, 10), (2, 20)) SELECT col0 + col1 FROM v ORDER BY 1"),
+        nums(&[11, 22])
+    );
+}
+
+#[test]
 fn reports_sql_errors() {
     assert_eq!(err("SELECT 1"), ErrorCode::ExpectedSource);
+    assert_eq!(err("VALUES (1), (2, 3)"), ErrorCode::ColumnCount);
     assert_eq!(err("SELECT sum(count(*)) FROM t"), ErrorCode::Unsupported);
     assert_eq!(err("SELECT k FROM t UNION ALL SELECT k, w FROM u"), ErrorCode::ColumnCount);
     assert_eq!(err("SELECT missing FROM t"), ErrorCode::UnknownColumn);
