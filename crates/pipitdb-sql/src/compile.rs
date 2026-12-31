@@ -16,6 +16,7 @@ use crate::parse::SqlSetOp;
 
 /// Compiles a SQL query `Tag::List` node into `compiler`.
 pub(crate) fn compile_sql(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
+    compiler.using_preserve_left = true;
     match node.child_count() {
         2 => {
             let (body, trailing) = (compiler.child(node, 0), compiler.child(node, 1));
