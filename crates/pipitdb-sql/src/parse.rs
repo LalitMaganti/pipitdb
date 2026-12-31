@@ -14,6 +14,10 @@ pub(crate) enum SqlJoinKind {
     Inner = 0,
     Left = 1,
     Right = 2,
+    Semi = 3,
+    Anti = 4,
+    RightSemi = 5,
+    RightAnti = 6,
 }
 
 /// Set operation kind encoded in a set-op node's first child.
@@ -64,6 +68,8 @@ const FROM_CLAUSE_WORDS: &[&[u8]] = &[
     b"full",
     b"natural",
     b"outer",
+    b"semi",
+    b"anti",
     b"on",
     b"using",
     b"as",
@@ -213,8 +219,8 @@ fn parse_from(parser: &mut Parser<'_>) -> Result<Node, Error> {
     Ok(parser.list(Tag::List, at!(entries, ..count)))
 }
 
-/// Parses `[INNER | LEFT [OUTER] | RIGHT [OUTER] | CROSS] JOIN`, returning
-/// `(kind, is_cross)`.
+/// Parses `[INNER | LEFT [OUTER|SEMI|ANTI] | RIGHT [OUTER|SEMI|ANTI] | SEMI | ANTI | CROSS] JOIN`,
+/// returning `(kind, is_cross)`.
 fn parse_join_keyword(parser: &mut Parser<'_>) -> Result<Option<(SqlJoinKind, bool)>, Error> {
     if parser.eat_word("join")? {
         return Ok(Some((SqlJoinKind::Inner, false)));
@@ -227,14 +233,35 @@ fn parse_join_keyword(parser: &mut Parser<'_>) -> Result<Option<(SqlJoinKind, bo
         parser.expect_word("join")?;
         return Ok(Some((SqlJoinKind::Inner, true)));
     }
-    if parser.at_word("left") || parser.at_word("right") {
-        let kind = if parser.eat_word("left")? {
-            SqlJoinKind::Left
+    if parser.eat_word("semi")? {
+        parser.expect_word("join")?;
+        return Ok(Some((SqlJoinKind::Semi, false)));
+    }
+    if parser.eat_word("anti")? {
+        parser.expect_word("join")?;
+        return Ok(Some((SqlJoinKind::Anti, false)));
+    }
+    if parser.eat_word("left")? {
+        let kind = if parser.eat_word("semi")? {
+            SqlJoinKind::Semi
+        } else if parser.eat_word("anti")? {
+            SqlJoinKind::Anti
         } else {
-            parser.advance()?;
+            parser.eat_word("outer")?;
+            SqlJoinKind::Left
+        };
+        parser.expect_word("join")?;
+        return Ok(Some((kind, false)));
+    }
+    if parser.eat_word("right")? {
+        let kind = if parser.eat_word("semi")? {
+            SqlJoinKind::RightSemi
+        } else if parser.eat_word("anti")? {
+            SqlJoinKind::RightAnti
+        } else {
+            parser.eat_word("outer")?;
             SqlJoinKind::Right
         };
-        parser.eat_word("outer")?;
         parser.expect_word("join")?;
         return Ok(Some((kind, false)));
     }

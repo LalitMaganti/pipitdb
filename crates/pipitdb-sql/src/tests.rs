@@ -222,6 +222,67 @@ fn joins_inner_left_right_cross_using() {
 }
 
 #[test]
+fn joins_semi_and_anti() {
+    // SEMI / LEFT SEMI: only left columns, no row duplication when build has duplicates.
+    let semi = run_with(&REGISTRY, "SELECT * FROM u SEMI JOIN t ON u.k = t.k ORDER BY k");
+    assert_eq!(semi.len(), 2);
+    assert_eq!(semi[0].0, b"k");
+    assert_eq!(semi[1].0, b"w");
+    assert_eq!(semi[0].1, nums(&[1, 2]));
+    assert_eq!(semi[1].1, nums(&[100, 200]));
+    assert_eq!(col0("SELECT v FROM t LEFT SEMI JOIN u USING (k) ORDER BY v"), nums(&[10, 20, 30]));
+
+    // ANTI / LEFT ANTI: unmatched left rows only.
+    assert_eq!(col0("SELECT k FROM u ANTI JOIN t ON u.k = t.k"), nums(&[4]));
+    assert_eq!(col0("SELECT v FROM t LEFT ANTI JOIN u USING (k)"), nums(&[40]));
+
+    // Compound and non-equi ON predicates.
+    assert_eq!(
+        col0("SELECT v FROM t SEMI JOIN u ON t.k = u.k AND t.v * 10 > u.w ORDER BY v"),
+        nums(&[20, 30])
+    );
+    assert_eq!(
+        col0("SELECT v FROM t ANTI JOIN u ON t.k = u.k AND t.v * 10 > u.w ORDER BY v"),
+        nums(&[10, 40])
+    );
+    assert_eq!(col0("SELECT k FROM u SEMI JOIN t ON u.w < t.v * 10 ORDER BY k"), nums(&[1, 2]));
+    assert_eq!(col0("SELECT k FROM u ANTI JOIN t ON u.w < t.v * 10 ORDER BY k"), nums(&[4]));
+
+    // RIGHT SEMI / RIGHT ANTI: only right columns in scope and output.
+    let rsemi = run_with(&REGISTRY, "SELECT * FROM t RIGHT SEMI JOIN u ON t.k = u.k ORDER BY k");
+    assert_eq!(rsemi.len(), 2);
+    assert_eq!(rsemi[0].0, b"k");
+    assert_eq!(rsemi[1].0, b"w");
+    assert_eq!(rsemi[0].1, nums(&[1, 2]));
+    assert_eq!(col0("SELECT w FROM t RIGHT ANTI JOIN u USING (k) ORDER BY w"), nums(&[400]));
+
+    // NULL keys never match: dropped by SEMI, kept by ANTI.
+    assert_eq!(
+        col0("SELECT k FROM n SEMI JOIN (SELECT x FROM n WHERE k <= 2) r ON n.x = r.x"),
+        nums(&[1])
+    );
+    assert_eq!(
+        col0("SELECT k FROM n ANTI JOIN (SELECT x FROM n WHERE k <= 2) r ON n.x = r.x ORDER BY k"),
+        nums(&[2, 3])
+    );
+
+    // Empty build side: SEMI emits 0 rows, ANTI emits all probe rows.
+    assert_eq!(col0("SELECT v FROM t SEMI JOIN (SELECT k FROM u WHERE k < 0) e USING (k)"), &[]);
+    assert_eq!(
+        col0("SELECT v FROM t ANTI JOIN (SELECT k FROM u WHERE k < 0) e USING (k) ORDER BY v"),
+        nums(&[10, 20, 30, 40])
+    );
+
+    // Dropped side is not in scope; explicit AS semi / AS anti aliases still work.
+    assert_eq!(err("SELECT u.w FROM t SEMI JOIN u ON t.k = u.k"), ErrorCode::UnknownColumn);
+    assert_eq!(err("SELECT t.v FROM t RIGHT SEMI JOIN u ON t.k = u.k"), ErrorCode::UnknownColumn);
+    assert_eq!(
+        col0("SELECT semi.v FROM t AS semi JOIN u AS anti ON semi.k = anti.k ORDER BY semi.v"),
+        nums(&[10, 20, 30])
+    );
+}
+
+#[test]
 fn group_by_having_and_nested_aggregates() {
     // Global aggregates without GROUP BY
     assert_eq!(col0("SELECT sum(v) + count(*) FROM t"), nums(&[104]));

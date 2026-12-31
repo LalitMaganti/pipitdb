@@ -48,6 +48,25 @@ pub enum JoinKind {
     /// with any build rows; else false. It outputs none of its second
     /// child's columns, and its condition is one key, or none.
     Mark,
+    /// Each probe row that matches at least one build row, emitted once with
+    /// only its first child's columns.
+    Semi,
+    /// Each probe row that matches no build row, emitted once with only its
+    /// first child's columns.
+    Anti,
+}
+
+impl JoinKind {
+    /// Whether this join emits any columns from its second child.
+    const fn outputs_build(self) -> bool {
+        matches!(self, JoinKind::Inner | JoinKind::Left)
+    }
+
+    /// Whether each probe row is evaluated for existence only (at most once,
+    /// emitting no paired rows during probing).
+    const fn single_match(self) -> bool {
+        matches!(self, JoinKind::Mark | JoinKind::Semi | JoinKind::Anti)
+    }
 }
 
 /// Outputs the probe side's columns, then the build side's it outputs.
@@ -96,7 +115,7 @@ impl JoinOp {
             }
             Ok::<_, AllocError>(outputs)
         };
-        let outputs = [all(at!(columns, 0), true)?, all(at!(columns, 1), kind != JoinKind::Mark)?];
+        let outputs = [all(at!(columns, 0), true)?, all(at!(columns, 1), kind.outputs_build())?];
         Ok(JoinOp {
             kind,
             conjuncts,
@@ -360,8 +379,8 @@ impl<'c> Op<'c> for JoinOp {
     /// its unmatched rows at the end.
     fn choose(&mut self, exprs: &Exprs, inputs: &[Estimate]) {
         let &[first, second] = inputs else { failed!() };
-        // A mark join only looks for build rows.
-        if self.kind == JoinKind::Mark {
+        // Mark, semi, and anti joins only build their second child.
+        if self.kind.single_match() {
             return;
         }
         let keys = self.side_keys(exprs, inputs);
@@ -384,7 +403,7 @@ impl<'c> Op<'c> for JoinOp {
         let build = at!(inputs, self.build as usize);
         let mut out = probe.after_filters();
         out.demote_ids();
-        if self.kind == JoinKind::Inner {
+        if matches!(self.kind, JoinKind::Inner | JoinKind::Semi) {
             for &conjunct in self.conjuncts.iter() {
                 let Some([a, b]) = equality(exprs.nodes(conjunct)) else { continue };
                 let (pk, bk) = if at!(self.columns, self.probe() as usize).contains(&a) {
@@ -1176,7 +1195,9 @@ impl Join {
     /// Whether it outputs no row: no probe row can be joined, nor is output
     /// without one.
     fn outputs_nothing(&self, built: &Built) -> bool {
-        built.count == 0 && !self.keeps_probe() && self.kind != JoinKind::Mark
+        built.count == 0
+            && !self.keeps_probe()
+            && !matches!(self.kind, JoinKind::Mark | JoinKind::Anti)
     }
 
     /// Whether it outputs the probe rows no build row matched.
@@ -1318,10 +1339,22 @@ impl Join {
         output: &mut RowBatch,
     ) -> Result<(), Error> {
         probing.started = false;
-        if self.kind == JoinKind::Mark {
+        if self.kind.single_match() {
             output.copy_from(context.env(), input)?;
-            let mark = self.mark(context, built, probing, input)?;
-            return Ok(output.push_column(context.env(), mark)?);
+            match self.kind {
+                JoinKind::Mark => {
+                    let mark = self.mark(context, built, probing, input)?;
+                    output.push_column(context.env(), mark)?;
+                }
+                JoinKind::Semi => {
+                    output
+                        .selection_mut()
+                        .retain(|row| BitSlice::of(&probing.matched).get(usize::from(row)));
+                }
+                JoinKind::Anti => retain_unmatched(output.selection_mut(), &probing.matched),
+                _ => failed!(),
+            }
+            return Ok(());
         }
         if !self.keeps_probe() {
             output.reset(0);
@@ -1481,21 +1514,21 @@ impl Join {
         input: &RowBatch,
         output: &mut RowBatch,
     ) -> Result<Progress, Error> {
-        let mark = self.kind == JoinKind::Mark;
+        let single = self.kind.single_match();
         if !probing.started {
             self.start(context, built, probing, input)?;
         }
         loop {
             output.copy_from(context.env(), input)?;
-            // A mark join outputs no pairs: a row is done once it has one.
-            if mark {
+            // Single-match joins output no pairs: a row is done once it has one.
+            if single {
                 retain_unmatched(output.selection_mut(), &probing.matched);
             }
             let Some(more) = self.next_round(built, probing, output) else { break };
             self.pair(context, built, probing, output)?;
             let selection = output.selection();
-            // Only a left or mark join outputs rows by whether they matched.
-            for i in (0..selection.len()).filter(|_| self.keeps_probe() || mark) {
+            // Only left and single-match joins output rows by whether they matched.
+            for i in (0..selection.len()).filter(|_| self.keeps_probe() || single) {
                 let kept = selection.kept().row(i);
                 BitSlice::of_mut(&mut probing.matched).set(kept as usize);
             }
@@ -1503,7 +1536,7 @@ impl Join {
                 let build_row = *at!(probing.paired, selection.kept().row(i) as usize);
                 probing.build_matched.set(build_row as usize);
             }
-            if selection.is_empty() || mark {
+            if selection.is_empty() || single {
                 continue;
             }
             // A join that doesn't keep probe rows has nothing to add once no
