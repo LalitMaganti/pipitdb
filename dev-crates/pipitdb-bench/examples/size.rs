@@ -38,7 +38,9 @@ static REGISTRY: Registry = Registry::new(&[
     pipit_builtins::MATH_FUNCTIONS,
     #[cfg(feature = "dates")]
     pipit_builtins::DATE_FUNCTIONS,
-]);
+])
+.with_aggregates(&[pipit_builtins::AGGREGATE_FUNCTIONS])
+.with_windows(&[pipit_builtins::WINDOW_FUNCTIONS]);
 
 /// A table a query can read: its name, and its Parquet file.
 #[repr(C)]

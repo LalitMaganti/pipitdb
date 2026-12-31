@@ -2,11 +2,10 @@
 //! Each stage's rule compiles it, so a stage an extension adds compiles
 //! the same way.
 
-use pipit_kernel::batch::DataType;
+use pipit_kernel::batch::{ColumnView, DataType, EvalContext, Selection};
 use pipit_kernel::containers::Name;
 use pipit_kernel::containers::{SmallVec, SpillVec};
-use pipit_kernel::function::aggregates::{Max, Min};
-use pipit_kernel::function::{DynAggregate, DynFunction, Function};
+use pipit_kernel::function::{Aggregate, AggregateInfo, DynAggregate, DynFunction, Function};
 use pipit_kernel::memory::AllocError;
 use pipit_kernel::memory::Env;
 use pipit_kernel::memory::ScopedAllocator;
@@ -224,6 +223,11 @@ impl<'q, 'c> Compiler<'q, 'c> {
     pub fn rows(&mut self) -> Relation {
         let Some(rows) = self.rows.take() else { failed!() };
         rows
+    }
+
+    /// What query-lifetime allocations (such as bound functions) allocate from.
+    pub fn env(&self) -> &'q Env {
+        self.env
     }
 
     /// Whether the stages so far make rows the next stage hasn't taken.
@@ -473,35 +477,21 @@ impl<'q, 'c> Compiler<'q, 'c> {
         tag: Column,
         intersect: bool,
     ) -> Result<Relation, Error> {
-        let mut grouping = self.builder.group(keys.len(), 1 + usize::from(intersect))?;
+        let mut grouping = self.builder.group(keys.len(), 1)?;
         for &k in keys {
             self.builder.group_by(&mut grouping, k)?;
         }
-        let lo = self.builder.aggregate(
+        let mask = self.builder.aggregate(
             &mut grouping,
-            DynAggregate::from(Min::new(DataType::Int64)),
+            DynAggregate::new(self.env, TagMask)?,
             Some(tag),
             false,
         )?;
-        let hi = if intersect {
-            Some(self.builder.aggregate(
-                &mut grouping,
-                DynAggregate::from(Max::new(DataType::Int64)),
-                Some(tag),
-                false,
-            )?)
-        } else {
-            None
-        };
         let rows = self.builder.grouped(rows, grouping)?;
-        let lo_val = self.builder.column_value(lo)?;
-        if let Some(hi) = hi {
-            let hi_val = self.builder.column_value(hi)?;
-            self.builder.binary(Binary::NotEqual, lo_val, hi_val)?;
-        } else {
-            let one = self.builder.int(1)?;
-            self.builder.binary(Binary::Equal, lo_val, one)?;
-        }
+        let mask_val = self.builder.column_value(mask)?;
+        // Right rows have tag 0 (bit 0 = 1), left rows have tag 1 (bit 1 = 2).
+        let wanted = self.builder.int(if intersect { 3 } else { 2 })?;
+        self.builder.binary(Binary::Equal, mask_val, wanted)?;
         let cond = self.builder.expr()?;
         Ok(self.builder.filter(rows, cond)?)
     }
@@ -741,7 +731,7 @@ impl<'q, 'c> Compiler<'q, 'c> {
 
     /// Compiles an `Int64` count/offset expression with outer columns hidden.
     #[inline(never)]
-    pub(crate) fn compile_count_expr(&mut self, node: Node) -> Result<Expr, Error> {
+    pub fn compile_count_expr(&mut self, node: Node) -> Result<Expr, Error> {
         let hidden = core::mem::replace(&mut self.scope_hidden, true);
         let result = compile_expr(self, node);
         self.scope_hidden = hidden;
@@ -1178,4 +1168,62 @@ fn compile_ast<'e>(
     let Compiler { builder, scope, .. } = compiler;
     let output = SmallVec::from_slice(env, scope)?;
     Ok(builder.finish(rows, output)?)
+}
+
+/// Internal 2-bit presence mask over `0`/`1` tags for `INTERSECT` and `EXCEPT`.
+struct TagMask;
+
+impl Aggregate for TagMask {
+    type State = SmallVec<u8>;
+
+    fn info(&self) -> AggregateInfo {
+        AggregateInfo {
+            output: DataType::Int64,
+            nullable: false,
+            ignores_distinct: true,
+            from_summary: None,
+        }
+    }
+
+    fn open(&self, env: &Env) -> Result<SmallVec<u8>, AllocError> {
+        SmallVec::new(env, 1 << 28)
+    }
+
+    fn update(
+        &self,
+        _: &mut EvalContext,
+        masks: &mut SmallVec<u8>,
+        group_count: u32,
+        groups: Option<&[u32]>,
+        selection: &Selection,
+        arguments: &[&ColumnView],
+    ) -> Result<(), pipit_kernel::Error> {
+        let Some(&col) = arguments.first() else { pipit_kernel::failed!() };
+        let need = group_count as usize;
+        if masks.len() < need {
+            masks.extend_zeroed(need - masks.len())?;
+        }
+        let words = col.int64s();
+        let kept = selection.kept();
+        let masks: &mut [u8] = masks;
+        for i in 0..selection.len() {
+            let g = groups.map_or(0, |gs| *at!(gs, i as usize) as usize);
+            *at_mut!(masks, g) |= 1_u8 << (*at!(words, kept.row(i) as usize) & 1);
+        }
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        context: &mut EvalContext,
+        masks: &mut SmallVec<u8>,
+        groups: &[u32],
+    ) -> Result<ColumnView, pipit_kernel::Error> {
+        let mut out = context.values::<i64>(groups.len())?;
+        for &g in groups {
+            let m = masks.get(g as usize).copied().unwrap_or(0);
+            out.push(i64::from(m));
+        }
+        Ok(ColumnView::new(context, DataType::Int64, out.finish(), None)?)
+    }
 }

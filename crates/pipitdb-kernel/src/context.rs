@@ -1,6 +1,7 @@
 //! `Context`: what a run's steps share, passed to each as it runs, so what
 //! they share can grow without changing every step's functions.
 
+use crate::aggregate::DynAggregate;
 use crate::allocator::AllocError;
 use crate::allocator::SMALL_BYTES;
 use crate::buffer::{Buffer, HEADER_BYTES, Primitive, Unwritten};
@@ -15,6 +16,7 @@ use crate::function::DynFunction;
 use crate::selection::Selection;
 use crate::statement::{PARAMS_MAX, Statement};
 use crate::string_pool::{Id, StringPool};
+use crate::window::DynWindowFunction;
 
 /// The most scratch selections a run can have.
 pub(crate) const SCRATCH_SELECTIONS_MAX: usize = 1 << 10;
@@ -276,6 +278,10 @@ pub(crate) struct Context<'a> {
     literals: Option<&'a StringPool>,
     /// The functions the statement's expressions call, by id.
     functions: &'a [DynFunction],
+    /// The aggregate functions the statement's plans call, by id.
+    aggregates: &'a [DynAggregate],
+    /// The window functions the statement's plans call, by id.
+    windows: &'a [DynWindowFunction],
     /// Number of caller-bound external parameters (`0..declared_params`);
     /// computed scalars start at `declared_params`.
     declared_params: u32,
@@ -337,6 +343,8 @@ impl<'a> Context<'a> {
             string_pool: None,
             literals: statement.and_then(Statement::literals),
             functions: statement.map_or(&[], Statement::functions),
+            aggregates: statement.map_or(&[], Statement::aggregates),
+            windows: statement.map_or(&[], Statement::windows),
             #[expect(clippy::cast_possible_truncation, reason = "at most `PARAMS_MAX`")]
             declared_params: statement.map_or(0, |s| s.params().len() as u32),
             sinks: None,
@@ -392,6 +400,16 @@ impl<'a> Context<'a> {
     /// The function the statement's expressions call as `id`.
     pub(crate) fn function(&self, id: u32) -> &'a DynFunction {
         at!(self.functions, id as usize)
+    }
+
+    /// The aggregate function the statement's plans call as `id`.
+    pub(crate) fn aggregate(&self, id: u32) -> &'a DynAggregate {
+        at!(self.aggregates, id as usize)
+    }
+
+    /// The window function the statement's plans call as `id`.
+    pub(crate) fn window(&self, id: u32) -> &'a DynWindowFunction {
+        at!(self.windows, id as usize)
     }
 
     /// What the run's memory comes from, for states to allocate with.

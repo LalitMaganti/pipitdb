@@ -107,14 +107,6 @@ pub(crate) mod ordered {
         string_key_padded(bytes, 0)
     }
 
-    /// As `ordered` if `float`, and `bits` as they are if not. Takes whether
-    /// they're a double's as a flag, so a loop over one type compiles to one
-    /// without the other's work.
-    #[inline]
-    pub(crate) const fn ordered_if(bits: i64, float: bool) -> i64 {
-        if float { ordered(bits) } else { bits }
-    }
-
     /// `float_key` of the double of `bits` if `float`, and `bits` if not.
     #[inline]
     pub(crate) fn key_if(bits: i64, float: bool) -> i64 {
@@ -126,18 +118,6 @@ pub(crate) mod ordered {
     #[inline]
     pub(crate) const fn key_value(key: u64, invert: u64) -> i64 {
         (key ^ invert).cast_signed() ^ i64::MIN
-    }
-
-    /// A word that's 0 if not `valid`, and all ones if so, to mask a value by.
-    #[inline]
-    pub(crate) fn mask(valid: bool) -> i64 {
-        -i64::from(valid)
-    }
-
-    /// The double whose bits are `bits`, or 0.0 if not `valid`.
-    #[inline]
-    pub(crate) fn double(bits: i64, valid: bool) -> f64 {
-        f64::from_bits((bits & mask(valid)).cast_unsigned())
     }
 
     #[cfg(test)]
@@ -152,7 +132,6 @@ pub(crate) mod ordered {
             for (&word, d) in words.iter().zip(doubles) {
                 assert_eq!(ordered(word).cast_unsigned(), d.to_bits());
             }
-            assert_eq!(ordered_if(-5, false), -5);
             // Ordered by, every NaN is the greatest, and -0 is 0.
             let order = float_key;
             assert!(order(f64::INFINITY) < order(-f64::NAN) && order(-f64::NAN) == order(f64::NAN));

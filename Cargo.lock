@@ -506,6 +506,7 @@ name = "pipitdb-csv"
 version = "0.0.0"
 dependencies = [
  "csv-core",
+ "pipitdb-builtins",
  "pipitdb-kernel",
  "pipitdb-pipesql",
  "pipitdb-syntax",
@@ -531,6 +532,7 @@ dependencies = [
 name = "pipitdb-pipesql"
 version = "0.0.0"
 dependencies = [
+ "pipitdb-builtins",
  "pipitdb-kernel",
  "pipitdb-syntax",
  "pipitdb-testing",
@@ -540,6 +542,7 @@ dependencies = [
 name = "pipitdb-sql"
 version = "0.0.0"
 dependencies = [
+ "pipitdb-builtins",
  "pipitdb-kernel",
  "pipitdb-pipesql",
  "pipitdb-syntax",

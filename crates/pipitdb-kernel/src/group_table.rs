@@ -8,7 +8,7 @@ use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Unwritten};
 use crate::column::{ColumnView, DataType, Form, StringsBuilder, gathered};
 use crate::containers::{
-    Array, BitSlice, HASHED_MAX, HashedRecords, Records, SmallVec, as_signed, compact_nonzero,
+    Array, BitSlice, HASHED_MAX, HashedRecords, SmallVec, as_signed, compact_nonzero,
 };
 use crate::context::Context;
 use crate::env::Env;
@@ -31,8 +31,6 @@ pub(crate) struct GroupTable {
     /// its payload, `stride` words each. Keeping them together means
     /// comparing a group reads one cache line.
     table: HashedRecords,
-    /// How many words each group takes.
-    stride: usize,
     /// Where a record's keys start: after its null word, if a key can be
     /// null, else first.
     first: usize,
@@ -90,7 +88,6 @@ impl GroupTable {
         let stride = first + keys + payload_words;
         Ok(GroupTable {
             table: HashedRecords::new(env, stride)?,
-            stride,
             first,
             nullable,
             keys,
@@ -138,12 +135,6 @@ impl GroupTable {
     /// found `NONE`.
     pub(crate) fn freeze(&mut self) {
         self.frozen = true;
-    }
-
-    /// Each group's payload, to read and change by number.
-    pub(crate) fn payloads(&mut self) -> Records<'_, i64> {
-        let start = self.first + self.keys;
-        self.table.records().fields(start, self.stride - start)
     }
 
     /// Writes the group of each row `select` keeps of `columns`, all if it's

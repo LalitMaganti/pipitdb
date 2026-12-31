@@ -748,9 +748,14 @@ mod tests {
         let mut input = plan.add_node(scan, &[]).unwrap();
         if let Some(groups) = groups {
             let binding = plan.add_column("n", DataType::Int64, true).unwrap();
-            let function = crate::aggregate_builtin::Count::new(None).into();
+            let agg =
+                crate::aggregate::DynAggregate::new(env, crate::aggregate::tests::TestCount(true))
+                    .unwrap();
+            let info = agg.info();
+            let function = plan.add_aggregate(env, agg).unwrap().unwrap();
             let aggregate = crate::aggregate::AggregateCall {
                 function,
+                info,
                 input: None,
                 distinct: false,
                 binding: binding.column.0,
@@ -1533,8 +1538,8 @@ mod tests {
     /// `COUNT(*)`, `MIN(a)` and `MAX(a)` of `Summarized`, optimized: the
     /// pipeline's steps and its one row, or none.
     fn summarized(knows: bool) -> (alloc::string::String, StdVec<i64>) {
-        use crate::aggregate::{AggregateCall, AggregateOp};
-        use crate::aggregate_builtin::{Count, Max, Min};
+        use crate::aggregate::tests::{TestCount, TestSummary};
+        use crate::aggregate::{AggregateCall, AggregateOp, SummaryValue};
         let env = Env::current();
         let table = DynScannable::new(env, Summarized { knows }).unwrap();
         let mut plan = LogicalPlan::new(env).unwrap();
@@ -1544,16 +1549,24 @@ mod tests {
         let scan = DynOp::new(env, ScanOp::new(&table, columns)).unwrap();
         let scan = plan.add_node(scan, &[]).unwrap();
         let mut aggregates = StdVec::new();
-        let int = DataType::Int64;
         let functions = [
-            (Count::new(None).into(), None),
-            (Min::new(int).into(), Some(a.column.0)),
-            (Max::new(int).into(), Some(a.column.0)),
+            (crate::aggregate::DynAggregate::new(env, TestCount(true)).unwrap(), None),
+            (
+                crate::aggregate::DynAggregate::new(env, TestSummary(SummaryValue::Min)).unwrap(),
+                Some(a.column.0),
+            ),
+            (
+                crate::aggregate::DynAggregate::new(env, TestSummary(SummaryValue::Max)).unwrap(),
+                Some(a.column.0),
+            ),
         ];
-        for (function, input) in functions {
+        for (agg, input) in functions {
+            let info = agg.info();
+            let function = plan.add_aggregate(env, agg).unwrap().unwrap();
             let binding = plan.add_column("x", DataType::Int64, true).unwrap();
             aggregates.push(AggregateCall {
                 function,
+                info,
                 input,
                 distinct: false,
                 binding: binding.column.0,

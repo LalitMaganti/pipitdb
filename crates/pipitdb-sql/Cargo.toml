@@ -15,6 +15,7 @@ pipitdb-kernel = { path = "../pipitdb-kernel" }
 pipitdb-syntax = { path = "../pipitdb-syntax" }
 
 [dev-dependencies]
+pipitdb-builtins = { path = "../pipitdb-builtins" }
 pipitdb-kernel = { path = "../pipitdb-kernel", features = ["explain"] }
 pipitdb-pipesql = { path = "../pipitdb-pipesql" }
 pipitdb-testing = { path = "../../dev-crates/pipitdb-testing" }

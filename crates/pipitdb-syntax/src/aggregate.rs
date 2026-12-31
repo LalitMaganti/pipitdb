@@ -1,10 +1,8 @@
 //! Shared aggregate function lookup and post-aggregate expression helpers,
 //! used by both PipeSQL's `AGGREGATE` stage and plain SQL's `GROUP BY`.
 
-use pipit_kernel::batch::DataType;
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::function::DynAggregate;
-use pipit_kernel::function::aggregates::{Avg, Count, Max, Min, Sum};
 use pipit_kernel::query::Column;
 use pipit_kernel::query::{Extension, Grouping};
 use pipit_kernel::{Error as KernelError, TypeError};
@@ -14,23 +12,11 @@ use crate::compile::Compiler;
 use crate::error::{Error, Unsupported};
 use crate::expression::compile_expr;
 use crate::keywords::same_word;
+use crate::registry::AggregateRule;
 
-/// Binds an aggregate function to the type of what it reads, or to rows for
-/// `*`, or says it can't read them.
-pub type BindAggregate = fn(Option<DataType>) -> Option<DynAggregate>;
-
-/// The aggregate functions, by name.
-const AGGREGATES: [(&str, BindAggregate); 5] = [
-    ("count", |input| Some(Count::new(input).into())),
-    ("sum", |input| Some(Sum::new(input?)?.into())),
-    ("min", |input| Some(Min::new(input?).into())),
-    ("max", |input| Some(Max::new(input?).into())),
-    ("avg", |input| Some(Avg::new(input?)?.into())),
-];
-
-/// The aggregate function called `name`, ignoring case, and its canonical name.
-pub fn aggregate(name: &[u8]) -> Option<(&'static str, BindAggregate)> {
-    AGGREGATES.iter().find(|(f, _)| same_word(f.as_bytes(), name)).copied()
+/// The registered aggregate rule called `name`, ignoring case.
+pub fn aggregate(compiler: &Compiler<'_, '_>, name: &[u8]) -> Option<&'static AggregateRule> {
+    compiler.registry().aggregate(name)
 }
 
 /// One `GROUP BY` key: its AST node (for structural matching), its pre-group
@@ -104,12 +90,11 @@ pub fn collect_post_agg(
         start = 1;
     } else if node.tag() == Tag::Call {
         let called = compiler.child(node, 0).span();
-        if let Some((function_name, bind)) = aggregate(compiler.bytes(called)) {
+        if let Some(rule) = aggregate(compiler, compiler.bytes(called)) {
             if node.child_count() == 2 && has_aggregate(compiler, compiler.child(node, 1)) {
                 return Err(Error::unsupported(Unsupported::Aggregate, compiler.span(node)));
             }
-            let col =
-                compile_aggregate_call(compiler, node, function_name, bind, pre_ext, grouping)?;
+            let col = compile_aggregate_call(compiler, node, rule, pre_ext, grouping)?;
             subs.push((node, col))?;
             return Ok(());
         }
@@ -129,8 +114,7 @@ pub fn collect_post_agg(
 pub(crate) fn bind_aggregate_call(
     compiler: &mut Compiler<'_, '_>,
     call: Node,
-    function_name: &'static str,
-    bind: BindAggregate,
+    rule: &'static AggregateRule,
     allow_distinct: bool,
     pre_ext: &mut Extension,
 ) -> Result<(DynAggregate, Option<Column>, bool), Error> {
@@ -148,13 +132,17 @@ pub(crate) fn bind_aggregate_call(
         argument = compiler.child(argument, 0);
     }
     let input = match argument.tag() {
-        Tag::Star if function_name == "count" && !distinct => None,
+        Tag::Star if !distinct => None,
         Tag::Star => return Err(unsupported),
         _ => Some(compiler.compile_column(argument, pre_ext)?),
     };
     let input_type = input.map(|c| compiler.builder.column_type(c));
-    let Some(function) = bind(input_type) else {
-        return Err(compiler.at(KernelError::WrongType(TypeError::Aggregated), call));
+    let Some(function) = (rule.bind)(compiler.env(), input_type)? else {
+        return Err(if input.is_none() {
+            unsupported
+        } else {
+            compiler.at(KernelError::WrongType(TypeError::Aggregated), call)
+        });
     };
     Ok((function, input, distinct))
 }
@@ -165,13 +153,11 @@ pub(crate) fn bind_aggregate_call(
 pub fn compile_aggregate_call(
     compiler: &mut Compiler<'_, '_>,
     call: Node,
-    function_name: &'static str,
-    bind: BindAggregate,
+    rule: &'static AggregateRule,
     pre_ext: &mut Extension,
     grouping: &mut Grouping,
 ) -> Result<Column, Error> {
-    let (function, input, distinct) =
-        bind_aggregate_call(compiler, call, function_name, bind, true, pre_ext)?;
+    let (function, input, distinct) = bind_aggregate_call(compiler, call, rule, true, pre_ext)?;
     compiler
         .builder
         .aggregate(grouping, function, input, distinct)
@@ -197,7 +183,7 @@ pub fn count_aggregates(compiler: &Compiler<'_, '_>, node: Node) -> usize {
         }
         start = 1;
     } else if node.tag() == Tag::Call
-        && aggregate(compiler.bytes(compiler.child(node, 0).span())).is_some()
+        && aggregate(compiler, compiler.bytes(compiler.child(node, 0).span())).is_some()
     {
         return 1;
     }

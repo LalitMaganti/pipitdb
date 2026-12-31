@@ -91,7 +91,9 @@ static REGISTRY: Registry = Registry::new(&[
     pipit_builtins::DATE_FUNCTIONS,
     #[cfg(feature = "math")]
     pipit_builtins::MATH_FUNCTIONS,
-]);
+])
+.with_aggregates(&[pipit_builtins::AGGREGATE_FUNCTIONS])
+.with_windows(&[pipit_builtins::WINDOW_FUNCTIONS]);
 
 /// Details of a query error: its typed subtype `K`, where in the query it
 /// happened, and the rendered message.

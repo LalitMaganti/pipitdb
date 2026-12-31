@@ -4,6 +4,7 @@
 
 use core::marker::PhantomData;
 
+pub use crate::aggregate::{Aggregate, AggregateInfo, DynAggregate, SummaryValue};
 use crate::allocator::AllocError;
 use crate::column::ColumnView;
 use crate::context::EvalContext;
@@ -11,8 +12,10 @@ use crate::env::Env;
 use crate::erase::{Erased, FunctionTable, Opaque};
 use crate::error::Error;
 pub use crate::expression::validity_of;
-pub use crate::ops::{DynAggregate, DynWindowFunction, aggregates, windows};
 use crate::selection::Selection;
+pub use crate::window::{
+    DynWindowFunction, GatheredRow, WindowArgs, WindowFunction, WindowInfo, WindowPartition,
+};
 
 pub trait Function {
     /// Computes it for the rows `selection` keeps of a batch from its

@@ -8,7 +8,6 @@ extern crate std;
 pub mod check;
 
 pub(crate) mod aggregate;
-mod aggregate_builtin;
 mod algorithms;
 pub(crate) mod allocator;
 pub(crate) mod buffer;
@@ -59,7 +58,6 @@ pub(crate) mod string_pool;
 pub(crate) mod top_k;
 pub(crate) mod union;
 pub(crate) mod window;
-pub(crate) mod window_builtin;
 
 pub use error::{Error, TypeError};
 
