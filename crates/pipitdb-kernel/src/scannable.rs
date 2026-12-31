@@ -11,7 +11,7 @@ use crate::allocator::AllocError;
 use crate::column::{Bounds, ColumnView, DataType, Forms};
 use crate::condition::{CONDITIONS_MAX, Condition};
 use crate::containers::SmallVec;
-use crate::context::Context;
+use crate::context::ScanContext;
 use crate::env::Env;
 use crate::erase::{
     Columns, Erased, LazyColumns, Opaque, Reads, ScannableTable, SourceTable, StateInfo,
@@ -71,7 +71,7 @@ pub trait Scannable {
     /// `columns`, and passes them to each `next`.
     fn open<'s>(
         &'s self,
-        context: &mut Context,
+        context: &mut ScanContext,
         columns: &[(u32, Forms)],
     ) -> Result<Self::State<'s>, Error>;
 
@@ -81,7 +81,7 @@ pub trait Scannable {
     /// holds.
     fn next<'s>(
         &'s self,
-        context: &mut Context,
+        context: &mut ScanContext,
         columns: &[(u32, Forms)],
         state: &mut Self::State<'s>,
         batch: &mut RowBatch<'s>,
@@ -93,7 +93,7 @@ pub trait Scannable {
     /// ignores `conditions` and calls `open`.
     fn open_within<'s>(
         &'s self,
-        context: &mut Context,
+        context: &mut ScanContext,
         columns: &[(u32, Forms)],
         conditions: &[Condition],
     ) -> Result<Self::State<'s>, Error> {
@@ -124,7 +124,7 @@ pub trait Scannable {
 
     /// A loader, made for each run that loads columns. Only called if
     /// `forms` says a column can be lazy.
-    fn new_loader<'s>(&'s self, context: &mut Context) -> Result<Self::Loader<'s>, Error> {
+    fn new_loader<'s>(&'s self, context: &mut ScanContext) -> Result<Self::Loader<'s>, Error> {
         let _ = context;
         failed!()
     }
@@ -135,7 +135,7 @@ pub trait Scannable {
     /// can be lazy.
     fn load<'s>(
         &'s self,
-        context: &mut Context,
+        context: &mut ScanContext,
         loader: &mut Self::Loader<'s>,
         lazy: &ColumnView,
         selection: &Selection,
@@ -240,15 +240,15 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
             let scan = ValueRef::get(scan);
             let (columns, conditions) = scan.extra();
             let opened = if conditions.is_empty() {
-                scan.value().open(context, columns)?
+                scan.value().open(context.scan(), columns)?
             } else {
-                scan.value().open_within(context, columns, conditions)?
+                scan.value().open_within(context.scan(), columns, conditions)?
             };
             Ok(state.write(opened))
         },
         next: |scan, context, mut state, batch| {
             let scan = ValueRef::get(scan);
-            scan.value().next(context, &scan.extra().0, &mut state, batch)
+            scan.value().next(context.scan(), &scan.extra().0, &mut state, batch)
         },
     };
 
@@ -257,14 +257,14 @@ impl<'a, T: Scannable + 'a> Functions<'a, T> {
         name: Name::new("Materialize"),
         state: StateInfo::new(),
         new_state: |materialize, context, loader| {
-            Ok(loader.write(ValueRef::get(materialize).value().new_loader(context)?))
+            Ok(loader.write(ValueRef::get(materialize).value().new_loader(context.scan())?))
         },
         process: |materialize, context, mut loader, batch| {
             let materialize = ValueRef::get(materialize);
             let scannable = materialize.value();
             load_lazy(
                 materialize.extra(),
-                context,
+                context.scan(),
                 batch,
                 &mut |context, lazy, selection, forms| {
                     scannable.load(context, &mut loader, lazy, selection, forms)
@@ -356,13 +356,13 @@ impl<'a> DynScannable<'a> {
 
 /// Loads a lazy column: the scannable's `load`, with its loader.
 type Load<'l> =
-    dyn FnMut(&mut Context, &ColumnView, &Selection, Forms) -> Result<ColumnView, Error> + 'l;
+    dyn FnMut(&mut ScanContext, &ColumnView, &Selection, Forms) -> Result<ColumnView, Error> + 'l;
 
 /// Loads `batch`'s lazy columns at `positions` with `load`, each in one of
 /// its `forms`.
 fn load_lazy(
     (positions, forms): &LazyColumns,
-    context: &mut Context,
+    context: &mut ScanContext,
     batch: &mut RowBatch,
     load: &mut Load<'_>,
 ) -> Result<(), Error> {
@@ -390,6 +390,7 @@ mod tests {
     use crate::buffer::Buffer;
     use crate::column::ColumnView;
     use crate::context::Context;
+    use crate::context::ScanContext;
     use crate::env::Env;
     use crate::pipeline::Pipeline;
     use crate::selection::Kept;
@@ -420,13 +421,13 @@ mod tests {
             DataType::Int64
         }
 
-        fn open(&self, _: &mut Context, _: &[(u32, Forms)]) -> Result<bool, Error> {
+        fn open(&self, _: &mut ScanContext, _: &[(u32, Forms)]) -> Result<bool, Error> {
             Ok(false)
         }
 
         fn next(
             &self,
-            _: &mut Context,
+            _: &mut ScanContext,
             columns: &[(u32, Forms)],
             done: &mut bool,
             batch: &mut RowBatch,
@@ -445,7 +446,7 @@ mod tests {
                         .push_column(
                             env,
                             ColumnView::new(
-                                &mut Context::new(env, None),
+                                &mut crate::context::EvalContext::new(env),
                                 DataType::Int64,
                                 values,
                                 None
@@ -517,13 +518,13 @@ mod tests {
             DataType::Int64
         }
 
-        fn open(&self, _: &mut Context, _: &[(u32, Forms)]) -> Result<u8, Error> {
+        fn open(&self, _: &mut ScanContext, _: &[(u32, Forms)]) -> Result<u8, Error> {
             Ok(0)
         }
 
         fn next(
             &self,
-            context: &mut Context,
+            context: &mut ScanContext,
             columns: &[(u32, Forms)],
             batches: &mut u8,
             batch: &mut RowBatch,
@@ -533,7 +534,7 @@ mod tests {
             }
             assert!(columns[0].1.contains(Forms::LAZY));
             batch.reset(4);
-            let column = ColumnView::lazy(context, DataType::Int64, &[*batches], 4).unwrap();
+            let column = ColumnView::lazy(context.eval(), DataType::Int64, &[*batches], 4).unwrap();
             assert!(batch.push_column(context.env(), column).is_ok());
             *batches += 1;
             Ok(true)
@@ -543,13 +544,13 @@ mod tests {
             Forms::FLAT | Forms::LAZY
         }
 
-        fn new_loader(&self, _: &mut Context) -> Result<(), Error> {
+        fn new_loader(&self, _: &mut ScanContext) -> Result<(), Error> {
             Ok(())
         }
 
         fn load(
             &self,
-            context: &mut Context,
+            context: &mut ScanContext,
             (): &mut (),
             lazy: &ColumnView,
             selection: &Selection,
@@ -563,7 +564,7 @@ mod tests {
             };
             let values = (0..4).map(|row: i32| Some(10 * i64::from(handle[0]) + i64::from(row)));
             self.loads.borrow_mut().push((handle[0], rows));
-            Ok(ColumnView::from_int64s(context, values)?)
+            Ok(ColumnView::from_int64s(context.eval(), values)?)
         }
     }
 

@@ -6,7 +6,7 @@ use alloc::borrow::Cow;
 use crate::allocator::AllocError;
 use crate::column::{Bounds, ColumnView, DataType, Form, Forms};
 use crate::containers::SmallVec;
-use crate::context::Context;
+use crate::context::ScanContext;
 use crate::error::Error;
 use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 use crate::scannable::{Key, Scannable, Summary};
@@ -191,7 +191,7 @@ impl Scannable for Table {
         Key::Id
     }
 
-    fn open(&self, _: &mut Context, columns: &[(u32, Forms)]) -> Result<ScanState, Error> {
+    fn open(&self, _: &mut ScanContext, columns: &[(u32, Forms)]) -> Result<ScanState, Error> {
         check!(columns.iter().all(|&(column, _)| column < self.column_count()));
         let lend = columns.iter().all(|&(column, forms)| forms.contains(self.forms(column)));
         Ok(ScanState { lend, row_group: 0 })
@@ -199,7 +199,7 @@ impl Scannable for Table {
 
     fn next<'s>(
         &'s self,
-        context: &mut Context,
+        context: &mut ScanContext,
         columns: &[(u32, Forms)],
         at: &mut ScanState,
         batch: &mut RowBatch<'s>,
@@ -223,7 +223,7 @@ impl Scannable for Table {
             }
             for &(i, forms) in columns {
                 let view = at!(row_group.columns, i as usize);
-                match view.in_forms(context, forms)? {
+                match view.in_forms(context.eval(), forms)? {
                     // Borrowed: the table outlives the batch.
                     Cow::Borrowed(view) => batch.push_borrowed(context.env(), [view])?,
                     Cow::Owned(flat) => batch.push_column(context.env(), flat)?,
@@ -243,6 +243,7 @@ mod tests {
 
     use crate::buffer::Buffer;
     use crate::column::Form;
+    use crate::context::EvalContext;
 
     use super::*;
 
@@ -250,13 +251,13 @@ mod tests {
         let values: Vec<i64> = values.collect();
         let mut buffer = Buffer::allocate(Env::current(), values.len() * 8).unwrap();
         buffer.as_mut_slice::<i64>().copy_from_slice(&values);
-        ColumnView::new(&mut Context::new(Env::current(), None), DataType::Int64, buffer, None)
+        ColumnView::new(&mut EvalContext::new(Env::current()), DataType::Int64, buffer, None)
             .unwrap()
     }
 
     /// Each batch's row count, and its first row.
     fn scan(table: &Table, columns: &[u32]) -> Vec<(u32, Vec<i64>)> {
-        let mut context = Context::new(Env::current(), None);
+        let mut context = ScanContext::new(Env::current());
         let columns: Vec<_> = columns.iter().map(|&column| (column, Forms::FLAT)).collect();
         let mut state = table.open(&mut context, &columns).unwrap();
         let mut batch = RowBatch::new();
@@ -320,12 +321,12 @@ mod tests {
     fn checks_columns_read_when_opened() {
         let table =
             Table::new(Env::current(), &[("a", DataType::Int64)], &[&[int64s(0..1)]]).unwrap();
-        let _ = table.open(&mut Context::new(Env::current(), None), &[(1, Forms::FLAT)]);
+        let _ = table.open(&mut ScanContext::new(Env::current()), &[(1, Forms::FLAT)]);
     }
 
     #[test]
     fn knows_ids_stored_as_one_sequence() {
-        let mut context = Context::new(Env::current(), None);
+        let mut context = EvalContext::new(Env::current());
         let mut sequence = |first, rows| ColumnView::sequence(&mut context, first, rows).unwrap();
         let schema = [("id", DataType::Int64)];
         // Its key, and whether its rows are said to be sorted by it.
@@ -346,10 +347,10 @@ mod tests {
 
     #[test]
     fn keeps_stored_forms_only_where_allowed() {
-        let mut context = Context::new(Env::current(), None);
+        let mut context = ScanContext::new(Env::current());
         let mut indices = Buffer::allocate(Env::current(), 3 * 4).unwrap();
         indices.as_mut_slice::<u32>().copy_from_slice(&[1, 0, 1]);
-        let dictionary = ColumnView::dictionary(&mut context, &int64s(5..7), indices).unwrap();
+        let dictionary = ColumnView::dictionary(context.eval(), &int64s(5..7), indices).unwrap();
         let table =
             Table::new(Env::current(), &[("a", DataType::Int64)], &[&[dictionary]]).unwrap();
         // Its dictionary's entries hold no nulls.
@@ -362,7 +363,7 @@ mod tests {
             let mut column = batch.column(0).clone();
             let kept = matches!(column.form(), Form::Dictionary(_));
             assert_eq!(kept, forms.contains(Forms::DICTIONARY));
-            column.make_in(&mut context, Forms::FLAT).unwrap();
+            column.make_in(context.eval(), Forms::FLAT).unwrap();
             assert_eq!(column.int64s(), [6, 5, 6]);
         }
     }

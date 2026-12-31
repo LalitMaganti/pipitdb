@@ -128,7 +128,7 @@ fn cast_to_int64(
     selection: &Selection,
 ) -> Result<ColumnView, Error> {
     let rows = input.row_count() as usize;
-    let validity = validity_of(context, &[input])?;
+    let validity = validity_of(context.eval(), &[input])?;
     let mut out = context.values::<i64>(rows)?;
     let mut kept = KeptCursor::new(selection);
     match input.data_type() {
@@ -160,7 +160,7 @@ fn cast_to_int64(
         }
         DataType::Int64 => failed!(),
     }
-    Ok(ColumnView::new(context, DataType::Int64, out.finish(), validity)?)
+    Ok(ColumnView::new(context.eval(), DataType::Int64, out.finish(), validity)?)
 }
 
 fn cast_to_float64(
@@ -169,7 +169,7 @@ fn cast_to_float64(
     selection: &Selection,
 ) -> Result<ColumnView, Error> {
     let rows = input.row_count() as usize;
-    let validity = validity_of(context, &[input])?;
+    let validity = validity_of(context.eval(), &[input])?;
     let mut out = context.values::<f64>(rows)?;
     match input.data_type() {
         DataType::Int64 => {
@@ -194,7 +194,7 @@ fn cast_to_float64(
         }
         DataType::Float64 => failed!(),
     }
-    Ok(ColumnView::new(context, DataType::Float64, out.finish(), validity)?)
+    Ok(ColumnView::new(context.eval(), DataType::Float64, out.finish(), validity)?)
 }
 
 fn parse_bool(bytes: &[u8]) -> Option<i64> {
@@ -226,7 +226,7 @@ fn cast_to_bool(
     selection: &Selection,
 ) -> Result<ColumnView, Error> {
     let rows = input.row_count() as usize;
-    let validity = validity_of(context, &[input])?;
+    let validity = validity_of(context.eval(), &[input])?;
     let mut out = context.values::<i64>(rows)?;
     match input.data_type() {
         DataType::Int64 => out.extend(input.int64s().iter().map(|&v| i64::from(v != 0))),
@@ -245,7 +245,7 @@ fn cast_to_bool(
             }
         }
     }
-    Ok(ColumnView::new(context, DataType::Int64, out.finish(), validity)?)
+    Ok(ColumnView::new(context.eval(), DataType::Int64, out.finish(), validity)?)
 }
 
 /// `fmt::Write` adapter into a `SmallVec<u8>` backed by the query's `Env`.
@@ -263,7 +263,7 @@ fn cast_to_string(
     selection: &Selection,
 ) -> Result<ColumnView, Error> {
     let rows = input.row_count() as usize;
-    let validity = validity_of(context, &[input])?;
+    let validity = validity_of(context.eval(), &[input])?;
     let mut packer = StringPacker::new(context.env(), context.values::<i64>(rows)?)?;
     let mut kept = KeptCursor::new(selection);
     for row in 0..rows {
@@ -294,5 +294,5 @@ fn cast_to_string(
         })?;
     }
     let bytes = context.bytes::<u8>(packer.byte_len())?;
-    Ok(ColumnView::built_strings(context, packer.finish(bytes), validity)?)
+    Ok(ColumnView::built_strings(context.eval(), packer.finish(bytes), validity)?)
 }

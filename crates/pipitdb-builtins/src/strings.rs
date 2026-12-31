@@ -10,7 +10,7 @@ pub use self::regex::REGEX_FUNCTIONS;
 
 use pipit_kernel::Error;
 use pipit_kernel::at;
-use pipit_kernel::batch::Context;
+use pipit_kernel::batch::EvalContext;
 use pipit_kernel::batch::{ColumnView, DataType};
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::function::Function;
@@ -156,7 +156,11 @@ fn concat_op(
 struct Concat;
 
 impl Function for Concat {
-    fn run(&self, context: &mut Context, arguments: &[&ColumnView]) -> Result<ColumnView, Error> {
+    fn run(
+        &self,
+        context: &mut EvalContext,
+        arguments: &[&ColumnView],
+    ) -> Result<ColumnView, Error> {
         let Some(&first) = arguments.first() else { pipit_kernel::failed!() };
         let rows = first.row_count() as usize;
         let mut words = context.values::<u64>(rows)?;
@@ -206,7 +210,11 @@ struct Length {
 }
 
 impl Function for Length {
-    fn run(&self, context: &mut Context, arguments: &[&ColumnView]) -> Result<ColumnView, Error> {
+    fn run(
+        &self,
+        context: &mut EvalContext,
+        arguments: &[&ColumnView],
+    ) -> Result<ColumnView, Error> {
         let &[text] = arguments else { pipit_kernel::failed!() };
         let rows = text.row_count() as usize;
         let validity = validity_of(context, arguments)?;
@@ -244,7 +252,11 @@ struct Strings(Appends);
 type Appends = fn(&[&ColumnView], usize, &mut SmallVec<u8>) -> Result<(), AllocError>;
 
 impl Function for Strings {
-    fn run(&self, context: &mut Context, arguments: &[&ColumnView]) -> Result<ColumnView, Error> {
+    fn run(
+        &self,
+        context: &mut EvalContext,
+        arguments: &[&ColumnView],
+    ) -> Result<ColumnView, Error> {
         let Some(&first) = arguments.first() else { pipit_kernel::failed!() };
         let rows = first.row_count() as usize;
         let validity = validity_of(context, arguments)?;
@@ -450,7 +462,11 @@ fn find(text: &[u8], needle: &[u8]) -> Option<usize> {
 struct Instr;
 
 impl Function for Instr {
-    fn run(&self, context: &mut Context, arguments: &[&ColumnView]) -> Result<ColumnView, Error> {
+    fn run(
+        &self,
+        context: &mut EvalContext,
+        arguments: &[&ColumnView],
+    ) -> Result<ColumnView, Error> {
         let Some(&first) = arguments.first() else { pipit_kernel::failed!() };
         let rows = first.row_count() as usize;
         let validity = validity_of(context, arguments)?;
@@ -503,7 +519,7 @@ mod tests {
 
     /// The value of `expression` over `t`, as text, a null as "null".
     fn value(expression: &str) -> String {
-        let context = &mut Context::new(pipit_testing::env(), None);
+        let context = &mut EvalContext::new(pipit_testing::env());
         let i = ColumnView::from_int64s(context, [Some(1)].into_iter()).unwrap();
         let table = Table::new(pipit_testing::env(), &[("i", DataType::Int64)], &[&[i]]).unwrap();
         let catalog = Tables(DynScannable::new(pipit_testing::env(), table).unwrap());

@@ -37,7 +37,7 @@ use crate::buffer::BUFFER_ALIGNMENT_BYTES;
 use crate::column::{ColumnView, DataType, Forms};
 use crate::condition::Condition;
 use crate::containers::{Box, ErasedBox, SmallVec};
-use crate::context::Context;
+use crate::context::{Context, EvalContext};
 use crate::env::Env;
 use crate::error::Error;
 use crate::row_batch::RowBatch;
@@ -214,7 +214,7 @@ macro_rules! tables {
         $(#[$meta])*
         #[repr(C)]
         $vis struct $name<V> {
-            $( $(#[$field_meta])* pub $field: for<'v> fn(ValueRef<'v, V> $(, $ty)*) -> $ret, )*
+            $( $(#[$field_meta])* pub(crate) $field: for<'v> fn(ValueRef<'v, V> $(, $ty)*) -> $ret, )*
         }
 
         // SAFETY: the same struct, for `Opaque`.
@@ -229,7 +229,7 @@ tables! {
     pub struct FunctionTable {
         run: fn(
             value: ValueRef<V>,
-            context: &mut Context,
+            context: &mut EvalContext,
             arguments: &[&ColumnView],
         ) -> Result<ColumnView, Error>,
     }
@@ -276,7 +276,7 @@ impl Erased<'_, FunctionTable<Opaque>> {
     #[inline]
     pub fn run(
         &self,
-        context: &mut Context,
+        context: &mut EvalContext,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, Error> {
         (self.table.run)(self.value(), context, arguments)

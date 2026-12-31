@@ -399,7 +399,7 @@ impl GroupTable {
         let data_type =
             if self.float_keys >> k & 1 != 0 { DataType::Float64 } else { DataType::Int64 };
         if !nulls {
-            return Ok(ColumnView::new(context, data_type, values, None)?);
+            return Ok(ColumnView::new(context.eval(), data_type, values, None)?);
         }
         let mut validity = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
         validity.extend(range.clone().step_by(8).map(|start| {
@@ -408,7 +408,7 @@ impl GroupTable {
                 bits | u8::from(*at!(self.table.record(group), 0) >> k & 1 == 0) << i
             })
         }));
-        Ok(ColumnView::new(context, data_type, values, Some(validity.finish()))?)
+        Ok(ColumnView::new(context.eval(), data_type, values, Some(validity.finish()))?)
     }
 }
 
@@ -512,7 +512,7 @@ pub(crate) fn write_strings(context: &mut Context, ids: &[i64]) -> Result<Column
         bytes + if len == 0 { 0 } else { 4 + len }
     });
     let bytes = u32::try_from(bytes).map_err(|_| Error::OutOfMemory)?;
-    let mut strings = StringsBuilder::new(context, rows, bytes as usize)?;
+    let mut strings = StringsBuilder::new(context.eval(), rows, bytes as usize)?;
     let pool = context.string_pool()?;
     for row in 0..rows {
         match pool.get(id(row)).unwrap_or_default() {
@@ -520,7 +520,7 @@ pub(crate) fn write_strings(context: &mut Context, ids: &[i64]) -> Result<Column
             string => strings.push(string),
         }
     }
-    Ok(strings.finish(context, validity)?)
+    Ok(strings.finish(context.eval(), validity)?)
 }
 
 /// Makes `copy` the `count` rows that `select` keeps of `column`, a double
@@ -575,7 +575,7 @@ fn load_key_words(
     let values = column.values().words();
     // A key that can't be null is read without its validity, if it has one.
     let (Some(validity), Some(nulls)) = (column.validity(), nulls) else {
-        gathered(context, select, values, copy)?;
+        gathered(context.eval(), select, values, copy)?;
         return Ok(());
     };
     if nulls.is_none() {
@@ -673,7 +673,7 @@ mod tests {
         let values = [0.0, -0.0, f64::NAN, other_nan, -f64::NAN, 1.5];
         let mut buffer = Buffer::allocate(env, values.len() * 8).unwrap();
         buffer.as_mut_slice::<f64>().copy_from_slice(&values);
-        let column = ColumnView::new(&mut context, DataType::Float64, buffer, None).unwrap();
+        let column = ColumnView::new(context.eval(), DataType::Float64, buffer, None).unwrap();
         let mut table = GroupTable::new(env, 1, 0, 0, 0).unwrap();
         let mut groups = [0; 6];
         table.find_or_create(&mut context, &[&column], &[], &mut groups).unwrap();

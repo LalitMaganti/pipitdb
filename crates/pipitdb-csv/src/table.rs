@@ -7,13 +7,13 @@
 use core::cell::Cell;
 
 use pipit_kernel::Error as KernelError;
-use pipit_kernel::batch::Context;
 use pipit_kernel::batch::{BATCH_ROWS_MAX, RowBatch};
 use pipit_kernel::batch::{ColumnView, DataType, Forms, StringsBuilder};
 use pipit_kernel::containers::{BitSlice, SMALL_VEC_MAX, SmallVec};
 use pipit_kernel::io::{NeedBytes, ReadStep};
 use pipit_kernel::memory::Buffer;
 use pipit_kernel::memory::Env;
+use pipit_kernel::table::ScanContext;
 use pipit_kernel::table::Scannable;
 
 use crate::dialect::{ESCAPED, Field};
@@ -274,7 +274,7 @@ impl Scannable for CsvTable<'_> {
 
     fn open(
         &self,
-        context: &mut Context,
+        context: &mut ScanContext,
         columns: &[(u32, Forms)],
     ) -> Result<ScanState, KernelError> {
         let env = context.env();
@@ -301,7 +301,7 @@ impl Scannable for CsvTable<'_> {
 
     fn next<'s>(
         &'s self,
-        context: &mut Context,
+        context: &mut ScanContext,
         columns: &[(u32, Forms)],
         state: &mut ScanState,
         batch: &mut RowBatch<'s>,
@@ -404,7 +404,7 @@ impl Scannable for &CsvTable<'_> {
 
     fn open(
         &self,
-        context: &mut Context,
+        context: &mut ScanContext,
         columns: &[(u32, Forms)],
     ) -> Result<ScanState, KernelError> {
         (**self).open(context, columns)
@@ -412,7 +412,7 @@ impl Scannable for &CsvTable<'_> {
 
     fn next<'s>(
         &'s self,
-        context: &mut Context,
+        context: &mut ScanContext,
         columns: &[(u32, Forms)],
         state: &mut ScanState,
         batch: &mut RowBatch<'s>,
@@ -434,7 +434,7 @@ impl CsvTable<'_> {
     #[inline]
     fn skip_preamble(
         &self,
-        context: &mut Context,
+        context: &mut ScanContext,
         file: usize,
         rows: &mut Rows,
         remaining: &mut u32,
@@ -492,7 +492,7 @@ impl CsvTable<'_> {
     /// or is marked in `rejected`.
     fn read_column(
         &self,
-        context: &mut Context,
+        context: &mut ScanContext,
         state: &ScanState,
         (slot, column): (usize, u32),
         count: usize,
@@ -523,7 +523,7 @@ impl CsvTable<'_> {
             }
         }
         let validity = nulls.then_some(validity);
-        Ok(ColumnView::new(context, data_type, values.finish(), validity)?)
+        Ok(ColumnView::new(context.eval(), data_type, values.finish(), validity)?)
     }
 
     /// As `read_column`, for a column read as strings, with `validity` all
@@ -531,7 +531,7 @@ impl CsvTable<'_> {
     /// that nulls point to.
     fn read_strings(
         &self,
-        context: &mut Context,
+        context: &mut ScanContext,
         state: &ScanState,
         (slot, column): (usize, u32),
         count: usize,
@@ -545,7 +545,7 @@ impl CsvTable<'_> {
         for r in 0..count {
             total += 4 + field(state, slot, column, r).map_or(0, |f| text(bytes, f).len().max(10));
         }
-        let mut strings = StringsBuilder::new(context, count, total)?;
+        let mut strings = StringsBuilder::new(context.eval(), count, total)?;
         let mut nulls = false;
         for r in 0..count {
             let f = field(state, slot, column, r).unwrap_or_default();
@@ -588,7 +588,7 @@ impl CsvTable<'_> {
             }
         }
         let validity = nulls.then_some(validity);
-        Ok(strings.finish(context, validity)?)
+        Ok(strings.finish(context.eval(), validity)?)
     }
 }
 
@@ -637,7 +637,7 @@ mod tests {
     /// Every row of `table`'s columns, as text, or the error a scan fails with.
     fn scan(table: &CsvTable, files: &[&[u8]]) -> Result<Vec<Vec<Option<Vec<u8>>>>, KernelError> {
         let env = pipit_testing::env();
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let columns: Vec<(u32, Forms)> =
             (0..table.column_count()).map(|c| (c, Forms::FLAT)).collect();
         let mut state = table.open(&mut context, &columns)?;

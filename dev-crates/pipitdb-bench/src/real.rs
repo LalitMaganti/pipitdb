@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use pipit_kernel::batch::BATCH_ROWS_MAX;
-use pipit_kernel::batch::Context;
+use pipit_kernel::batch::EvalContext;
 use pipit_kernel::batch::{ColumnView, DataType};
 use pipit_kernel::memory::Buffer;
 use pipit_kernel::table::Table;
@@ -117,13 +117,8 @@ fn int64s(values: &[Option<String>]) -> Option<ColumnView> {
         data.as_mut_slice::<i64>()[i] = number;
         BitSlice::of_mut(validity.as_mut_slice::<u8>()).set(i);
     }
-    ColumnView::new(
-        &mut Context::new(env, None),
-        DataType::Int64,
-        data,
-        any_null.then_some(validity),
-    )
-    .ok()
+    ColumnView::new(&mut EvalContext::new(env), DataType::Int64, data, any_null.then_some(validity))
+        .ok()
 }
 
 /// The fields of a CSV line: quoted ones can hold commas, and `""` for a

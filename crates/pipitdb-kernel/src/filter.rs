@@ -615,7 +615,13 @@ mod tests {
             }
             validity
         });
-        ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, validity).unwrap()
+        ColumnView::new(
+            &mut crate::context::EvalContext::new(env),
+            DataType::Int64,
+            values,
+            validity,
+        )
+        .unwrap()
     }
 
     /// The rows `filter` keeps of all ten.
@@ -645,7 +651,7 @@ mod tests {
     #[test]
     fn compares_sequences_by_their_rows() {
         let env = Env::current();
-        let context = &mut Context::new(env, None);
+        let context = &mut crate::context::EvalContext::new(env);
         let (flat, sequence) = (int64s(&[]), ColumnView::sequence(context, 0, 10).unwrap());
         for comparison in [
             Comparison::Equal,
@@ -676,8 +682,13 @@ mod tests {
         let cells = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
         let mut values = Buffer::allocate(env, 56).unwrap();
         values.as_mut_slice::<i64>().copy_from_slice(&cells);
-        let column =
-            ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, None).unwrap();
+        let column = ColumnView::new(
+            &mut crate::context::EvalContext::new(env),
+            DataType::Int64,
+            values,
+            None,
+        )
+        .unwrap();
         let comparisons: [(Comparison, Holds); 6] = [
             (Comparison::Equal, i64::eq),
             (Comparison::NotEqual, i64::ne),
@@ -726,8 +737,13 @@ mod tests {
                 }
                 validity
             });
-            ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, validity)
-                .unwrap()
+            ColumnView::new(
+                &mut crate::context::EvalContext::new(env),
+                DataType::Int64,
+                values,
+                validity,
+            )
+            .unwrap()
         };
         let comparisons: [(Comparison, Holds); 6] = [
             (Comparison::Equal, i64::eq),
@@ -772,8 +788,13 @@ mod tests {
         let mut values = Buffer::allocate(env, 48).unwrap();
         let cells = [-1.5, -0.0, 0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
         values.as_mut_slice::<f64>().copy_from_slice(&cells);
-        let column =
-            ColumnView::new(&mut Context::new(env, None), DataType::Float64, values, None).unwrap();
+        let column = ColumnView::new(
+            &mut crate::context::EvalContext::new(env),
+            DataType::Float64,
+            values,
+            None,
+        )
+        .unwrap();
         let rows = |comparison, value| {
             let mut selection = Selection::all(6);
             compare(&column, comparison, float_key(value), &mut selection);
@@ -818,19 +839,31 @@ mod tests {
         values.as_mut_slice::<i64>().copy_from_slice(&[20, 0]);
         let mut bits = Buffer::allocate(env, 1).unwrap();
         bits.as_mut_slice::<u8>()[0] = 0b01;
-        let values =
-            ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, Some(bits))
-                .unwrap();
+        let values = ColumnView::new(
+            &mut crate::context::EvalContext::new(env),
+            DataType::Int64,
+            values,
+            Some(bits),
+        )
+        .unwrap();
         let compare_on = |column: &ColumnView, value| {
             let mut selection = Selection::all(column.row_count());
             compare(column, Comparison::GreaterEqual, value, &mut selection);
             selection.len()
         };
-        let twenties =
-            ColumnView::constant(&mut Context::new(env, None), &values.slice(0, 1), 4).unwrap();
+        let twenties = ColumnView::constant(
+            &mut crate::context::EvalContext::new(env),
+            &values.slice(0, 1),
+            4,
+        )
+        .unwrap();
         assert_eq!((compare_on(&twenties, 15), compare_on(&twenties, 25)), (4, 0));
-        let nulls =
-            ColumnView::constant(&mut Context::new(env, None), &values.slice(1, 1), 4).unwrap();
+        let nulls = ColumnView::constant(
+            &mut crate::context::EvalContext::new(env),
+            &values.slice(1, 1),
+            4,
+        )
+        .unwrap();
         assert_eq!(compare_on(&nulls, -100), 0);
         let mut selection = Selection::all(4);
         is_null(&nulls, true, &mut selection);
@@ -859,7 +892,13 @@ mod tests {
         stored.as_mut_slice::<u8>().copy_from_slice(&bytes);
         let mut validity = Buffer::allocate(env, 2).unwrap();
         validity.as_mut_slice::<u8>().copy_from_slice(&[!(1 << 3), 0b11]);
-        ColumnView::strings(&mut Context::new(env, None), words, stored, Some(validity)).unwrap()
+        ColumnView::strings(
+            &mut crate::context::EvalContext::new(env),
+            words,
+            stored,
+            Some(validity),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -889,8 +928,8 @@ mod tests {
     fn filters_constant_strings_once() {
         let env = Env::current();
         let mut context = Context::new(env, None);
-        let value = ColumnView::from_strings(&mut context, 1, |_| Some(&b"ab"[..])).unwrap();
-        let column = ColumnView::constant(&mut context, &value, 10).unwrap();
+        let value = ColumnView::from_strings(context.eval(), 1, |_| Some(&b"ab"[..])).unwrap();
+        let column = ColumnView::constant(context.eval(), &value, 10).unwrap();
         let equal = kept(|s| compare_string(&column, Comparison::Equal, b"ab", s));
         assert_eq!(equal, (0..10).collect::<Vec<u16>>());
         assert!(kept(|s| compare_string(&column, Comparison::Less, b"ab", s)).is_empty());

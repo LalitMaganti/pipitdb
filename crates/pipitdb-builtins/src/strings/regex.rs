@@ -2,7 +2,7 @@
 //! feature: `regex`, the small `regex-lite`, or `regex-full`, the fast `regex`.
 
 use pipit_kernel::Error;
-use pipit_kernel::batch::Context;
+use pipit_kernel::batch::EvalContext;
 use pipit_kernel::batch::{ColumnView, DataType};
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::function::validity_of;
@@ -53,7 +53,11 @@ fn bind(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<DynFunction, Comp
 }
 
 impl Function for Replace {
-    fn run(&self, context: &mut Context, arguments: &[&ColumnView]) -> Result<ColumnView, Error> {
+    fn run(
+        &self,
+        context: &mut EvalContext,
+        arguments: &[&ColumnView],
+    ) -> Result<ColumnView, Error> {
         let Some(&text) = arguments.first() else { pipit_kernel::failed!() };
         let rows = text.row_count() as usize;
         let validity = validity_of(context, arguments)?;
@@ -227,7 +231,7 @@ mod tests {
     }
 
     fn catalog() -> Tables {
-        let context = &mut Context::new(pipit_testing::env(), None);
+        let context = &mut EvalContext::new(pipit_testing::env());
         let s = ColumnView::from_strings(context, ROWS.len(), |row| Some(ROWS[row].as_bytes()))
             .unwrap();
         let table = Table::new(pipit_testing::env(), &[("s", DataType::String)], &[&[s]]).unwrap();

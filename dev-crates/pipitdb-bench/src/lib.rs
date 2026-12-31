@@ -1,7 +1,7 @@
 //! Inputs and helpers shared by the benchmarks in `benches/`.
 
 use pipit_kernel::batch::BATCH_ROWS_MAX;
-use pipit_kernel::batch::Context;
+use pipit_kernel::batch::EvalContext;
 use pipit_kernel::batch::{ColumnView, DataType};
 use pipit_kernel::containers::BitSlice;
 use pipit_kernel::memory::Buffer;
@@ -206,7 +206,7 @@ pub fn small_table(rows: u32) -> &'static dyn Catalog {
         for (i, slot) in (0_i64..).zip(values.as_mut_slice::<i64>()) {
             *slot = value(i);
         }
-        ColumnView::new(&mut Context::new(env(), None), DataType::Int64, values, None)
+        ColumnView::new(&mut EvalContext::new(env()), DataType::Int64, values, None)
             .expect("allocates")
     };
     let columns = [column(|i| i), column(|i| i * 7), column(|i| i % 10), column(|i| -i)];
@@ -232,7 +232,7 @@ pub fn small_plan(rows: u32, query: &str) -> Ready {
 #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
 pub fn table(row_groups: usize) -> &'static DynScannable<'static> {
     let values = Buffer::allocate(crate::env(), BATCH_ROWS_MAX as usize * 8).expect("allocates");
-    let column = ColumnView::new(&mut Context::new(env(), None), DataType::Int64, values, None)
+    let column = ColumnView::new(&mut EvalContext::new(env()), DataType::Int64, values, None)
         .expect("allocates");
     let columns = [column.clone(), column.clone(), column.clone(), column];
     let row_groups = vec![columns.as_slice(); row_groups];
@@ -261,7 +261,7 @@ impl Catalog for PerfettoSlices {
 #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
 pub fn perfetto_slices() -> &'static dyn Catalog {
     let rows = BATCH_ROWS_MAX as usize;
-    let mut context = Context::new(env(), None);
+    let mut context = EvalContext::new(env());
     let names: Vec<String> = (0..64).map(|i| format!("name{i}")).collect();
     let name = |i: usize| Some(names[i].as_bytes());
     let entries = ColumnView::from_strings(&mut context, names.len(), name).expect("allocates");
@@ -283,7 +283,7 @@ pub fn perfetto_slices() -> &'static dyn Catalog {
                 }
                 bits
             });
-            ColumnView::new(&mut Context::new(env(), None), DataType::Int64, values, validity)
+            ColumnView::new(&mut EvalContext::new(env()), DataType::Int64, values, validity)
                 .expect("allocates")
         };
         let id = int(&|i| i64::try_from(i).expect("small"), None);
@@ -331,8 +331,7 @@ fn int64_column(values: &mut dyn Iterator<Item = i64>, rows: u32) -> ColumnView 
     for (slot, value) in buffer.as_mut_slice::<i64>().iter_mut().zip(values) {
         *slot = value;
     }
-    ColumnView::new(&mut Context::new(env(), None), DataType::Int64, buffer, None)
-        .expect("allocates")
+    ColumnView::new(&mut EvalContext::new(env()), DataType::Int64, buffer, None).expect("allocates")
 }
 
 /// Whether `join_plan` joins the slices to their threads, and how the
@@ -351,7 +350,7 @@ pub enum Joined {
 impl Joined {
     /// The ids of the `rows` threads from `first`, of `threads`.
     #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
-    fn ids(self, context: &mut Context, first: u32, rows: u32, threads: u32) -> ColumnView {
+    fn ids(self, context: &mut EvalContext, first: u32, rows: u32, threads: u32) -> ColumnView {
         if matches!(self, Joined::No | Joined::Ids) {
             return ColumnView::sequence(context, i64::from(first), rows).expect("allocates");
         }
@@ -376,7 +375,7 @@ impl Joined {
 /// `dur` alone, to tell what the join costs. Kept for the rest of the run.
 #[expect(clippy::expect_used, reason = "a benchmark can't run without its input")]
 pub fn join_plan(slices: u32, threads: u32, joined: Joined) -> Ready {
-    let mut context = Context::new(env(), None);
+    let mut context = EvalContext::new(env());
     let int64s = int64_column;
     let groups = |rows: u32| {
         (0..rows.div_ceil(BATCH_ROWS_MAX)).map(move |g| {

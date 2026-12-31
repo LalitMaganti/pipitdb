@@ -11,7 +11,7 @@
 mod float;
 
 use pipit_kernel::Error;
-use pipit_kernel::batch::Context;
+use pipit_kernel::batch::EvalContext;
 use pipit_kernel::batch::{ColumnView, DataType};
 use pipit_kernel::function::Function;
 use pipit_kernel::function::validity_of;
@@ -116,7 +116,11 @@ fn log(base: f64, x: f64) -> f64 {
 struct Map(fn(f64) -> f64);
 
 impl Function for Map {
-    fn run(&self, context: &mut Context, arguments: &[&ColumnView]) -> Result<ColumnView, Error> {
+    fn run(
+        &self,
+        context: &mut EvalContext,
+        arguments: &[&ColumnView],
+    ) -> Result<ColumnView, Error> {
         let &[x] = arguments else { pipit_kernel::failed!() };
         let validity = validity_of(context, arguments)?;
         let mut values = context.values::<f64>(x.row_count() as usize)?;
@@ -129,7 +133,11 @@ impl Function for Map {
 struct Zip(fn(f64, f64) -> f64);
 
 impl Function for Zip {
-    fn run(&self, context: &mut Context, arguments: &[&ColumnView]) -> Result<ColumnView, Error> {
+    fn run(
+        &self,
+        context: &mut EvalContext,
+        arguments: &[&ColumnView],
+    ) -> Result<ColumnView, Error> {
         let &[x, y] = arguments else { pipit_kernel::failed!() };
         let validity = validity_of(context, arguments)?;
         let mut values = context.values::<f64>(x.row_count() as usize)?;
@@ -222,7 +230,7 @@ mod tests {
     }
 
     fn catalog() -> Tables {
-        let context = &mut Context::new(pipit_testing::env(), None);
+        let context = &mut EvalContext::new(pipit_testing::env());
         let i = ColumnView::from_int64s(context, [-7, 0, 1000].map(Some).into_iter()).unwrap();
         let mut doubles = context.values::<f64>(3).unwrap();
         doubles.extend_from_slice(&[-2.5, 0.5, 1000.0]);

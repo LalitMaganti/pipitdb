@@ -8,7 +8,7 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 
-use pipit_kernel::batch::Context;
+use pipit_kernel::batch::EvalContext;
 use pipit_kernel::batch::{DataType, Forms};
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::memory::Heap;
@@ -133,7 +133,7 @@ fn run(env: &Env, files: &[TableFile], query: &[u8]) -> Option<u64> {
     let mut session = Session::new(env);
     let prepared = session.prepare(compile(env, &REGISTRY, &tables, query).ok()?).ok()?;
     let mut rows = prepared.run(&mut session).ok()?;
-    let mut context = Context::new(env, None);
+    let mut context = EvalContext::new(env);
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mut mix = |word: u64| hash = (hash ^ word).wrapping_mul(0x0100_0000_01b3);
     loop {

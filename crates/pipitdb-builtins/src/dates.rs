@@ -16,7 +16,7 @@
 //!   `YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`, as SQLite's.
 
 use pipit_kernel::Error;
-use pipit_kernel::batch::Context;
+use pipit_kernel::batch::EvalContext;
 use pipit_kernel::batch::{ColumnView, DataType, StringsBuilder};
 use pipit_kernel::function::validity_of;
 use pipit_kernel::function::{DynFunction, Function};
@@ -229,7 +229,11 @@ struct Compute {
 }
 
 impl Function for Compute {
-    fn run(&self, context: &mut Context, arguments: &[&ColumnView]) -> Result<ColumnView, Error> {
+    fn run(
+        &self,
+        context: &mut EvalContext,
+        arguments: &[&ColumnView],
+    ) -> Result<ColumnView, Error> {
         let Some(&t) = arguments.get(1) else { pipit_kernel::failed!() };
         let validity = validity_of(context, arguments)?;
         let mut values = context.values::<i64>(t.row_count() as usize)?;
@@ -250,7 +254,11 @@ struct Format {
 const TEXT_MAX: usize = 18 + 15;
 
 impl Function for Format {
-    fn run(&self, context: &mut Context, arguments: &[&ColumnView]) -> Result<ColumnView, Error> {
+    fn run(
+        &self,
+        context: &mut EvalContext,
+        arguments: &[&ColumnView],
+    ) -> Result<ColumnView, Error> {
         let Some(&t) = arguments.first() else { pipit_kernel::failed!() };
         let rows = t.row_count() as usize;
         let validity = validity_of(context, arguments)?;
@@ -352,7 +360,7 @@ mod tests {
     const MS: [i64; 4] = [1_709_214_330_250, -1, 0, -2_203_891_200_000 + 6 * 3_600_000];
 
     fn catalog() -> Tables {
-        let context = &mut Context::new(pipit_testing::env(), None);
+        let context = &mut EvalContext::new(pipit_testing::env());
         let days = MS.map(|ms| Some(ms.div_euclid(86_400_000)));
         let d = ColumnView::from_int64s(context, days.into_iter()).unwrap();
         let ms = ColumnView::from_int64s(context, MS.map(Some).into_iter()).unwrap();

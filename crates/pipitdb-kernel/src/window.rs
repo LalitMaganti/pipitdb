@@ -36,7 +36,7 @@ pub struct WindowInfo {
 }
 
 /// A window function evaluated over partitioned, optionally ordered rows.
-pub trait WindowFunction {
+pub(crate) trait WindowFunction {
     /// Facts about the function that don't depend on the data.
     fn info(&self) -> WindowInfo;
 
@@ -63,7 +63,7 @@ pub trait WindowFunction {
 }
 
 /// View of the buffered partition and current output batch slice.
-pub struct WindowPartition<'a> {
+pub(crate) struct WindowPartition<'a> {
     rows: &'a mut RowStore,
     ties: &'a [u32],
     first: u32,
@@ -106,7 +106,7 @@ impl<'a> WindowPartition<'a> {
 }
 
 /// Per-call arguments passed to [`WindowFunction::emit`].
-pub struct WindowArgs<'a> {
+pub(crate) struct WindowArgs<'a> {
     inputs: [Option<u32>; 2],
     scalar: Option<BoundCount>,
     accumulators: Option<Accumulators<'a>>,
@@ -519,7 +519,7 @@ mod tests {
     use crate::buffer::Buffer;
     use crate::column::{ColumnView, DataType};
     use crate::containers::{BitSlice, SmallVec};
-    use crate::context::Context;
+    use crate::context::{Context, EvalContext, ScanContext};
     use crate::env::Env;
     use crate::error::Error;
     use crate::ops::aggregates::{Avg, Count, Max, Min, Sum};
@@ -545,7 +545,7 @@ mod tests {
                 BitSlice::of_mut(valid.as_mut_slice::<u8>()).set(i);
             }
         }
-        ColumnView::new(&mut ctx, DataType::Int64, data, valid).unwrap()
+        ColumnView::new(ctx.eval(), DataType::Int64, data, valid).unwrap()
     }
 
     fn named_out(b: &mut Builder<'_>, cols: &[(&str, Column)]) -> SmallVec<Named> {
@@ -788,8 +788,8 @@ mod tests {
         let env = Env::current();
         let mut ctx = Context::new(env, None);
         let vals: [Option<&[u8]>; 3] = [Some(b"pear"), None, Some(b"apple")];
-        let s_col = ColumnView::from_strings(&mut ctx, 3, |i| vals[i]).unwrap();
-        let d_col = ColumnView::from_strings(&mut ctx, 3, |_| Some(b"none".as_slice())).unwrap();
+        let s_col = ColumnView::from_strings(ctx.eval(), 3, |i| vals[i]).unwrap();
+        let d_col = ColumnView::from_strings(ctx.eval(), 3, |_| Some(b"none".as_slice())).unwrap();
         let o_col = i64_col(env, &[1, 2, 3].map(Some));
         let table = Table::new(
             env,
@@ -946,7 +946,7 @@ mod tests {
     #[test]
     fn window_with_dictionary_and_constant_passthrough_columns() {
         let env = Env::current();
-        let mut ctx = Context::new(env, None);
+        let mut ctx = EvalContext::new(env);
         let a_val = i64_col(env, &[Some(7)]);
         let a = ColumnView::constant(&mut ctx, &a_val, 4).unwrap();
         let entries =
@@ -1029,13 +1029,17 @@ mod tests {
             crate::column::Forms::FLAT | crate::column::Forms::LAZY
         }
 
-        fn open(&self, _: &mut Context, _: &[(u32, crate::column::Forms)]) -> Result<bool, Error> {
+        fn open(
+            &self,
+            _: &mut ScanContext,
+            _: &[(u32, crate::column::Forms)],
+        ) -> Result<bool, Error> {
             Ok(false)
         }
 
         fn next<'s>(
             &'s self,
-            context: &mut Context,
+            context: &mut ScanContext,
             columns: &[(u32, crate::column::Forms)],
             done: &mut bool,
             batch: &mut crate::row_batch::RowBatch<'s>,
@@ -1048,7 +1052,7 @@ mod tests {
             for &(c, forms) in columns {
                 let view = if forms.contains(crate::column::Forms::LAZY) {
                     ColumnView::lazy(
-                        context,
+                        context.eval(),
                         DataType::Int64,
                         &[u8::try_from(c).unwrap()],
                         u32::try_from(n).unwrap(),
@@ -1062,13 +1066,13 @@ mod tests {
             Ok(true)
         }
 
-        fn new_loader(&self, _: &mut Context) -> Result<(), Error> {
+        fn new_loader(&self, _: &mut ScanContext) -> Result<(), Error> {
             Ok(())
         }
 
         fn load(
             &self,
-            context: &mut Context,
+            context: &mut ScanContext,
             (): &mut (),
             lazy: &ColumnView,
             _: &crate::selection::Selection,

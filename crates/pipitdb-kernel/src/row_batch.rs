@@ -209,7 +209,6 @@ mod tests {
 
     use crate::buffer::Buffer;
     use crate::column::DataType;
-    use crate::context::Context;
     use crate::env::Env;
 
     #[test]
@@ -217,8 +216,13 @@ mod tests {
         let env = Env::current();
         let mut values = Buffer::allocate(env, 3 * 8).unwrap();
         values.as_mut_slice::<i64>().copy_from_slice(&[1, 2, 3]);
-        let column =
-            ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, None).unwrap();
+        let column = ColumnView::new(
+            &mut crate::context::EvalContext::new(env),
+            DataType::Int64,
+            values,
+            None,
+        )
+        .unwrap();
 
         let mut batch = RowBatch::new();
         batch.reset(3);

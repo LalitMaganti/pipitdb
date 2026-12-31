@@ -652,7 +652,6 @@ mod tests {
     use super::*;
     use crate::buffer::Buffer;
     use crate::column::ColumnView;
-    use crate::context::Context;
     use crate::ops::Order;
     use crate::ops::aggregates::{Count, Sum};
     use crate::scannable::DynScannable;
@@ -661,8 +660,13 @@ mod tests {
     fn int64s(values: &[i64]) -> ColumnView {
         let mut buffer = Buffer::allocate(Env::current(), values.len() * 8).unwrap();
         buffer.as_mut_slice::<i64>().copy_from_slice(values);
-        ColumnView::new(&mut Context::new(Env::current(), None), DataType::Int64, buffer, None)
-            .unwrap()
+        ColumnView::new(
+            &mut crate::context::EvalContext::new(Env::current()),
+            DataType::Int64,
+            buffer,
+            None,
+        )
+        .unwrap()
     }
 
     #[test]

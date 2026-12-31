@@ -5,7 +5,7 @@ extern crate std;
 use std::format;
 use std::vec::Vec as StdVec;
 
-use pipit_kernel::batch::Context;
+use pipit_kernel::batch::EvalContext;
 use pipit_kernel::batch::{ColumnView, DataType};
 use pipit_kernel::memory::Buffer;
 
@@ -43,7 +43,7 @@ struct Half;
 impl Function for Half {
     fn run(
         &self,
-        context: &mut Context,
+        context: &mut EvalContext,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, pipit_kernel::Error> {
         let validity = validity_of(context, arguments)?;
@@ -69,7 +69,7 @@ struct Total;
 impl Function for Total {
     fn run(
         &self,
-        context: &mut Context,
+        context: &mut EvalContext,
         arguments: &[&ColumnView],
     ) -> Result<ColumnView, pipit_kernel::Error> {
         let validity = validity_of(context, arguments)?;
@@ -110,12 +110,12 @@ fn catalog() -> Tables {
     let column = |data_type, values: [i64; 2]| {
         let mut buffer = Buffer::allocate(pipit_testing::env(), 16).unwrap();
         buffer.as_mut_slice::<i64>().copy_from_slice(&values);
-        ColumnView::new(&mut Context::new(pipit_testing::env(), None), data_type, buffer, None)
+        ColumnView::new(&mut EvalContext::new(pipit_testing::env()), data_type, buffer, None)
             .unwrap()
     };
     let floats = [0.5_f64.to_bits().cast_signed(), 2.5_f64.to_bits().cast_signed()];
     let values: [&[u8]; 2] = [b"it's", b""];
-    let strings = ColumnView::from_strings(&mut Context::new(pipit_testing::env(), None), 2, |i| {
+    let strings = ColumnView::from_strings(&mut EvalContext::new(pipit_testing::env()), 2, |i| {
         Some(values[i])
     })
     .unwrap();
@@ -141,7 +141,7 @@ fn catalog() -> Tables {
     let mut validity = Buffer::allocate(pipit_testing::env(), 8).unwrap();
     validity.as_mut_slice::<u8>().copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
     let x = ColumnView::new(
-        &mut Context::new(pipit_testing::env(), None),
+        &mut EvalContext::new(pipit_testing::env()),
         DataType::Int64,
         values,
         Some(validity),
@@ -150,16 +150,12 @@ fn catalog() -> Tables {
         Table::new(pipit_testing::env(), &[("x", DataType::Int64)], &[&[x.unwrap()]]).unwrap();
     let scannable = |table| DynScannable::new(pipit_testing::env(), table).unwrap();
     // `id` is 10, 11 and 12, stored as a sequence, and `v` 1, 2 and 3.
-    let id = ColumnView::sequence(&mut Context::new(pipit_testing::env(), None), 10, 3).unwrap();
+    let id = ColumnView::sequence(&mut EvalContext::new(pipit_testing::env()), 10, 3).unwrap();
     let mut values = Buffer::allocate(pipit_testing::env(), 24).unwrap();
     values.as_mut_slice::<i64>().copy_from_slice(&[1, 2, 3]);
-    let v = ColumnView::new(
-        &mut Context::new(pipit_testing::env(), None),
-        DataType::Int64,
-        values,
-        None,
-    )
-    .unwrap();
+    let v =
+        ColumnView::new(&mut EvalContext::new(pipit_testing::env()), DataType::Int64, values, None)
+            .unwrap();
     let schema = [("id", DataType::Int64), ("v", DataType::Int64)];
     let ids = Table::new(pipit_testing::env(), &schema, &[&[id, v]]).unwrap();
     Tables(scannable(table), scannable(same), scannable(nulls), scannable(ids))

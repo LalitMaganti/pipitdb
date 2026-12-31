@@ -169,7 +169,7 @@ impl Sink for SpoolSink {
         let mut batch = RowBatch::new();
         batch.reset(input.row_count());
         for &pos in self.positions.iter() {
-            let flat = input.column(pos).in_forms(context, Forms::FLAT)?.into_owned();
+            let flat = input.column(pos).in_forms(context.eval(), Forms::FLAT)?.into_owned();
             batch.push_column(env, flat)?;
         }
         batch.selection_mut().clone_from(input.selection());
@@ -255,6 +255,7 @@ mod tests {
     use super::*;
     use crate::allocator::Heap;
     use crate::column::{ColumnView, DataType};
+    use crate::context::ScanContext;
     use crate::env::{Env, Memory};
     use crate::ops::JoinKind;
     use crate::query::{Binary, Builder, Named};
@@ -283,13 +284,13 @@ mod tests {
         fn column_type(&self, _: u32) -> DataType {
             DataType::Int64
         }
-        fn open(&self, _: &mut Context, _: &[(u32, Forms)]) -> Result<bool, Error> {
+        fn open(&self, _: &mut ScanContext, _: &[(u32, Forms)]) -> Result<bool, Error> {
             self.0.set(self.0.get() + 1);
             Ok(false)
         }
         fn next(
             &self,
-            context: &mut Context,
+            context: &mut ScanContext,
             _: &[(u32, Forms)],
             done: &mut bool,
             output: &mut RowBatch,
@@ -300,7 +301,7 @@ mod tests {
             *done = true;
             let mut vals = context.values::<i64>(3)?;
             vals.extend_from_slice(&[1, 2, 3]);
-            let col = ColumnView::new(context, DataType::Int64, vals.finish(), None)?;
+            let col = ColumnView::new(context.eval(), DataType::Int64, vals.finish(), None)?;
             output.reset(3);
             output.push_column(context.env(), col)?;
             Ok(true)

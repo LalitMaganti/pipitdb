@@ -724,7 +724,7 @@ impl Strings {
             at,
             table: GroupTable::new(env, 1, 1, 0, 0)?,
             entries: SmallVec::new(env, 1 << 31)?,
-            filler: ColumnView::new(context, DataType::Int64, zeros.finish(), None)?,
+            filler: ColumnView::new(context.eval(), DataType::Int64, zeros.finish(), None)?,
             dictionary: None,
         })
     }
@@ -767,7 +767,7 @@ impl Strings {
                 *at_mut!(out, row) = *at!(self.entries, *at!(rows, row) as usize);
             }
         }
-        Ok(ColumnView::dictionary(context, dictionary, indices.finish())?)
+        Ok(ColumnView::dictionary(context.eval(), dictionary, indices.finish())?)
     }
 }
 
@@ -931,7 +931,7 @@ impl HashBuild {
         for (held, first) in keys.chunks(batch).zip((0..).step_by(batch)) {
             let mut values = context.values::<i64>(held.len())?;
             values.extend_from_slice(held);
-            let column = ColumnView::new(context, DataType::Int64, values.finish(), None)?;
+            let column = ColumnView::new(context.eval(), DataType::Int64, values.finish(), None)?;
             let groups = at_mut!(groups, ..held.len());
             table.find_or_create(context, &[&column], &[], groups)?;
             chain(table, before, repeats, groups, first)?;
@@ -1080,7 +1080,7 @@ impl Sink for HashBuild {
         for (i, &c) in build_columns.iter().enumerate() {
             let col = column((i, &c));
             all_borrowed &= matches!(col.form(), Form::Flat) && (i == at || batch.is_borrowed(c));
-            let flat = col.in_forms(context, Forms::FLAT)?.into_owned();
+            let flat = col.in_forms(context.eval(), Forms::FLAT)?.into_owned();
             columns.push_column(context.env(), flat)?;
         }
         if all_borrowed {
@@ -1404,7 +1404,7 @@ impl Join {
             i64::from(found)
         }));
         let validity = unknown.then(|| validity.finish());
-        Ok(ColumnView::new(context, DataType::Int64, values.finish(), validity)?)
+        Ok(ColumnView::new(context.eval(), DataType::Int64, values.finish(), validity)?)
     }
 }
 

@@ -9,7 +9,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use pipit_kernel::batch::BATCH_ROWS_MAX;
-use pipit_kernel::batch::Context;
+use pipit_kernel::batch::EvalContext;
 use pipit_kernel::batch::{ColumnView, DataType};
 use pipit_kernel::containers::BitSlice;
 use pipit_kernel::memory::Buffer;
@@ -41,13 +41,8 @@ fn int64s(values: &[Option<i64>]) -> ColumnView {
         }
         bits
     });
-    ColumnView::new(
-        &mut Context::new(pipit_testing::env(), None),
-        DataType::Int64,
-        buffer,
-        validity,
-    )
-    .unwrap()
+    ColumnView::new(&mut EvalContext::new(pipit_testing::env()), DataType::Int64, buffer, validity)
+        .unwrap()
 }
 
 /// A table of its key column, as given, then its row number column, named
@@ -75,7 +70,7 @@ fn sequences(names: [&str; 2], groups: &[(i64, u32)]) -> (DynScannable<'static>,
             keys.extend((first..).take(rows as usize).map(Some));
             let numbers: Vec<Option<i64>> = (row..).take(rows as usize).map(Some).collect();
             row += i64::from(rows);
-            let context = &mut Context::new(pipit_testing::env(), None);
+            let context = &mut EvalContext::new(pipit_testing::env());
             [ColumnView::sequence(context, first, rows).unwrap(), int64s(&numbers)]
         })
         .collect();
@@ -485,7 +480,7 @@ fn joined_expected(keys: &[Vec<Option<i64>>], edges: &[(usize, usize)]) -> Vec<V
 
 /// A string column of `values`, flat, an empty string null.
 fn strings(values: &[&str]) -> ColumnView {
-    let context = &mut Context::new(pipit_testing::env(), None);
+    let context = &mut EvalContext::new(pipit_testing::env());
     let value = |row: usize| Some(values[row].as_bytes()).filter(|value| !value.is_empty());
     ColumnView::from_strings(context, values.len(), value).unwrap()
 }
@@ -495,7 +490,7 @@ fn joins_on_strings_as_dictionaries_and_constants() {
     // The probe side's string key comes as a dictionary, then a constant;
     // the build side's as flat strings, one null. A row's `pk` is its
     // number mod 4, and its `pv` or `bv` its number.
-    let context = &mut Context::new(pipit_testing::env(), None);
+    let context = &mut EvalContext::new(pipit_testing::env());
     let rows = BATCH_ROWS_MAX;
     let mut indices = Buffer::allocate(pipit_testing::env(), rows as usize * 4).unwrap();
     for (row, index) in (0..).zip(indices.as_mut_slice::<u32>()) {
@@ -572,7 +567,7 @@ fn groups_by_small_dictionaries_of_more_build_rows_than_a_batch() {
     // other number, so some probe rows have no build row.
     let batch = BATCH_ROWS_MAX as usize;
     let rows = 2 * batch + 5;
-    let context = &mut Context::new(pipit_testing::env(), None);
+    let context = &mut EvalContext::new(pipit_testing::env());
     let entries = strings(&["x", "", "y"]);
     let s_of = |row: usize| Some(["x", "", "y"][row % 3]).filter(|s| !s.is_empty());
     let names: Vec<String> = (0..rows).map(|row| format!("t{row}")).collect();

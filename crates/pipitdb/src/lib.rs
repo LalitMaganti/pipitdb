@@ -786,7 +786,7 @@ mod tests {
     use alloc::borrow::ToOwned;
     use alloc::string::ToString;
 
-    use pipit_kernel::batch::Context;
+    use pipit_kernel::batch::EvalContext;
     use pipit_kernel::memory::Buffer;
     use pipit_kernel::memory::Heap;
     use pipit_kernel::memory::Memory;
@@ -798,11 +798,10 @@ mod tests {
     /// Parquet files in memory, by name, as `memory://small.parquet`.
     fn database() -> Database<'static> {
         let env = pipit_testing::env();
-        let id = ColumnView::sequence(&mut Context::new(env, None), 10, 3).unwrap();
+        let id = ColumnView::sequence(&mut EvalContext::new(env), 10, 3).unwrap();
         let mut values = Buffer::allocate(env, 24).unwrap();
         values.as_mut_slice::<i64>().copy_from_slice(&[1, 2, 3]);
-        let v =
-            ColumnView::new(&mut Context::new(env, None), DataType::Int64, values, None).unwrap();
+        let v = ColumnView::new(&mut EvalContext::new(env), DataType::Int64, values, None).unwrap();
         let schema = [("id", DataType::Int64), ("v", DataType::Int64)];
         let open = |location: &str| {
             const GZIP_FILE: [u8; 562] = {
@@ -880,8 +879,7 @@ mod tests {
     #[test]
     fn reads_tables_by_quoted_names() {
         let mut db = database();
-        let id =
-            ColumnView::sequence(&mut Context::new(pipit_testing::env(), None), 10, 3).unwrap();
+        let id = ColumnView::sequence(&mut EvalContext::new(pipit_testing::env()), 10, 3).unwrap();
         let table = Table::new(pipit_testing::env(), &[("id", DataType::Int64)], &[&[id]]).unwrap();
         db.add_table("my-table.v2", table).unwrap();
         for query in [
@@ -1166,7 +1164,7 @@ mod tests {
     fn runs_out_of_the_memory_it_is_given() {
         let env = Env::new(Memory::new(Heap, 256 << 10)).unwrap();
         let mut db = Database::with_env(&env);
-        let id = [ColumnView::sequence(&mut Context::new(&env, None), 0, 2048).unwrap()];
+        let id = [ColumnView::sequence(&mut EvalContext::new(&env), 0, 2048).unwrap()];
         let groups = [&id[..]; 128];
         db.add_table("ids", Table::new(&env, &[("id", DataType::Int64)], &groups).unwrap())
             .unwrap();
@@ -1213,7 +1211,7 @@ mod tests {
     fn runs_plain_sql_and_composed_queries() {
         let mut db = Database::new();
         let env = pipit_testing::env();
-        let id = ColumnView::sequence(&mut Context::new(env, None), 1, 4).unwrap();
+        let id = ColumnView::sequence(&mut EvalContext::new(env), 1, 4).unwrap();
         let table = Table::new(env, &[("id", DataType::Int64)], &[&[id]]).unwrap();
         db.add_table("nums", table).unwrap();
 

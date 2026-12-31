@@ -485,7 +485,7 @@ mod tests {
     use crate::column::Bounds;
     use crate::column::{ColumnView, DataType, Forms};
     use crate::condition::Condition;
-    use crate::context::Context;
+    use crate::context::ScanContext;
     use crate::env::Env;
     use crate::error::Error;
     use crate::expression::{ExprOp, ExprStep, Exprs};
@@ -547,13 +547,13 @@ mod tests {
             DataType::Int64
         }
 
-        fn open(&self, _: &mut Context, _: &[(u32, Forms)]) -> Result<bool, Error> {
+        fn open(&self, _: &mut ScanContext, _: &[(u32, Forms)]) -> Result<bool, Error> {
             Ok(false)
         }
 
         fn next(
             &self,
-            _: &mut Context,
+            _: &mut ScanContext,
             columns: &[(u32, Forms)],
             done: &mut bool,
             batch: &mut RowBatch,
@@ -572,7 +572,7 @@ mod tests {
                         .push_column(
                             env,
                             ColumnView::new(
-                                &mut Context::new(env, None),
+                                &mut crate::context::EvalContext::new(env),
                                 DataType::Int64,
                                 values,
                                 None
@@ -920,13 +920,13 @@ mod tests {
             DataType::Int64
         }
 
-        fn open(&self, _: &mut Context, _: &[(u32, Forms)]) -> Result<bool, Error> {
+        fn open(&self, _: &mut ScanContext, _: &[(u32, Forms)]) -> Result<bool, Error> {
             Ok(false)
         }
 
         fn next(
             &self,
-            _: &mut Context,
+            _: &mut ScanContext,
             columns: &[(u32, Forms)],
             done: &mut bool,
             batch: &mut RowBatch,
@@ -946,7 +946,7 @@ mod tests {
                     validity.as_mut_slice::<u8>()[0] |= u8::from(cell.is_some()) << row;
                 }
                 let column = ColumnView::new(
-                    &mut Context::new(env, None),
+                    &mut crate::context::EvalContext::new(env),
                     DataType::Int64,
                     values,
                     Some(validity),
@@ -1035,13 +1035,13 @@ mod tests {
             DataType::Int64
         }
 
-        fn open(&self, _: &mut Context, _: &[(u32, Forms)]) -> Result<(), Error> {
+        fn open(&self, _: &mut ScanContext, _: &[(u32, Forms)]) -> Result<(), Error> {
             Ok(())
         }
 
         fn next(
             &self,
-            _: &mut Context,
+            _: &mut ScanContext,
             _: &[(u32, Forms)],
             (): &mut (),
             _: &mut RowBatch,
@@ -1102,13 +1102,13 @@ mod tests {
             DataType::Int64
         }
 
-        fn open(&self, _: &mut Context, _: &[(u32, Forms)]) -> Result<u8, Error> {
+        fn open(&self, _: &mut ScanContext, _: &[(u32, Forms)]) -> Result<u8, Error> {
             Ok(0)
         }
 
         fn next(
             &self,
-            context: &mut Context,
+            context: &mut ScanContext,
             columns: &[(u32, Forms)],
             batches: &mut u8,
             batch: &mut RowBatch,
@@ -1120,11 +1120,11 @@ mod tests {
             for &(column, forms) in columns {
                 let column = if forms.contains(Forms::LAZY) {
                     let handle = [u8::try_from(column).unwrap(), *batches];
-                    ColumnView::lazy(context, DataType::Int64, &handle, 4).unwrap()
+                    ColumnView::lazy(context.eval(), DataType::Int64, &handle, 4).unwrap()
                 } else {
                     let base = 100 * i64::from(column) + 10 * i64::from(*batches);
                     ColumnView::from_int64s(
-                        context,
+                        context.eval(),
                         (0..4).map(|row: i32| Some(base + i64::from(row))),
                     )
                     .unwrap()
@@ -1138,7 +1138,7 @@ mod tests {
         /// Notes them, and reads with `open`.
         fn open_within(
             &self,
-            context: &mut Context,
+            context: &mut ScanContext,
             columns: &[(u32, Forms)],
             conditions: &[Condition],
         ) -> Result<u8, Error> {
@@ -1154,13 +1154,13 @@ mod tests {
             if self.lazy { Forms::FLAT | Forms::LAZY } else { Forms::FLAT }
         }
 
-        fn new_loader(&self, _: &mut Context) -> Result<(), Error> {
+        fn new_loader(&self, _: &mut ScanContext) -> Result<(), Error> {
             Ok(())
         }
 
         fn load(
             &self,
-            context: &mut Context,
+            context: &mut ScanContext,
             (): &mut (),
             lazy: &ColumnView,
             selection: &Selection,
@@ -1176,7 +1176,7 @@ mod tests {
             let base = 100 * i64::from(column) + 10 * i64::from(batch) + i64::from(start);
             let values = (0..4).map(|row: i32| Some(base + i64::from(row)));
             self.loads.borrow_mut().push((column, batch, rows));
-            Ok(ColumnView::from_int64s(context, values).unwrap())
+            Ok(ColumnView::from_int64s(context.eval(), values).unwrap())
         }
     }
 
@@ -1409,13 +1409,13 @@ mod tests {
             DataType::Int64
         }
 
-        fn open(&self, _: &mut Context, _: &[(u32, Forms)]) -> Result<u32, Error> {
+        fn open(&self, _: &mut ScanContext, _: &[(u32, Forms)]) -> Result<u32, Error> {
             Ok(0)
         }
 
         fn next(
             &self,
-            context: &mut Context,
+            context: &mut ScanContext,
             _: &[(u32, Forms)],
             batches: &mut u32,
             batch: &mut RowBatch,
@@ -1428,7 +1428,7 @@ mod tests {
             batch.reset(BATCH_ROWS_MAX);
             let first = i64::from(*batches * BATCH_ROWS_MAX);
             let rows = (0..BATCH_ROWS_MAX).map(|row| Some(first + i64::from(row)));
-            let column = ColumnView::from_int64s(context, rows).unwrap();
+            let column = ColumnView::from_int64s(context.eval(), rows).unwrap();
             assert!(batch.push_column(context.env(), column).is_ok());
             *batches += 1;
             Ok(true)
@@ -1436,7 +1436,7 @@ mod tests {
 
         fn open_within(
             &self,
-            context: &mut Context,
+            context: &mut ScanContext,
             columns: &[(u32, Forms)],
             conditions: &[Condition],
         ) -> Result<u32, Error> {
@@ -1510,13 +1510,13 @@ mod tests {
             DataType::Int64
         }
 
-        fn open(&self, _: &mut Context, _: &[(u32, Forms)]) -> Result<(), Error> {
+        fn open(&self, _: &mut ScanContext, _: &[(u32, Forms)]) -> Result<(), Error> {
             Ok(())
         }
 
         fn next(
             &self,
-            _: &mut Context,
+            _: &mut ScanContext,
             _: &[(u32, Forms)],
             (): &mut (),
             _: &mut RowBatch,

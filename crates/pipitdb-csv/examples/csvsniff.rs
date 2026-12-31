@@ -10,12 +10,12 @@ use std::process::ExitCode;
 
 use pipit_csv::{CsvFile, CsvOpen, CsvTable, HeaderWhy, Kind, KindWhy};
 use pipit_kernel::Error as KernelError;
-use pipit_kernel::batch::Context;
 use pipit_kernel::batch::RowBatch;
 use pipit_kernel::batch::{DataType, Forms};
 use pipit_kernel::io::drive;
 use pipit_kernel::memory::Heap;
 use pipit_kernel::memory::{Env, Memory};
+use pipit_kernel::table::ScanContext;
 use pipit_kernel::table::Scannable;
 
 #[path = "common/overrides.rs"]
@@ -198,7 +198,7 @@ fn scan(
     files: &[&[u8]],
     keep: bool,
 ) -> (Result<Vec<String>, String>, u64) {
-    let mut context = Context::new(env, None);
+    let mut context = ScanContext::new(env);
     let columns: Vec<(u32, Forms)> = (0..table.column_count()).map(|c| (c, Forms::FLAT)).collect();
     let columns: &[(u32, Forms)] = if keep { &columns } else { &[] };
     let mut rows = Vec::new();

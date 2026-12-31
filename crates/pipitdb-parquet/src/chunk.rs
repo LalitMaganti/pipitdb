@@ -2,12 +2,12 @@
 //! columns a batch at a time.
 
 use pipit_kernel::batch::BATCH_ROWS_MAX;
-use pipit_kernel::batch::Context;
 use pipit_kernel::batch::{ColumnView, DataType, Forms, PlainStrings};
 use pipit_kernel::containers::BitSlice;
 use pipit_kernel::io::ByteRange;
 use pipit_kernel::memory::{Buffer, Unwritten};
 use pipit_kernel::table::Bounds;
+use pipit_kernel::table::ScanContext;
 
 use crate::footer::{Chunk, Column, Physical};
 use crate::hybrid::{Hybrid, Run};
@@ -19,7 +19,7 @@ use crate::{bits, bounds, page, plain};
 const HEADER_BYTES: usize = 256;
 
 pub struct ChunkReader<'s> {
-    /// Sans-I/O file identifier passed to `Context::read_bytes`.
+    /// Sans-I/O file identifier passed to `ScanContext::read_bytes`.
     file: u32,
     /// What decompresses pages.
     codecs: &'s dyn Codec,
@@ -165,7 +165,7 @@ impl<'s> ChunkReader<'s> {
     /// How many rows are left in the page being read, moving to the next
     /// page if that one's done: 0 once the chunk is. Only reads the next
     /// page's header, not its body.
-    pub fn page_left(&mut self, context: &mut Context) -> Result<usize, Error> {
+    pub fn page_left(&mut self, context: &mut ScanContext) -> Result<usize, Error> {
         while self.position.left == 0 && self.position.next < self.end {
             self.next_page(context)?;
         }
@@ -176,7 +176,7 @@ impl<'s> ChunkReader<'s> {
     /// sans-I/O read.
     pub fn page_left_with_plan(
         &mut self,
-        context: &mut Context,
+        context: &mut ScanContext,
         plan: &[ByteRange],
     ) -> Result<usize, Error> {
         let mut first = plan;
@@ -201,7 +201,12 @@ impl<'s> ChunkReader<'s> {
     /// Goes to row `row` of the page whose header starts at `header`, which
     /// `place` gave, on from where reading is if that's in the same page and
     /// not past it. Reads the page's header again otherwise.
-    pub fn go_to(&mut self, context: &mut Context, header: u64, row: usize) -> Result<(), Error> {
+    pub fn go_to(
+        &mut self,
+        context: &mut ScanContext,
+        header: u64,
+        row: usize,
+    ) -> Result<(), Error> {
         let (at, read) = self.place();
         if self.position.left == 0 || at != header || read > row {
             if header >= self.end {
@@ -224,7 +229,7 @@ impl<'s> ChunkReader<'s> {
     /// read, without decoding their values. A page that hasn't been read from
     /// isn't read until one of its rows is, so skipping all its rows doesn't
     /// read it at all.
-    pub fn skip(&mut self, context: &mut Context, rows: usize) -> Result<(), Error> {
+    pub fn skip(&mut self, context: &mut ScanContext, rows: usize) -> Result<(), Error> {
         let mut slot = context.take_scratch();
         let skipped = self.skip_with(context, &mut slot, rows);
         context.give_scratch(slot);
@@ -233,7 +238,7 @@ impl<'s> ChunkReader<'s> {
 
     fn skip_with(
         &mut self,
-        context: &mut Context,
+        context: &mut ScanContext,
         slot: &mut Option<Buffer>,
         rows: usize,
     ) -> Result<(), Error> {
@@ -257,7 +262,7 @@ impl<'s> ChunkReader<'s> {
     /// decoded. Strings are read whole.
     pub fn read_kept(
         &mut self,
-        context: &mut Context,
+        context: &mut ScanContext,
         rows: usize,
         kept: &[u16],
         forms: Forms,
@@ -270,7 +275,7 @@ impl<'s> ChunkReader<'s> {
 
     fn read_kept_with(
         &mut self,
-        context: &mut Context,
+        context: &mut ScanContext,
         slot: &mut Option<Buffer>,
         rows: usize,
         kept: &[u16],
@@ -346,7 +351,7 @@ impl<'s> ChunkReader<'s> {
             position.value = at + valid * width;
         }
         position.left -= rows;
-        let column = ColumnView::new(context, self.data_type, out, validity)?;
+        let column = ColumnView::new(context.eval(), self.data_type, out, validity)?;
         Ok(bounds::bounded(column, bounds))
     }
 
@@ -354,7 +359,7 @@ impl<'s> ChunkReader<'s> {
     /// most `BATCH_ROWS_MAX`: a column in one of `forms`.
     pub fn read(
         &mut self,
-        context: &mut Context,
+        context: &mut ScanContext,
         rows: usize,
         forms: Forms,
     ) -> Result<ColumnView, Error> {
@@ -366,7 +371,7 @@ impl<'s> ChunkReader<'s> {
 
     fn read_with(
         &mut self,
-        context: &mut Context,
+        context: &mut ScanContext,
         slot: &mut Option<Buffer>,
         rows: usize,
         forms: Forms,
@@ -386,7 +391,7 @@ impl<'s> ChunkReader<'s> {
                 .indexed(context, data_type, page, dictionary, rows, valid, validity, decoded)?;
             // Strings' dictionaries are kept, and a run of one entry is a
             // constant, unless `forms` rules them out.
-            column.make_in(context, forms)?;
+            column.make_in(context.eval(), forms)?;
             column
         } else {
             let bits = validity.as_ref().map(Buffer::as_slice::<u8>);
@@ -417,7 +422,11 @@ impl<'s> ChunkReader<'s> {
                         }
                     }
                     position.value = at;
-                    ColumnView::built_strings(context, strings.finish(body.clone()), validity)?
+                    ColumnView::built_strings(
+                        context.eval(),
+                        strings.finish(body.clone()),
+                        validity,
+                    )?
                 }
                 DataType::Int64 | DataType::Float64 => {
                     let mut words = context.values::<i64>(rows)?;
@@ -432,13 +441,13 @@ impl<'s> ChunkReader<'s> {
     }
 
     /// Moves to the next page, reading only its header.
-    fn next_page(&mut self, context: &mut Context) -> Result<(), Error> {
+    fn next_page(&mut self, context: &mut ScanContext) -> Result<(), Error> {
         self.next_page_with_plan(context, &[])
     }
 
     fn next_page_with_plan(
         &mut self,
-        context: &mut Context,
+        context: &mut ScanContext,
         plan: &[ByteRange],
     ) -> Result<(), Error> {
         let header_at = self.position.next;
@@ -495,7 +504,7 @@ impl<'s> ChunkReader<'s> {
     /// Reads the body of the page being read, if it isn't already, and finds
     /// its levels and values, if they haven't been; and the dictionary, if
     /// its values are indices into it.
-    fn body(&mut self, context: &mut Context, slot: &mut Option<Buffer>) -> Result<(), Error> {
+    fn body(&mut self, context: &mut ScanContext, slot: &mut Option<Buffer>) -> Result<(), Error> {
         if self.position.indexed && self.dictionary.is_none() {
             self.dictionary(context)?;
         }
@@ -548,7 +557,7 @@ impl<'s> ChunkReader<'s> {
 
     /// Decodes the chunk's dictionary (or `[0, 1]` for RLE boolean pages).
     #[inline(never)]
-    fn dictionary(&mut self, context: &mut Context) -> Result<(), Error> {
+    fn dictionary(&mut self, context: &mut ScanContext) -> Result<(), Error> {
         let (owned, len, count) = if self.position.rle_end != 0 {
             (None, 1, 2)
         } else {
@@ -557,7 +566,7 @@ impl<'s> ChunkReader<'s> {
             (Some(body), len, count)
         };
         let count32 = u32::try_from(count).map_err(|_| Error::Unsupported)?;
-        let make_nulls = |context: &mut Context| -> Result<Buffer, Error> {
+        let make_nulls = |context: &mut ScanContext| -> Result<Buffer, Error> {
             // The values, then a null.
             let mut nulls = context.bytes::<u8>(BitSlice::<u8>::words_for(count + 1))?;
             nulls.fill(0xff);
@@ -579,8 +588,8 @@ impl<'s> ChunkReader<'s> {
                 strings.push(len).ok_or(Error::Corrupt)?;
                 let built = strings.finish(body.clone());
                 let nulls = make_nulls(context)?;
-                let values = ColumnView::built_strings(context, built.clone(), None)?;
-                let nullable = ColumnView::built_strings(context, built, Some(nulls))?;
+                let values = ColumnView::built_strings(context.eval(), built.clone(), None)?;
+                let nullable = ColumnView::built_strings(context.eval(), built, Some(nulls))?;
                 (values, nullable, None, None)
             }
             DataType::Int64 | DataType::Float64 => {
@@ -599,9 +608,9 @@ impl<'s> ChunkReader<'s> {
                     Bounds { min, max }
                 });
                 let nulls = make_nulls(context)?;
-                let all = ColumnView::new(context, self.data_type, values.clone(), None)?;
+                let all = ColumnView::new(context.eval(), self.data_type, values.clone(), None)?;
                 let nullable =
-                    ColumnView::new(context, self.data_type, values.clone(), Some(nulls))?;
+                    ColumnView::new(context.eval(), self.data_type, values.clone(), Some(nulls))?;
                 (all, nullable, Some(values), bounds)
             }
         };
@@ -616,7 +625,7 @@ impl<'s> ChunkReader<'s> {
     /// it can be reused, and its length.
     fn read_body(
         &mut self,
-        context: &mut Context,
+        context: &mut ScanContext,
         body: Body,
         into: Option<Buffer>,
     ) -> Result<(Buffer, usize), Error> {
@@ -642,7 +651,7 @@ impl<'s> ChunkReader<'s> {
     /// The header of the page at `next`, and where its body starts.
     fn header(
         &mut self,
-        context: &mut Context,
+        context: &mut ScanContext,
         plan: &[ByteRange],
     ) -> Result<(page::Header, u64), Error> {
         let next = self.position.next;
@@ -675,7 +684,11 @@ impl<'s> ChunkReader<'s> {
 
 /// Room for `len` bytes: in `buffer` if nothing else holds it and it has
 /// that many, else new.
-fn reusable(context: &Context, buffer: Option<Buffer>, len: usize) -> Result<Unwritten<u8>, Error> {
+fn reusable(
+    context: &ScanContext,
+    buffer: Option<Buffer>,
+    len: usize,
+) -> Result<Unwritten<u8>, Error> {
     match buffer {
         Some(buffer) if buffer.is_unique() && buffer.size_bytes() >= len => {
             Ok(Unwritten::reuse(buffer, len))
@@ -689,7 +702,7 @@ fn reusable(context: &Context, buffer: Option<Buffer>, len: usize) -> Result<Unw
 /// and wraps the result with `bounds`.
 #[inline(never)]
 fn finish_fixed(
-    context: &mut Context,
+    context: &mut ScanContext,
     data_type: DataType,
     mut values: pipit_kernel::memory::Unwritten<i64>,
     valid: usize,
@@ -701,11 +714,14 @@ fn finish_fixed(
     if let Some(bits) = &validity {
         bits::spread(out.as_mut_slice::<i64>(), valid, bits.as_slice(), 0);
     }
-    let column = ColumnView::new(context, data_type, out, validity)?;
+    let column = ColumnView::new(context.eval(), data_type, out, validity)?;
     Ok(bounds::bounded(column, bounds))
 }
 
-fn scratch<'b>(context: &Context, slot: &'b mut Option<Buffer>) -> Result<&'b mut Buffer, Error> {
+fn scratch<'b>(
+    context: &ScanContext,
+    slot: &'b mut Option<Buffer>,
+) -> Result<&'b mut Buffer, Error> {
     match slot {
         Some(scratch) => Ok(scratch),
         None => Ok(slot.insert(Buffer::allocate(context.env(), SCRATCH_BYTES)?)),
@@ -732,7 +748,7 @@ impl Position {
     /// scratch memory in `slot`.
     fn advance(
         &mut self,
-        context: &Context,
+        context: &ScanContext,
         column: Column,
         data_type: DataType,
         slot: &mut Option<Buffer>,
@@ -774,7 +790,7 @@ impl Position {
     #[expect(clippy::too_many_arguments, reason = "a step of `read`")]
     fn indexed(
         &mut self,
-        context: &mut Context,
+        context: &mut ScanContext,
         data_type: DataType,
         page: &[u8],
         dictionary: &Dictionary,
@@ -800,7 +816,7 @@ impl Position {
             }
         };
         if let Some((dict, at)) = constant {
-            return Ok(ColumnView::constant(context, &dict.slice(at, 1), rows32)?);
+            return Ok(ColumnView::constant(context.eval(), &dict.slice(at, 1), rows32)?);
         }
         let null = u32::try_from(count).map_err(|_| Error::Unsupported)?;
         let mut at = 0;
@@ -848,7 +864,7 @@ impl Position {
         } else {
             &dictionary.values
         };
-        Ok(ColumnView::dictionary(context, dict, indices)?)
+        Ok(ColumnView::dictionary(context.eval(), dict, indices)?)
     }
 
     /// The next `rows` rows' validity, from their definition levels, or
@@ -856,7 +872,7 @@ impl Position {
     /// Levels are decoded into `decoded`.
     fn validity(
         &mut self,
-        context: &mut Context,
+        context: &mut ScanContext,
         optional: bool,
         page: &[u8],
         rows: usize,
@@ -987,7 +1003,7 @@ mod tests {
     fn cells(view: &ColumnView) -> Vec<Cell> {
         let env = pipit_testing::env();
         let mut view = view.clone();
-        view.make_in(&mut Context::new(env, None), Forms::FLAT).unwrap();
+        view.make_in(&mut pipit_kernel::batch::EvalContext::new(env), Forms::FLAT).unwrap();
         (0..view.row_count())
             .map(|row| {
                 let r = row as usize;
@@ -1004,9 +1020,9 @@ mod tests {
     }
 
     fn drive<T>(
-        context: &mut Context,
+        context: &mut ScanContext,
         bytes: &[u8],
-        mut f: impl FnMut(&mut Context) -> Result<T, Error>,
+        mut f: impl FnMut(&mut ScanContext) -> Result<T, Error>,
     ) -> Result<T, Error> {
         loop {
             match f(context) {
@@ -1034,7 +1050,7 @@ mod tests {
     fn read_all(bytes: &[u8], c: usize) -> Vec<Cell> {
         let env = pipit_testing::env();
         let file = parse_file(env, bytes);
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let column = file.columns()[c];
         let mut all = Vec::new();
         for group in 0..file.row_groups() {
@@ -1077,7 +1093,7 @@ mod tests {
     fn reads_dictionaries_of_strings_as_dictionary_columns() {
         let env = pipit_testing::env();
         let file = parse_file(env, DICT);
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         for c in 0..3 {
             let column = file.columns()[c];
             let mut reader = ChunkReader::new(0, &Uncompressed, column, file.chunk(0, c)).unwrap();
@@ -1116,7 +1132,7 @@ mod tests {
     fn skips_and_seeks_in(bytes: &[u8], expected: fn(usize, i64) -> Cell) {
         let env = pipit_testing::env();
         let file = parse_file(env, bytes);
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         for c in 0..3 {
             let mut reader =
                 ChunkReader::new(0, &Uncompressed, file.columns()[c], file.chunk(0, c)).unwrap();
@@ -1153,7 +1169,7 @@ mod tests {
     fn reads_kept_rows_in(bytes: &[u8], expected: fn(usize, i64) -> Cell) {
         let env = pipit_testing::env();
         let file = parse_file(env, bytes);
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let patterns: [&[u16]; 4] = [&[], &[0], &[3, 4, 5, 90, 299], &[1, 7, 150, 151, 152]];
         for c in 0..3 {
             let mut reader =
@@ -1192,7 +1208,7 @@ mod tests {
     fn goes_to_places_passed_in(bytes: &[u8], expected: fn(usize, i64) -> Cell) {
         let env = pipit_testing::env();
         let file = parse_file(env, bytes);
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         for c in 0..3 {
             let reader =
                 || ChunkReader::new(0, &Uncompressed, file.columns()[c], file.chunk(0, c)).unwrap();
@@ -1223,7 +1239,7 @@ mod tests {
     fn skipping_pages_reads_only_headers() {
         let env = pipit_testing::env();
         let file = parse_file(env, SMALL);
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let chunk = file.chunk(0, 0);
         let mut reader = ChunkReader::new(0, &Uncompressed, file.columns()[0], chunk).unwrap();
         let mut read_bytes = 0_u64;
@@ -1255,7 +1271,7 @@ mod tests {
     fn decodes_the_dictionary_only_when_values_are_read() {
         let env = pipit_testing::env();
         let file = parse_file(env, DICT);
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let mut reader =
             ChunkReader::new(0, &Uncompressed, file.columns()[2], file.chunk(0, 2)).unwrap();
         let left = drive(&mut context, DICT, |ctx| reader.page_left(ctx)).unwrap();
@@ -1310,7 +1326,7 @@ mod tests {
         use pipit_kernel::containers::Name;
 
         let env = pipit_testing::env();
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let expected = [
             Cell::Int(1),
             Cell::Null,
@@ -1393,7 +1409,7 @@ mod tests {
         page.splice(header_end..header_end, extra);
 
         let env = pipit_testing::env();
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let col = Column {
             name: Name::default(),
             physical: Physical::Int32,

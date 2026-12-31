@@ -87,8 +87,8 @@ mod tests {
     #[cfg(feature = "snappy")]
     use std::format;
 
-    use pipit_kernel::batch::Context;
     use pipit_kernel::batch::Forms;
+    use pipit_kernel::table::ScanContext;
 
     use pipit_kernel::batch::RowBatch;
     use pipit_kernel::table::Scannable;
@@ -119,7 +119,7 @@ mod tests {
     fn reads_snappy_pages() {
         let env = pipit_testing::env();
         let table = open_slice(env, &Codecs, SNAPPY_FILE);
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let columns = [(0, Forms::FLAT), (1, Forms::FLAT)];
         let mut state = table.open(&mut context, &columns).unwrap();
         let mut batch = RowBatch::new();
@@ -139,8 +139,8 @@ mod tests {
                 Err(e) => panic!("{e:?}"),
             }
             let (mut ids, mut names) = (batch.column(0).clone(), batch.column(1).clone());
-            ids.make_in(&mut context, Forms::FLAT).unwrap();
-            names.make_in(&mut context, Forms::FLAT).unwrap();
+            ids.make_in(context.eval(), Forms::FLAT).unwrap();
+            names.make_in(context.eval(), Forms::FLAT).unwrap();
             for r in 0..batch.row_count() {
                 assert_eq!(ids.is_null(r), row % 7 == 3);
                 if !ids.is_null(r) {
@@ -161,7 +161,7 @@ mod tests {
     fn needs_codecs_for_compressed_pages() {
         let env = pipit_testing::env();
         let table = open_slice(env, &Uncompressed, SNAPPY_FILE);
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let columns = [(0, Forms::FLAT)];
         let mut state = table.open(&mut context, &columns).unwrap();
         let mut batch = RowBatch::new();
@@ -187,7 +187,7 @@ mod tests {
         let env = pipit_testing::env();
         assert!(Codecs.has(ZSTD));
         let table = open_slice(env, &Codecs, ZSTD_FILE);
-        let mut context = Context::new(env, None);
+        let mut context = ScanContext::new(env);
         let columns = [(0, Forms::FLAT)];
         let mut state = table.open(&mut context, &columns).unwrap();
         let mut batch = RowBatch::new();

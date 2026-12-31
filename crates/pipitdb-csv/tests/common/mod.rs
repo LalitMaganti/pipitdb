@@ -5,12 +5,12 @@ use std::fmt::Write as _;
 
 use pipit_csv::{CsvFile, CsvOpen, CsvTable, Error, Options};
 use pipit_kernel::Error as KernelError;
-use pipit_kernel::batch::Context;
 use pipit_kernel::batch::RowBatch;
 use pipit_kernel::batch::{DataType, Forms};
 use pipit_kernel::io::drive;
 use pipit_kernel::memory::Heap;
 use pipit_kernel::memory::{Env, Memory};
+use pipit_kernel::table::ScanContext;
 use pipit_kernel::table::Scannable;
 
 /// What sniffing found: dialect, preamble, header, names and kinds.
@@ -47,7 +47,7 @@ pub fn read(bytes: &[u8], options: &Options, budget: usize) -> Result<(String, S
     let mut out = summary(&table);
     let names: Vec<&str> = (0..table.column_count()).map(|c| table.column_name(c)).collect();
     let _ = writeln!(out, "\nnames={}", names.join("|"));
-    let mut context = Context::new(&env, None);
+    let mut context = ScanContext::new(&env);
     let columns: Vec<(u32, Forms)> = (0..table.column_count()).map(|c| (c, Forms::FLAT)).collect();
     let mut rows = 0;
     let scanned = (|| {
