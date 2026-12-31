@@ -57,6 +57,7 @@ pub(crate) mod step;
 pub(crate) mod string_pool;
 pub(crate) mod top_k;
 pub(crate) mod union;
+pub(crate) mod values;
 pub(crate) mod window;
 
 pub use error::{Error, TypeError};

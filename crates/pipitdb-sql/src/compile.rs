@@ -18,12 +18,15 @@ use crate::parse::SqlSetOp;
 pub(crate) fn compile_sql(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<(), Error> {
     compiler.using_preserve_left = true;
     match node.child_count() {
+        1 => compile_values(compiler, compiler.child(node, 0)),
         2 => {
             let (body, trailing) = (compiler.child(node, 0), compiler.child(node, 1));
             if body.tag() == Tag::List && body.child_count() == 6 {
                 return compile_select_block(compiler, body, trailing);
             }
-            if body.tag() == Tag::Query {
+            if body.tag() == Tag::List && body.child_count() == 1 {
+                compile_values(compiler, compiler.child(body, 0))?;
+            } else if body.tag() == Tag::Query {
                 let relation = compiler.compile_subquery(body)?;
                 compiler.scope = relation.columns;
                 compiler.set_rows(relation.rows);
@@ -36,6 +39,36 @@ pub(crate) fn compile_sql(compiler: &mut Compiler<'_, '_>, node: Node) -> Result
         3 => compile_set_op(compiler, node),
         _ => failed!(),
     }
+}
+
+/// Compiles `VALUES (e1, ...), ...` into a single `Values` source, naming
+/// columns `col0`, `col1`, ... to match DuckDB.
+fn compile_values(compiler: &mut Compiler<'_, '_>, rows: Node) -> Result<(), Error> {
+    let row_count = rows.child_count() as usize;
+    let col_count = compiler.child(rows, 0).child_count() as usize;
+    let cells = SmallVec::new_in(compiler.scoped(), row_count * col_count)?;
+    for r in 0..row_count {
+        #[expect(clippy::cast_possible_truncation, reason = "AST child index")]
+        let row = compiler.child(rows, r as u32);
+        if row.child_count() as usize != col_count {
+            return Err(Error::new(ErrorCode::ColumnCount, compiler.span(row)));
+        }
+        for c in 0..col_count {
+            #[expect(clippy::cast_possible_truncation, reason = "AST child index")]
+            let cell = compiler.child(row, c as u32);
+            cells.push(compile_expr(compiler, cell)?)?;
+        }
+    }
+    let (rel, cols) =
+        compiler.builder.values(row_count, col_count, cells).map_err(|e| compiler.at(e, rows))?;
+    let scope = SmallVec::new_in(compiler.scoped(), SMALL_VEC_MAX)?;
+    for (i, column) in cols.iter().enumerate() {
+        let name = compiler.builder.names_mut().add(&alloc::format!("col{i}"))?;
+        scope.push(Named { name, column })?;
+    }
+    compiler.scope = scope;
+    compiler.set_rows(rel);
+    Ok(())
 }
 
 /// Compiles a single `SELECT ... FROM ... [WHERE ...] [GROUP BY ...] [HAVING ...]`
