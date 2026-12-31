@@ -536,6 +536,29 @@ fn subqueries_and_ctes() {
         ),
         nums(&[30])
     );
+    // Explicit MATERIALIZED and NOT MATERIALIZED CTE hints (single and multi-ref).
+    assert_eq!(
+        col0(
+            "WITH big AS MATERIALIZED (SELECT k, sum(v) AS sv FROM t GROUP BY k) \
+             SELECT sv FROM big WHERE k = 1"
+        ),
+        nums(&[30])
+    );
+    assert_eq!(
+        col0(
+            "WITH big AS MATERIALIZED (SELECT k, sum(v) AS sv FROM t GROUP BY k) \
+             SELECT a.sv + b.sv FROM big a JOIN big b ON a.k = b.k WHERE a.k = 1"
+        ),
+        nums(&[60])
+    );
+    assert_eq!(
+        col0(
+            "WITH big AS NOT MATERIALIZED (SELECT k, sum(v) AS sv FROM t GROUP BY k) \
+             SELECT a.sv + b.sv FROM big a JOIN big b ON a.k = b.k WHERE a.k = 2"
+        ),
+        nums(&[60])
+    );
+    assert_eq!(err("WITH c AS NOT (SELECT 1 FROM t) SELECT * FROM c"), ErrorCode::ExpectedWord);
 }
 
 #[test]

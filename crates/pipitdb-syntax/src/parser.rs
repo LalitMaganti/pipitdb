@@ -3,7 +3,7 @@
 //! `Parser` is the cursor over tokens that every part of the grammar uses, and
 //! writes the tree.
 
-use crate::ast::{Ast, DATA_MAX, Node, Nodes, Operator, Tag};
+use crate::ast::{Ast, CteMaterialization, DATA_MAX, Node, Nodes, Operator, Tag};
 use crate::error::{Error, ErrorCode, Span};
 use crate::keywords::same_word;
 use crate::lexer::{Lexer, Token, TokenKind};
@@ -874,8 +874,8 @@ impl Parser<'_> {
         self.parens(Self::query)
     }
 
-    /// `a AS (query), b AS (query)` as a `List` of `Named`s. When
-    /// `trailing_comma` is true, a trailing comma before a non-name token
+    /// `a AS [NOT] MATERIALIZED (query), b AS (query)` as a `List` of `Named`s.
+    /// When `trailing_comma` is true, a trailing comma before a non-name token
     /// (such as `|>` or `)`) is allowed.
     pub fn with_list(&mut self, trailing_comma: bool) -> Result<Node, Error> {
         self.items_separated(Tag::List, TokenKind::Comma, trailing_comma, &mut |parser, _| {
@@ -883,8 +883,16 @@ impl Parser<'_> {
             if !parser.eat_word("as")? {
                 return Err(Error::new(ErrorCode::ExpectedAs, parser.current().span));
             }
+            let materialization = if parser.eat_word("not")? {
+                parser.expect_word("materialized")?;
+                CteMaterialization::NotMaterialized
+            } else if parser.eat_word("materialized")? {
+                CteMaterialization::Materialized
+            } else {
+                CteMaterialization::Default
+            };
             let query = parser.subquery()?;
-            Ok(Node::list(Tag::Named, 2, parser.write(&[query, name])))
+            Ok(Node::cte(materialization, parser.write(&[query, name])))
         })
     }
 
