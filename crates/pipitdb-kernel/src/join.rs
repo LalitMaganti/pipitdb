@@ -99,6 +99,8 @@ pub struct JoinOp {
     /// The slot its build side publishes its one integer key's `Bound` in,
     /// for the probe side's scan, if planning gave it one.
     publish: Option<u32>,
+    /// The build side's column of that key.
+    published: ColumnId,
     /// Whether the chosen build side is estimated to be filtered (or has
     /// unknown row bounds), making a runtime probe bound worthwhile.
     selective_build: bool,
@@ -130,6 +132,7 @@ impl JoinOp {
             build: 1,
             mark: None,
             publish: None,
+            published: 0,
             selective_build: true,
         })
     }
@@ -138,6 +141,20 @@ impl JoinOp {
     pub(crate) fn with_mark(mut self, mark: Option<ColumnId>) -> JoinOp {
         self.mark = mark;
         self
+    }
+
+    /// The column it says whether each row matches in, if it's a mark join.
+    pub(crate) fn mark(&self) -> Option<ColumnId> {
+        self.mark
+    }
+
+    /// The semi join that outputs the rows this mark or semi join matches, of
+    /// a first child with columns `first`.
+    pub(crate) fn semi(&self, env: &Env, first: &[ColumnId]) -> Result<JoinOp, AllocError> {
+        let second = at!(self.columns, 1);
+        let columns = [SmallVec::from_slice(env, first)?, SmallVec::from_slice(env, second)?];
+        let conjuncts = SmallVec::from_slice(env, &self.conjuncts)?;
+        JoinOp::new(env, JoinKind::Semi, conjuncts, columns)
     }
 
     /// As it is, on `conjuncts` instead, reading `keys` too, a column of each
@@ -194,7 +211,7 @@ impl JoinOp {
 
     /// The build side's columns it outputs.
     /// Which child `column`, of one, is from.
-    fn child_of(&self, column: ColumnId) -> u32 {
+    pub(crate) fn child_of(&self, column: ColumnId) -> u32 {
         if self.is_build_column(column) { self.build } else { self.probe() }
     }
 
@@ -299,19 +316,20 @@ impl<'c> Op<'c> for JoinOp {
         slot: u32,
         bounded: Bounded<'_>,
     ) -> Option<(u32, ColumnId)> {
-        let (&[condition], JoinKind::Inner) = (&self.conjuncts[..], self.kind) else {
-            return None;
-        };
-        if !self.selective_build {
+        if !matches!(self.kind, JoinKind::Inner | JoinKind::Semi) || !self.selective_build {
             return None;
         }
-        let [a, b] = equality(exprs.nodes(condition))?;
         let probe = self.probe();
-        let key = if at!(self.columns, probe as usize).contains(&a) { a } else { b };
-        bounded(key).then(|| {
-            self.publish = Some(slot);
-            (probe, key)
-        })
+        let side = |column| at!(self.columns, probe as usize).contains(&column);
+        // Each key alone rules out rows: the first of numbers is used.
+        let (key, other) = self.conjuncts.iter().find_map(|&conjunct| {
+            let [a, b] = equality(exprs.nodes(conjunct))?;
+            let (key, other) = if side(a) { (a, b) } else { (b, a) };
+            (side(key) && !side(other) && bounded(key) && bounded(other)).then_some((key, other))
+        })?;
+        self.publish = Some(slot);
+        self.published = other;
+        Some((probe, key))
     }
 
     fn as_join(&self) -> Option<&JoinOp> {
@@ -428,6 +446,9 @@ impl<'c> Op<'c> for JoinOp {
         let &[first, second] = inputs else { failed!() };
         // Mark, semi, and anti joins only build their second child.
         if self.kind.single_match() {
+            let build = at!(inputs, 1);
+            self.selective_build =
+                build.rows.max == u64::MAX || build.rows.estimated < build.rows.max;
             return;
         }
         let keys = self.side_keys(exprs, inputs);
@@ -563,7 +584,14 @@ impl<'c> Op<'c> for JoinOp {
             probe_types.extend_within(probe.types());
         }
         let publish = self.publish;
-        let hash = HashBuild { build_columns, held, keys, ranges, strings, publish };
+        let published = keys.as_ref().and_then(|keys| {
+            let at = rows.position_of(self.published)?;
+            at!(keys.build, ..keys.count).iter().position(|&key| key == at)
+        });
+        let published = published.unwrap_or(0);
+        let once = self.kind.single_match() && condition.is_none();
+        let hash =
+            HashBuild { once, build_columns, held, keys, ranges, strings, publish, published };
         let build = lowering.add_sink(build, hash)?;
         if let Some(slot) = self.publish {
             lowering.publishes(slot, build)?;
@@ -819,6 +847,9 @@ struct Join {
 /// Holds every row of a join's build side, and with keys, finds each one's
 /// group in a hash table, for the join to probe.
 struct HashBuild {
+    /// Whether all that matters is which keys have a build row, not which
+    /// rows or how many: then a key that repeats is kept once.
+    once: bool,
     /// Where the first `held` build columns are in the build side's
     /// batches: those the join outputs, then those only its condition reads.
     build_columns: SmallVec<u32>,
@@ -831,8 +862,10 @@ struct HashBuild {
     /// The build columns, by their places, of strings it can hold as
     /// dictionaries, for the join to output as such.
     strings: SmallVec<u32>,
-    /// The slot it publishes its one integer key's `Bound` in, if any.
+    /// The slot it publishes an integer key's `Bound` in, if any.
     publish: Option<u32>,
+    /// Which of its keys that is.
+    published: usize,
 }
 
 /// What a run of a `HashBuild`'s pipeline builds.
@@ -1050,6 +1083,7 @@ impl HashBuild {
     /// in the hash table, working in `next_of`: unless its one integer key
     /// continues a sequence, which needs none.
     fn hash(
+        &self,
         context: &mut Context,
         built: &mut Built,
         next_of: &mut SmallVec<u32>,
@@ -1087,11 +1121,11 @@ impl HashBuild {
             Sequence::Held | Sequence::Broken => {}
         }
         if built.sequence == Sequence::Held {
-            if hold(&mut built.keys, key, selection)? {
+            if hold(&mut built.keys, key, selection, self.once)? {
                 return Ok(());
             }
             // The rows before are hashed now, and the rest as they come.
-            Self::hash_held(context, built)?;
+            self.hash_held(context, built)?;
             built.sequence = Sequence::Broken;
         }
         let Some(table) = &mut built.table else { failed!() };
@@ -1102,11 +1136,15 @@ impl HashBuild {
         let groups = at_mut!(next_of, ..len);
         find_groups(context, table, batch, at!(keys.build, ..keys.count), groups)?;
         built.nulls |= groups.contains(&NONE);
+        if self.once {
+            mark_found(table, groups, first);
+            return Ok(());
+        }
         chain(table, &mut built.before, &mut built.repeats, groups, first)
     }
 
     /// Hashes the keys `built` holds, a batch at a time, and frees them.
-    fn hash_held(context: &mut Context, built: &mut Built) -> Result<(), Error> {
+    fn hash_held(&self, context: &mut Context, built: &mut Built) -> Result<(), Error> {
         let Built { table: Some(table), keys, before, repeats, .. } = built else { failed!() };
         let batch = BATCH_ROWS_MAX as usize;
         let mut groups = SmallVec::new(context.env(), batch)?;
@@ -1117,7 +1155,11 @@ impl HashBuild {
             let column = ColumnView::new(context.eval(), DataType::Int64, values.finish(), None)?;
             let groups = at_mut!(groups, ..held.len());
             table.find_or_create(context, &[&column], &[], groups)?;
-            chain(table, before, repeats, groups, first)?;
+            if self.once {
+                mark_found(table, groups, first);
+            } else {
+                chain(table, before, repeats, groups, first)?;
+            }
         }
         keys.free();
         Ok(())
@@ -1126,11 +1168,13 @@ impl HashBuild {
 
 /// Adds the kept rows of `column`, a join's one integer key, to `keys`,
 /// unless one is null or they're too far apart for `Direct`: then adds
-/// none, and returns false.
+/// none, and returns false. `once` leaves out those the same as the one
+/// before.
 fn hold(
     keys: &mut SmallVec<i64>,
     column: &ColumnView,
     selection: &Selection,
+    once: bool,
 ) -> Result<bool, Error> {
     let kept = selection.kept();
     let rows = (0..selection.len()).map(|i| kept.row(i));
@@ -1158,7 +1202,27 @@ fn hold(
         keys.truncate(start);
         return Ok(false);
     }
+    if once {
+        // Keys that repeat mostly follow one another: the rest are harmless.
+        let len = keys.len();
+        let unchecked = start.max(1);
+        let mut end = unchecked;
+        for i in unchecked..len {
+            let key = *at!(keys, i);
+            let repeats = key == *at!(keys, end - 1);
+            *at_mut!(keys, end) = key;
+            end += usize::from(!repeats);
+        }
+        keys.truncate(end.min(len));
+    }
     Ok(true)
+}
+
+/// Gives each of `groups` a build row, from `first` on.
+fn mark_found(table: &mut GroupTable, groups: &[u32], first: u32) {
+    for (row, &group) in (first..).zip(groups).filter(|&(_, &group)| group != NONE) {
+        table.set_payload(group, i64::from(row) + 1);
+    }
 }
 
 /// Chains build rows `first` on, of groups `groups` of `table`: each one's
@@ -1182,6 +1246,34 @@ fn chain(
     }
     Ok(())
 }
+
+impl HashBuild {
+    /// Publishes the values of key `k` of `table` in `slot`, if their range is
+    /// narrow enough, and returns their bounds.
+    #[inline(never)]
+    fn publish_key(
+        context: &mut Context,
+        table: &GroupTable,
+        k: usize,
+        slot: u32,
+    ) -> Result<Option<(i64, i64)>, Error> {
+        let (mut min, mut max) = (i64::MAX, i64::MIN);
+        table.each_key(k, |key| (min, max) = (min.min(key), max.max(key)));
+        if min > max {
+            return Ok(None);
+        }
+        let span = max.wrapping_sub(min).cast_unsigned();
+        if span <= KEYS_SPAN_MAX {
+            let mut bits = crate::context::KeyBitset::new(context.env(), min, max)?;
+            table.each_key(k, |key| bits.insert(key));
+            context.set_bitset(slot, bits)?;
+        }
+        Ok(Some((min, max)))
+    }
+}
+
+/// The widest range of keys published one by one, a bit each: 512 KB.
+const KEYS_SPAN_MAX: u64 = (1 << 22) - 1;
 
 impl Sink for HashBuild {
     const NAME: &'static str = "HashBuild";
@@ -1231,7 +1323,7 @@ impl Sink for HashBuild {
             return Ok(());
         }
         if let Some(keys) = &self.keys {
-            Self::hash(context, built, &mut building.groups, keys, batch, first)?;
+            self.hash(context, built, &mut building.groups, keys, batch, first)?;
         }
         let build_columns = at!(self.build_columns, ..self.held);
         if build_columns.is_empty() {
@@ -1315,9 +1407,8 @@ impl Sink for HashBuild {
                 {
                     let span = max.wrapping_sub(min).cast_unsigned();
                     // Publish an exact bitset when keys are sparse enough that
-                    // min/max alone would miss >75% of rejections and the
-                    // bitset fits in L1 cache (<= 32 KB).
-                    if span <= 262_144 && span > (built.keys.len() as u64) * 4 {
+                    // min/max alone would miss >75% of rejections.
+                    if span <= KEYS_SPAN_MAX && span > (built.keys.len() as u64) * 4 {
                         let bs = crate::context::KeyBitset::from_keys(
                             context.env(),
                             &built.keys,
@@ -1327,13 +1418,20 @@ impl Sink for HashBuild {
                         context.set_bitset(slot, bs)?;
                     }
                 }
-                direct = Direct::of(context.env(), &built.keys, (min, max))?;
+                direct = Direct::of(context.env(), &built.keys, (min, max), self.once)?;
                 if direct.is_none() {
-                    Self::hash_held(context, built)?;
+                    self.hash_held(context, built)?;
                 }
                 built.keys.free();
             }
             Sequence::Empty | Sequence::Broken => {}
+        }
+        if bound.is_none()
+            && let (Some(slot), Some(table)) = (self.publish, &built.table)
+            && let Some(keys) = &self.keys
+            && (keys.strings | keys.floats) >> self.published & 1 == 0
+        {
+            bound = Self::publish_key(context, table, self.published, slot)?;
         }
         check!(built.direct.is_none());
         built.direct = direct;
@@ -2098,11 +2196,17 @@ impl Direct {
     }
 
     /// For build rows of keys `keys`, one integer each, with bounds `(min, max)`,
-    /// if they're close enough and none repeats.
-    fn of(env: &Env, keys: &[i64], bounds: (i64, i64)) -> Result<Option<Direct>, AllocError> {
+    /// if they're close enough and none repeats, unless `once`, when any of a
+    /// key's rows will do.
+    fn of(
+        env: &Env,
+        keys: &[i64],
+        bounds: (i64, i64),
+        once: bool,
+    ) -> Result<Option<Direct>, AllocError> {
         let len = keys.len() as u64;
         // Keys that repeat are found below, so taken not to.
-        let Some(set) = KeySet::of(env, keys, bounds, len * KEYS_PER_ROW, true)? else {
+        let Some(set) = KeySet::of(env, keys, bounds, len * KEYS_PER_ROW, !once)? else {
             return Ok(None);
         };
         // Each build row its key's number above the first.
@@ -2114,7 +2218,7 @@ impl Direct {
         for (row, &key) in (0..).zip(keys) {
             let found = at_mut!(rows, set.rank(set.above(key)) as usize);
             // A key that repeats.
-            if *found != NONE {
+            if *found != NONE && !once {
                 return Ok(None);
             }
             *found = row;

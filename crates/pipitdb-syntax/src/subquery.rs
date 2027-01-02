@@ -10,7 +10,7 @@ use pipit_kernel::query::{Binary, Column, Scalar, Value};
 use crate::ast::{Node, Operator, Tag};
 use crate::compile::Compiler;
 use crate::error::{Error, ErrorCode, Unsupported};
-use crate::expression::{compile_expr, finish_expr};
+use crate::expression::finish_expr;
 
 /// Whether `node`, a `Binary`, is `x IN (query)`.
 pub(crate) fn is_in_subquery(compiler: &Compiler<'_, '_>, node: Node) -> bool {
@@ -92,9 +92,8 @@ pub(crate) fn add_mark(compiler: &mut Compiler<'_, '_>, node: Node) -> Result<Ad
     }
     let mut x = None;
     if is_in {
-        let expr = compile_expr(compiler, compiler.child(node, 0))?;
         let mut extension = compiler.builder.extend(1)?;
-        let column = compiler.builder.compute(&mut extension, expr)?;
+        let column = compiler.compile_column(compiler.child(node, 0), &mut extension)?;
         let rows = compiler.rows();
         let rows = compiler.builder.extended(rows, extension)?;
         compiler.set_rows(rows);

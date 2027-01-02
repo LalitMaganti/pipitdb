@@ -26,12 +26,19 @@ pub fn optimize(
     env: &Env,
     plan: &mut LogicalPlan<'_>,
 ) -> Result<(), AllocError> {
-    prune_columns(scoped, plan)?;
+    prune_columns(scoped, env, plan)?;
     answer_from_summaries(scoped, env, plan)?;
     crate::constraints::simplify_filters(env, plan)?;
     place_filters(scoped, env, plan)?;
+    // Filters on marks are right above their joins now.
+    if plan.nodes.iter().any(|node| node.op.as_join().is_some_and(|join| join.mark().is_some())) {
+        prune_columns(scoped, env, plan)?;
+    }
+    if sink_semi_joins(scoped, env, plan)? {
+        prune_columns(scoped, env, plan)?;
+    }
     if compute_join_keys(env, plan, true)? {
-        prune_columns(scoped, plan)?;
+        prune_columns(scoped, env, plan)?;
     }
     push_down_conditions(scoped, env, plan)?;
     // Runs after pushdown, which can make scans skip rows, and before
@@ -41,7 +48,7 @@ pub fn optimize(
     if plan_regions(scoped, env, plan, estimates)? {
         remove_unreachable_nodes(scoped, plan)?;
         place_filters(scoped, env, plan)?;
-        prune_columns(scoped, plan)?;
+        prune_columns(scoped, env, plan)?;
         choose_by_estimates(scoped, plan)?;
     }
     // Ranges don't join relations, so a column computed for one before joins
@@ -49,7 +56,7 @@ pub fn optimize(
     let computed = compute_join_keys(env, plan, false)?;
     if join_on_ranges(env, plan)? || computed {
         remove_unreachable_nodes(scoped, plan)?;
-        prune_columns(scoped, plan)?;
+        prune_columns(scoped, env, plan)?;
     }
     // After joins choose their build sides, which publish their bounds.
     give_bounds(env, plan)?;
@@ -274,6 +281,59 @@ fn join_on_ranges(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<bool, AllocEr
     Ok(changed)
 }
 
+/// Moves each semi join as far below other joins and filters as a filter on
+/// its keys would go, as it's a filter too. Returns whether any moved.
+fn sink_semi_joins(
+    scoped: &ScopedAllocator<'_>,
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+) -> Result<bool, AllocError> {
+    let mut sunk = false;
+    for id in 0..plan.nodes.len() {
+        #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
+        let semi = id as PlanNodeId;
+        // Each step moves it down one, so this ends.
+        loop {
+            let (nodes, exprs) = (&plan.nodes, &plan.exprs);
+            let Some(join) = at!(nodes, id).op.as_join() else { break };
+            if join.kind() != JoinKind::Semi || join.conjuncts().is_empty() {
+                break;
+            }
+            let child = *at!(at!(nodes, id).children, 0);
+            let below = at!(nodes, child as usize);
+            let (mut side, mut stays) = (None, false);
+            for &conjunct in join.conjuncts() {
+                columns_of(exprs.nodes(conjunct), conjunct.root, &mut |column| {
+                    if join.child_of(column) == 0 {
+                        let filters = below.op.as_filter().is_some();
+                        let to = if filters { Some(0) } else { below.op.moves_condition(column) };
+                        stays |= to.is_none() || *side.get_or_insert(to) != to;
+                    }
+                });
+            }
+            let Some(Some(side)) = side.filter(|_| !stays) else { break };
+            let moved = match below.op.as_join() {
+                Some(under) => Some(join.semi(env, under.all_columns(side as usize))?),
+                None if below.op.as_filter().is_some() => None,
+                None => break,
+            };
+            bypass(plan, semi, child);
+            let input = at_mut!(at_mut!(plan.nodes, child as usize).children, side as usize);
+            let under = core::mem::replace(input, semi);
+            let node = at_mut!(plan.nodes, id);
+            *at_mut!(node.children, 0) = under;
+            if let Some(moved) = moved {
+                node.op = DynOp::new(env, moved)?;
+            }
+            sunk = true;
+        }
+    }
+    if sunk {
+        remove_unreachable_nodes(scoped, plan)?;
+    }
+    Ok(sunk)
+}
+
 /// The columns something later in a plan uses, by id.
 pub struct Needed<'e> {
     /// Whether each column, by id, is used.
@@ -328,6 +388,7 @@ pub enum Pruned {
 #[inline(never)]
 pub fn prune_columns(
     scoped: &ScopedAllocator<'_>,
+    env: &Env,
     plan: &mut LogicalPlan<'_>,
 ) -> Result<(), AllocError> {
     let mut needed = Needed::none(scoped, plan.columns.len(), &plan.exprs)?;
@@ -344,27 +405,20 @@ pub fn prune_columns(
     }
     let col_used = scoped.slice_fill(total_cte_cols, false)?;
     let pending = SmallVec::new_in(scoped, PLAN_NODES_MAX)?;
+    let mut ctes = CteReads { offsets: cte_offsets, used: cte_used, columns: col_used };
 
-    plan.root = prune_tree(
-        &mut plan.nodes,
-        &mut needed,
-        pending,
-        cte_offsets,
-        cte_used,
-        col_used,
-        plan.root,
-    )?;
+    plan.root = prune_tree(env, &mut plan.nodes, &mut needed, pending, &mut ctes, plan.root)?;
     // Prune CTEs in reverse definition order so CTE j marks CTE i < j as used.
     for i in (0..cte_count).rev() {
-        let used = *at!(cte_used, i);
+        let used = *at!(ctes.used, i);
         at_mut!(plan.ctes, i).used = used;
         if !used {
             continue;
         }
-        let offset = *at!(cte_offsets, i);
+        let offset = *at!(ctes.offsets, i);
         let cte_root = at!(plan.ctes, i).root;
         for (j, slot) in at_mut!(plan.ctes, i).columns.iter_mut().enumerate() {
-            if *at!(col_used, offset + j) {
+            if *at!(ctes.columns, offset + j) {
                 if let Some(col) = *slot {
                     needed.need(col);
                 }
@@ -372,34 +426,71 @@ pub fn prune_columns(
                 *slot = None;
             }
         }
-        at_mut!(plan.ctes, i).root = prune_tree(
-            &mut plan.nodes,
-            &mut needed,
-            pending,
-            cte_offsets,
-            cte_used,
-            col_used,
-            cte_root,
-        )?;
+        at_mut!(plan.ctes, i).root =
+            prune_tree(env, &mut plan.nodes, &mut needed, pending, &mut ctes, cte_root)?;
     }
     remove_unreachable_nodes(scoped, plan)?;
     Ok(())
 }
 
+/// Makes the mark join below filter `id`, if it is one, a semi join if its
+/// mark is only for the filter, to keep the rows it's true for, as
+/// `x IN (SELECT ...)` in a `WHERE` is. A semi join makes no column, and can
+/// bound the scan it filters. `needed` has what is above the filter.
+fn filter_by_mark(
+    env: &Env,
+    nodes: &mut SmallVec<PlanNode<'_>>,
+    needed: &Needed<'_>,
+    id: PlanNodeId,
+) -> Result<(), AllocError> {
+    let node = at!(nodes, id as usize);
+    let Some(filter) = node.op.as_filter() else { return Ok(()) };
+    let child = *at!(node.children, 0) as usize;
+    let Some(join) = at!(nodes, child).op.as_join() else { return Ok(()) };
+    let Some(mark) = join.mark().filter(|&mark| !needed.is_needed(mark)) else { return Ok(()) };
+    let exprs = needed.exprs();
+    let (mut rest, mut others) = (SmallVec::new(env, SMALL_VEC_MAX)?, false);
+    for &conjunct in filter.conjuncts.iter() {
+        let nodes = exprs.nodes(conjunct);
+        let root = at!(nodes, conjunct.root as usize);
+        if root.op != ExprOp::Column || root.a != mark {
+            columns_of(nodes, conjunct.root, &mut |column| others |= column == mark);
+            rest.push(conjunct)?;
+        }
+    }
+    if others || rest.len() == filter.conjuncts.len() || join.conjuncts().is_empty() {
+        return Ok(());
+    }
+    let semi = DynOp::new(env, join.semi(env, join.all_columns(0))?)?;
+    at_mut!(nodes, child).op = semi;
+    at_mut!(nodes, id as usize).op = DynOp::new(env, FilterOp { conjuncts: rest })?;
+    Ok(())
+}
+
+/// What of each CTE the nodes pruned so far read.
+struct CteReads<'a> {
+    /// Where each CTE's columns start in `columns`.
+    offsets: &'a [usize],
+    /// Whether each CTE is read.
+    used: &'a mut [bool],
+    /// Whether each column of each CTE is.
+    columns: &'a mut [bool],
+}
+
 #[inline(never)]
 fn prune_tree(
+    env: &Env,
     nodes: &mut SmallVec<PlanNode<'_>>,
     needed: &mut Needed<'_>,
     pending: &mut SmallVec<(PlanNodeId, Option<(PlanNodeId, usize)>)>,
-    cte_offsets: &[usize],
-    cte_used: &mut [bool],
-    col_used: &mut [bool],
+    ctes: &mut CteReads<'_>,
     root: PlanNodeId,
 ) -> Result<PlanNodeId, AllocError> {
     let mut new_root = root;
     pending.push((root, None))?;
     while let Some((mut id, from)) = pending.pop() {
         loop {
+            filter_by_mark(env, nodes, needed, id)?;
             let node = at_mut!(nodes, id as usize);
             match node.op.prune(needed) {
                 Pruned::Keep => break,
@@ -407,7 +498,7 @@ fn prune_tree(
             }
         }
         if let Some(read) = at!(nodes, id as usize).op.as_read_cte() {
-            read.mark_used(cte_used, col_used, *at!(cte_offsets, read.cte as usize));
+            read.mark_used(ctes.used, ctes.columns, *at!(ctes.offsets, read.cte as usize));
         }
         match from {
             None => new_root = id,

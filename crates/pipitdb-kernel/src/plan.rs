@@ -901,6 +901,12 @@ impl<'c> Op<'c> for FilterOp {
         Some(self)
     }
 
+    /// One left with no conditions does nothing.
+    fn prune(&mut self, needed: &mut Needed) -> Pruned {
+        self.reads(needed);
+        if self.conjuncts.is_empty() { Pruned::Child(0) } else { Pruned::Keep }
+    }
+
     /// Its conditions' columns.
     fn reads(&self, reads: &mut Needed) {
         for &conjunct in self.conjuncts.iter() {

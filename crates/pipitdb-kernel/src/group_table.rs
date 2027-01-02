@@ -364,6 +364,16 @@ impl GroupTable {
         Ok(self.table.grow(env, groups, 2 * BATCH_ROWS_MAX as usize)?)
     }
 
+    /// Calls `each` with key `k`, an integer, of every group it isn't null in.
+    pub(crate) fn each_key(&self, k: usize, mut each: impl FnMut(i64)) {
+        for group in 0..self.len() {
+            let record = self.table.record(group);
+            if !(self.first == 1 && *at!(record, 0) >> k & 1 != 0) {
+                each(*at!(record, self.first + k));
+            }
+        }
+    }
+
     /// Key `k` of the groups in `range`, as a column of its type.
     pub(crate) fn write_keys(
         &self,
