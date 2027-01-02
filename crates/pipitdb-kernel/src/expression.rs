@@ -9,7 +9,7 @@ use crate::algorithms::murmur_hash;
 use crate::algorithms::ordered::float_key;
 use crate::allocator::AllocError;
 use crate::buffer::{Buffer, Primitive, Unwritten};
-use crate::column::{ColumnView, DataType, Forms, Validity};
+use crate::column::{ColumnView, DataType, Form, Forms, Validity};
 use crate::containers::FlatHashMap;
 use crate::context::{Context, EvalContext};
 use crate::env::Env;
@@ -165,7 +165,8 @@ pub struct ExprStep {
 ///
 /// Every step is typed when the plan is built, so evaluating one dispatches
 /// on its op and type once per batch, then runs one loop over every row of
-/// the batch. A row the batch no longer keeps costs no more to compute than
+/// the batch. Steps of one string column that comes as a dictionary run once
+/// for each of its entries instead. A row the batch no longer keeps costs no more to compute than
 /// to skip, and computing it keeps the loop free of branches. Only the rows
 /// kept count for failures.
 ///
@@ -217,6 +218,219 @@ pub(crate) struct Prepared {
     pub(crate) set: Option<Set>,
     /// The entries of a dictionary its test found.
     pub(crate) entries: Entries,
+    /// The one column it reads, a string's, if it reads no other.
+    source: Option<u32>,
+    /// What it's for, in computing what reads that column alone.
+    role: Role,
+    /// What reads it, of `SAME` and `OTHER`.
+    readers: u8,
+    /// A root's values by entry of the dictionary its source last was.
+    by_entry: Option<ByEntry>,
+}
+
+/// A computed step's part in what's computed of one string column.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Role {
+    #[default]
+    None,
+    /// It reads no column at all.
+    Fixed,
+    /// Only steps of its source read it.
+    Inner,
+    /// As `Inner`, and they're all known by entry, so nothing reads it.
+    Skipped,
+    /// It's computed of its source alone, and what reads it, if anything, reads
+    /// something else too.
+    Root,
+}
+
+/// A step of the same source reads it.
+const SAME: u8 = 1;
+/// Any other step reads it.
+const OTHER: u8 = 2;
+
+/// A step's values by entry of a dictionary.
+struct ByEntry {
+    dictionary: ColumnView,
+    /// How many rows of the dictionary have been kept so far.
+    rows: u64,
+    values: EntryValues,
+}
+
+enum EntryValues {
+    /// Not worth computing until there are as many rows as entries.
+    Waiting,
+    Known(ColumnView),
+    /// An entry fails, though maybe no row kept has it.
+    Fail,
+}
+
+/// Finds which of `steps` are computed from one string column alone, so can be
+/// computed once for each entry when the column is a dictionary.
+pub(crate) fn find_sources(steps: &[ExprStep], prepared: &mut [Prepared]) {
+    for (i, step) in steps.iter().enumerate() {
+        let (mut source, mut one) = match step.op {
+            ExprOp::Column => (Some(step.a), step.data_type == DataType::String),
+            op => (None, op != ExprOp::Bounded),
+        };
+        for operand in step.operands().into_iter().flat_map(|(first, n)| first..first + n) {
+            let read = at!(prepared, operand as usize);
+            if read.role != Role::Fixed {
+                one &= read.source.is_some() && (source.is_none() || source == read.source);
+                source = read.source;
+            }
+        }
+        let own = at_mut!(prepared, i);
+        own.role = if one && source.is_none() { Role::Fixed } else { Role::None };
+        own.source = source.filter(|_| one);
+    }
+    for (i, step) in steps.iter().enumerate().rev() {
+        let own = at_mut!(prepared, i);
+        let (source, computes, readers) = (own.source, own.computes, own.readers);
+        // A part of a call or a choice has no value: the whole reads what it
+        // does.
+        let part = matches!(step.op, ExprOp::When | ExprOp::Argument);
+        if source.is_some() && readers == SAME {
+            own.role = Role::Inner;
+        } else if source.is_some() && computes && !part && step.op != ExprOp::Column {
+            own.role = Role::Root;
+        }
+        for operand in step.operands().into_iter().flat_map(|(first, n)| first..first + n) {
+            let read = at_mut!(prepared, operand as usize);
+            let same = computes && source.is_some() && source == read.source;
+            read.readers |= match (same, part) {
+                (true, true) => readers,
+                (true, false) => SAME,
+                (false, _) => OTHER,
+            };
+        }
+    }
+}
+
+/// Computes each root whose source is a dictionary for each of its entries,
+/// once as many rows as it has entries have been kept.
+#[inline(never)]
+fn compute_entries(
+    context: &mut Context,
+    program: &ExprProgram,
+    prepared: &mut [Prepared],
+    registers: &mut [Option<ColumnView>],
+    columns: &[ColumnView],
+    selection: &Selection,
+) -> Result<(), Error> {
+    let mut changed = false;
+    for i in 0..program.steps.len() {
+        let Prepared { role: Role::Root, source: Some(source), by_entry, .. } =
+            at_mut!(prepared, i)
+        else {
+            continue;
+        };
+        let column = at!(columns, *source as usize);
+        if !matches!(column.form(), Form::Dictionary(_)) {
+            changed |= by_entry.take().is_some();
+            continue;
+        }
+        if !by_entry.as_ref().is_some_and(|known| known.dictionary.shares_values(column)) {
+            let (dictionary, values) = (column.clone(), EntryValues::Waiting);
+            *by_entry = Some(ByEntry { dictionary, rows: 0, values });
+            changed = true;
+        }
+        let Some(known) = by_entry else { failed!() };
+        known.rows += u64::from(selection.len());
+        let waiting = matches!(known.values, EntryValues::Waiting);
+        if !waiting || known.rows < u64::from(column.values().len()) {
+            continue;
+        }
+        let values = match entry_values(context, program, prepared, registers, column, i) {
+            Ok(values) => EntryValues::Known(values),
+            Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
+            Err(_) => EntryValues::Fail,
+        };
+        let Some(known) = &mut at_mut!(prepared, i).by_entry else { failed!() };
+        known.values = values;
+        changed = true;
+    }
+    if changed {
+        for i in 0..program.steps.len() {
+            let Prepared { role: Role::Inner | Role::Skipped, source, .. } = *at!(prepared, i)
+            else {
+                continue;
+            };
+            let known = |root: &Prepared| {
+                matches!(root.by_entry, Some(ByEntry { values: EntryValues::Known(_), .. }))
+            };
+            let of_source = |other: &&Prepared| other.role == Role::Root && other.source == source;
+            let skipped = prepared.iter().filter(of_source).all(known);
+            at_mut!(prepared, i).role = if skipped { Role::Skipped } else { Role::Inner };
+        }
+    }
+    Ok(())
+}
+
+/// Root `root`'s value for each entry of `column`, its source, a dictionary.
+fn entry_values(
+    context: &mut Context,
+    program: &ExprProgram,
+    prepared: &mut [Prepared],
+    registers: &mut [Option<ColumnView>],
+    column: &ColumnView,
+    root: usize,
+) -> Result<ColumnView, Error> {
+    let count = column.values().len();
+    let source = at!(prepared, root).source;
+    let mut parts = SmallVec::new(context.env(), ENTRY_PARTS_MAX)?;
+    for from in (0..count).step_by(BATCH_ROWS_MAX as usize) {
+        let to = count.min(from + BATCH_ROWS_MAX);
+        let entries = column.entries(context.eval(), from..to)?;
+        let all = Selection::all(to - from);
+        for i in 0..=root {
+            let step = at!(prepared, i);
+            if step.computes && (step.role == Role::Fixed || step.source == source) {
+                run_step(context, program, prepared, registers, &|_| &entries, &all, i)?;
+            }
+        }
+        let Some(part) = at_mut!(registers, root).take() else { failed!() };
+        parts.push(part)?;
+    }
+    match parts.pop() {
+        Some(part) if parts.is_empty() => Ok(part),
+        Some(part) => {
+            parts.push(part)?;
+            joined(context, &parts, count)
+        }
+        None => failed!(),
+    }
+}
+
+/// How many batches of entries a dictionary can have.
+const ENTRY_PARTS_MAX: usize = 1 << 21;
+
+/// `parts`, each of a batch's rows but the last, one after another.
+fn joined(context: &mut Context, parts: &[ColumnView], count: u32) -> Result<ColumnView, Error> {
+    let data_type = at!(parts, 0).data_type();
+    let mut validity = context.bytes::<u8>(BitSlice::<u8>::words_for(count as usize))?;
+    validity.fill(0);
+    for (first, part) in (0..).step_by(BATCH_ROWS_MAX as usize).zip(parts) {
+        for row in 0..part.row_count() {
+            let valid = !part.is_null(row);
+            BitSlice::of_mut(validity.written_mut()).set_if(first + row as usize, valid);
+        }
+    }
+    let validity = Some(validity.finish());
+    if data_type == DataType::String {
+        // A null's is a string too, if one never read.
+        let string = |i: usize| {
+            let part = at!(parts, i / BATCH_ROWS_MAX as usize);
+            part.string_values().get(i % BATCH_ROWS_MAX as usize)
+        };
+        let built = crate::column::string_buffers(context.eval(), count as usize, &string)?;
+        return Ok(ColumnView::built_strings(context.eval(), built, validity)?);
+    }
+    let mut words = context.bytes::<i64>(count as usize)?;
+    for part in parts {
+        words.extend_from_slice(part.values().words());
+    }
+    Ok(ColumnView::new(context.eval(), data_type, words.finish(), validity)?)
 }
 
 impl Compute {
@@ -275,6 +489,12 @@ impl Transform for Compute {
             for step in program.steps.iter() {
                 prepared.push(prepare(context, program, step, true)?)?;
             }
+        }
+        let mut start = 0;
+        for program in self.programs.iter() {
+            let len = program.steps.len();
+            find_sources(&program.steps, at_mut!(prepared, start..start + len));
+            start += len;
         }
         let registers = SmallVec::fixed_from(env, (0..steps_max).map(|_| None))?;
         Ok(ComputeState { prepared, registers, eager: 0 })
@@ -460,64 +680,99 @@ pub(crate) fn run(
     selection: &Selection,
     steps: core::ops::Range<usize>,
 ) -> Result<(), Error> {
-    let rows = selection.rows();
+    if steps.start == 0 {
+        compute_entries(context, program, prepared, registers, columns, selection)?;
+    }
     for i in steps {
-        let step = at!(program.steps, i);
-        if !at!(prepared, i).computes {
+        let Prepared { computes: true, role, source, by_entry, .. } = at!(prepared, i) else {
+            continue;
+        };
+        if *role == Role::Skipped {
             continue;
         }
-        let value = match step.op {
-            ExprOp::Column => {
-                // Flat, as a filter takes a column it tests in other forms too.
-                let column = at!(columns, step.a as usize);
-                check!(column.data_type() == step.data_type);
-                column.in_forms(context.eval(), Forms::FLAT)?.into_owned()
-            }
-            ExprOp::Constant | ExprOp::Null => {
-                let Some(constant) = &at!(prepared, i).constant else { failed!() };
-                constant.slice(0, rows)
-            }
-            ExprOp::Bound => bound_slice(context, &mut at_mut!(prepared, i).constant, step, rows)?,
-            ExprOp::In | ExprOp::Like => {
-                test(context, program, at_mut!(prepared, i), step, registers)?
-            }
-            ExprOp::ToDouble | ExprOp::Key => {
-                widen_int64(context, register(registers, step.a), step.op == ExprOp::Key)?
-            }
-            ExprOp::Add | ExprOp::Sub | ExprOp::Mul | ExprOp::Div | ExprOp::Mod => {
-                arithmetic(context, step, registers, selection)?
-            }
-            #[cfg(feature = "cast")]
-            ExprOp::Cast => crate::cast::eval(
-                context,
-                register(registers, step.a),
-                crate::cast::CastTarget::from_u32(step.b),
-                selection,
-            )?,
-            ExprOp::Eq | ExprOp::Ne | ExprOp::Lt | ExprOp::Le | ExprOp::Gt | ExprOp::Ge => {
-                compare(context, step, registers)?
-            }
-            ExprOp::IsNull | ExprOp::IsNotNull => null_test(context, step, registers)?,
-            ExprOp::And | ExprOp::Or | ExprOp::Not => logic(context, step, registers)?,
-            ExprOp::When | ExprOp::Argument => {
-                *at_mut!(registers, i) = None;
-                continue;
-            }
-            // Only tested, by a filter.
-            ExprOp::Bounded => failed!(),
-            ExprOp::Case => {
-                let whens = at!(program.steps, step.a as usize..(step.a + step.b) as usize);
-                let branch = |k: usize| {
-                    let when = at!(whens, k);
-                    let condition = (when.a != PRESENT).then(|| register(registers, when.a));
-                    (condition, register(registers, when.b))
-                };
-                pick(context, whens.len(), &branch, register(registers, step.c))?
-            }
-            ExprOp::Call => call(context, program, step, registers, selection, rows)?,
-        };
-        *at_mut!(registers, i) = Some(value);
+        if let (Some(source), Some(ByEntry { values: EntryValues::Known(values), .. })) =
+            (source, by_entry)
+        {
+            let column = at!(columns, *source as usize);
+            let mut value = column.with_entries(context.eval(), values)?;
+            value.make_in(context.eval(), Forms::FLAT)?;
+            *at_mut!(registers, i) = Some(value);
+            continue;
+        }
+        run_step(
+            context,
+            program,
+            prepared,
+            registers,
+            &|c| at!(columns, c as usize),
+            selection,
+            i,
+        )?;
     }
+    Ok(())
+}
+
+/// Computes step `i`, as `run` does.
+fn run_step<'b>(
+    context: &mut Context,
+    program: &ExprProgram,
+    prepared: &mut [Prepared],
+    registers: &mut [Option<ColumnView>],
+    columns: &dyn Fn(u32) -> &'b ColumnView,
+    selection: &Selection,
+    i: usize,
+) -> Result<(), Error> {
+    let rows = selection.rows();
+    let step = at!(program.steps, i);
+    let value = match step.op {
+        ExprOp::Column => {
+            // Flat, as a filter takes a column it tests in other forms too.
+            let column = columns(step.a);
+            check!(column.data_type() == step.data_type);
+            column.in_forms(context.eval(), Forms::FLAT)?.into_owned()
+        }
+        ExprOp::Constant | ExprOp::Null => {
+            let Some(constant) = &at!(prepared, i).constant else { failed!() };
+            constant.slice(0, rows)
+        }
+        ExprOp::Bound => bound_slice(context, &mut at_mut!(prepared, i).constant, step, rows)?,
+        ExprOp::In | ExprOp::Like => test(context, program, at_mut!(prepared, i), step, registers)?,
+        ExprOp::ToDouble | ExprOp::Key => {
+            widen_int64(context, register(registers, step.a), step.op == ExprOp::Key)?
+        }
+        ExprOp::Add | ExprOp::Sub | ExprOp::Mul | ExprOp::Div | ExprOp::Mod => {
+            arithmetic(context, step, registers, selection)?
+        }
+        #[cfg(feature = "cast")]
+        ExprOp::Cast => crate::cast::eval(
+            context,
+            register(registers, step.a),
+            crate::cast::CastTarget::from_u32(step.b),
+            selection,
+        )?,
+        ExprOp::Eq | ExprOp::Ne | ExprOp::Lt | ExprOp::Le | ExprOp::Gt | ExprOp::Ge => {
+            compare(context, step, registers)?
+        }
+        ExprOp::IsNull | ExprOp::IsNotNull => null_test(context, step, registers)?,
+        ExprOp::And | ExprOp::Or | ExprOp::Not => logic(context, step, registers)?,
+        ExprOp::When | ExprOp::Argument => {
+            *at_mut!(registers, i) = None;
+            return Ok(());
+        }
+        // Only tested, by a filter.
+        ExprOp::Bounded => failed!(),
+        ExprOp::Case => {
+            let whens = at!(program.steps, step.a as usize..(step.a + step.b) as usize);
+            let branch = |k: usize| {
+                let when = at!(whens, k);
+                let condition = (when.a != PRESENT).then(|| register(registers, when.a));
+                (condition, register(registers, when.b))
+            };
+            pick(context, whens.len(), &branch, register(registers, step.c))?
+        }
+        ExprOp::Call => call(context, program, step, registers, selection, rows)?,
+    };
+    *at_mut!(registers, i) = Some(value);
     Ok(())
 }
 
@@ -1828,6 +2083,11 @@ pub(crate) fn lower_error(error: Error, column: ColumnId) -> LowerError {
 }
 
 impl<'c> Op<'c> for ComputeOp {
+    /// A string's dictionary, whose entries a step may be computed for.
+    fn accepts(&self, _: &Exprs, _: ColumnId, data_type: DataType) -> Forms {
+        if data_type == DataType::String { Forms::FLAT | Forms::DICTIONARY } else { Forms::FLAT }
+    }
+
     /// A condition on a column it doesn't compute can be applied to its
     /// input: it neither drops nor adds rows.
     fn moves_condition(&self, column: ColumnId) -> Option<u32> {

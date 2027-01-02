@@ -18,8 +18,8 @@ use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
 use crate::expression::{
-    ComputeState, EXPR_NODES_MAX, Expr, ExprOp, ExprProgram, ExprStep, Exprs, Prepared, listed,
-    prepare, run, type_conjuncts,
+    ComputeState, EXPR_NODES_MAX, Expr, ExprOp, ExprProgram, ExprStep, Exprs, Prepared,
+    find_sources, listed, prepare, run, type_conjuncts,
 };
 use crate::filter::{self, Comparison, EntryTest};
 use crate::lower::LowerError;
@@ -127,6 +127,7 @@ impl Transform for Filter {
             }
             prepared.push(made)?;
         }
+        find_sources(steps, &mut prepared);
         // Registers only if it computes any.
         let registers =
             SmallVec::fixed_from(env, (0..steps.len() * usize::from(computes)).map(|_| None))?;
@@ -474,7 +475,7 @@ pub(crate) fn literal(literals: Option<&StringPool>, id: i64) -> &[u8] {
 /// only compares the column with strings, whose entries it tests once each;
 /// sequences if only with integers, whose rows it keeps by their numbers; and
 /// any form if it only tests it for null, which reads neither.
-pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Forms {
+pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId, strings: bool) -> Forms {
     // `None` before any test but for null, then the kind, if one.
     let mut found = None;
     let mut nulls = false;
@@ -525,6 +526,7 @@ pub fn tested_forms(exprs: &Exprs, conjuncts: &[Expr], column: ColumnId) -> Form
         None if nulls => Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY | Forms::SEQUENCE,
         Some(Some(DataType::String)) => Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY,
         Some(Some(DataType::Int64)) => Forms::FLAT | Forms::CONSTANT | Forms::SEQUENCE,
+        _ if strings => Forms::FLAT | Forms::CONSTANT | Forms::DICTIONARY,
         _ => Forms::FLAT | Forms::CONSTANT,
     }
 }
@@ -1062,7 +1064,8 @@ mod tests {
         let expr = exprs.add(&nodes).unwrap();
         // A string column, an integer one, one also tested for nulls, which
         // doesn't count, and one it doesn't read.
-        let forms: StdVec<_> = (0..4).map(|column| tested_forms(&exprs, &[expr], column)).collect();
+        let forms: StdVec<_> =
+            (0..4).map(|column| tested_forms(&exprs, &[expr], column, false)).collect();
         let (strings, ints) = (Forms::DICTIONARY | Forms::CONSTANT, Forms::SEQUENCE);
         assert!(forms.iter().map(|&forms| forms.contains(strings)).eq([true, false, true, false]));
         assert!(forms.iter().map(|&forms| forms.contains(ints)).eq([false, true, false, false]));

@@ -351,6 +351,9 @@ impl Handle {
 /// more than where its reader is, or 0 if it has none.
 pub struct Loader<'a> {
     readers: SmallVec<((u32, u32, u32), ChunkReader<'a>, bool)>,
+    /// By reader, where it last read a batch from, and its column if it read
+    /// it whole: a join can hand one batch on many times.
+    last: SmallVec<((u64, usize), Option<ColumnView>)>,
     reader_of: SmallVec<u32>,
 }
 
@@ -408,6 +411,7 @@ impl Scannable for ParquetTable<'_> {
         let env = context.env();
         Ok(Loader {
             readers: SmallVec::new(env, SMALL_VEC_MAX)?,
+            last: SmallVec::new(env, SMALL_VEC_MAX)?,
             reader_of: SmallVec::new(env, SMALL_VEC_MAX)?,
         })
     }
@@ -446,10 +450,12 @@ impl Scannable for ParquetTable<'_> {
                     reader.restart(file.id, self.codecs, column, chunk)?;
                     *was = key;
                     *ready = false;
+                    *at_mut!(loader.last, at) = ((0, 0), None);
                     at
                 } else {
                     let reader = ChunkReader::new(file.id, self.codecs, column, chunk)?;
                     loader.readers.push((key, reader, false)).map_err(|_| Error::OutOfMemory)?;
+                    loader.last.push(((0, 0), None)).map_err(|_| Error::OutOfMemory)?;
                     #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
                     let count = loader.readers.len() as u32;
                     *at_mut!(loader.reader_of, c) = count;
@@ -463,15 +469,34 @@ impl Scannable for ParquetTable<'_> {
             reader.page_left(context)?;
             *ready = true;
         }
-        reader.go_to(context, handle.header, handle.row as usize + start as usize)?;
+        let place = (handle.header, handle.row as usize + start as usize);
         let rows = lazy.row_count() as usize;
+        let (was, last) = at_mut!(loader.last, at);
+        let again = *was == place;
+        if again
+            && let Some(last) = last
+            && last.row_count() as usize == rows
+            && last.is_in(forms)
+        {
+            return Ok(last.clone());
+        }
+        *last = None;
+        reader.go_to(context, place.0, place.1)?;
         match selection.kept() {
             Kept::Select(kept)
-                if kept.len() < rows / KEPT_FEW && lazy.data_type() != DataType::String =>
+                if kept.len() < rows / KEPT_FEW
+                    && lazy.data_type() != DataType::String
+                    && !again =>
             {
-                reader.read_kept(context, rows, kept, forms)
+                let read = reader.read_kept(context, rows, kept, forms)?;
+                *was = place;
+                Ok(read)
             }
-            _ => reader.read(context, rows, forms),
+            _ => {
+                let read = reader.read(context, rows, forms)?;
+                (*was, *last) = (place, Some(read.clone()));
+                Ok(read)
+            }
         }
     }
 

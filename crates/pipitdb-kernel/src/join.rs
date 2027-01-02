@@ -374,6 +374,13 @@ impl<'c> Op<'c> for JoinOp {
             equality(exprs.nodes(conjunct)).is_some_and(|columns| columns.contains(&column))
         });
         let string = data_type == DataType::String;
+        let tested = self.conjuncts.iter().any(|&conjunct| {
+            exprs.nodes(conjunct).iter().any(|n| n.op == ExprOp::Column && n.a == column)
+        });
+        if !tested && !self.is_build_column(column) {
+            // It hands a probe column on without reading it.
+            return Forms::ANY;
+        }
         if string && (key || self.is_build_column(column)) {
             Forms::FLAT | Forms::DICTIONARY | Forms::CONSTANT
         } else if key {
@@ -543,11 +550,11 @@ impl<'c> Op<'c> for JoinOp {
         };
         let build_columns = SmallVec::fixed_from(env, held.iter().map(position))?;
         let build_types = SmallVec::fixed_from(env, outputs.iter().map(|&c| rows.type_of(c)))?;
-        let mut strings = None;
+        let mut strings = SmallVec::new(env, SMALL_VEC_MAX)?;
         for (at, &data_type) in (0..).zip(build_types.iter()) {
             let string = data_type == DataType::String;
-            if string && at < 63 && self.dictionaries >> at & 1 != 0 && strings.is_none() {
-                strings = Some(at);
+            if string && at < 63 && self.dictionaries >> at & 1 != 0 {
+                strings.push(at)?;
             }
         }
         let (held, outputs) = (held.len(), outputs.len());
@@ -821,9 +828,9 @@ struct HashBuild {
     keys: Option<Keys>,
     /// What else its join's condition bounds a build row by.
     ranges: Ranges,
-    /// The build column, by its place, of strings it holds as a dictionary,
-    /// if any, for the join to output as one.
-    strings: Option<u32>,
+    /// The build columns, by their places, of strings it can hold as
+    /// dictionaries, for the join to output as such.
+    strings: SmallVec<u32>,
     /// The slot it publishes its one integer key's `Bound` in, if any.
     publish: Option<u32>,
 }
@@ -862,9 +869,9 @@ struct Built {
     /// With one integer key, while `sequence` is `Held`, each build row's
     /// key: hashed only if `direct` can't find their rows.
     keys: SmallVec<i64>,
-    /// The build column of strings held as a dictionary, rather than in
+    /// The build columns of strings held as dictionaries, rather than in
     /// `rows`.
-    strings: Option<Strings>,
+    strings: SmallVec<Strings>,
     /// How to find the rows within a probe row's bounds, if its condition has
     /// any, and a group of keys can have more than one.
     ranges: Option<RangeIndex>,
@@ -1192,14 +1199,7 @@ impl Sink for HashBuild {
             Some(keys) => Some(GroupTable::new(env, keys.count, keys.strings, 0, 1)?),
             None => None,
         };
-        let mut rows = RowStore::new(env)?;
-        let strings = match self.strings {
-            Some(at) => {
-                rows.drop_column(context, at, DataType::String)?;
-                Some(Strings::new(context, at)?)
-            }
-            None => None,
-        };
+        let rows = RowStore::new(env)?;
         let built = Built {
             rows,
             count: 0,
@@ -1210,7 +1210,7 @@ impl Sink for HashBuild {
             direct: None,
             sequence: if self.one_integer() { Sequence::Empty } else { Sequence::Broken },
             keys: SmallVec::new(env, 1 << 31)?,
-            strings,
+            strings: SmallVec::new(env, SMALL_VEC_MAX)?,
             ranges: None,
         };
         let groups = SmallVec::new(env, BATCH_ROWS_MAX as usize)?;
@@ -1237,15 +1237,29 @@ impl Sink for HashBuild {
         if build_columns.is_empty() {
             return Ok(());
         }
+        if first == 0 {
+            // The first always, and others only if they come as dictionaries,
+            // so are known to repeat.
+            for (k, &at) in self.strings.iter().enumerate() {
+                let form = batch.column(*at!(build_columns, at as usize)).form();
+                if k == 0 || !matches!(form, Form::Flat) {
+                    built.rows.drop_column(context, at, DataType::String)?;
+                    built.strings.push(Strings::new(context, at)?)?;
+                }
+            }
+        }
         // The row store holds a filler in place of the strings.
-        let (mut at, mut filler) = (usize::MAX, None);
-        if let Some(strings) = &mut built.strings {
-            at = strings.at as usize;
+        let mut filler = None;
+        let mut fillers = 0_u64;
+        for strings in built.strings.iter_mut() {
+            let at = strings.at as usize;
+            fillers |= 1 << at;
             strings.append(context, batch.column(*at!(build_columns, at)), selection)?;
             filler = Some(strings.filler.slice(0, batch.row_count()));
         }
+        let held = |i: usize| i < 63 && fillers >> i & 1 != 0;
         let column = |(i, &c): (usize, &u32)| match &filler {
-            Some(filler) if i == at => filler,
+            Some(filler) if held(i) => filler,
             _ => batch.column(c),
         };
         let mut columns = RowBatch::new();
@@ -1256,7 +1270,7 @@ impl Sink for HashBuild {
         let mut all_borrowed = true;
         for (i, &c) in build_columns.iter().enumerate() {
             let col = column((i, &c));
-            all_borrowed &= matches!(col.form(), Form::Flat) && (i == at || batch.is_borrowed(c));
+            all_borrowed &= matches!(col.form(), Form::Flat) && (held(i) || batch.is_borrowed(c));
             let flat = col.in_forms(context.eval(), Forms::FLAT)?.into_owned();
             columns.push_column(context.env(), flat)?;
         }
@@ -1339,7 +1353,7 @@ impl Sink for HashBuild {
         if let Some(table) = &mut built.table {
             table.freeze();
         }
-        if let Some(strings) = &mut built.strings {
+        for strings in built.strings.iter_mut() {
             let entries = strings.table.len();
             strings.dictionary = Some(strings.table.write_keys(context, 0, 0..entries)?);
         }
@@ -1497,8 +1511,8 @@ impl Built {
         selection: &Selection,
     ) -> Result<u32, Error> {
         let strings = &self.strings;
-        let mut given = |context: &mut Context, _| {
-            let Some(strings) = strings else { failed!() };
+        let mut given = |context: &mut Context, c: u32| {
+            let Some(strings) = strings.iter().find(|strings| strings.at == c) else { failed!() };
             strings.gather(context, rows, selection)
         };
         self.rows.gather(context, out, (rows, selection), 0, Some(&mut given))
