@@ -78,6 +78,28 @@ pub unsafe trait Allocator {
     unsafe fn discard(&self, _ptr: NonNull<u8>, _len: usize) {}
 }
 
+/// Allocates a block aligned to huge pages and asks Linux to back it with
+/// them: many systems give them only to memory that asks. Out of line, so
+/// small allocations only pay for the check before it.
+#[cold]
+fn allocate_huge(layout: Layout) -> Result<NonNull<u8>, AllocError> {
+    // SAFETY: a layout this aligned has a size of at least a huge page.
+    let ptr = NonNull::new(unsafe { alloc::alloc::alloc(layout) }).ok_or(AllocError)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        unsafe extern "C" {
+            fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+        }
+        const MADV_HUGEPAGE: i32 = 14;
+        // Only whole huge pages, so none reaches past the allocation.
+        let len = layout.size() & !(HUGE_PAGE_BYTES - 1);
+        // SAFETY: within the allocation, and it doesn't change its bytes.
+        // It's a hint, so failing is harmless.
+        unsafe { madvise(ptr.as_ptr(), len, MADV_HUGEPAGE) };
+    }
+    Ok(ptr)
+}
+
 #[derive(Clone, Copy)]
 pub struct Heap;
 
@@ -85,12 +107,22 @@ pub struct Heap;
 unsafe impl Allocator for Heap {
     fn allocate(&self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
         check!(layout.size() > 0);
+        if layout.align() == HUGE_PAGE_BYTES {
+            return allocate_huge(layout);
+        }
         // SAFETY: the size is non-zero.
         NonNull::new(unsafe { alloc::alloc::alloc(layout) }).ok_or(AllocError)
     }
 
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
         check!(layout.size() > 0);
+        if layout.align() == HUGE_PAGE_BYTES {
+            // `alloc_zeroed` would write it all too, but before it's advised.
+            let ptr = allocate_huge(layout)?;
+            // SAFETY: the allocation holds `layout.size()` bytes.
+            unsafe { ptr.write_bytes(0, layout.size()) };
+            return Ok(ptr);
+        }
         // SAFETY: the size is non-zero.
         NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) }).ok_or(AllocError)
     }
