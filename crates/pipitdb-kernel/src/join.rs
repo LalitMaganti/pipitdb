@@ -8,7 +8,9 @@
 //! value, as a perfect hash finds it: from an array, or with no array if
 //! each key is its row's number above the first, as a table's ids are.
 
-use crate::allocator::AllocError;
+use crate::algorithms::ordered::float_key;
+use crate::algorithms::radix_sort::{Scratch, sort_words};
+use crate::allocator::{AllocError, ScopedAllocator};
 use crate::column::{ColumnView, DataType, Form, Forms};
 use crate::condition::Bound;
 use crate::containers::{Array, BitSlice, Bitmap, RankBitmap, SMALL_VEC_MAX, SmallVec};
@@ -29,7 +31,7 @@ use crate::env::Env;
 use crate::filter::{self, Range};
 use crate::pipeline::{SinkId, with_built};
 use crate::predicate::Filter;
-use crate::row_store::RowStore;
+use crate::row_store::{GatheredRow, RowStore};
 use crate::scannable::Key;
 use crate::selection::{Kept, Selection};
 use crate::step::{DynOperator, Operator, Progress, Sink, Step, Transform};
@@ -136,6 +138,41 @@ impl JoinOp {
     pub(crate) fn with_mark(mut self, mark: Option<ColumnId>) -> JoinOp {
         self.mark = mark;
         self
+    }
+
+    /// As it is, on `conjuncts` instead, reading `keys` too, a column of each
+    /// child, which it outputs if `outputs`.
+    pub(crate) fn with_keys(
+        &self,
+        env: &Env,
+        conjuncts: &[Expr],
+        keys: &[[ColumnId; 2]],
+        outputs: bool,
+    ) -> Result<JoinOp, AllocError> {
+        let mut columns = [SmallVec::new(env, SMALL_VEC_MAX)?, SmallVec::new(env, SMALL_VEC_MAX)?];
+        for (side, columns) in columns.iter_mut().enumerate() {
+            columns.extend_from_slice(at!(self.columns, side))?;
+            for &key in keys.iter().map(|keys| at!(keys, side)) {
+                if !columns.contains(&key) {
+                    columns.push(key)?;
+                }
+            }
+        }
+        let conjuncts = SmallVec::from_slice(env, conjuncts)?;
+        let mut join = JoinOp::new(env, self.kind, conjuncts, columns)?.with_mark(self.mark);
+        (join.build, join.selective_build) = (self.build, self.selective_build);
+        for (side, all) in join.outputs.iter_mut().enumerate() {
+            let old = at!(self.outputs, side);
+            let count = at!(self.columns, side).len();
+            for i in 0..at!(join.columns, side).len() {
+                let key =
+                    || keys.iter().any(|keys| at!(keys, side) == at!(at!(join.columns, side), i));
+                if !(i < count && old.get(i) || outputs && key()) {
+                    all.clear(i);
+                }
+            }
+        }
+        Ok(join)
     }
 
     pub(crate) fn kind(&self) -> JoinKind {
@@ -494,6 +531,7 @@ impl<'c> Op<'c> for JoinOp {
         let keys = Self::keys(exprs, probe, rows, &self.conjuncts, tested);
         let outputs = self.build_columns(scoped)?;
         let held = Self::held(scoped, exprs, rows, outputs, tested)?;
+        let ranges = Self::ranges(exprs, probe, rows, held, tested);
         let mut condition = None;
         if !tested.is_empty() {
             let pairs = self.pairs(scoped, probe, rows, held)?;
@@ -518,7 +556,7 @@ impl<'c> Op<'c> for JoinOp {
             probe_types.extend_within(probe.types());
         }
         let publish = self.publish;
-        let hash = HashBuild { build_columns, held, keys, strings, publish };
+        let hash = HashBuild { build_columns, held, keys, ranges, strings, publish };
         let build = lowering.add_sink(build, hash)?;
         if let Some(slot) = self.publish {
             lowering.publishes(slot, build)?;
@@ -534,6 +572,7 @@ impl<'c> Op<'c> for JoinOp {
             outputs,
             condition,
             keys,
+            ranges,
             keeps_build: self.keeps_build(),
             probe_types,
         };
@@ -580,6 +619,133 @@ impl JoinOp {
             keys.count += 1;
         }
         (keys.count > 0).then_some(keys)
+    }
+}
+
+impl JoinOp {
+    /// What `tested` bounds a build row's numbers by: the first comparison of
+    /// each direction of a probe column with one of `held`.
+    fn ranges(
+        exprs: &Exprs,
+        probe: &OutputProperties<'_>,
+        build: &OutputProperties<'_>,
+        held: &[ColumnId],
+        tested: &[Expr],
+    ) -> Ranges {
+        let mut ranges = Ranges::default();
+        for &conjunct in tested {
+            let nodes = exprs.nodes(conjunct);
+            let root = at!(nodes, conjunct.root as usize);
+            let (less, strict) = match root.op {
+                ExprOp::Lt => (true, true),
+                ExprOp::Le => (true, false),
+                ExprOp::Gt => (false, true),
+                ExprOp::Ge => (false, false),
+                _ => continue,
+            };
+            let (a, b) = (at!(nodes, root.a as usize), at!(nodes, root.b as usize));
+            if a.op != ExprOp::Column || b.op != ExprOp::Column {
+                continue;
+            }
+            // As `build < probe`, whichever way round it's written.
+            let (ours, theirs, at_most) = match probe.position_of(a.a) {
+                Some(at) => (at, b.a, !less),
+                None => (probe.position_of(b.a).unwrap_or(u32::MAX), a.a, less),
+            };
+            let Some(place) = held.iter().position(|&column| column == theirs) else { continue };
+            let data_type = build.type_of(theirs);
+            let same = probe.types().nth(ours as usize) == Some(data_type);
+            if data_type == DataType::String || !same {
+                continue;
+            }
+            #[expect(clippy::cast_possible_truncation, reason = "at most a batch's columns")]
+            let build = place as u32;
+            let side = RangeSide { probe: ours, build, strict };
+            let slot = if at_most { &mut ranges.at_most } else { &mut ranges.at_least };
+            slot.get_or_insert(side);
+        }
+        ranges
+    }
+}
+
+/// How many build rows of each key, on average, are worth putting in order to
+/// find those within a range. Fewer are tried one by one.
+const RANGE_ROWS_MIN: usize = 16;
+
+/// What a join's condition bounds a build row's numbers by, besides its keys.
+#[derive(Clone, Copy, Default)]
+struct Ranges {
+    /// A build column at most a probe column.
+    at_most: Option<RangeSide>,
+    /// A build column at least a probe column.
+    at_least: Option<RangeSide>,
+}
+
+impl Ranges {
+    fn any(self) -> bool {
+        self.at_most.is_some() || self.at_least.is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RangeSide {
+    /// Where the probe column is in its batches.
+    probe: u32,
+    /// Which held build column it bounds.
+    build: u32,
+    /// Whether they can't be equal.
+    strict: bool,
+}
+
+/// The build rows in order of a number their condition bounds, for each
+/// probe row to find those within its bounds without trying the rest.
+struct RangeIndex {
+    /// Build rows by group of keys, then by the number bounded above, or if
+    /// none is, that bounded below. Those with a null number match nothing,
+    /// so are left out.
+    order: SmallVec<u32>,
+    /// That number of each of `order`.
+    numbers: SmallVec<i64>,
+    /// Where each group starts in `order`, then its length.
+    starts: SmallVec<u32>,
+    /// If both are bounded, the number bounded below of each of `order`, at
+    /// the leaves of a tree whose every other node is the greatest below it:
+    /// node `n`'s children are `2n` and `2n + 1`, and the root is 1.
+    greatest: Array<i64>,
+}
+
+impl RangeIndex {
+    /// The first place from `from` to `end` whose number bounded below is at
+    /// least `bound`, or `NONE`.
+    fn next(&self, from: u32, end: u32, bound: i64) -> u32 {
+        if from >= end {
+            return NONE;
+        }
+        if self.greatest.is_empty() {
+            return from;
+        }
+        let leaves = self.greatest.len() / 2;
+        let mut node = leaves + from as usize;
+        while *at!(self.greatest, node) < bound {
+            // On to what follows it, as the widest node that starts there.
+            node += 1;
+            if node.is_power_of_two() {
+                return NONE;
+            }
+            node >>= node.trailing_zeros();
+        }
+        while node < leaves {
+            node *= 2;
+            node += usize::from(*at!(self.greatest, node) < bound);
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "a build row's number")]
+        let place = (node - leaves) as u32;
+        if place < end { place } else { NONE }
+    }
+
+    /// The places in `order` group `group`'s rows are.
+    fn group(&self, group: u32) -> (u32, u32) {
+        (*at!(self.starts, group as usize), *at!(self.starts, group as usize + 1))
     }
 }
 
@@ -634,6 +800,8 @@ struct Join {
     condition: Option<Filter>,
     /// The keys it hashes by, if any.
     keys: Option<Keys>,
+    /// What else its condition bounds a build row by.
+    ranges: Ranges,
     /// Whether it outputs the build rows no probe row matched, at the end,
     /// with nulls of `probe_types` for the probe side's columns.
     keeps_build: bool,
@@ -651,6 +819,8 @@ struct HashBuild {
     held: usize,
     /// The keys it hashes by, if any.
     keys: Option<Keys>,
+    /// What else its join's condition bounds a build row by.
+    ranges: Ranges,
     /// The build column, by its place, of strings it holds as a dictionary,
     /// if any, for the join to output as one.
     strings: Option<u32>,
@@ -695,6 +865,9 @@ struct Built {
     /// The build column of strings held as a dictionary, rather than in
     /// `rows`.
     strings: Option<Strings>,
+    /// How to find the rows within a probe row's bounds, if its condition has
+    /// any, and a group of keys can have more than one.
+    ranges: Option<RangeIndex>,
 }
 
 /// A build column of strings held as a dictionary of its distinct strings:
@@ -804,6 +977,9 @@ struct Probing {
     probe_nulls: SmallVec<ColumnView>,
     /// The build columns gathered for a round's rows.
     gathered: RowBatch<'static>,
+    /// With a `RangeIndex`, where each input row's rows in it end, `next_of`
+    /// being the place of its next, and what bounds them from below.
+    bounds: SmallVec<(u32, i64)>,
 }
 
 /// Writes to `groups` the group in `table` of the keys at `positions` of
@@ -1035,6 +1211,7 @@ impl Sink for HashBuild {
             sequence: if self.one_integer() { Sequence::Empty } else { Sequence::Broken },
             keys: SmallVec::new(env, 1 << 31)?,
             strings,
+            ranges: None,
         };
         let groups = SmallVec::new(env, BATCH_ROWS_MAX as usize)?;
         Ok(Building { built: Some(built), groups })
@@ -1166,8 +1343,145 @@ impl Sink for HashBuild {
             let entries = strings.table.len();
             strings.dictionary = Some(strings.table.write_keys(context, 0, 0..entries)?);
         }
-        built.rows.flush(context.eval())
+        built.rows.flush(context.eval())?;
+        let groups = built.table.as_ref().map_or(1, GroupTable::len);
+        let many = built.count as usize / RANGE_ROWS_MIN >= groups;
+        if self.ranges.any() && built.direct.is_none() && many {
+            built.ranges = Some(self.index_ranges(context, built)?);
+        }
+        Ok(())
     }
+}
+
+impl HashBuild {
+    /// Each build row's held column `column`, a number, in the order they
+    /// compare in, adding those that are null to `nulls`.
+    fn numbers(
+        context: &mut Context,
+        built: &mut Built,
+        column: u32,
+        nulls: &mut Bitmap,
+    ) -> Result<SmallVec<i64>, Error> {
+        let mut numbers = SmallVec::new(context.env(), 1 << 31)?;
+        for first in (0..built.count).step_by(BATCH_ROWS_MAX as usize) {
+            let count = (built.count - first).min(BATCH_ROWS_MAX);
+            let row = |i| GatheredRow::Primary(first + i);
+            let values = built.rows.gather_column(context.eval(), column, None, count, &row)?;
+            let double = values.data_type() == DataType::Float64;
+            for (row, &word) in (0..).zip(values.values().words()) {
+                numbers.push(number(word, double))?;
+                if values.is_null(row) {
+                    nulls.set((first + row) as usize);
+                }
+            }
+        }
+        Ok(numbers)
+    }
+
+    #[inline(never)]
+    fn index_ranges(&self, context: &mut Context, built: &mut Built) -> Result<RangeIndex, Error> {
+        let env = context.env();
+        let Ranges { at_most, at_least } = self.ranges;
+        let Some(by) = at_most.or(at_least) else { failed!() };
+        let mut nulls = Bitmap::new(env, built.count as usize)?;
+        let by = Self::numbers(context, built, by.build, &mut nulls)?;
+        let least = match (at_most, at_least) {
+            (Some(_), Some(least)) => Some(Self::numbers(context, built, least.build, &mut nulls)?),
+            _ => None,
+        };
+        let env = context.env();
+        let groups = built.table.as_ref().map_or(1, GroupTable::len);
+        let count = built.count as usize;
+        let scoped = &ScopedAllocator::new(env);
+        // A row with a null key is in none.
+        let none = if built.table.is_some() { NONE } else { 0 };
+        let group_of = scoped.slice_fill(count, none)?;
+        for group in 0..built.table.as_ref().map_or(0, GroupTable::len) {
+            let Some(table) = &built.table else { failed!() };
+            #[expect(clippy::cast_possible_truncation, reason = "below `GROUPS_MAX`")]
+            let group = group as u32;
+            let mut row = last_of(table, group);
+            while row != NONE {
+                *at_mut!(group_of, row as usize) = group;
+                row = *at!(built.before, row as usize);
+            }
+        }
+        let mut order = SmallVec::fixed(env, count)?;
+        let joins = |&row: &u32| !nulls.get(row as usize) && *at!(group_of, row as usize) != NONE;
+        order.extend_within((0..built.count).filter(joins));
+        order_rows(scoped, &mut order, &by, group_of)?;
+        let mut starts = SmallVec::fixed(env, groups + 1)?;
+        let mut start = 0;
+        for group in 0..=groups {
+            #[expect(clippy::cast_possible_truncation, reason = "at most a build row each")]
+            starts.push(start as u32)?;
+            while order
+                .get(start)
+                .is_some_and(|&row| *at!(group_of, row as usize) as usize == group)
+            {
+                start += 1;
+            }
+        }
+        let numbers = SmallVec::fixed_from(env, order.iter().map(|&row| *at!(by, row as usize)))?;
+        let mut greatest = Array::empty(env);
+        if let Some(least) = least {
+            let leaves = order.len().next_power_of_two();
+            greatest = Array::zeroed(env, 2 * leaves)?;
+            greatest.fill(i64::MIN);
+            for (i, &row) in order.iter().enumerate() {
+                *at_mut!(greatest, leaves + i) = *at!(least, row as usize);
+            }
+            for node in (1..leaves).rev() {
+                *at_mut!(greatest, node) =
+                    (*at!(greatest, 2 * node)).max(*at!(greatest, 2 * node + 1));
+            }
+        }
+        Ok(RangeIndex { order, numbers, starts, greatest })
+    }
+}
+
+/// Puts `order`, build rows in order, by `group_of` each, then `number_of`
+/// each, then themselves: half a number at a time from the low end, then the
+/// groups, each keeping the order before among those it ties.
+fn order_rows(
+    scoped: &ScopedAllocator<'_>,
+    order: &mut [u32],
+    number_of: &[i64],
+    group_of: &[u32],
+) -> Result<(), AllocError> {
+    let (words, before) =
+        (scoped.slice_zeroed::<u64>(order.len())?, scoped.slice_zeroed(order.len())?);
+    let mut scratch = Scratch::new(scoped, order.len())?;
+    for pass in 0..3 {
+        #[expect(clippy::cast_possible_truncation, reason = "takes half at a time")]
+        let digit = |row: u32| {
+            let number = (*at!(number_of, row as usize) ^ i64::MIN).cast_unsigned();
+            match pass {
+                0 => number as u32,
+                1 => (number >> 32) as u32,
+                _ => *at!(group_of, row as usize),
+            }
+        };
+        for ((place, word), &row) in (0..).zip(words.iter_mut()).zip(order.iter()) {
+            *word = u64::from(digit(row)) << 32 | place;
+        }
+        if words.is_sorted() {
+            continue;
+        }
+        sort_words(words, &mut scratch);
+        before.copy_from_slice(order);
+        for (row, &word) in order.iter_mut().zip(words.iter()) {
+            #[expect(clippy::cast_possible_truncation, reason = "takes the low half")]
+            let place = word as u32;
+            *row = *at!(before, place as usize);
+        }
+    }
+    Ok(())
+}
+
+/// A number's place in the order comparisons compare them in.
+fn number(word: i64, double: bool) -> i64 {
+    if double { float_key(f64::from_bits(word.cast_unsigned())) } else { word }
 }
 
 impl Built {
@@ -1223,8 +1537,13 @@ impl Join {
         probing.started = true;
         probing.next = 0;
         probing.matched.fill(0);
-        let Some(keys) = &self.keys else { return Ok(()) };
         let selection = input.selection();
+        let Some(keys) = &self.keys else {
+            if let Some(index) = &built.ranges {
+                self.start_ranges(index, probing, input, &|_, _| 0);
+            }
+            return Ok(());
+        };
         // `next_round` finds them by their keys' values.
         if built.direct.is_some() {
             return Ok(());
@@ -1236,12 +1555,66 @@ impl Join {
         let next_of = &mut *probing.next_of;
         let groups = at_mut!(next_of, ..selection.len() as usize);
         find_groups(context, table, input, at!(keys.probe, ..keys.count), groups)?;
+        if let Some(index) = &built.ranges {
+            self.start_ranges(index, probing, input, &|i, next_of| *at!(next_of, i as usize));
+            return Ok(());
+        }
         for i in (0..selection.len()).rev() {
             let (group, row) = (*at!(next_of, i as usize), selection.kept().row(i));
             let last = if group == NONE { NONE } else { last_of(table, group) };
             *at_mut!(next_of, row as usize) = last;
         }
         Ok(())
+    }
+
+    /// Finds the places in `index` of each row of `input`, given the group of
+    /// each by its place among those kept.
+    #[inline(never)]
+    fn start_ranges(
+        &self,
+        index: &RangeIndex,
+        probing: &mut Probing,
+        input: &RowBatch,
+        group: &dyn Fn(u32, &[u32]) -> u32,
+    ) {
+        let selection = input.selection();
+        probing.bounds.clear();
+        probing.bounds.extend_within(core::iter::repeat_n((0, 0), BATCH_ROWS_MAX as usize));
+        // `row`'s number of one side, as the greatest or least it allows.
+        let limit = |side: RangeSide, row: u32, most: bool| {
+            let column = input.column(side.probe);
+            let word = *at!(column.values().words(), row as usize);
+            let number = number(word, column.data_type() == DataType::Float64);
+            let step = i64::from(side.strict);
+            let limit = if most { number.checked_sub(step) } else { number.checked_add(step) };
+            limit.filter(|_| !column.is_null(row))
+        };
+        let Ranges { at_most, at_least } = self.ranges;
+        for i in (0..selection.len()).rev() {
+            let (group, row) = (group(i, &probing.next_of), selection.kept().row(i));
+            let found = (group != NONE).then(|| index.group(group)).and_then(|(start, end)| {
+                let numbers = at!(index.numbers, start as usize..end as usize);
+                #[expect(clippy::cast_possible_truncation, reason = "a build row's number")]
+                let split = |below: &dyn Fn(i64) -> bool| {
+                    start + numbers.partition_point(|&number| below(number)) as u32
+                };
+                let least = match at_least {
+                    Some(side) => limit(side, row, false)?,
+                    None => i64::MIN,
+                };
+                Some(match at_most {
+                    Some(side) => {
+                        let most = limit(side, row, true)?;
+                        let end = split(&|number| number <= most);
+                        (index.next(start, end, least), end, least)
+                    }
+                    None => (split(&|number| number < least), end, least),
+                })
+            });
+            let (next, end, least) = found.unwrap_or((NONE, 0, 0));
+            *at_mut!(probing.next_of, row as usize) = if next < end { next } else { NONE };
+            *at_mut!(probing.bounds, row as usize) = (end, least);
+        }
     }
 
     /// Narrows `pairs`, a copy of the input batch, to its rows with a build
@@ -1254,6 +1627,24 @@ impl Join {
         probing: &mut Probing,
         pairs: &mut RowBatch,
     ) -> Option<bool> {
+        if let Some(index) = &built.ranges {
+            let Probing { paired, next_of, bounds, .. } = probing;
+            let mut more = false;
+            pairs.selection_mut().retain(|row| {
+                let row = usize::from(row);
+                let place = *at!(next_of, row);
+                if place == NONE {
+                    return false;
+                }
+                let (end, least) = *at!(bounds, row);
+                let next = index.next(place + 1, end, least);
+                *at_mut!(paired, row) = *at!(index.order, place as usize);
+                *at_mut!(next_of, row) = next;
+                more |= next != NONE;
+                true
+            });
+            return (!pairs.selection().is_empty()).then_some(more);
+        }
         if self.keys.is_none() {
             if probing.next == built.count {
                 return None;
@@ -1471,6 +1862,11 @@ impl Operator for Join {
             unmatched: 0,
             probe_nulls,
             gathered: RowBatch::new(),
+            bounds: if self.ranges.any() {
+                SmallVec::fixed(env, BATCH_ROWS_MAX as usize)?
+            } else {
+                SmallVec::none(env)
+            },
         })
     }
 

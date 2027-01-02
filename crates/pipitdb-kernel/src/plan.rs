@@ -401,12 +401,12 @@ impl<'s> Scope<'s> {
 
     /// Checks each column `expr` reads is among any input's columns.
     pub fn read_expr(&self, expr: Expr) -> Result<(), Error> {
-        for step in self.exprs.nodes(expr).iter().filter(|step| step.op == ExprOp::Column) {
-            if !self.inputs.iter().any(|columns| has(columns, step.a)) {
-                return Err(Error::NotInScope);
-            }
-        }
-        Ok(())
+        let mut all = true;
+        // From its root, as its nodes may hold other expressions too.
+        columns_of(self.exprs.nodes(expr), expr.root, &mut |column| {
+            all &= self.inputs.iter().any(|columns| has(columns, column));
+        });
+        if all { Ok(()) } else { Err(Error::NotInScope) }
     }
 
     /// Gives the node's rows each of input `input`'s columns.

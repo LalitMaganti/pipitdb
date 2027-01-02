@@ -137,6 +137,10 @@ enum On {
     Less,
     /// `pk = bk AND pv < bv`, which it hashes by `pk`, then tests.
     EqualAndLess,
+    /// `pk + 1 = bk + 1`, of expressions, which it hashes by once computed.
+    Computed,
+    /// `pk = bk * 1.0`, of an integer and a double.
+    Double,
     /// None: a cross join.
     Always,
 }
@@ -166,6 +170,8 @@ fn join(
         On::Equal => "ON pk = bk",
         On::Less => "ON pk < bk",
         On::EqualAndLess => "ON pk = bk AND pv < bv",
+        On::Computed => "ON bk + 1 = pk + 1",
+        On::Double => "ON pk = bk * 1.0",
         On::Always => "ON 1 = 1",
     };
     let joined = match (kind, on) {
@@ -194,7 +200,7 @@ fn expected(
     let holds = |(p, a): (i64, Option<i64>), (b, k): (i64, Option<i64>)| match (on, a, k) {
         (On::Always, _, _) => true,
         (_, None, _) | (_, _, None) => false,
-        (On::Equal, Some(a), Some(k)) => a == k,
+        (On::Equal | On::Computed | On::Double, Some(a), Some(k)) => a == k,
         (On::Less, Some(a), Some(k)) => a < k,
         (On::EqualAndLess, Some(a), Some(k)) => a == k && p < b,
     };
@@ -224,7 +230,7 @@ fn joins_every_kind_on_any_condition() {
     let build_keys = [Some(1), Some(3), None, Some(3), Some(9)];
     let build = table(["bk", "bv"], &build_keys);
     for kind in KINDS {
-        for on in [On::Equal, On::Less, On::EqualAndLess, On::Always] {
+        for on in [On::Equal, On::Less, On::EqualAndLess, On::Computed, On::Double, On::Always] {
             assert_eq!(
                 join(&probe, &build, kind, on, Above::Nothing),
                 expected(&probe, &build_keys, kind, on, Above::Nothing),
@@ -243,7 +249,7 @@ fn hashes_a_build_side_of_many_batches() {
         (0..3000).map(|i| (i % 13 != 0).then_some(i % 700)).collect();
     let build = table(["bk", "bv"], &build_keys);
     for kind in KINDS {
-        for on in [On::Equal, On::EqualAndLess] {
+        for on in [On::Equal, On::EqualAndLess, On::Computed, On::Double] {
             assert_eq!(
                 join(&probe, &build, kind, on, Above::Nothing),
                 expected(&probe, &build_keys, kind, on, Above::Nothing),
@@ -750,4 +756,60 @@ fn tests_whether_a_subquery_has_a_row_or_a_value() {
     let mixed = "FROM p |> WHERE pk * 1.5 IN (FROM b |> SELECT bk)";
     let compiled = compile(pipit_testing::env(), &REGISTRY, &tables, mixed.as_bytes());
     assert_eq!(compiled.err().unwrap().code, pipit_syntax::error::ErrorCode::Unsupported);
+}
+
+/// Whether rows of `pk`, `pv`, `bk` and `bv` join, both keys not being null.
+type Holds = fn(i64, i64, i64, i64) -> bool;
+
+#[test]
+fn joins_on_ranges() {
+    // Nulls on both sides, ties, and ranges that are empty or hold the whole
+    // build side. `bk` isn't in order, and `bk` and `bv` bound different ends.
+    let mixed = |rows: i64, by: i64, span: i64| -> Vec<Option<i64>> {
+        (0..rows).map(|i| (i % 17 != 5).then_some(i * by % span)).collect()
+    };
+    let (probe_keys, build_keys) = (mixed(2100, 37, 400), mixed(300, 53, 401));
+    let (p, b) = (table(["pk", "pv"], &probe_keys), table(["bk", "bv"], &build_keys));
+    let e = table(["ek", "ev"], &[]);
+    let tables = Tables(std::vec![("p".into(), &p), ("b".into(), &b), ("e".into(), &e)]);
+    let conditions: [(&str, Holds); 10] = [
+        ("pk < bk", |pk, _, bk, _| pk < bk),
+        ("bk <= pk", |pk, _, bk, _| bk <= pk),
+        ("bk > pk AND bk <= pk + 9", |pk, _, bk, _| bk > pk && bk <= pk + 9),
+        ("pk BETWEEN bk AND bk + 6", |pk, _, bk, _| (bk..=bk + 6).contains(&pk)),
+        ("pk >= bk AND pk < bv", |pk, _, bk, bv| pk >= bk && pk < bv),
+        ("pk > bv AND pk < bk + 1.5", |pk, _, bk, bv| pk > bv && pk <= bk + 1),
+        ("bk >= pk AND bk < pk", |_, _, _, _| false),
+        ("pk * 2 = bk + 8 AND pv < bk", |pk, pv, bk, _| pk * 2 == bk + 8 && pv < bk),
+        ("pk % 7 = bk % 7 AND pv > bv", |pk, pv, bk, bv| pk % 7 == bk % 7 && pv > bv),
+        ("pk < bk AND pv > bv AND pv <> bk", |pk, pv, bk, bv| pk < bk && pv > bv && pv != bk),
+    ];
+    for (condition, holds) in conditions {
+        let pair = |p: usize, b: usize| {
+            let (pv, bv) = (i64::try_from(p).unwrap(), i64::try_from(b).unwrap());
+            let (Some(pk), Some(bk)) = (probe_keys[p], build_keys[b]) else { return None };
+            holds(pk, pv, bk, bv).then_some([Some(pv), Some(bv)])
+        };
+        let (probes, builds) = (0..probe_keys.len(), 0..build_keys.len());
+        let pairs: Vec<[Option<i64>; 2]> =
+            probes.clone().flat_map(|p| builds.clone().filter_map(move |b| pair(p, b))).collect();
+        let mut left = pairs.clone();
+        for (row, pv) in probes.zip(0..) {
+            if builds.clone().all(|b| pair(row, b).is_none()) {
+                left.push([Some(pv), None]);
+            }
+        }
+        for (join, rows) in [
+            (format!("JOIN b ON {condition}"), &pairs),
+            (format!("CROSS JOIN b |> WHERE {condition}"), &pairs),
+            (format!("LEFT JOIN b ON {condition}"), &left),
+        ] {
+            let mut rows: Vec<Vec<_>> = rows.iter().map(|row| row.to_vec()).collect();
+            rows.sort_unstable();
+            let query = format!("FROM p |> {join} |> SELECT pv, bv");
+            assert_eq!(run(&tables, &query), rows, "{query}");
+        }
+    }
+    let none = "FROM p |> LEFT JOIN e ON pk < ek AND pk > ev |> WHERE ev IS NULL |> SELECT pv";
+    assert_eq!(run(&tables, none).len(), probe_keys.len());
 }

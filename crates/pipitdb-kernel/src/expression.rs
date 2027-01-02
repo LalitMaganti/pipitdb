@@ -1593,15 +1593,26 @@ pub fn expr_can_be_null(nodes: &[ExprStep], nullable_of: &dyn Fn(ColumnId) -> bo
     if nodes.last().is_some_and(|node| matches!(node.op, ExprOp::IsNull | ExprOp::IsNotNull)) {
         return false;
     }
+    #[expect(clippy::cast_possible_truncation, reason = "at most `EXPR_NODES_MAX`")]
+    let root = nodes.len() as u32 - 1;
+    makes_null(nodes, root, nullable_of)
+}
+
+/// Whether `node` of `nodes`, or any it reads, can be null.
+fn makes_null(nodes: &[ExprStep], node: u32, nullable_of: &dyn Fn(ColumnId) -> bool) -> bool {
+    let step = at!(nodes, node as usize);
     let nonzero = |node: &ExprStep| {
         node.op == ExprOp::Constant && (node.int_value != 0 || node.double_value != 0.0)
     };
-    nodes.iter().any(|node| match node.op {
-        ExprOp::Column => nullable_of(node.a),
-        ExprOp::Div | ExprOp::Mod => nodes.get(node.b as usize).is_none_or(|b| !nonzero(b)),
+    let itself = match step.op {
+        ExprOp::Column => nullable_of(step.a),
+        ExprOp::Div | ExprOp::Mod => nodes.get(step.b as usize).is_none_or(|b| !nonzero(b)),
         ExprOp::Null | ExprOp::Bound => true,
         _ => false,
-    })
+    };
+    let operands =
+        |(first, count)| (first..first + count).any(|n| makes_null(nodes, n, nullable_of));
+    itself || step.operands().into_iter().any(operands)
 }
 
 /// Types `nodes` and, given the rows they read and the steps so far, adds
