@@ -73,6 +73,177 @@ pub(crate) fn find_pair_blocks(
     Err(at)
 }
 
+/// Four rows: each that `bits` says isn't null takes the next of `from`, and
+/// the others are 0.
+#[inline]
+pub fn spread(from: &[i64; 4], bits: u8) -> [i64; 4] {
+    /// For each four rows' validity, which two lanes of 32 bits each row takes.
+    /// A null row's are any.
+    #[expect(clippy::cast_possible_truncation, reason = "a bit")]
+    static LANES: [[u32; 8]; 16] = {
+        let (mut lanes, mut bits) = ([[0; 8]; 16], 0);
+        while bits < 16 {
+            let (mut row, mut next) = (0, 0);
+            while row < 4 {
+                lanes[bits][row * 2] = next * 2;
+                lanes[bits][row * 2 + 1] = next * 2 + 1;
+                next += (bits >> row & 1) as u32;
+                if next > 3 {
+                    next = 3;
+                }
+                row += 1;
+            }
+            bits += 1;
+        }
+        lanes
+    };
+    /// For each four rows' validity, a mask of each row that isn't null.
+    #[expect(clippy::cast_possible_wrap, reason = "a bit")]
+    static KEPT: [[i64; 4]; 16] = {
+        let (mut kept, mut bits) = ([[0; 4]; 16], 0);
+        while bits < 16 {
+            let mut row = 0;
+            while row < 4 {
+                kept[bits][row] = -((bits >> row & 1) as i64);
+                row += 1;
+            }
+            bits += 1;
+        }
+        kept
+    };
+    let (lanes, kept) = (&LANES[usize::from(bits & 15)], &KEPT[usize::from(bits & 15)]);
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::{
+            __m256i, _mm256_and_si256, _mm256_loadu_si256, _mm256_permutevar8x32_epi32,
+            _mm256_storeu_si256,
+        };
+        let mut out = [0; 4];
+        // SAFETY: the build has AVX2, and the loads and the store are
+        // unaligned and of arrays of 32 bytes.
+        #[expect(clippy::cast_ptr_alignment, reason = "unaligned loads")]
+        unsafe {
+            let values = _mm256_loadu_si256(from.as_ptr().cast::<__m256i>());
+            let lanes = _mm256_loadu_si256(lanes.as_ptr().cast::<__m256i>());
+            let kept = _mm256_loadu_si256(kept.as_ptr().cast::<__m256i>());
+            let spread = _mm256_and_si256(_mm256_permutevar8x32_epi32(values, lanes), kept);
+            _mm256_storeu_si256(out.as_mut_ptr().cast::<__m256i>(), spread);
+        }
+        out
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    core::array::from_fn(|row| from[((lanes[row * 2] / 2) & 3) as usize] & kept[row])
+}
+
+/// Unpacks values of `width` bits each, the first at bit `bit` of `bytes`,
+/// into `out`, eight at a time, and returns how many it did: the rest, if
+/// any, are for the caller, as is all of it where there's no such
+/// instruction or values are too wide.
+#[inline]
+#[expect(clippy::cast_possible_truncation, reason = "places in 16 bytes")]
+pub fn unpack(bytes: &[u8], bit: usize, width: u32, out: &mut [u32]) -> usize {
+    let groups = out.as_chunks_mut::<8>().0;
+    if !unpack::SUPPORTED || width > unpack::WIDTH_MAX || groups.is_empty() {
+        return 0;
+    }
+    // Eight values take `width` bytes, so each group's start as far into a
+    // byte. Each half of them is loaded as 16 bytes.
+    let (width, half) = (width as usize, (bit % 8 + 4 * width as usize) / 8);
+    let (mut shuffle, mut shifts) = ([[0; 16]; 2], [0; 8]);
+    for (i, shift) in shifts.iter_mut().enumerate() {
+        let at = bit % 8 + i * width - 8 * half * (i / 4);
+        *shift = (at % 8) as u32;
+        for (b, slot) in shuffle[i / 4][i % 4 * 4..][..4].iter_mut().enumerate() {
+            // Past the 16 bytes only beyond the value's own, as it's narrow.
+            *slot = (at / 8 + b).min(15) as u8;
+        }
+    }
+    let plan = unpack::Plan { shuffle, shifts, mask: (1 << width) - 1 };
+    let mut done = 0;
+    for (group, out) in groups.iter_mut().enumerate() {
+        let at = bit / 8 + group * width;
+        let Some(block) = bytes.get(at..at + half + 16) else { break };
+        let (Some(low), Some(high)) = (block.first_chunk(), block.last_chunk()) else { break };
+        unpack::eight(&plan, low, high, out);
+        done += 8;
+    }
+    done
+}
+
+/// Unpacking eight values with a shuffle, which brings each one's bytes to
+/// its lane, then a shift and a mask.
+mod unpack {
+    /// What's the same for every eight values: for each half, which bytes
+    /// each lane takes; how far each lane's value is into them; and a value's
+    /// bits.
+    pub(super) struct Plan {
+        pub shuffle: [[u8; 16]; 2],
+        pub shifts: [u32; 8],
+        pub mask: u32,
+    }
+
+    /// A value and the bits before it in its first byte fit in a lane.
+    pub(super) const WIDTH_MAX: u32 = 25;
+    pub(super) const SUPPORTED: bool = cfg!(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+    ));
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[inline]
+    pub(super) fn eight(plan: &Plan, low: &[u8; 16], high: &[u8; 16], out: &mut [u32; 8]) {
+        use core::arch::x86_64::{
+            __m128i, __m256i, _mm_loadu_si128, _mm256_and_si256, _mm256_loadu_si256,
+            _mm256_set_m128i, _mm256_set1_epi32, _mm256_shuffle_epi8, _mm256_srlv_epi32,
+            _mm256_storeu_si256,
+        };
+        // SAFETY: the build has AVX2, and the loads and the store are
+        // unaligned and of arrays as long as they are.
+        #[expect(clippy::cast_ptr_alignment, reason = "unaligned loads")]
+        unsafe {
+            let half = |bytes: &[u8; 16]| _mm_loadu_si128(bytes.as_ptr().cast::<__m128i>());
+            let bytes = _mm256_set_m128i(half(high), half(low));
+            let shuffle = _mm256_loadu_si256(plan.shuffle.as_ptr().cast::<__m256i>());
+            let shifts = _mm256_loadu_si256(plan.shifts.as_ptr().cast::<__m256i>());
+            let lanes = _mm256_srlv_epi32(_mm256_shuffle_epi8(bytes, shuffle), shifts);
+            let values = _mm256_and_si256(lanes, _mm256_set1_epi32(plan.mask.cast_signed()));
+            _mm256_storeu_si256(out.as_mut_ptr().cast::<__m256i>(), values);
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[inline]
+    pub(super) fn eight(plan: &Plan, low: &[u8; 16], high: &[u8; 16], out: &mut [u32; 8]) {
+        use core::arch::aarch64::{
+            vandq_u32, vdupq_n_u32, vld1q_u8, vld1q_u32, vnegq_s32, vqtbl1q_u8,
+            vreinterpretq_s32_u32, vreinterpretq_u32_u8, vshlq_u32, vst1q_u32,
+        };
+        for (i, bytes) in [low, high].into_iter().enumerate() {
+            // SAFETY: NEON is part of aarch64; the loads and the store are of
+            // arrays as long as they are, the shifts' and `out`'s in halves.
+            unsafe {
+                let shuffle = vld1q_u8(plan.shuffle.as_ptr().add(i).cast::<u8>());
+                let shifts = vld1q_u32(plan.shifts.as_ptr().add(4 * i));
+                let lanes = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(bytes.as_ptr()), shuffle));
+                // A shift left by less than nothing is one right.
+                let right = vnegq_s32(vreinterpretq_s32_u32(shifts));
+                let values = vandq_u32(vshlq_u32(lanes, right), vdupq_n_u32(plan.mask));
+                vst1q_u32(out.as_mut_ptr().add(4 * i), values);
+            }
+        }
+    }
+
+    /// Anywhere else: not called, as `SUPPORTED` is false.
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+    )))]
+    pub(super) fn eight(plan: &Plan, _: &[u8; 16], _: &[u8; 16], _: &mut [u32; 8]) {
+        let _ = (plan.shuffle, plan.shifts, plan.mask);
+        failed!();
+    }
+}
+
 /// AVX2: four 64-bit lanes a register. Its comparisons are signed, so the
 /// unsigned one flips each top bit first.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
