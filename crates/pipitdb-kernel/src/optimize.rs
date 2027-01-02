@@ -10,10 +10,14 @@ use crate::containers::{SMALL_VEC_MAX, SmallVec};
 use crate::env::Env;
 use crate::estimate::Estimate;
 use crate::expression::Exprs;
-use crate::expression::{Expr, ExprOp, ExprStep};
+use crate::expression::{
+    ComputeItem, ComputeOp, EXPR_NODES_MAX, Expr, ExprOp, ExprStep, check_expr_type, columns_of,
+    expr_can_be_null,
+};
+use crate::join::{JoinKind, JoinOp};
 use crate::join_planner::plan_regions;
 use crate::plan::{Children, ColumnId, Given, LogicalPlan, PLAN_NODES_MAX, PlanNode, PlanNodeId};
-use crate::plan::{DynOp, FilterOp};
+use crate::plan::{ColumnSchema, DynOp, FilterOp};
 use crate::statement::PARAMS_MAX;
 
 /// Runs every pass over `plan`, with scratch memory from `scoped`.
@@ -26,6 +30,9 @@ pub fn optimize(
     answer_from_summaries(scoped, env, plan)?;
     crate::constraints::simplify_filters(env, plan)?;
     place_filters(scoped, env, plan)?;
+    if compute_join_keys(env, plan, true)? {
+        prune_columns(scoped, plan)?;
+    }
     push_down_conditions(scoped, env, plan)?;
     // Runs after pushdown, which can make scans skip rows, and before
     // forms, which depend on what is chosen here. Joins planned in a new
@@ -37,9 +44,234 @@ pub fn optimize(
         prune_columns(scoped, plan)?;
         choose_by_estimates(scoped, plan)?;
     }
+    // Ranges don't join relations, so a column computed for one before joins
+    // are planned would only keep them from being reordered.
+    let computed = compute_join_keys(env, plan, false)?;
+    if join_on_ranges(env, plan)? || computed {
+        remove_unreachable_nodes(scoped, plan)?;
+        prune_columns(scoped, plan)?;
+    }
     // After joins choose their build sides, which publish their bounds.
     give_bounds(env, plan)?;
     choose_forms(scoped, env, plan)
+}
+
+/// How each comparison holds with its sides swapped, or `None` for any other
+/// op.
+fn swapped(op: ExprOp) -> Option<ExprOp> {
+    Some(match op {
+        ExprOp::Eq => ExprOp::Eq,
+        ExprOp::Lt => ExprOp::Gt,
+        ExprOp::Le => ExprOp::Ge,
+        ExprOp::Gt => ExprOp::Lt,
+        ExprOp::Ge => ExprOp::Le,
+        _ => return None,
+    })
+}
+
+/// What `conjunct` compares, if it's a comparison of what only each child of
+/// `join` makes: the op, then each side's root, the first child's first.
+fn sides_of(exprs: &Exprs, join: &JoinOp, conjunct: Expr) -> Option<(ExprOp, [u32; 2])> {
+    let nodes = exprs.nodes(conjunct);
+    let root = at!(nodes, conjunct.root as usize);
+    let swapped = swapped(root.op)?;
+    // The children each side's columns are of, as bits.
+    let children = |node| {
+        let mut of = 0;
+        columns_of(nodes, node, &mut |column| {
+            of |= if join.all_columns(0).contains(&column) { 1 } else { 2 };
+        });
+        of
+    };
+    match (children(root.a), children(root.b)) {
+        (1, 2) => Some((root.op, [root.a, root.b])),
+        (2, 1) => Some((swapped, [root.b, root.a])),
+        _ => None,
+    }
+}
+
+/// Makes each comparison of an expression of one child of a join with one of
+/// the other, or of an integer with a double, one of two columns of one type,
+/// computed below the join: then it can hash by them, or order its rows by
+/// them. It's the join's, or a filter's on an inner join. Only equalities if
+/// `equal`, else only the others. Returns whether any was.
+fn compute_join_keys(
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+    equal: bool,
+) -> Result<bool, AllocError> {
+    let mut changed = false;
+    let mut id = 0;
+    while id < plan.nodes.len() {
+        let mut at = id;
+        while at!(plan.nodes, at).op.as_filter().is_some() {
+            at = *at!(at!(plan.nodes, at).children, 0) as usize;
+        }
+        let Some(join) = at!(plan.nodes, at).op.as_join() else {
+            id += 1;
+            continue;
+        };
+        let (kind, filters) = (join.kind(), at != id);
+        if kind == JoinKind::Mark || filters && kind != JoinKind::Inner {
+            id += 1;
+            continue;
+        }
+        let of = |plan: &LogicalPlan<'_>, id: usize| {
+            let op = &at!(plan.nodes, id).op;
+            let conjuncts = match op.as_filter() {
+                Some(filter) => &filter.conjuncts[..],
+                None => op.as_join().map_or(&[][..], JoinOp::conjuncts),
+            };
+            SmallVec::from_slice(env, conjuncts)
+        };
+        let mut conjuncts = of(plan, id)?;
+        let mut revised = false;
+        for i in 0..conjuncts.len() {
+            let conjunct = *at!(conjuncts, i);
+            let Some(join) = at!(plan.nodes, at).op.as_join() else { failed!() };
+            let Some((op, roots)) = sides_of(&plan.exprs, join, conjunct) else { continue };
+            if (op == ExprOp::Eq) != equal {
+                continue;
+            }
+            let Some((keys, items)) = keys_of(env, plan, kind, op, conjunct, roots)? else {
+                continue;
+            };
+            for (slot, item) in items.into_iter().enumerate() {
+                let Some(item) = item else { continue };
+                let op = DynOp::new(
+                    env,
+                    ComputeOp { items: SmallVec::fixed_from(env, [item].into_iter())? },
+                )?;
+                #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
+                insert_below(plan, at as PlanNodeId, slot, op)?;
+                (at, id) = (at + 1, id + 1);
+            }
+            let [a, b] = keys.map(|key| ExprStep::new(ExprOp::Column, key, 0, 0));
+            *at_mut!(conjuncts, i) = plan.exprs.add(&[a, b, ExprStep::new(op, 0, 1, 0)])?;
+            let Some(join) = at!(plan.nodes, at).op.as_join() else { failed!() };
+            let its = if filters { join.conjuncts() } else { &conjuncts[..] };
+            let join = join.with_keys(env, its, &[keys], filters)?;
+            at_mut!(plan.nodes, at).op = DynOp::new(env, join)?;
+            revised = true;
+        }
+        changed |= revised;
+        if filters && revised {
+            at_mut!(plan.nodes, id).op = DynOp::new(env, FilterOp { conjuncts })?;
+        }
+        id += 1;
+    }
+    Ok(changed)
+}
+
+/// A column of each child of a join, and what computes each, if anything.
+type ComputedKeys = ([ColumnId; 2], [Option<ComputeItem>; 2]);
+
+/// A column for each side of a comparison of `roots`, and what computes each
+/// that isn't a column already, unless neither needs to be.
+fn keys_of(
+    env: &Env,
+    plan: &mut LogicalPlan<'_>,
+    kind: JoinKind,
+    op: ExprOp,
+    conjunct: Expr,
+    roots: [u32; 2],
+) -> Result<Option<ComputedKeys>, AllocError> {
+    let nodes = plan.exprs.nodes(conjunct);
+    let type_of = |column: ColumnId| at!(plan.columns, column as usize).data_type;
+    let mut types = [DataType::Int64; 2];
+    for (data_type, root) in types.iter_mut().zip(roots) {
+        match check_expr_type(env, at!(nodes, ..=root as usize), &type_of) {
+            Ok(of) => *data_type = of,
+            Err(crate::error::Error::OutOfMemory) => return Err(AllocError),
+            // Lowering reports it.
+            Err(_) => return Ok(None),
+        }
+    }
+    let strings = types.map(|data_type| data_type == DataType::String);
+    let columns = roots.map(|root| at!(nodes, root as usize).op == ExprOp::Column);
+    let same = types[0] == types[1];
+    if strings[0] != strings[1] || columns == [true; 2] && same || strings[0] && op != ExprOp::Eq {
+        return Ok(None);
+    }
+    let (mut keys, mut items) = ([0; 2], [None, None]);
+    for side in 0..2 {
+        let (root, data_type) = (*at!(roots, side), *at!(types, side));
+        let nodes = plan.exprs.nodes(Expr { root, ..conjunct });
+        // Compared with a double, an integer is one.
+        let widened = !same && data_type == DataType::Int64;
+        if *at!(columns, side) && !widened {
+            *at_mut!(keys, side) = at!(nodes, root as usize).a;
+            continue;
+        }
+        let outer = kind == JoinKind::Full || kind == JoinKind::Left && side == 1;
+        let nullable =
+            outer || expr_can_be_null(nodes, &|column| at!(plan.columns, column as usize).nullable);
+        let mut expr = Expr { root, ..conjunct };
+        if widened {
+            if nodes.len() + 2 > EXPR_NODES_MAX {
+                return Ok(None);
+            }
+            let mut wide = SmallVec::new(env, SMALL_VEC_MAX)?;
+            wide.extend_from_slice(nodes)?;
+            let mut one = ExprStep::new(ExprOp::Constant, 0, 0, 0);
+            (one.data_type, one.double_value) = (DataType::Float64, 1.0);
+            wide.push(one)?;
+            wide.push(ExprStep::new(ExprOp::Mul, root, root + 1, 0))?;
+            expr = plan.exprs.add(&wide)?;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "at most `SMALL_VEC_MAX`")]
+        let output = plan.columns.len() as ColumnId;
+        let data_type = if same { data_type } else { DataType::Float64 };
+        plan.columns.push(ColumnSchema { data_type, nullable })?;
+        *at_mut!(keys, side) = output;
+        *at_mut!(items, side) = Some(ComputeItem { output, expr });
+    }
+    Ok(Some((keys, items)))
+}
+
+/// Gives each inner join the comparisons of its two children's numbers that
+/// the filter on it has, so it only pairs rows within them. Returns whether
+/// any was.
+fn join_on_ranges(env: &Env, plan: &mut LogicalPlan<'_>) -> Result<bool, AllocError> {
+    let mut changed = false;
+    for id in 0..plan.nodes.len() {
+        let node = at!(plan.nodes, id);
+        let Some(filter) = node.op.as_filter() else { continue };
+        let child = *at!(node.children, 0) as usize;
+        let Some(join) = at!(plan.nodes, child).op.as_join() else { continue };
+        if join.kind() != JoinKind::Inner {
+            continue;
+        }
+        let ranges = |conjunct: Expr| {
+            let Some((op, roots)) = sides_of(&plan.exprs, join, conjunct) else { return false };
+            let nodes = plan.exprs.nodes(conjunct);
+            op != ExprOp::Eq
+                && roots.iter().all(|&root| {
+                    let step = at!(nodes, root as usize);
+                    step.op == ExprOp::Column
+                        && at!(plan.columns, step.a as usize).data_type != DataType::String
+                })
+        };
+        let mut conjuncts = SmallVec::new(env, SMALL_VEC_MAX)?;
+        conjuncts.extend_from_slice(join.conjuncts())?;
+        let mut rest = SmallVec::new(env, SMALL_VEC_MAX)?;
+        for &conjunct in filter.conjuncts.iter() {
+            if ranges(conjunct) { &mut conjuncts } else { &mut rest }.push(conjunct)?;
+        }
+        if rest.len() == filter.conjuncts.len() {
+            continue;
+        }
+        let join = join.with_keys(env, &conjuncts, &[], false)?;
+        at_mut!(plan.nodes, child).op = DynOp::new(env, join)?;
+        if rest.is_empty() {
+            #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
+            bypass(plan, id as PlanNodeId, child as PlanNodeId);
+        } else {
+            at_mut!(plan.nodes, id).op = DynOp::new(env, FilterOp { conjuncts: rest })?;
+        }
+        changed = true;
+    }
+    Ok(changed)
 }
 
 /// The columns something later in a plan uses, by id.
