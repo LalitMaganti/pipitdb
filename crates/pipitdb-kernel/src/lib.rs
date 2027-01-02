@@ -69,6 +69,11 @@ pub mod memory {
     pub use crate::env::{Env, Memory, OwnedEnv};
 }
 
+/// Decoding with each target's vector instructions, for tables' readers.
+pub mod decode {
+    pub use crate::simd::{spread, unpack};
+}
+
 /// Sans-I/O byte range requests and synchronous driving.
 pub mod io {
     pub use crate::bytes::{ByteRange, NeedBytes, ReadStep, drive};

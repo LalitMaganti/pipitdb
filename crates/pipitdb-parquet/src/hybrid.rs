@@ -19,6 +19,14 @@ impl Run {
     }
 }
 
+/// Values of 1 bit: `n` copies of one, or where in the bytes `n` of them
+/// start, in bits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bits {
+    Repeat(bool, usize),
+    Packed(usize, usize),
+}
+
 /// Where decoding is: its bytes are passed to `next_run`, so it can be kept
 /// between calls without borrowing them.
 #[derive(Clone, Copy, Default)]
@@ -79,6 +87,12 @@ impl Hybrid {
     #[expect(clippy::cast_possible_truncation, reason = "values are at most 32 bits")]
     fn unpack(&mut self, bytes: &[u8], values: &mut [u32]) {
         let width = self.width;
+        let done = pipit_kernel::decode::unpack(bytes, self.packed * 8 + self.bit, width, values);
+        self.bit += done * width as usize;
+        let values = at_mut!(values, done..);
+        if values.is_empty() {
+            return;
+        }
         let mask = (1_u64 << width) - 1;
         let (mut at, skip) = (self.packed + self.bit / 8, self.bit % 8);
         let (mut word, mut bits) = (0_u64, 0_u32);
@@ -105,6 +119,23 @@ impl Hybrid {
         self.bit += values.len() * width as usize;
     }
 
+    /// As `next_run`, but for values of 1 bit: a packed run is given as where
+    /// its bits start in `bytes`, and how many there are.
+    pub fn next_bits(&mut self, bytes: &[u8], count: usize) -> Option<Bits> {
+        check!(self.width == 1);
+        if self.left == 0 {
+            self.start_run(bytes)?;
+        }
+        let n = self.left.min(count);
+        self.left -= n;
+        if let Some(value) = self.rle {
+            return Some(Bits::Repeat(value == 1, n));
+        }
+        let at = self.packed * 8 + self.bit;
+        self.bit += n;
+        Some(Bits::Packed(at, n))
+    }
+
     /// Passes over the next `count` values of `bytes` without decoding them,
     /// or returns `None` if there aren't that many or they're damaged.
     pub fn skip(&mut self, bytes: &[u8], mut count: usize) -> Option<()> {
@@ -121,37 +152,61 @@ impl Hybrid {
         Some(())
     }
 
+    #[inline]
     fn start_run(&mut self, bytes: &[u8]) -> Option<()> {
-        let mut header = 0_u64;
-        for shift in (0..64).step_by(7) {
-            let byte = *bytes.get(self.pos)?;
-            self.pos += 1;
-            header |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                break;
+        // Most runs are a header of one byte and one value, read as a word.
+        if let Some(&[header, a, b, c, d]) = bytes.get(self.pos..self.pos + 5)
+            && header & 0x81 == 0
+            && header != 0
+        {
+            let value = u64::from(u32::from_le_bytes([a, b, c, d]));
+            let len = self.width.div_ceil(8);
+            self.pos += 1 + len as usize;
+            #[expect(clippy::cast_possible_truncation, reason = "masked to at most 32 bits")]
+            let value = (value & ((1 << (8 * len)) - 1)) as u32;
+            (self.rle, self.left) = (Some(value), usize::from(header >> 1));
+            return Some(());
+        }
+        self.start_any_run(bytes)
+    }
+
+    /// As `start_run`, for a run of any kind.
+    #[inline(never)]
+    fn start_any_run(&mut self, bytes: &[u8]) -> Option<()> {
+        loop {
+            let mut header = 0_u64;
+            for shift in (0..64).step_by(7) {
+                let byte = *bytes.get(self.pos)?;
+                self.pos += 1;
+                header |= u64::from(byte & 0x7f) << shift;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+            }
+            let count = usize::try_from(header >> 1).ok()?;
+            if header & 1 == 0 {
+                // A run of `count` copies of one value, in whole bytes.
+                let len = self.width.div_ceil(8) as usize;
+                let mut value = 0_u32;
+                for i in 0..len {
+                    value |= u32::from(*bytes.get(self.pos + i)?) << (8 * i);
+                }
+                self.pos += len;
+                (self.rle, self.left) = (Some(value), count);
+            } else {
+                // `count` groups of 8 values, packed, which must all be there.
+                self.packed = self.pos;
+                self.bit = 0;
+                self.pos = self.pos.checked_add(count.checked_mul(self.width as usize)?)?;
+                if self.pos > bytes.len() {
+                    return None;
+                }
+                (self.rle, self.left) = (None, count * 8);
+            }
+            if self.left > 0 {
+                return Some(());
             }
         }
-        let count = usize::try_from(header >> 1).ok()?;
-        if header & 1 == 0 {
-            // A run of `count` copies of one value, in whole bytes.
-            let len = self.width.div_ceil(8) as usize;
-            let mut value = 0_u32;
-            for i in 0..len {
-                value |= u32::from(*bytes.get(self.pos + i)?) << (8 * i);
-            }
-            self.pos += len;
-            (self.rle, self.left) = (Some(value), count);
-        } else {
-            // `count` groups of 8 values, packed, which must all be there.
-            self.packed = self.pos;
-            self.bit = 0;
-            self.pos = self.pos.checked_add(count.checked_mul(self.width as usize)?)?;
-            if self.pos > bytes.len() {
-                return None;
-            }
-            (self.rle, self.left) = (None, count * 8);
-        }
-        if self.left == 0 { self.start_run(bytes) } else { Some(()) }
     }
 }
 
@@ -181,6 +236,18 @@ mod tests {
         assert_eq!(hybrid.take(&bytes, &mut five), Some(()));
         assert_eq!((two, five), ([1, 1], [2, 3, 4, 5, 6]));
         assert_eq!(hybrid.skip(&bytes, 4), None);
+    }
+
+    #[test]
+    fn reads_bits_where_they_are() {
+        // Two empty runs, a run of three 1s, then a packed group.
+        let bytes = [0, 0, 0, 0, 6, 1, 3, 0b0110_0101];
+        let mut hybrid = Hybrid::new(1);
+        assert_eq!(hybrid.next_bits(&bytes, 2), Some(Bits::Repeat(true, 2)));
+        assert_eq!(hybrid.next_bits(&bytes, 9), Some(Bits::Repeat(true, 1)));
+        assert_eq!(hybrid.next_bits(&bytes, 3), Some(Bits::Packed(56, 3)));
+        assert_eq!(hybrid.next_bits(&bytes, 9), Some(Bits::Packed(59, 5)));
+        assert_eq!(hybrid.next_bits(&bytes, 1), None);
     }
 
     /// `values`, a multiple of 8 of them, packed `width` bits each.

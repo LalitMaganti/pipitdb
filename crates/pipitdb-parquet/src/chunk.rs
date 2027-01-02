@@ -10,7 +10,7 @@ use pipit_kernel::table::Bounds;
 use pipit_kernel::table::ScanContext;
 
 use crate::footer::{Chunk, Column, Physical};
-use crate::hybrid::{Hybrid, Run};
+use crate::hybrid::{Bits, Hybrid, Run};
 use crate::thrift::Cursor;
 use crate::{Codec, Error};
 use crate::{bits, bounds, page, plain};
@@ -230,30 +230,18 @@ impl<'s> ChunkReader<'s> {
     /// isn't read until one of its rows is, so skipping all its rows doesn't
     /// read it at all.
     pub fn skip(&mut self, context: &mut ScanContext, rows: usize) -> Result<(), Error> {
-        let mut slot = context.take_scratch();
-        let skipped = self.skip_with(context, &mut slot, rows);
-        context.give_scratch(slot);
-        skipped
-    }
-
-    fn skip_with(
-        &mut self,
-        context: &mut ScanContext,
-        slot: &mut Option<Buffer>,
-        rows: usize,
-    ) -> Result<(), Error> {
         check!(rows <= self.position.left);
         self.position.left -= rows;
         if !self.position.started {
             self.position.deferred += rows;
             return Ok(());
         }
-        self.body(context, slot)?;
+        self.body(context)?;
         let (Some((_, len)), Some(body)) = (self.page, &self.body) else { pipit_kernel::failed!() };
         let page = at!(body.as_slice::<u8>(), ..len);
         let (column, data_type) = (self.column, self.data_type);
         let position = &mut self.position;
-        position.advance(context, column, data_type, slot, page, rows)
+        position.advance(column, data_type, page, rows)
     }
 
     /// The next `rows` rows, as `read` gives them, but with values only for
@@ -287,13 +275,12 @@ impl<'s> ChunkReader<'s> {
         if self.data_type == DataType::String {
             return self.read(context, rows, forms);
         }
-        self.body(context, slot)?;
+        self.body(context)?;
         let (Some((_, len)), Some(body)) = (self.page, &self.body) else { pipit_kernel::failed!() };
         let page = at!(body.as_slice::<u8>(), ..len);
         let position = &mut self.position;
         let decoded = scratch(context, slot)?.as_mut_slice();
-        let (validity, valid) =
-            position.validity(context, self.column.optional, page, rows, decoded)?;
+        let (validity, valid) = position.validity(context, self.column.optional, page, rows)?;
         let bits = validity.as_ref().map(Buffer::as_slice::<u8>);
         let dictionary = if position.indexed { self.dictionary.as_ref() } else { None };
         let bounds = *dictionary.map_or(&self.bounds, |dictionary| &dictionary.bounds);
@@ -377,13 +364,12 @@ impl<'s> ChunkReader<'s> {
         forms: Forms,
     ) -> Result<ColumnView, Error> {
         check!(rows <= self.position.left && rows <= BATCH_ROWS_MAX as usize);
-        self.body(context, slot)?;
+        self.body(context)?;
         let (Some((_, len)), Some(body)) = (self.page, &self.body) else { pipit_kernel::failed!() };
         let page = at!(body.as_slice::<u8>(), ..len);
         let position = &mut self.position;
         let decoded = scratch(context, slot)?.as_mut_slice();
-        let (validity, valid) =
-            position.validity(context, self.column.optional, page, rows, decoded)?;
+        let (validity, valid) = position.validity(context, self.column.optional, page, rows)?;
         let data_type = self.data_type;
         let column = if position.indexed {
             let Some(dictionary) = &self.dictionary else { pipit_kernel::failed!() };
@@ -504,7 +490,7 @@ impl<'s> ChunkReader<'s> {
     /// Reads the body of the page being read, if it isn't already, and finds
     /// its levels and values, if they haven't been; and the dictionary, if
     /// its values are indices into it.
-    fn body(&mut self, context: &mut ScanContext, slot: &mut Option<Buffer>) -> Result<(), Error> {
+    fn body(&mut self, context: &mut ScanContext) -> Result<(), Error> {
         if self.position.indexed && self.dictionary.is_none() {
             self.dictionary(context)?;
         }
@@ -549,7 +535,7 @@ impl<'s> ChunkReader<'s> {
             let deferred = core::mem::take(&mut position.deferred);
             if deferred > 0 {
                 let (column, data_type) = (self.column, self.data_type);
-                position.advance(context, column, data_type, slot, bytes, deferred)?;
+                position.advance(column, data_type, bytes, deferred)?;
             }
         }
         Ok(())
@@ -712,7 +698,9 @@ fn finish_fixed(
     values.fill(0);
     let mut out = values.finish();
     if let Some(bits) = &validity {
-        bits::spread(out.as_mut_slice::<i64>(), valid, bits.as_slice(), 0);
+        bits::spread(out.as_mut_slice::<i64>(), valid, bits.as_slice(), 0, |from, bits| {
+            pipit_kernel::decode::spread(from, bits)
+        });
     }
     let column = ColumnView::new(context.eval(), data_type, out, validity)?;
     Ok(bounds::bounded(column, bounds))
@@ -744,26 +732,31 @@ impl Position {
     }
 
     /// Moves past the next `rows` rows of `page`, the body being read, of
-    /// `column`, without decoding their values. Levels are decoded into the
-    /// scratch memory in `slot`.
+    /// `column`, without decoding their values.
     fn advance(
         &mut self,
-        context: &ScanContext,
         column: Column,
         data_type: DataType,
-        slot: &mut Option<Buffer>,
         page: &[u8],
         rows: usize,
     ) -> Result<(), Error> {
         let mut valid = rows;
         if column.optional {
             let levels = self.levels(page)?;
-            let decoded = scratch(context, slot)?.as_mut_slice::<u32>();
             valid = 0;
-            for start in (0..rows).step_by(decoded.len()) {
-                let chunk = at_mut!(decoded, ..(rows - start).min(BATCH_ROWS_MAX as usize));
-                self.level.take(levels, chunk).ok_or(Error::Corrupt)?;
-                valid += chunk.iter().filter(|&&level| level == 1).count();
+            let mut row = 0;
+            while row < rows {
+                let n = match self.level.next_bits(levels, rows - row).ok_or(Error::Corrupt)? {
+                    Bits::Repeat(set, n) => {
+                        valid += if set { n } else { 0 };
+                        n
+                    }
+                    Bits::Packed(at, n) => {
+                        valid += bits::count(levels, at, n);
+                        n
+                    }
+                };
+                row += n;
             }
         }
         if self.indexed {
@@ -859,7 +852,8 @@ impl Position {
         indices.fill(0);
         let mut indices = indices.finish();
         let dict = if let Some(bits) = &validity {
-            bits::spread(indices.as_mut_slice::<u32>(), valid, bits.as_slice(), null);
+            let (to, bits) = (indices.as_mut_slice::<u32>(), bits.as_slice());
+            bits::spread(to, valid, bits, null, |from, bits| bits::four(from, bits, null));
             &dictionary.nullable
         } else {
             &dictionary.values
@@ -869,14 +863,12 @@ impl Position {
 
     /// The next `rows` rows' validity, from their definition levels, or
     /// `None` if they can't be null or none are; and how many aren't null.
-    /// Levels are decoded into `decoded`.
     fn validity(
         &mut self,
         context: &mut ScanContext,
         optional: bool,
         page: &[u8],
         rows: usize,
-        decoded: &mut [u32],
     ) -> Result<(Option<Buffer>, usize), Error> {
         if !optional {
             return Ok((None, rows));
@@ -888,12 +880,9 @@ impl Position {
             if row == rows {
                 return Ok((None, rows));
             }
-            let left = at_mut!(decoded, ..rows - row);
-            let run = self.level.next_run(levels, left).ok_or(Error::Corrupt)?;
-            if run != Run::Repeat(1, run.len()) {
-                break run;
-            }
-            row += run.len();
+            let run = self.level.next_bits(levels, rows - row).ok_or(Error::Corrupt)?;
+            let Bits::Repeat(true, n) = run else { break run };
+            row += n;
         };
         let mut validity = context.small::<u8>(BitSlice::<u8>::words_for(rows))?;
         validity.fill(0);
@@ -902,26 +891,22 @@ impl Position {
         BitSlice::of_mut(&mut *bits).set_run(0, row);
         let mut valid = row;
         loop {
-            match run {
-                Run::Repeat(level, n) => {
-                    if level == 1 {
-                        BitSlice::of_mut(&mut *bits).set_run(row, n);
-                        valid += n;
-                    }
-                    row += n;
+            row += match run {
+                Bits::Repeat(false, n) => n,
+                Bits::Repeat(true, n) => {
+                    BitSlice::of_mut(&mut *bits).set_run(row, n);
+                    valid += n;
+                    n
                 }
-                Run::Packed(n) => {
-                    for &level in at!(decoded, ..n) {
-                        BitSlice::of_mut(&mut *bits).set_if(row, level == 1);
-                        (row, valid) = (row + 1, valid + usize::from(level == 1));
-                    }
+                Bits::Packed(at, n) => {
+                    valid += bits::copy(bits, row, levels, at, n);
+                    n
                 }
-            }
+            };
             if row == rows {
                 break;
             }
-            let left = at_mut!(decoded, ..rows - row);
-            run = self.level.next_run(levels, left).ok_or(Error::Corrupt)?;
+            run = self.level.next_bits(levels, rows - row).ok_or(Error::Corrupt)?;
         }
         if valid == rows {
             return Ok((None, rows));
