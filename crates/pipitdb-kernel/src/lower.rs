@@ -1483,8 +1483,8 @@ mod tests {
         }
         drop(execution);
         assert_eq!(rows, [0, 1, 2]);
-        // Once it holds two batches, the `TopK` publishes its third row.
-        assert_eq!(*seen.borrow(), [None, None, Some(2)]);
+        // Once it holds three rows, the `TopK` publishes its third.
+        assert_eq!(*seen.borrow(), [None, Some(2), Some(2)]);
     }
 
     /// A table of one column, `a`, of 7 rows from -3 to 9, which it says

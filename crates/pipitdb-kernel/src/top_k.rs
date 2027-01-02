@@ -11,7 +11,7 @@ use crate::containers::SmallVec;
 use crate::context::Context;
 use crate::env::Env;
 use crate::error::Error;
-use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
+use crate::row_batch::RowBatch;
 use crate::sort::sorted_rows::{KeyColumn, SortKey, SortedRows, lay_out_keys_from};
 use crate::step::Breaker;
 
@@ -20,8 +20,8 @@ use crate::step::Breaker;
 /// of its cutoff, an `Int64`, there in the run's `Context`, for its scan to
 /// skip by.
 ///
-/// Once it holds `count` rows plus `count` or a batch's worth more,
-/// whichever is larger, it sorts them and keeps only the first `count`, by
+/// Once it holds `count` rows, and then each time it holds `count` more, it
+/// sorts them and keeps only the first `count`, by
 /// appending them in order to rows held afresh. The last of those becomes
 /// the cutoff: from then on, rows which don't come before it are dropped as
 /// they arrive, so on most inputs pruning soon becomes rare.
@@ -40,6 +40,8 @@ impl TopK {
 /// The rows held, the cutoff once there is one, the keys of a batch's rows
 /// laid out, and those of its rows before the cutoff.
 pub struct Kept {
+    /// How many rows past `count` it holds before it prunes.
+    spare: u32,
     rows: SortedRows,
     cutoff: Option<Cutoff>,
     keys: SmallVec<u8>,
@@ -106,7 +108,7 @@ impl Breaker for TopK {
         let rows = SortedRows::new(env)?;
         let keys = SmallVec::new(env, 1 << 31)?;
         let passed = RowBatch::new();
-        Ok(Kept { rows, cutoff: None, keys, passed })
+        Ok(Kept { rows, cutoff: None, keys, passed, spare: 0 })
     }
 
     fn consume(
@@ -130,9 +132,11 @@ impl Breaker for TopK {
         } else {
             kept.rows.append(context, input, &self.keys)?;
         }
-        let most = u64::from(self.count) + u64::from(self.count.max(BATCH_ROWS_MAX));
-        if u64::from(kept.rows.len()) >= most {
+        // The first cutoff comes as soon as there are enough rows, and later
+        // ones after as many more.
+        if u64::from(kept.rows.len()) >= u64::from(self.count) + u64::from(kept.spare) {
             self.prune(context, kept)?;
+            kept.spare = self.count;
         }
         Ok(())
     }
@@ -158,7 +162,7 @@ impl TopK {
     /// their keys laid out at the start of `kept.keys`. A row equal to the
     /// cutoff comes after it, having arrived later.
     fn before_cutoff(&self, env: &Env, kept: &mut Kept, input: &RowBatch) -> Result<(), Error> {
-        let Kept { cutoff: Some(cutoff), keys, rows: held, passed } = kept else { failed!() };
+        let Kept { cutoff: Some(cutoff), keys, rows: held, passed, .. } = kept else { failed!() };
         let (layout, columns) = (held.layout(), held.key_columns());
         check!(!columns.is_empty());
         let stride = layout.stride() as usize;
