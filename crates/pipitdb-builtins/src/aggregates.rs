@@ -75,10 +75,24 @@ fn sum_int_batch(col: &ColumnView, selection: &Selection) -> (i128, i64) {
     let (mut high, mut low) = (0_i64, 0_u64);
     let mut count = 0_i64;
     if !has_nulls {
-        for i in 0..len {
-            let value = *at!(words, kept.row(i) as usize);
+        let mut add = |value: i64| {
             high += value >> 32;
             low += value.cast_unsigned() & 0xffff_ffff;
+        };
+        // A loop for each form of selection, so that every row's value is
+        // all the first one reads, and it vectorizes.
+        match kept {
+            Kept::None => {}
+            Kept::Prefix => {
+                for &value in at!(words, ..len as usize) {
+                    add(value);
+                }
+            }
+            Kept::Select(rows) => {
+                for &row in rows {
+                    add(*at!(words, usize::from(row)));
+                }
+            }
         }
         return ((i128::from(high) << 32) + i128::from(low), i64::from(len));
     }
