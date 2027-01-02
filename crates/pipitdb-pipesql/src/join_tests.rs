@@ -813,3 +813,63 @@ fn joins_on_ranges() {
     let none = "FROM p |> LEFT JOIN e ON pk < ek AND pk > ev |> WHERE ev IS NULL |> SELECT pv";
     assert_eq!(run(&tables, none).len(), probe_keys.len());
 }
+
+#[test]
+#[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "small numbers")]
+fn computes_what_a_string_gives_by_dictionary_entry() {
+    // `s` is a dictionary of more entries than a batch, the first null, for
+    // enough rows that each entry's results are worth finding once; then a
+    // smaller one; then flat.
+    let context = &mut EvalContext::new(pipit_testing::env());
+    let batch = BATCH_ROWS_MAX as usize;
+    let names: Vec<String> = (0..batch + 100)
+        .map(|entry| if entry == 0 { String::new() } else { format!("e{entry}") })
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (many, few) = (strings(&names), strings(&names[..7]));
+    let mut entry_of = Vec::new();
+    let mut groups: Vec<[ColumnView; 2]> = Vec::new();
+    for group in 0..8 {
+        let entries = if group < 6 { names.len() } else { 7 };
+        let of: Vec<usize> = (0..batch).map(|row| (row * 31 + group) % entries).collect();
+        let first = (group * batch) as i64;
+        let numbers: Vec<Option<i64>> = (first..).take(batch).map(Some).collect();
+        let s = if group == 7 {
+            strings(&of.iter().map(|&entry| names[entry]).collect::<Vec<_>>())
+        } else {
+            let mut indices = Buffer::allocate(pipit_testing::env(), batch * 4).unwrap();
+            for (index, &entry) in indices.as_mut_slice::<u32>().iter_mut().zip(&of) {
+                *index = entry as u32;
+            }
+            ColumnView::dictionary(context, if group < 6 { &many } else { &few }, indices).unwrap()
+        };
+        groups.push([int64s(&numbers), s]);
+        entry_of.extend(of);
+    }
+    let groups: Vec<&[ColumnView]> = groups.iter().map(|group| &group[..]).collect();
+    let schema = [("v", DataType::Int64), ("s", DataType::String)];
+    let t = Table::new(pipit_testing::env(), &schema, &groups).unwrap();
+    let t = DynScannable::new(pipit_testing::env(), t).unwrap();
+    let tables = Tables(Vec::from([(String::from("t"), &t)]));
+    let rows = |of: &dyn Fn(i64, &str) -> Option<Option<i64>>| -> Vec<Vec<Option<i64>>> {
+        let rows = (0..).zip(&entry_of);
+        rows.filter_map(|(v, &entry)| Some(Vec::from([Some(v), of(v, names[entry])?]))).collect()
+    };
+    let kind = |s: &str| if s.is_empty() { 3 } else { 2 - i64::from(s.ends_with('1')) };
+    // Of `s` alone, and of it and another column.
+    let query = "FROM t |> SELECT v, (CASE WHEN s LIKE '%1' THEN 1 WHEN s >= 'e' THEN 2 ELSE 3 \
+                 END) * 10 + v AS k";
+    assert_eq!(run(&tables, query), rows(&|v, s| Some(Some(kind(s) * 10 + v))));
+    let query =
+        "FROM t |> WHERE (CASE WHEN s LIKE '%1' THEN 1 ELSE 2 END) + 1 = 2 |> SELECT v, v AS k";
+    assert_eq!(run(&tables, query), rows(&|v, s| (kind(s) == 1).then_some(Some(v))));
+    // An entry fails, which no row kept has.
+    let over =
+        "(CASE WHEN s = 'e5' THEN 9223372036854775807 WHEN s = 'e6' THEN NULL ELSE 0 END) + 1";
+    let query = format!("FROM t |> WHERE s != 'e5' |> SELECT v, {over} AS k");
+    let value = |s: &str| if s == "e6" { None } else { Some(1) };
+    let kept = |s: &str| !s.is_empty() && s != "e5";
+    assert_eq!(run(&tables, &query), rows(&|_, s| kept(s).then(|| value(s))));
+    let query = format!("FROM t |> SELECT v, {over} AS k");
+    assert_eq!(run_error(&tables, &query), pipit_kernel::Error::Overflow);
+}

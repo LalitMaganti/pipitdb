@@ -918,8 +918,8 @@ impl<'c> Op<'c> for FilterOp {
 
     /// Constants, which it tests once, and dictionaries and sequences where
     /// its tests gain from them: see `tested_forms` and `Op::accepts`.
-    fn accepts(&self, exprs: &Exprs, column: ColumnId, _: DataType) -> Forms {
-        tested_forms(exprs, &self.conjuncts, column)
+    fn accepts(&self, exprs: &Exprs, column: ColumnId, data_type: DataType) -> Forms {
+        tested_forms(exprs, &self.conjuncts, column, data_type == DataType::String)
     }
 
     /// Splits off the conjuncts that `below` can apply to an input instead:

@@ -767,14 +767,19 @@ fn first_read(
     let (mut at, mut above_parent) = (*at!(parents, maker), false);
     #[expect(clippy::cast_possible_truncation, reason = "at most `PLAN_NODES_MAX`")]
     let mut top = maker as PlanNodeId;
-    let (mut first, mut accepted) = (None, ANY_FORM);
+    let (mut first, mut unloaded, mut accepted) = (None, None, ANY_FORM);
     let mut passed_all = true;
     while let Some((parent, slot)) = at {
         top = parent;
         let op = &at!(nodes, parent as usize).op;
         if *at!(reads, parent as usize * columns + column as usize) {
-            accepted = accepted & op.accepts(exprs, column, data_type);
-            first.get_or_insert((Load::Below(parent, slot), above_parent));
+            let forms = op.accepts(exprs, column, data_type);
+            accepted = accepted & forms;
+            if forms.contains(Forms::LAZY) {
+                unloaded.get_or_insert((Load::Below(parent, slot), above_parent));
+            } else {
+                first.get_or_insert((Load::Below(parent, slot), above_parent));
+            }
         }
         if !op.passes_through(column) {
             passed_all = false;
@@ -786,7 +791,7 @@ fn first_read(
         accepted = accepted & OUTPUT_FORMS;
         first.get_or_insert((Load::AtRoot(top), above_parent));
     }
-    match first {
+    match first.or(unloaded) {
         Some((load, above_parent)) => (load, above_parent, accepted),
         None => (Load::Never, above_parent, Forms::FLAT),
     }
@@ -797,7 +802,7 @@ fn first_read(
 const OUTPUT_FORMS: Forms = Forms::FLAT.union(Forms::CONSTANT).union(Forms::DICTIONARY);
 
 /// Every form, which what reads a column narrows.
-const ANY_FORM: Forms = OUTPUT_FORMS.union(Forms::LAZY).union(Forms::SEQUENCE);
+const ANY_FORM: Forms = Forms::ANY;
 
 /// Chooses the forms each column is made in: any form every op that reads it
 /// accepts. A column read later than it's made may be lazy, loaded just below

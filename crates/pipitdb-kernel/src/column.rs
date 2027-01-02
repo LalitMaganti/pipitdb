@@ -26,6 +26,8 @@ pub struct Forms(u8);
 impl Forms {
     /// Row `i` is value `i`.
     pub const FLAT: Forms = Forms(1);
+    /// Every form.
+    pub const ANY: Forms = Forms(31);
     /// Not read yet: read when loaded, for the rows still kept.
     pub const LAZY: Forms = Forms(2);
     /// Every row the same value.
@@ -564,6 +566,33 @@ impl ColumnView {
         let (mine, theirs) = (self.header(), other.header());
         core::ptr::eq(mine.storage.values().as_ptr::<u8>(), theirs.storage.values().as_ptr::<u8>())
             && (mine.value_start, mine.len) == (theirs.value_start, theirs.len)
+    }
+
+    /// The entries `range` of this dictionary, as a flat view.
+    pub(crate) fn entries(
+        &self,
+        context: &mut EvalContext,
+        range: core::ops::Range<u32>,
+    ) -> Result<ColumnView, AllocError> {
+        check!(matches!(self.form(), Form::Dictionary(_)));
+        let header = Header { kind: Kind::Flat, ..self.shared(None) };
+        let len = header.len;
+        Ok(ColumnView::with_header(context, header, len)?
+            .slice(range.start, range.end - range.start))
+    }
+
+    /// This dictionary with `values`, one for each of its entries, instead.
+    pub(crate) fn with_entries(
+        &self,
+        context: &mut EvalContext,
+        values: &ColumnView,
+    ) -> Result<ColumnView, AllocError> {
+        check!(values.row_count() == self.values().len());
+        let indices = self.header().indices.clone();
+        let header = Header { kind: Kind::Dictionary, ..values.shared(indices) };
+        let mut view = ColumnView::with_header(context, header, self.start + self.row_count)?;
+        (view.start, view.row_count) = (self.start, self.row_count);
+        Ok(view)
     }
 
     /// Whether this view's form is one of `forms`.
