@@ -873,3 +873,72 @@ fn computes_what_a_string_gives_by_dictionary_entry() {
     let query = format!("FROM t |> SELECT v, {over} AS k");
     assert_eq!(run_error(&tables, &query), pipit_kernel::Error::Overflow);
 }
+
+#[test]
+fn keeps_rows_in_a_subquery() {
+    // Keys that repeat, next to one another and not, and nulls: few and close,
+    // so found directly, then too far apart to be.
+    let probe: Vec<Option<i64>> = (0..5000).map(|i| (i % 7 != 3).then_some(i % 900)).collect();
+    for spread in [1, 1 << 40] {
+        let wide = |key: Option<i64>| key.map(|key| key * spread);
+        let probe: Vec<Option<i64>> = probe.iter().copied().map(wide).collect();
+        for nulls in [false, true] {
+            let build: Vec<Option<i64>> =
+                (0..3000).map(|i| wide((!nulls || i % 5 != 0).then_some(i / 2 % 70 * 3))).collect();
+            let (p, b) = (table(["pk", "pv"], &probe), table(["bk", "bv"], &build));
+            let tables = Tables(Vec::from([(String::from("p"), &p), (String::from("b"), &b)]));
+            let found = |key: Option<i64>| key.is_some() && build.contains(&key);
+            let kept = |keep: &dyn Fn(i64, Option<i64>) -> bool| -> Vec<Vec<Option<i64>>> {
+                let rows = (0..).zip(&probe).filter(|&(v, &key)| keep(v, key));
+                rows.map(|(v, _)| Vec::from([Some(v)])).collect()
+            };
+            let run = |query: &str| run(&tables, query);
+            let subquery = "pk IN (FROM b |> SELECT bk)";
+            assert_eq!(
+                run(&format!("FROM p |> WHERE {subquery} |> SELECT pv")),
+                kept(&|_, key| found(key))
+            );
+            // With another condition, and where its result is read too.
+            assert_eq!(
+                run(&format!("FROM p |> WHERE {subquery} AND pv > 2500 |> SELECT pv")),
+                kept(&|v, key| found(key) && v > 2500)
+            );
+            assert_eq!(
+                run(&format!("FROM p |> WHERE {subquery} OR pv < 10 |> SELECT pv")),
+                kept(&|v, key| found(key) || v < 10)
+            );
+            // Above joins, which it's moved below: of each side of an inner one,
+            // and of the first of a left one.
+            let paired = "FROM p |> JOIN b ON pv = bv";
+            let in_both = |v: i64| usize::try_from(v).unwrap() < build.len();
+            assert_eq!(
+                run(&format!("{paired} |> WHERE {subquery} |> SELECT pv")),
+                kept(&|v, key| found(key) && in_both(v))
+            );
+            assert_eq!(
+                run(&format!("{paired} |> WHERE bk IN (FROM p |> SELECT pk) |> SELECT pv")),
+                kept(&|v, _| {
+                    let key = build.get(usize::try_from(v).unwrap()).copied().flatten();
+                    key.is_some() && probe.contains(&key)
+                })
+            );
+            assert_eq!(
+                run(&format!("FROM p |> LEFT JOIN b ON pv = bv |> WHERE {subquery} |> SELECT pv")),
+                kept(&|_, key| found(key))
+            );
+        }
+    }
+}
+
+#[test]
+fn bounds_a_scan_by_one_of_a_joins_keys() {
+    // Both keys have to match, though each alone matches more rows.
+    let probe: Vec<Option<i64>> = (0..5000).map(|i| (i % 11 != 0).then_some(i % 50)).collect();
+    let build: Vec<Option<i64>> = (0..300).map(|i| (i % 13 != 0).then_some(i % 45)).collect();
+    let (p, b) = (table(["pk", "pv"], &probe), table(["bk", "bv"], &build));
+    let tables = Tables(Vec::from([(String::from("p"), &p), (String::from("b"), &b)]));
+    let got = run(&tables, "FROM p |> JOIN b ON pk = bk AND pv = bv |> WHERE bv > 20 |> SELECT pv");
+    let same =
+        (0..).zip(probe.iter().zip(&build)).filter(|(v, (p, b))| *v > 20 && p.is_some() && p == b);
+    assert_eq!(got, same.map(|(v, _)| Vec::from([Some(v)])).collect::<Vec<_>>());
+}

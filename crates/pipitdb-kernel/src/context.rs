@@ -324,6 +324,17 @@ impl KeyBitset {
         Ok(KeyBitset { lo, span, bits })
     }
 
+    /// No keys, of those from `lo` to `hi`.
+    pub(crate) fn new(env: &Env, lo: i64, hi: i64) -> Result<KeyBitset, AllocError> {
+        KeyBitset::from_keys(env, &[], lo, hi)
+    }
+
+    /// Adds `key`, which must be within its range.
+    pub(crate) fn insert(&mut self, key: i64) {
+        #[expect(clippy::cast_possible_truncation, reason = "bounded by span")]
+        self.bits.set(key.wrapping_sub(self.lo).cast_unsigned() as usize);
+    }
+
     /// Whether `key` is present in the bitset.
     #[inline]
     pub fn contains(&self, key: i64) -> bool {
