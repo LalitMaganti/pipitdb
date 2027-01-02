@@ -14,7 +14,7 @@ use crate::error::Error;
 pub use crate::expression::validity_of;
 use crate::selection::Selection;
 pub use crate::window::{
-    DynWindowFunction, GatheredRow, WindowArgs, WindowFunction, WindowInfo, WindowPartition,
+    DynWindowFunction, GatheredRow, WindowArgs, WindowFunction, WindowInfo, WindowPartitions,
 };
 
 pub trait Function {

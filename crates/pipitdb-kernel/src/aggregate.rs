@@ -76,6 +76,20 @@ pub trait Aggregate {
         arguments: &[&ColumnView],
     ) -> Result<(), Error>;
 
+    /// Adds to each of the first `group_count` groups but those in `starts`,
+    /// in order, the rows of the group before it, as it is by then: so each
+    /// has those of every group since the last of `starts`. What a running
+    /// window needs; by default, it isn't supported.
+    fn accumulate(
+        &self,
+        state: &mut Self::State,
+        group_count: u32,
+        starts: &[u32],
+    ) -> Result<(), Error> {
+        let _ = (state, group_count, starts);
+        Err(Error::Unsupported)
+    }
+
     /// The result of each group in `groups`, in order. May be called multiple
     /// times (such as at peer-group boundaries in a running window), so it
     /// must not destroy accumulated state.
@@ -153,6 +167,15 @@ impl DynAggregate {
         arguments: &[&ColumnView],
     ) -> Result<(), Error> {
         self.0.update(context, state, group_count, groups, selection, arguments)
+    }
+
+    pub(crate) fn accumulate(
+        &self,
+        state: &mut ErasedBox,
+        group_count: u32,
+        starts: &[u32],
+    ) -> Result<(), Error> {
+        self.0.accumulate(state, group_count, starts)
     }
 
     pub(crate) fn finalize(
@@ -739,6 +762,18 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        fn accumulate(
+            &self,
+            counts: &mut SmallVec<i64>,
+            group_count: u32,
+            starts: &[u32],
+        ) -> Result<(), Error> {
+            for g in (1..group_count).filter(|g| !starts.contains(g)) {
+                counts[g as usize] += counts[g as usize - 1];
+            }
+            Ok(())
+        }
+
         fn finalize(
             &self,
             context: &mut EvalContext,
@@ -802,6 +837,19 @@ pub(crate) mod tests {
                     sums[g] = s;
                     seen[g] = 1;
                 }
+            }
+            Ok(())
+        }
+
+        fn accumulate(
+            &self,
+            (sums, seen): &mut Self::State,
+            group_count: u32,
+            starts: &[u32],
+        ) -> Result<(), Error> {
+            for g in (1..group_count).filter(|g| !starts.contains(g)).map(|g| g as usize) {
+                sums[g] = sums[g].checked_add(sums[g - 1]).ok_or(Error::Overflow)?;
+                seen[g] |= seen[g - 1];
             }
             Ok(())
         }

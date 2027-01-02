@@ -13,5 +13,7 @@ mod frontend;
 #[cfg(test)]
 mod join_tests;
 pub mod stages;
+#[cfg(test)]
+mod window_tests;
 
 pub use frontend::{PipeSql, Point, Rule};

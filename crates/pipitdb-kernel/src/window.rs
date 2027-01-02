@@ -21,7 +21,7 @@ use crate::row_batch::{BATCH_ROWS_MAX, RowBatch};
 pub use crate::row_store::GatheredRow;
 use crate::row_store::{CellValue, RowStore};
 use crate::scalar::{BoundCount, CountSpec};
-use crate::selection::{Kept, Selection};
+use crate::selection::Selection;
 use crate::step::{DynOperator, Operator, Progress, Step};
 
 /// Facts about a window function that don't depend on the data.
@@ -37,62 +37,59 @@ pub struct WindowInfo {
 
 /// A window function evaluated over partitioned, optionally ordered rows.
 pub trait WindowFunction {
-    /// Per-partition state, created via `open` and reset for each partition.
+    /// State for a run of whole partitions, created via `open` for each run.
     type State;
 
     /// Facts about the function that don't depend on the data.
     fn info(&self) -> WindowInfo;
 
-    /// Allocates initial state for one partition from `env`.
+    /// Allocates initial state for a run of partitions from `env`.
     fn open(&self, env: &Env) -> Result<Self::State, AllocError>;
 
-    /// Ingests one batch slice of the current partition.
-    fn update(
-        &self,
-        _context: &mut EvalContext,
-        _state: &mut Self::State,
-        _selection: &Selection,
-        _arguments: &[&ColumnView],
-        _ties: &[u32],
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-
-    /// Emits this function's output column for the current batch of `partition`.
+    /// Emits this function's output column for the current batch of
+    /// `partitions`.
     fn emit(
         &self,
         context: &mut EvalContext,
         state: &mut Self::State,
-        partition: &mut WindowPartition<'_>,
+        partitions: &mut WindowPartitions<'_>,
         args: WindowArgs,
     ) -> Result<ColumnView, Error>;
 }
 
-/// View of the buffered partition and current output batch slice.
-pub struct WindowPartition<'a> {
+/// A run of whole partitions, and the rows of it in the current output batch.
+pub struct WindowPartitions<'a> {
     rows: &'a mut RowStore,
     ties: &'a [u32],
+    starts: &'a [u32],
+    bounds: &'a [(u32, u32)],
     first: u32,
-    count: u32,
     total: u32,
 }
 
-impl<'a> WindowPartition<'a> {
+impl<'a> WindowPartitions<'a> {
+    /// How many rows the output batch has.
     #[must_use]
-    pub fn total(&self) -> u32 {
-        self.total
+    pub fn count(&self) -> u32 {
+        #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
+        let count = self.bounds.len() as u32;
+        count
     }
 
+    /// The output batch's first row's place in the run.
     #[must_use]
     pub fn first(&self) -> u32 {
         self.first
     }
 
+    /// Where in the run each output row's partition starts and ends.
     #[must_use]
-    pub fn count(&self) -> u32 {
-        self.count
+    pub fn bounds(&self) -> &'a [(u32, u32)] {
+        self.bounds
     }
 
+    /// Each row of the run's peer group, numbered from 0 across partitions,
+    /// if the function needs them.
     #[must_use]
     pub fn ties(&self) -> &'a [u32] {
         self.ties
@@ -107,7 +104,8 @@ impl<'a> WindowPartition<'a> {
         fallback: Option<u32>,
         pick: &dyn Fn(u32) -> GatheredRow,
     ) -> Result<ColumnView, Error> {
-        self.rows.gather_column(context, column, fallback, self.count, pick)
+        let count = self.count();
+        self.rows.gather_column(context, column, fallback, count, pick)
     }
 }
 
@@ -167,25 +165,14 @@ impl DynWindowFunction {
         self.0.open(env)
     }
 
-    pub(crate) fn update(
-        &self,
-        context: &mut EvalContext,
-        state: &mut ErasedBox,
-        selection: &Selection,
-        arguments: &[&ColumnView],
-        ties: &[u32],
-    ) -> Result<(), Error> {
-        self.0.update(context, state, selection, arguments, ties)
-    }
-
     pub(crate) fn emit(
         &self,
         context: &mut EvalContext,
         state: &mut ErasedBox,
-        partition: &mut WindowPartition<'_>,
+        partitions: &mut WindowPartitions<'_>,
         args: WindowArgs,
     ) -> Result<ColumnView, Error> {
-        self.0.emit(context, state, partition, args)
+        self.0.emit(context, state, partitions, args)
     }
 }
 
@@ -310,38 +297,27 @@ impl Window {
 }
 
 struct WindowState {
+    /// The rows of whole partitions, then those of one not ended yet.
     rows: RowStore,
-    part: RowBatch<'static>,
+    /// Where `rows` are moved to, once the whole partitions are output.
+    spare: RowStore,
+    /// The input batch before, for its last row.
+    before: RowBatch<'static>,
+    /// Each of `rows`' peer group, if the function needs them.
     ties: SmallVec<u32>,
-    fn_state: Option<ErasedBox>,
-    emitting: bool,
-    resume: u32,
-    emitted: u32,
     tie_count: u32,
-}
-
-impl WindowState {
-    fn clear_partition(&mut self) {
-        self.rows.clear();
-        self.ties.truncate(0);
-        self.fn_state = None;
-        self.emitting = false;
-        self.emitted = 0;
-        self.tie_count = 0;
-    }
-
-    fn append_slice(
-        &mut self,
-        context: &mut Context,
-        input: &RowBatch,
-        from: u32,
-        count: u32,
-    ) -> Result<(), Error> {
-        let env = context.env();
-        self.part.copy_from(env, input)?;
-        self.part.selection_mut().keep_range(from, count);
-        self.rows.append(context.eval(), &self.part)
-    }
+    /// Where each partition in `rows` starts.
+    starts: SmallVec<u32>,
+    /// The bounds of each output row's partition.
+    bounds: SmallVec<(u32, u32)>,
+    fn_state: Option<ErasedBox>,
+    /// Whether the input batch is in `rows` already.
+    taken: bool,
+    /// How many of `rows` are of partitions known to have ended.
+    whole: u32,
+    /// How many of them are output, and how many of `starts` are of those.
+    emitted: u32,
+    partition: usize,
 }
 
 impl Operator for Window {
@@ -353,16 +329,22 @@ impl Operator for Window {
         let env = context.env();
         Ok(WindowState {
             rows: RowStore::new(env)?,
-            part: RowBatch::new(),
+            spare: RowStore::new(env)?,
+            before: RowBatch::new(),
             ties: SmallVec::new(env, SMALL_VEC_MAX)?,
-            fn_state: None,
-            emitting: false,
-            resume: 0,
-            emitted: 0,
             tie_count: 0,
+            starts: SmallVec::new(env, SMALL_VEC_MAX)?,
+            bounds: SmallVec::new(env, SMALL_VEC_MAX)?,
+            fn_state: None,
+            taken: false,
+            whole: 0,
+            emitted: 0,
+            partition: 0,
         })
     }
 
+    /// Takes the batch in, and once partitions of a batch's rows or more
+    /// have ended, outputs them: small partitions share output batches.
     fn execute(
         &self,
         context: &mut Context,
@@ -370,27 +352,24 @@ impl Operator for Window {
         input: &RowBatch,
         output: &mut RowBatch,
     ) -> Result<Progress, Error> {
-        if state.emitting {
+        if !state.taken {
+            if input.selection().is_empty() {
+                return Ok(Progress::NeedInput);
+            }
+            self.take(context, state, input)?;
+            state.taken = true;
+            let ended = state.starts.last().copied().unwrap_or(0);
+            state.whole = if ended < BATCH_ROWS_MAX { 0 } else { ended };
+        }
+        if state.emitted < state.whole {
             self.emit(context, state, output)?;
             return Ok(Progress::MoreOutput);
         }
-        let n = input.selection().len();
-        if n == 0 {
-            return Ok(Progress::NeedInput);
+        if state.whole > 0 {
+            state.drop_whole(context)?;
         }
-        let from = state.resume;
-        let to = self.partition_end(context, state, input, from, n)?;
-        if to > from {
-            self.ingest_slice(context, state, input, from, to)?;
-        }
-        if to == n {
-            state.resume = 0;
-            return Ok(Progress::NeedInput);
-        }
-        state.resume = to;
-        state.emitting = true;
-        self.emit(context, state, output)?;
-        Ok(Progress::MoreOutput)
+        state.taken = false;
+        Ok(Progress::NeedInput)
     }
 
     fn finish(
@@ -399,120 +378,118 @@ impl Operator for Window {
         state: &mut WindowState,
         output: &mut RowBatch,
     ) -> Result<Progress, Error> {
-        if state.rows.len() == 0 {
+        state.whole = state.rows.len();
+        if state.emitted == state.whole {
             return Ok(Progress::Done);
         }
-        state.emitting = true;
-        if self.emit(context, state, output)? {
-            Ok(Progress::MoreOutput)
-        } else {
-            Ok(Progress::Done)
-        }
+        self.emit(context, state, output)?;
+        let more = state.emitted < state.whole;
+        Ok(if more { Progress::MoreOutput } else { Progress::Done })
     }
 }
 
-/// Physical row index of the `i`-th selected row in `selection`.
-fn selected_row(selection: &Selection, i: u32) -> u32 {
-    match selection.kept() {
-        Kept::Prefix => i,
-        Kept::Select(kept) => u32::from(*at!(kept, i as usize)),
-        Kept::None => failed!(),
+impl WindowState {
+    /// Drops the whole partitions, all output, and keeps the rest.
+    fn drop_whole(&mut self, context: &mut Context) -> Result<(), Error> {
+        let (whole, len) = (self.whole, self.rows.len());
+        self.spare.clear();
+        let mut batch = RowBatch::new();
+        for first in (whole..len).step_by(BATCH_ROWS_MAX as usize) {
+            let count = (len - first).min(BATCH_ROWS_MAX);
+            self.rows.gather_range(context, &mut batch, first, count)?;
+            self.spare.append(context.eval(), &batch)?;
+        }
+        core::mem::swap(&mut self.rows, &mut self.spare);
+        self.spare.clear();
+        if !self.ties.is_empty() {
+            let first = at!(self.ties, whole as usize..).first().copied().unwrap_or(0);
+            let kept = (len - whole) as usize;
+            for i in 0..kept {
+                *at_mut!(self.ties, i) = *at!(self.ties, whole as usize + i) - first;
+            }
+            self.ties.truncate(kept);
+            self.tie_count -= first;
+        }
+        self.starts.truncate(0);
+        self.starts.push(0)?;
+        self.fn_state = None;
+        (self.whole, self.emitted, self.partition) = (0, 0, 0);
+        Ok(())
+    }
+}
+
+/// Sets `changed` for each row `input` keeps, by its place among them, that
+/// differs from the one before in one of `columns`: the first from the last
+/// of `before`, and always if that's empty.
+fn mark_changes(input: &RowBatch, before: &RowBatch, columns: &[u32], changed: &mut [bool]) {
+    let (selection, last) = (input.selection(), before.selection());
+    let row = |i: usize| {
+        #[expect(clippy::cast_possible_truncation, reason = "a batch's rows")]
+        let i = i as u32;
+        selection.kept().row(i)
+    };
+    let first = last.is_empty()
+        || columns.iter().any(|&c| {
+            CellValue::from_batch(before, c, last.kept().row(last.len() - 1))
+                != CellValue::from_batch(input, c, row(0))
+        });
+    *at_mut!(changed, 0) |= first;
+    for &c in columns {
+        let column = input.column(c);
+        let flat = column.data_type() == DataType::Int64
+            && column.is_in(crate::column::Forms::FLAT)
+            && !column.has_nulls();
+        if flat && selection.is_prefix() {
+            let words = at!(column.int64s(), ..changed.len());
+            for (changed, pair) in at_mut!(changed, 1..).iter_mut().zip(words.windows(2)) {
+                *changed |= at!(pair, 0) != at!(pair, 1);
+            }
+        } else if flat {
+            let words = column.int64s();
+            let mut held = *at!(words, row(0) as usize);
+            for (i, changed) in changed.iter_mut().enumerate().skip(1) {
+                let word = *at!(words, row(i) as usize);
+                *changed |= word != held;
+                held = word;
+            }
+        } else {
+            let mut held = CellValue::from_batch(input, c, row(0));
+            for (i, changed) in changed.iter_mut().enumerate().skip(1) {
+                let cell = CellValue::from_batch(input, c, row(i));
+                *changed |= cell != held;
+                held = cell;
+            }
+        }
     }
 }
 
 impl Window {
-    fn partition_end(
+    /// Adds the rows `input` keeps to `state`, and finds where partitions,
+    /// and peer groups, if the function needs them, start among them.
+    fn take(
         &self,
         context: &mut Context,
         state: &mut WindowState,
         input: &RowBatch,
-        from: u32,
-        n: u32,
-    ) -> Result<u32, Error> {
-        let pcols = self.partition_by();
-        if pcols.is_empty() {
-            return Ok(n);
-        }
-        let first_row = selected_row(input.selection(), from);
-        if state.rows.len() > 0 {
-            state.rows.flush(context.eval())?;
-            let last = state.rows.len() - 1;
-            if pcols
-                .iter()
-                .any(|&c| state.rows.cell(c, last) != CellValue::from_batch(input, c, first_row))
-            {
-                return Ok(from);
-            }
-        }
-        let mut to = from + 1;
-        while to < n {
-            let row = selected_row(input.selection(), to);
-            if pcols.iter().any(|&c| {
-                CellValue::from_batch(input, c, first_row) != CellValue::from_batch(input, c, row)
-            }) {
-                break;
-            }
-            to += 1;
-        }
-        Ok(to)
-    }
-
-    fn number_ties(
-        &self,
-        context: &mut Context,
-        state: &mut WindowState,
-        prev_len: u32,
-        count: u32,
     ) -> Result<(), Error> {
-        let ocols = self.order_by();
-        if ocols.is_empty() {
-            state.ties.extend_zeroed(count as usize)?;
-            state.tie_count = 1;
-            return Ok(());
+        let env = context.env();
+        let (held, count) = (state.rows.len(), input.selection().len());
+        state.rows.append(context.eval(), input)?;
+        let mut starts = [false; BATCH_ROWS_MAX as usize];
+        let starts = at_mut!(starts, ..count as usize);
+        mark_changes(input, &state.before, self.partition_by(), starts);
+        for (row, _) in (held..).zip(starts.iter()).filter(|&(_, &starts)| starts) {
+            state.starts.push(row)?;
         }
-        state.rows.flush(context.eval())?;
-        for row in prev_len..prev_len + count {
-            if row == 0
-                || ocols.iter().any(|&c| state.rows.cell(c, row - 1) != state.rows.cell(c, row))
-            {
-                state.tie_count += 1;
+        if context.window(self.function).info().needs_ties {
+            mark_changes(input, &state.before, self.order_by(), starts);
+            for &starts in starts.iter() {
+                state.tie_count += u32::from(starts);
+                state.ties.push(state.tie_count - 1)?;
             }
-            state.ties.push(state.tie_count - 1)?;
         }
+        state.before.copy_from(env, input)?;
         Ok(())
-    }
-
-    fn ingest_slice(
-        &self,
-        context: &mut Context,
-        state: &mut WindowState,
-        input: &RowBatch,
-        from: u32,
-        to: u32,
-    ) -> Result<(), Error> {
-        let count = to - from;
-        let prev_len = state.rows.len();
-        state.append_slice(context, input, from, count)?;
-        let func = context.window(self.function);
-        let info = func.info();
-        if info.needs_ties {
-            self.number_ties(context, state, prev_len, count)?;
-        }
-        let fn_state = match &mut state.fn_state {
-            Some(s) => s,
-            None => state.fn_state.insert(func.open(context.env())?),
-        };
-        let ties = if info.needs_ties {
-            at!(state.ties, prev_len as usize..(prev_len + count) as usize)
-        } else {
-            &[]
-        };
-        let input0 = (*at!(self.inputs, 0)).map(|pos| state.part.column(pos));
-        let args: &[&ColumnView] = match &input0 {
-            Some(col) => core::slice::from_ref(col),
-            None => &[],
-        };
-        func.update(context.eval(), fn_state, state.part.selection(), args, ties)
     }
 
     #[inline(never)]
@@ -521,32 +498,46 @@ impl Window {
         context: &mut Context,
         state: &mut WindowState,
         output: &mut RowBatch,
-    ) -> Result<bool, Error> {
+    ) -> Result<(), Error> {
         let env = context.env();
-        let total = state.rows.len();
-        let first = state.emitted;
+        let (first, total) = (state.emitted, state.whole);
         let count = (total - first).min(BATCH_ROWS_MAX);
         state.rows.gather_range(context, output, first, count)?;
         let offset = match self.scalar {
             Some(bound) => Some(bound.read(context, u64::MAX)?),
             None => None,
         };
+        state.bounds.truncate(0);
+        let mut row = first;
+        while row < first + count {
+            let start = *at!(state.starts, state.partition);
+            let end = state.starts.get(state.partition + 1).copied().unwrap_or(total);
+            let until = end.min(first + count);
+            for _ in row..until {
+                state.bounds.push((start, end))?;
+            }
+            state.partition += usize::from(until == end);
+            row = until;
+        }
+        let ended = state.starts.partition_point(|&start| start < total);
         let func = context.window(self.function);
         let fn_state = match &mut state.fn_state {
             Some(s) => s,
             None => state.fn_state.insert(func.open(env)?),
         };
-        let mut partition =
-            WindowPartition { rows: &mut state.rows, ties: &state.ties, first, count, total };
+        let mut partitions = WindowPartitions {
+            rows: &mut state.rows,
+            ties: &state.ties,
+            starts: at!(state.starts, ..ended),
+            bounds: &state.bounds,
+            first,
+            total,
+        };
         let args = WindowArgs { inputs: self.inputs, offset };
-        let column = func.emit(context.eval(), fn_state, &mut partition, args)?;
+        let column = func.emit(context.eval(), fn_state, &mut partitions, args)?;
         output.push_column(env, column)?;
         state.emitted += count;
-        if state.emitted < total {
-            return Ok(true);
-        }
-        state.clear_partition();
-        Ok(false)
+        Ok(())
     }
 }
 
@@ -556,26 +547,9 @@ struct WindowAggregate {
 }
 
 struct WindowAggregateState {
+    /// A group for each peer group, of the rows up to its end.
     agg: ErasedBox,
-    last_tie: Option<u32>,
-    flushed_tie: Option<u32>,
-    snapshots: RowStore,
-}
-
-impl WindowAggregate {
-    fn snapshot(
-        &self,
-        context: &mut EvalContext,
-        state: &mut WindowAggregateState,
-    ) -> Result<(), Error> {
-        let col = self.function.finalize(context, &mut state.agg, &[0])?;
-        let mut batch = RowBatch::new();
-        batch.reset(1);
-        batch.push_column(context.env(), col)?;
-        state.snapshots.append(context, &batch)?;
-        state.flushed_tie = state.last_tie;
-        Ok(())
-    }
+    found: bool,
 }
 
 impl WindowFunction for WindowAggregate {
@@ -587,60 +561,47 @@ impl WindowFunction for WindowAggregate {
     }
 
     fn open(&self, env: &Env) -> Result<WindowAggregateState, AllocError> {
-        Ok(WindowAggregateState {
-            agg: self.function.open(env)?,
-            last_tie: None,
-            flushed_tie: None,
-            snapshots: RowStore::new(env)?,
-        })
-    }
-
-    fn update(
-        &self,
-        context: &mut EvalContext,
-        state: &mut WindowAggregateState,
-        selection: &Selection,
-        arguments: &[&ColumnView],
-        ties: &[u32],
-    ) -> Result<(), Error> {
-        let mut run_sel = Selection::all(0);
-        let mut run_start = 0usize;
-        while run_start < ties.len() {
-            let t = *at!(ties, run_start);
-            let mut run_end = run_start + 1;
-            while run_end < ties.len() && *at!(ties, run_end) == t {
-                run_end += 1;
-            }
-            if state.last_tie.is_some_and(|prev| prev != t) {
-                self.snapshot(context, state)?;
-            }
-            state.last_tie = Some(t);
-            run_sel.clone_from(selection);
-            #[expect(clippy::cast_possible_truncation, reason = "within batch")]
-            run_sel.keep_range(run_start as u32, (run_end - run_start) as u32);
-            self.function.update(context, &mut state.agg, 1, None, &run_sel, arguments)?;
-            run_start = run_end;
-        }
-        Ok(())
+        Ok(WindowAggregateState { agg: self.function.open(env)?, found: false })
     }
 
     fn emit(
         &self,
         context: &mut EvalContext,
         state: &mut WindowAggregateState,
-        partition: &mut WindowPartition<'_>,
-        _: WindowArgs,
+        partitions: &mut WindowPartitions<'_>,
+        args: WindowArgs,
     ) -> Result<ColumnView, Error> {
-        if state.last_tie != state.flushed_tie {
-            self.snapshot(context, state)?;
+        let ties = partitions.ties;
+        if !state.found {
+            let total = partitions.total;
+            for first in (0..total).step_by(BATCH_ROWS_MAX as usize) {
+                let count = (total - first).min(BATCH_ROWS_MAX);
+                let groups = at!(ties, first as usize..(first + count) as usize);
+                let column = match args.input(0) {
+                    Some(column) => {
+                        let row = |i| GatheredRow::Primary(first + i);
+                        Some(partitions.rows.gather_column(context, column, None, count, &row)?)
+                    }
+                    None => None,
+                };
+                let column = column.as_ref();
+                let arguments = column.as_slice();
+                let groups_so_far = groups.last().map_or(0, |&last| last + 1);
+                let all = Selection::all(count);
+                let agg = &mut state.agg;
+                self.function.update(context, agg, groups_so_far, Some(groups), &all, arguments)?;
+            }
+            let mut starts = SmallVec::new(context.env(), SMALL_VEC_MAX)?;
+            for &start in partitions.starts {
+                starts.push(*at!(ties, start as usize))?;
+            }
+            let count = at!(ties, ..total as usize).last().map_or(0, |&last| last + 1);
+            self.function.accumulate(&mut state.agg, count, &starts)?;
+            state.found = true;
         }
-        state.snapshots.flush(context)?;
-        let first = partition.first() as usize;
-        let count = partition.count();
-        let ties = at!(partition.ties(), first..first + count as usize);
-        state.snapshots.gather_column(context, 0, None, count, &|i| {
-            GatheredRow::Primary(*at!(ties, i as usize))
-        })
+        let first = partitions.first() as usize;
+        let groups = at!(ties, first..first + partitions.count() as usize);
+        self.function.finalize(context, &mut state.agg, groups)
     }
 }
 #[cfg(test)]
@@ -663,7 +624,7 @@ mod tests {
     use crate::session::{Prepared, Session};
     use crate::table::Table;
     use crate::window::{
-        DynWindowFunction, GatheredRow, WindowArgs, WindowFunction, WindowInfo, WindowPartition,
+        DynWindowFunction, GatheredRow, WindowArgs, WindowFunction, WindowInfo, WindowPartitions,
     };
 
     /// Minimal test window returning 1-based row number within the partition.
@@ -680,12 +641,12 @@ mod tests {
             &self,
             ctx: &mut EvalContext,
             (): &mut (),
-            part: &mut WindowPartition<'_>,
+            part: &mut WindowPartitions<'_>,
             _: WindowArgs,
         ) -> Result<ColumnView, Error> {
             let mut out = ctx.values::<i64>(part.count() as usize)?;
-            for i in 0..part.count() {
-                out.push(i64::from(part.first() + i) + 1);
+            for (row, &(start, _)) in (part.first()..).zip(part.bounds()) {
+                out.push(i64::from(row - start) + 1);
             }
             Ok(ColumnView::new(ctx, DataType::Int64, out.finish(), None)?)
         }
@@ -705,15 +666,16 @@ mod tests {
             &self,
             ctx: &mut EvalContext,
             (): &mut (),
-            part: &mut WindowPartition<'_>,
+            part: &mut WindowPartitions<'_>,
             args: WindowArgs,
         ) -> Result<ColumnView, Error> {
             let step = args.offset().unwrap_or(1);
-            let first = part.first();
+            let (first, bounds) = (part.first(), part.bounds());
             let fallback = (step != u64::MAX).then_some(args.input(1)).flatten();
             part.gather_column(ctx, args.input(0).unwrap(), fallback, &|i| {
                 let row = first + i;
-                if let Some(t) = u64::from(row).checked_sub(step) {
+                let start = u64::from(bounds[i as usize].0);
+                if let Some(t) = u64::from(row).checked_sub(step).filter(|&t| t >= start) {
                     #[expect(clippy::cast_possible_truncation, reason = "below total")]
                     GatheredRow::Primary(t as u32)
                 } else if fallback.is_some() {

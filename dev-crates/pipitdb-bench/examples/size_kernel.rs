@@ -11,7 +11,7 @@ use pipit_kernel::batch::{ColumnView, DataType, EvalContext, Forms, Selection};
 use pipit_kernel::containers::SmallVec;
 use pipit_kernel::function::{
     Aggregate, AggregateInfo, DynAggregate, DynWindowFunction, WindowArgs, WindowFunction,
-    WindowInfo, WindowPartition,
+    WindowInfo, WindowPartitions,
 };
 use pipit_kernel::memory::{AllocError, Env, Heap, Memory};
 use pipit_kernel::query::{Binary, Builder, JoinKind, Named, Nulls, Order, Unary};
@@ -83,7 +83,7 @@ impl WindowFunction for RowNum {
         &self,
         ctx: &mut EvalContext,
         (): &mut (),
-        part: &mut WindowPartition<'_>,
+        part: &mut WindowPartitions<'_>,
         _: WindowArgs,
     ) -> Result<ColumnView, pipit_kernel::Error> {
         let mut out = ctx.values::<i64>(part.count() as usize)?;

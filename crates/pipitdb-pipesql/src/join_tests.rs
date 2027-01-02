@@ -49,7 +49,7 @@ fn int64s(values: &[Option<i64>]) -> ColumnView {
 
 /// A table of its key column, as given, then its row number column, named
 /// `key` and `row`, in batches.
-fn table(names: [&str; 2], keys: &[Option<i64>]) -> DynScannable<'static> {
+pub(crate) fn table(names: [&str; 2], keys: &[Option<i64>]) -> DynScannable<'static> {
     let groups: Vec<[ColumnView; 2]> = keys
         .chunks(BATCH_ROWS_MAX as usize)
         .zip((0..).step_by(BATCH_ROWS_MAX as usize))
@@ -90,7 +90,7 @@ fn tabled(names: [&str; 2], groups: &[[ColumnView; 2]]) -> DynScannable<'static>
 }
 
 /// Tables by name.
-struct Tables<'t>(Vec<(String, &'t DynScannable<'static>)>);
+pub(crate) struct Tables<'t>(pub(crate) Vec<(String, &'t DynScannable<'static>)>);
 
 impl Catalog for Tables<'_> {
     fn find(&self, name: &str) -> Option<&DynScannable<'_>> {
@@ -100,7 +100,7 @@ impl Catalog for Tables<'_> {
 
 /// Each row of `query` over `tables`, as its columns' values, a null as
 /// `None`, sorted.
-fn run(tables: &Tables<'_>, query: &str) -> Vec<Vec<Option<i64>>> {
+pub(crate) fn run(tables: &Tables<'_>, query: &str) -> Vec<Vec<Option<i64>>> {
     let mut session = Session::new(pipit_testing::env());
     let query = compile(pipit_testing::env(), &REGISTRY, tables, query.as_bytes()).unwrap();
     let prepared = session.prepare(query).unwrap();
