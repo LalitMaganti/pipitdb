@@ -3,7 +3,7 @@
 
 use pipit_kernel::batch::{ColumnView, DataType, EvalContext};
 use pipit_kernel::function::{
-    DynWindowFunction, GatheredRow, WindowArgs, WindowFunction, WindowInfo, WindowPartition,
+    DynWindowFunction, GatheredRow, WindowArgs, WindowFunction, WindowInfo, WindowPartitions,
 };
 use pipit_kernel::memory::{AllocError, Env};
 use pipit_kernel::query::Extension;
@@ -146,22 +146,22 @@ impl WindowFunction for BuiltinWindow {
         &self,
         context: &mut EvalContext,
         (): &mut (),
-        partition: &mut WindowPartition<'_>,
+        partitions: &mut WindowPartitions<'_>,
         args: WindowArgs,
     ) -> Result<ColumnView, Error> {
         if let WindowKind::Shift { lead, .. } = self.0 {
             let Some(input) = args.input(0) else { failed!() };
             let default = args.input(1);
             let step = args.offset().unwrap_or(1);
-            let first = partition.first();
-            let total = u64::from(partition.total());
+            let (first, bounds) = (partitions.first(), partitions.bounds());
             let fallback = (step != u64::MAX).then_some(default).flatten();
-            return partition.gather_column(context, input, fallback, &|i| {
+            return partitions.gather_column(context, input, fallback, &|i| {
                 let row = first + i;
+                let &(start, end) = at!(bounds, i as usize);
                 let target = if lead {
-                    u64::from(row).checked_add(step).filter(|&t| t < total)
+                    u64::from(row).checked_add(step).filter(|&t| t < u64::from(end))
                 } else {
-                    u64::from(row).checked_sub(step)
+                    u64::from(row).checked_sub(step).filter(|&t| t >= u64::from(start))
                 };
                 if let Some(t) = target {
                     #[expect(clippy::cast_possible_truncation, reason = "below `total: u32`")]
@@ -173,36 +173,32 @@ impl WindowFunction for BuiltinWindow {
                 }
             });
         }
-        let first = partition.first() as usize;
-        let count = partition.count() as usize;
-        let mut out = context.values::<i64>(count)?;
-        let ties = partition.ties();
-        let mut start = first;
-        let mut cur_tie = if matches!(self.0, WindowKind::Rank) {
-            let t = *at!(ties, start);
-            while start > 0 && *at!(ties, start - 1) == t {
-                start -= 1;
+        let (first, bounds, ties) = (partitions.first(), partitions.bounds(), partitions.ties());
+        let mut out = context.values::<i64>(bounds.len())?;
+        let tie = |row: u32| *at!(ties, row as usize);
+        match self.0 {
+            WindowKind::RowNumber => {
+                out.extend(
+                    (first..).zip(bounds).map(|(row, &(start, _))| i64::from(row - start) + 1),
+                );
             }
-            t
-        } else {
-            0
-        };
-        for i in 0..count {
-            #[expect(clippy::cast_possible_wrap, reason = "row index fits in u32")]
-            let v = match self.0 {
-                WindowKind::RowNumber => (first + i) as i64 + 1,
-                WindowKind::Rank => {
-                    let t = *at!(ties, first + i);
-                    if t != cur_tie {
-                        cur_tie = t;
-                        start = first + i;
+            WindowKind::Rank => {
+                // The first row of the peer group so far.
+                #[expect(clippy::cast_possible_truncation, reason = "rows are `u32`s")]
+                let mut peers = ties.partition_point(|&other| other < tie(first)) as u32;
+                out.extend((first..).zip(bounds).map(|(row, &(start, _))| {
+                    if tie(row) != tie(peers) {
+                        peers = row;
                     }
-                    start as i64 + 1
-                }
-                WindowKind::DenseRank => i64::from(*at!(ties, first + i)) + 1,
-                WindowKind::Shift { .. } => failed!(),
-            };
-            out.push(v);
+                    i64::from(peers - start) + 1
+                }));
+            }
+            WindowKind::DenseRank => {
+                let rank =
+                    |(row, &(start, _)): (u32, &(u32, u32))| i64::from(tie(row) - tie(start)) + 1;
+                out.extend((first..).zip(bounds).map(rank));
+            }
+            WindowKind::Shift { .. } => failed!(),
         }
         Ok(ColumnView::new(context, DataType::Int64, out.finish(), None)?)
     }

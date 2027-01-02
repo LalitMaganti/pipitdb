@@ -358,24 +358,6 @@ impl RowStore {
         let row = place & ROW_MASK;
         source.is_valid(row).then(|| source.string_ref(source.word(row).cast_unsigned()))
     }
-
-    /// Comparable cell value of held row `row` in `column`.
-    #[inline(never)]
-    pub(crate) fn cell(&self, column: u32, row: u32) -> CellValue<'_> {
-        check!(self.packed == 0);
-        let place = self.place(row);
-        let source = self.held.source((place >> ROW_BITS) as usize, column as usize);
-        let row = place & ROW_MASK;
-        if !source.is_valid(row) {
-            return CellValue::Null;
-        }
-        let word = source.word(row);
-        match source.view().data_type() {
-            DataType::Int64 => CellValue::Word(word),
-            DataType::Float64 => CellValue::Word(float_key(f64::from_bits(word.cast_unsigned()))),
-            DataType::String => CellValue::Bytes(source.string(word.cast_unsigned())),
-        }
-    }
 }
 
 /// Comparable cell value for equality checks (`NaN == NaN`, `-0.0 == 0.0`,

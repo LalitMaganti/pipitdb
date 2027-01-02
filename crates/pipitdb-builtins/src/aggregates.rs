@@ -606,6 +606,54 @@ fn finish_strings(
     Ok(builder.finish(context, validity)?)
 }
 
+impl BuiltinAggregate {
+    /// Adds the state of a group, `before`, to the next one's, `words`.
+    #[inline]
+    fn add(self, before: &[i64], words: &mut [i64]) -> Result<(), Error> {
+        let (&[a, seen, ..], [b, now, ..]) = (before, &mut *words) else {
+            *at_mut!(words, 0) += *at!(before, 0);
+            return Ok(());
+        };
+        match self.0 {
+            AggregateKind::Count { .. } => failed!(),
+            AggregateKind::Summation { double: true, .. } => {
+                let sum = f64::from_bits(a.cast_unsigned()) + f64::from_bits(b.cast_unsigned());
+                *b = sum.to_bits().cast_signed();
+                *now += seen;
+            }
+            AggregateKind::Summation { double: false, mean: false } => {
+                *b = b.checked_add(a).ok_or(Error::Overflow)?;
+                *now |= seen;
+            }
+            AggregateKind::Summation { double: false, mean: true } => {
+                let wide =
+                    |low: i64, high: i64| i128::from(high) << 64 | i128::from(low.cast_unsigned());
+                let next = wide(a, seen) + wide(*b, *now);
+                #[expect(clippy::cast_possible_truncation, reason = "split in two")]
+                {
+                    *b = next as i64;
+                    *now = (next >> 64) as i64;
+                }
+                *at_mut!(words, 2) += *at!(before, 2);
+            }
+            AggregateKind::Extreme(_) => {
+                *b = b.cast_unsigned().max(a.cast_unsigned()).cast_signed();
+                *now |= seen;
+            }
+        }
+        Ok(())
+    }
+
+    /// How many words a group's state is.
+    fn width(self) -> usize {
+        match self.0 {
+            AggregateKind::Count { .. } => 1,
+            AggregateKind::Summation { double: false, mean: true } => 3,
+            _ => 2,
+        }
+    }
+}
+
 impl Aggregate for BuiltinAggregate {
     type State = BuiltinAggregateState;
 
@@ -681,6 +729,44 @@ impl Aggregate for BuiltinAggregate {
                 }
             },
         }
+    }
+
+    fn accumulate(
+        &self,
+        state: &mut BuiltinAggregateState,
+        group_count: u32,
+        starts: &[u32],
+    ) -> Result<(), Error> {
+        let mut starts = starts.iter().copied().peekable();
+        let groups = (0..group_count).filter(|&group| starts.next_if_eq(&group).is_none());
+        match state {
+            BuiltinAggregateState::Words(words) => {
+                let width = self.width();
+                ensure_i64(words, group_count as usize * width)?;
+                for group in groups {
+                    let (before, rest) =
+                        at_mut!(words, (group as usize - 1) * width..).split_at_mut(width);
+                    self.add(before, at_mut!(rest, ..width))?;
+                }
+            }
+            BuiltinAggregateState::Strings { bytes, ranges } => {
+                let AggregateKind::Extreme(e) = self.0 else { failed!() };
+                for group in groups {
+                    let (before, at) = (group as usize * 2 - 2, group as usize * 2);
+                    let [off, len, now_off, now_len] =
+                        [before, before + 1, at, at + 1].map(|i| *at!(ranges, i));
+                    let text =
+                        |off: u32, len: u32| at!(bytes, off as usize..off as usize + len as usize);
+                    if len != NO_STRING
+                        && (now_len == NO_STRING || e.beats(text(off, len), text(now_off, now_len)))
+                    {
+                        *at_mut!(ranges, at) = off;
+                        *at_mut!(ranges, at + 1) = len;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn finalize(

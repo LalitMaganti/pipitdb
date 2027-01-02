@@ -43,7 +43,7 @@ use crate::row_batch::RowBatch;
 use crate::scannable::{Key, Summary, Unreadable};
 use crate::selection::Selection;
 use crate::step::{DynSource, DynTransform, Name, Progress};
-use crate::window::{WindowArgs, WindowFunction, WindowInfo, WindowPartition};
+use crate::window::{WindowArgs, WindowFunction, WindowInfo, WindowPartitions};
 
 /// Drops the `S` at `state`.
 ///
@@ -213,6 +213,12 @@ tables! {
             selection: &Selection,
             arguments: &[&ColumnView],
         ) -> Result<(), Error>,
+        accumulate: fn(
+            value: ValueRef<V>,
+            state: &mut ErasedBox,
+            group_count: u32,
+            starts: &[u32],
+        ) -> Result<(), Error>,
         finalize: fn(
             value: ValueRef<V>,
             context: &mut EvalContext,
@@ -225,19 +231,11 @@ tables! {
     pub struct WindowTable {
         info: fn(value: ValueRef<V>) -> WindowInfo,
         open: fn(value: ValueRef<V>, env: &Env) -> Result<ErasedBox, AllocError>,
-        update: fn(
-            value: ValueRef<V>,
-            context: &mut EvalContext,
-            state: &mut ErasedBox,
-            selection: &Selection,
-            arguments: &[&ColumnView],
-            ties: &[u32],
-        ) -> Result<(), Error>,
         emit: fn(
             value: ValueRef<V>,
             context: &mut EvalContext,
             state: &mut ErasedBox,
-            partition: &mut WindowPartition<'_>,
+            partition: &mut WindowPartitions<'_>,
             args: WindowArgs,
         ) -> Result<ColumnView, Error>,
     }
@@ -265,6 +263,11 @@ impl<T: Aggregate> AggregateTable<T> {
                 let state = unsafe { state.as_ptr().cast::<T::State>().as_mut() };
                 function.update(context, state, group_count, groups, selection, arguments)
             },
+            accumulate: |function, state, group_count, starts| {
+                // SAFETY: `state` was made by `open` for this `T`.
+                let state = unsafe { state.as_ptr().cast::<T::State>().as_mut() };
+                function.accumulate(state, group_count, starts)
+            },
             finalize: |function, context, state, groups| {
                 // SAFETY: `state` was made by `open` for this `T`.
                 let state = unsafe { state.as_ptr().cast::<T::State>().as_mut() };
@@ -279,11 +282,6 @@ impl<T: WindowFunction> WindowTable<T> {
         WindowTable {
             info: |function| function.info(),
             open: |function, env| Ok(Box::new(env, function.open(env)?)?.erase()),
-            update: |function, context, state, selection, arguments, ties| {
-                // SAFETY: `state` was made by `open` for this `T`.
-                let state = unsafe { state.as_ptr().cast::<T::State>().as_mut() };
-                function.update(context, state, selection, arguments, ties)
-            },
             emit: |function, context, state, partition, args| {
                 // SAFETY: `state` was made by `open` for this `T`.
                 let state = unsafe { state.as_ptr().cast::<T::State>().as_mut() };
@@ -318,6 +316,16 @@ impl Erased<'_, AggregateTable<Opaque>> {
     }
 
     #[inline]
+    pub(crate) fn accumulate(
+        &self,
+        state: &mut ErasedBox,
+        group_count: u32,
+        starts: &[u32],
+    ) -> Result<(), Error> {
+        (self.table.accumulate)(self.value(), state, group_count, starts)
+    }
+
+    #[inline]
     pub(crate) fn finalize(
         &self,
         context: &mut EvalContext,
@@ -340,23 +348,11 @@ impl Erased<'_, WindowTable<Opaque>> {
     }
 
     #[inline]
-    pub(crate) fn update(
-        &self,
-        context: &mut EvalContext,
-        state: &mut ErasedBox,
-        selection: &Selection,
-        arguments: &[&ColumnView],
-        ties: &[u32],
-    ) -> Result<(), Error> {
-        (self.table.update)(self.value(), context, state, selection, arguments, ties)
-    }
-
-    #[inline]
     pub(crate) fn emit(
         &self,
         context: &mut EvalContext,
         state: &mut ErasedBox,
-        partition: &mut WindowPartition<'_>,
+        partition: &mut WindowPartitions<'_>,
         args: WindowArgs,
     ) -> Result<ColumnView, Error> {
         (self.table.emit)(self.value(), context, state, partition, args)
